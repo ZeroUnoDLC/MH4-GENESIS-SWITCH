@@ -10,7 +10,7 @@
 
 | Orden / estado | Responsable | Dependencias | Encargo acotado y criterio de aceptación |
 |---|---|---|---|
-| G01 · verificada | Agente de pruebas | Ninguna | E01–E03 registran 14 comprobaciones, dos rutinas traducidas y diez pruebas upstream. Repetir al cambiar el contrato o el entorno. |
+| G01 · verificada | Agente de pruebas | Ninguna | E01–E03 registran 14 comprobaciones, dos rutinas traducidas y diez pruebas upstream. E08 lo repitió con `.local/tools`, `.venv` y `upstream/` dentro del proyecto. Repetir al cambiar el contrato o el entorno. |
 | G02a · verificada (compilación cruzada) | Agente económico de build | G01 | E05: NRO de 215 237 bytes con SHA-256 `bfccc891…0d7bf9`, devkitA64 r29.2 y libnx 4.12.0 en un contenedor fijado por digest. Un build limpio en la misma ruta es idéntico byte a byte. |
 | G02b · verificada en portátil, dock diferido | Director, 5–10 minutos por modo | G02a | E06: Switch OLED con hbmenu 3.6.0 abierto desde el Álbum. 14 comprobaciones y cero fallos en portátil, lanzado con nxlink, y + vuelve a hbmenu. El dock queda para la primera prueba gráfica o de rendimiento, porque la sonda no ejercita GPU ni salida de vídeo. |
 | G02c · verificada en hardware | Agente económico de build + director | G02b | E07: con `nxlink -s` la línea JSON 14/0 llega al PC y la app vuelve sola a hbmenu. El lanzamiento manual no cambia. Se corrigió un fatal 2168-0002 al salir, localizado con el crash report simbolizado. |
