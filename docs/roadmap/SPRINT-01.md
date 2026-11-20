@@ -1,11 +1,9 @@
 # Sprint 1 · Del resultado de escritorio a una prueba en Switch 1
 
-**Estado al 20 de noviembre de 2026.** G01 está verificada en esta máquina. G02a está verificada por compilación cruzada (E05): el NRO sintético existe, con hash fijado. El director puede ejecutar **G02b**. La siguiente asignación para un agente es **G04**. El objetivo de la semana es producir evidencia que permita decidir cómo integrar CPU y servicios.
+**Estado al 20 de noviembre de 2026.** G01 está verificada en esta máquina. G02a está verificada por compilación cruzada (E05). G02b está verificada en hardware en portátil (E06). El NRO puede lanzarse desde el PC con nxlink. Siguen abiertas **G04** y **G05**. El objetivo de la semana es producir evidencia que permita decidir cómo integrar CPU y servicios.
 
 ## Encargo para copiar ahora
 
-> **Director, G02b.** Copia `build/switch/abi_probe.nro` a `sdmc:/switch/abi_probe/abi_probe.nro`. Comprueba antes que su SHA-256 sea `bfccc8917495f343e6306dff6d99eca15fc01621fab4ff2c052f6052660d7bf9`. Ábrelo desde hbmenu en portátil y en dock, siguiendo docs/integration/sonda.md. Anota el modelo, la versión del sistema y de hbmenu, el modo de lanzamiento, la línea JSON y si **+** vuelve a hbmenu.
->
 > **Agente, G04.** Trabaja en D:\PERSONAL\MH4 GENESIS. Toma sólo G04 del archivo docs/roadmap/SPRINT-01.md. Lee docs/integration/arranque.md, apartado 3. Necesitas Linux con LLVM o un contenedor equivalente. Entrega la salida completa de test_port.py, con revisiones, casos ejecutados, omitidos y primera divergencia. Registra el resultado en docs/EXPERIMENTOS.md.
 
 ## Cola de ejecución
@@ -14,7 +12,7 @@
 |---|---|---|---|
 | G01 · verificada | Agente de pruebas | Ninguna | E01–E03 registran 14 comprobaciones, dos rutinas traducidas y diez pruebas upstream. Repetir al cambiar el contrato o el entorno. |
 | G02a · verificada (compilación cruzada) | Agente económico de build | G01 | E05: NRO de 215 237 bytes con SHA-256 `bfccc891…0d7bf9`, devkitA64 r29.2 y libnx 4.12.0 en un contenedor fijado por digest. Un build limpio en la misma ruta es idéntico byte a byte. |
-| **G02b · lista** | Director, 5–10 minutos por modo | G02a | Abrir el NRO en hbmenu, anotar hash, versión, modo de lanzamiento, resultado en portátil y dock. Debe informar 14 comprobaciones, cero fallos y salir con +. |
+| G02b · verificada en portátil, dock diferido | Director, 5–10 minutos por modo | G02a | E06: Switch OLED con hbmenu 3.6.0 abierto desde el Álbum. 14 comprobaciones y cero fallos en portátil, lanzado con nxlink, y + vuelve a hbmenu. El dock queda para la primera prueba gráfica o de rendimiento, porque la sonda no ejercita GPU ni salida de vídeo. |
 | **G04 · lista** | Agente económico de pruebas | G01, Linux con LLVM o equivalente | Seguir el apartado 3 de arranque.md en un checkout fijado. Entregar salida completa de los casos ejecutados de test_port.py, incluidos los comparadores JIT/recomp y los skips. Aceptar con salida svc_test idéntica en ambos backends y caso de fallback intencionado aprobado. |
 | G03 · lista, secundaria | Agente de plataforma + director | Fuentes fijadas, NXVK y consola para parte física | Compilar Dekopon con LSFG deshabilitado. Registrar SHA del driver realmente enlazado, mapa y NRO. Ejecutar menú de equipo en el original con una copia privada compatible. Separar resultado del enlace y resultado físico. |
 | G05 · espera | Integrador económico | G02a/b y E02 | Enlazar en el NRO el C emitido para las dos funciones y la tabla RHost existente. Registrar valores 42 y 45 y cero destinos ausentes en consola. Un destino deliberadamente ausente debe quedar visible en el contador de diagnóstico. |

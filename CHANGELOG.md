@@ -1,5 +1,9 @@
 # Historial
 
+## 2026-11-20 · G02b en portátil
+
+Primera ejecución en Switch 1. El NRO de E05 se lanzó con nxlink en modo portátil y mostró 14 comprobaciones y cero fallos, el mismo resultado que en Windows. **+** volvió a hbmenu. El dock se pospuso a la fase gráfica. [E06](docs/EXPERIMENTOS.md) · [Lanzamiento remoto](docs/testing/lanzamiento-remoto.md)
+
 ## 2026-11-20 · G02a, NRO sintético
 
 Compilación cruzada de la sonda ABI a `abi_probe.nro` en un contenedor devkitA64 fijado por digest. Hash `bfccc891…0d7bf9`, sin avisos, reproducible byte a byte en la misma ruta. La ejecución en consola está pendiente (G02b). [E05](docs/EXPERIMENTOS.md)
