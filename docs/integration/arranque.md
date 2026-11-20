@@ -62,7 +62,9 @@ test -x "$MH4U_RUNNER"
 python -m pytest -v -rs upstream/MH4UltimateDC/tests/test_port.py
 ```
 
-Inspeccionar los casos individuales: la recompilación de svc_test, el enlace de su biblioteca, la comparación de ejecución y el fallback intencionado. Un test marcado skipped no cierra la tarea. Si el runner aterriza en otra ruta, localizarlo en `build/runner` y corregir la variable. Este recorrido completo queda como tarea G04.
+Inspeccionar los casos individuales: la recompilación de svc_test, el enlace de su biblioteca, la comparación de ejecución y el fallback intencionado. Un test marcado skipped no cierra la tarea. Si el runner aterriza en otra ruta, localizarlo en `build/runner` y corregir la variable.
+
+**En Windows con Docker (E10).** `tools/g04_runner.sh` sigue este recorrido dentro de la imagen fijada que usa el CI de upstream. Trabaja en un volumen Docker en lugar de una carpeta de Windows: así el build es rápido y los checkouts quedan con LF. En esa imagen, `llvm-objcopy`, `llvm-readelf` y `llvm-nm` están en `/usr/lib/llvm-19/bin`, fuera del PATH. Sin ellos todos los tests se saltan. El script añade esa carpeta al PATH e instala `python3-venv`. Los comandos están en E10, dentro de [EXPERIMENTOS](../EXPERIMENTOS.md).
 
 ## 4. Control de Dekopon y primer puente
 

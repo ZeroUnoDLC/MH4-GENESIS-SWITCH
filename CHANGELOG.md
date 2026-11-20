@@ -1,5 +1,9 @@
 # Historial
 
+## 2026-11-20 · G04, referencia diferencial en PC
+
+`mh4u_runner` (Azahar `5f3306d1` con el parche de MH4UltimateDC `68251476`) se compila en la imagen fijada de upstream mediante `tools/g04_runner.sh`. `test_port.py`: 74 aprobadas y 1 omitida, la que necesita el juego. `svc_test` produce la misma salida con JIT y con recomp, incluidos los hilos, VFP, LDREX/STREX y el mutex del kernel. [E10](docs/EXPERIMENTOS.md)
+
 ## 2026-11-20 · G05, código traducido en Switch
 
 Las dos funciones emitidas por MH4UltimateDC (ARM y Thumb) se enlazan estáticamente en un NRO y se despachan con `rc_code_init`/`rc_call`. En PC y en Switch dan 42 y 45 con salida idéntica, sin fallback, y el destino ausente a propósito queda registrado en el contador. La sonda ABI pasa a usar el runner compartido `app/platform.c`. También se repitió G01 con herramientas dentro del proyecto (E08) y se fijaron los finales de línea LF. [E08–E09](docs/EXPERIMENTOS.md) · [Fixture](docs/recompilation/fixture-estatico.md)
