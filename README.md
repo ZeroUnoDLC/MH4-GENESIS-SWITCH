@@ -2,7 +2,7 @@
 
 Proyecto de port progresivo de Monster Hunter 4 Ultimate a Nintendo Switch 1. El objetivo inicial es ejecutar una cacería a 30 FPS estables, a resolución interna original y frecuencias normales. La revisión inicial de las fuentes se realizó el 19 de noviembre de 2026. El relevo para ejecución se preparó el 20 de noviembre.
 
-**Empieza por el [primer sprint](docs/roadmap/SPRINT-01.md).** G01, G02 y G05 están verificadas. Hay una sonda de ABI y dos funciones traducidas por MH4UltimateDC que se ejecutan en Switch 1 con la misma salida que en PC (E06–E09). El NRO se lanza desde el PC con [nxlink](docs/testing/lanzamiento-remoto.md). G04 dejó en PC la referencia diferencial de `svc_test` (E10). Queda G03 (control con Dekopon), que desbloquea G06.
+**Empieza por el [primer sprint](docs/roadmap/SPRINT-01.md).** G01, G02 y G05 están verificadas. Hay una sonda de ABI y dos funciones traducidas por MH4UltimateDC que se ejecutan en Switch 1 con la misma salida que en PC (E06–E09). El NRO se lanza desde el PC con [nxlink](docs/testing/lanzamiento-remoto.md). G04 dejó en PC la referencia diferencial de `svc_test` (E10). El NRO de control de Dekopon ya compila de forma reproducible (E11). Falta su prueba física con la copia del director, que desbloquea G06.
 
 | Para qué | Documento |
 |---|---|

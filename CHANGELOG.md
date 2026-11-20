@@ -1,5 +1,9 @@
 # Historial
 
+## 2026-11-20 · G03, Dekopon de control compilado
+
+El NRO de control de Dekopon (`dfba28f5`, Vulkan/NXVK `a5841f80`, LSFG desactivado) se compila en contenedores fijados con `tools/g03_dekopon.sh`. Es reproducible byte a byte gracias a `SOURCE_DATE_EPOCH` y se acompaña del mapa de enlace. La prueba física con el juego queda pendiente. [E11](docs/EXPERIMENTOS.md) · [Receta](docs/platform/dekopon-nxvk.md)
+
 ## 2026-11-20 · G04, referencia diferencial en PC
 
 `mh4u_runner` (Azahar `5f3306d1` con el parche de MH4UltimateDC `68251476`) se compila en la imagen fijada de upstream mediante `tools/g04_runner.sh`. `test_port.py`: 74 aprobadas y 1 omitida, la que necesita el juego. `svc_test` produce la misma salida con JIT y con recomp, incluidos los hilos, VFP, LDREX/STREX y el mutex del kernel. [E10](docs/EXPERIMENTOS.md)
