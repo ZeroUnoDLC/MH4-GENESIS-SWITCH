@@ -1,5 +1,9 @@
 # Historial
 
+## 2026-11-20 · Lector de cabeceras de volcados
+
+`tools/rom_info.py` lee sólo la cabecera NCSD/NCCH de un volcado propio. Informa Title ID, región, código de producto, si está cifrado y si está completo, sin copiar contenido del juego. Tiene 5 pruebas sintéticas. Con él se identificó por qué Dekopon no listaba la copia del director: está cifrada. [E12](docs/EXPERIMENTOS.md)
+
 ## 2026-11-20 · G03, Dekopon de control compilado
 
 El NRO de control de Dekopon (`dfba28f5`, Vulkan/NXVK `a5841f80`, LSFG desactivado) se compila en contenedores fijados con `tools/g03_dekopon.sh`. Es reproducible byte a byte gracias a `SOURCE_DATE_EPOCH` y se acompaña del mapa de enlace. La prueba física con el juego queda pendiente. [E11](docs/EXPERIMENTOS.md) · [Receta](docs/platform/dekopon-nxvk.md)
