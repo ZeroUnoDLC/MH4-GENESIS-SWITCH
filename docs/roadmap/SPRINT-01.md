@@ -1,6 +1,6 @@
 # Sprint 1 · Del resultado de escritorio a una prueba en Switch 1
 
-**Estado al 20 de noviembre de 2026.** G01 está verificada en esta máquina. G02a está verificada por compilación cruzada (E05). G02b está verificada en hardware en portátil (E06). G02c (E07) permite lanzar el NRO desde el PC y leer su salida allí mismo. Siguen abiertas **G04** y **G05**. G05 ya tiene sus dependencias cumplidas. El objetivo de la semana es producir evidencia que permita decidir cómo integrar CPU y servicios.
+**Estado al 20 de noviembre de 2026.** G01 está verificada en esta máquina. G02a está verificada por compilación cruzada (E05). G02b está verificada en hardware en portátil (E06). G02c (E07) permite lanzar el NRO desde el PC y leer su salida allí mismo. G05 (E09) ejecutó en Switch código emitido por MH4UltimateDC, sin intérprete. G06 sólo espera a **G03** y **G04**. El objetivo de la semana es producir evidencia que permita decidir cómo integrar CPU y servicios.
 
 ## Encargo para copiar ahora
 
@@ -16,7 +16,7 @@
 | G02c · verificada en hardware | Agente económico de build + director | G02b | E07: con `nxlink -s` la línea JSON 14/0 llega al PC y la app vuelve sola a hbmenu. El lanzamiento manual no cambia. Se corrigió un fatal 2168-0002 al salir, localizado con el crash report simbolizado. |
 | **G04 · lista** | Agente económico de pruebas | G01, Linux con LLVM o equivalente | Seguir el apartado 3 de arranque.md en un checkout fijado. Entregar salida completa de los casos ejecutados de test_port.py, incluidos los comparadores JIT/recomp y los skips. Aceptar con salida svc_test idéntica en ambos backends y caso de fallback intencionado aprobado. |
 | G03 · lista, secundaria | Agente de plataforma + director | Fuentes fijadas, NXVK y consola para parte física | Compilar Dekopon con LSFG deshabilitado. Registrar SHA del driver realmente enlazado, mapa y NRO. Ejecutar menú de equipo en el original con una copia privada compatible. Separar resultado del enlace y resultado físico. |
-| G05 · espera | Integrador económico | G02a/b y E02 | Enlazar en el NRO el C emitido para las dos funciones y la tabla RHost existente. Registrar valores 42 y 45 y cero destinos ausentes en consola. Un destino deliberadamente ausente debe quedar visible en el contador de diagnóstico. |
+| G05 · verificada en hardware | Integrador económico | G02a/b y E02 | E09: el C emitido y `rc_dll.c` enlazados estáticamente dan 42 y 45 en PC y en Switch, con salida idéntica. Cada función traducida corre una vez según `RC_CALL_COUNTS`, el fallback queda en 0 y el destino ausente a propósito suma 1 al contador. [Fixture](../recompilation/fixture-estatico.md) |
 | G06 · espera | Integrador + revisor independiente | G03, G04 y G05 | Adaptar la selección de CPU de Dekopon, dos fibras y SVC. Contrastar con el control PC, registrar primera diferencia y probar un acceso que cruce una página. |
 | G07 · espera hardware | Agente de plataforma | G02b | Medir reserva virtual versus memoria comprometida para native y contrastar la semántica del guardado en una copia de prueba. Adjuntar cifras y primer contrato incompatible. |
 | Decisión de fin de sprint | Director y arquitecto si procede | Evidencia de G06 y G07 | Completar ADR 001 con ruta elegida, evidencia y condición de reversión. Si queda una incógnita, asignar el experimento discriminante más pequeño. |

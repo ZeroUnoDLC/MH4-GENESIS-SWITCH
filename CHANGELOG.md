@@ -1,5 +1,9 @@
 # Historial
 
+## 2026-11-20 · G05, código traducido en Switch
+
+Las dos funciones emitidas por MH4UltimateDC (ARM y Thumb) se enlazan estáticamente en un NRO y se despachan con `rc_code_init`/`rc_call`. En PC y en Switch dan 42 y 45 con salida idéntica, sin fallback, y el destino ausente a propósito queda registrado en el contador. La sonda ABI pasa a usar el runner compartido `app/platform.c`. También se repitió G01 con herramientas dentro del proyecto (E08) y se fijaron los finales de línea LF. [E08–E09](docs/EXPERIMENTOS.md) · [Fixture](docs/recompilation/fixture-estatico.md)
+
 ## 2026-11-20 · G02c, salida remota con nxlink
 
 Lanzada con `nxlink -s`, la sonda envía su línea JSON al PC y vuelve sola a hbmenu. Se corrigió un fatal 2168-0002 al salir: stdout y stderr seguían apuntando a un socket cuyo dispositivo ya se había eliminado. La causa se localizó con el crash report simbolizado, y el arreglo se verificó en hardware. [E07](docs/EXPERIMENTOS.md) · [Incidencia](docs/troubleshooting/nxlink-stdio-fatal-2168-0002.md)

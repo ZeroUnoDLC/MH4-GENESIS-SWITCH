@@ -1,6 +1,7 @@
 """Genera y prueba dos funciones propias con el emisor de MH4UltimateDC v0.1.7."""
 
 import argparse
+import contextlib
 from pathlib import Path
 import os
 import struct
@@ -14,6 +15,8 @@ def main():
     parser.add_argument("upstream", type=Path, help="checkout de MH4UltimateDC v0.1.7")
     parser.add_argument("--cc", default="cc", help="GCC, Clang o ejecutable zig")
     parser.add_argument("--emit-only", action="store_true", help="comprueba solo la traducción")
+    parser.add_argument("--out", type=Path,
+                        help="conserva el C emitido en esta carpeta; es la entrada MH4G_RECOMP_OUT de CMake")
     args = parser.parse_args()
     tools = args.upstream.resolve() / "tools"
     if not (tools / "recompile.py").is_file():
@@ -27,13 +30,19 @@ def main():
     entries = {base: "arm", base + 8: "thumb"}
     build = Path(__file__).resolve().parents[1] / "build" / "recomp"
     build.mkdir(parents=True, exist_ok=True)
-    with tempfile.TemporaryDirectory(dir=build) as tmp:
+    if args.out:
+        args.out.mkdir(parents=True, exist_ok=True)
+        workdir = contextlib.nullcontext(str(args.out.resolve()))
+    else:
+        workdir = tempfile.TemporaryDirectory(dir=build)
+    with workdir as tmp:
         root = Path(tmp)
         result = recompile(Image(code, base, len(code)), entries, tmp)
         if result["problems"] or result["report"]["trap_instructions"]:
             raise RuntimeError(result["report"])
         if args.emit_only:
-            print("Emisión ARM y Thumb completada sin instrucciones trampa.")
+            where = f" en {root / 'src'}" if args.out else ""
+            print(f"Emisión ARM y Thumb completada sin instrucciones trampa{where}.")
             return
         runtime = tools / "recomp" / "runtime"
         compiler = [args.cc]

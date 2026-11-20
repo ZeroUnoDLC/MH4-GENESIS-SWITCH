@@ -18,15 +18,23 @@ Protocolo para enviar un NRO desde el PC y ejecutarlo en Switch 1 sin mover la t
 
 ## Encontrar la IP de la consola
 
-La IP puede cambiar entre conexiones, también dentro del hotspot. Conviene buscarla en cada sesión por la MAC de la consola. En la consola está en Configuración de la consola → Internet → Estado de la conexión, y también en la pantalla del netloader. Desde el PC, `arp -a` la muestra junto a la MAC después de cualquier tráfico. Si no aparece, un barrido de ping llena la tabla. En Git Bash, para la subred por defecto del hotspot de Windows:
+La IP puede cambiar entre conexiones, también dentro del hotspot. Conviene buscarla en cada sesión por la MAC de la consola. En la consola está en Configuración de la consola → Internet → Estado de la conexión, y también en la pantalla del netloader.
+
+En el hotspot de Windows, `arp -a` muestra las entradas de los clientes como **estáticas**: siguen ahí aunque la consola se haya desconectado. Una MAC en la tabla no prueba que la consola esté conectada. Primero hay que hacer un barrido y después quedarse sólo con la IP que responde al ping. En Git Bash, para la subred por defecto del hotspot, poniendo la MAC de la consola en minúsculas y con guiones:
 
 ```bash
-for i in $(seq 2 254); do ping -n 1 -w 300 192.168.137.$i >/dev/null 2>&1 & done; wait; arp -a
+MAC=<mac-de-la-consola>
+for i in $(seq 2 254); do ping -n 1 -w 400 192.168.137.$i >/dev/null 2>&1 & done; wait
+for c in $(arp -a | grep -i "$MAC" | grep -o "192\.168\.137\.[0-9]*"); do
+  ping -n 1 -w 1500 "$c" | grep -q "TTL=" && { echo "$c"; break; }
+done
 ```
+
+Con `-a`, nxlink intenta la conexión una sola vez. `-r` no lo hace esperar a que el netloader se active, así que cada envío necesita su propia Y y su propio comando.
 
 ## Hotspot de Windows
 
-Si no queda ningún dispositivo conectado, por ejemplo mientras la consola se reinicia, Windows apaga el hotspot pasados unos minutos. La consola vuelve entonces a otra red guardada. Para evitarlo, desactivar el ahorro de energía en la página del hotspot. Antes de cada sesión, comprobar que el PC tiene la dirección `192.168.137.1` y que la consola está conectada a la red del hotspot.
+Si no queda ningún dispositivo conectado, por ejemplo mientras la consola se reinicia, Windows apaga el hotspot pasados unos minutos. La consola vuelve entonces a otra red guardada. Para evitarlo, desactivar el ahorro de energía en la página del hotspot. Si la consola entra en reposo, también puede volver a otra red guardada. Antes de cada sesión, comprobar que el PC tiene la dirección `192.168.137.1`, que la página del hotspot muestra un dispositivo conectado y que la consola responde al ping.
 
 ## Si la app se cuelga o crashea
 
