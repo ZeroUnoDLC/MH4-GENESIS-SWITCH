@@ -39,6 +39,8 @@ cmake -S . -B build/switch -G Ninja -DCMAKE_TOOLCHAIN_FILE="$DEVKITPRO/cmake/Swi
 cmake --build build/switch --target abi_probe_nro
 ```
 
+Sin devkitPro instalado, el mismo comando se ejecuta en el contenedor oficial fijado por digest. Ver el comando completo de E05 en el [registro](../EXPERIMENTOS.md). **Resultado obtenido en compilación cruzada:** un NRO de 215 237 bytes con SHA-256 `bfccc8917495f343e6306dff6d99eca15fc01621fab4ff2c052f6052660d7bf9`, sin avisos. El hash sólo se repite si se compila en la misma ruta, porque el build-id GNU incluye el directorio de build. Su ejecución física está pendiente (G02b).
+
 La receta usa `nx_generate_nacp` para metadatos y `nx_create_nro` para empaquetar `build/switch/abi_probe.nro`. El paquete oficial selecciona devkitA64, enlaza libnx y llama a `nacptool` y `elf2nro`. Las inicializaciones de consola y mando siguen el ejemplo de aplicación de switchbrew. [Toolchain oficial](https://github.com/devkitPro/pacman-packages/blob/master/cmake/switch/Switch.cmake) · [Funciones de empaquetado](https://github.com/devkitPro/pacman-packages/blob/master/cmake/switch/NintendoSwitch.cmake) · [Ejemplo de aplicación](https://github.com/switchbrew/switch-examples/blob/master/templates/application/source/main.c)
 
 ## Verificar en Switch 1

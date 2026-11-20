@@ -2,7 +2,7 @@
 
 Proyecto de port progresivo de Monster Hunter 4 Ultimate a Nintendo Switch 1. El objetivo inicial es ejecutar una cacería a 30 FPS estables, a resolución interna original y frecuencias normales. La revisión inicial de las fuentes se realizó el 19 de noviembre de 2026. El relevo para ejecución se preparó el 20 de noviembre.
 
-**Empieza por el [primer sprint](docs/roadmap/SPRINT-01.md).** G01 ya pasó en Windows. La primera tarea para un agente económico es G02a, producir el NRO sintético. El director prueba después ese archivo en la consola. G04 puede avanzar durante la espera.
+**Empieza por el [primer sprint](docs/roadmap/SPRINT-01.md).** G01 ya pasó en Windows. G02a produjo el NRO sintético por compilación cruzada (E05). El director lo prueba ahora en la consola (G02b). La siguiente tarea para un agente es G04.
 
 | Para qué | Documento |
 |---|---|

@@ -17,6 +17,8 @@ python tools/recomp_probe.py upstream/MH4UltimateDC --cc clang
 python -m pytest -q upstream/MH4UltimateDC/tests/test_build_function_table.py upstream/MH4UltimateDC/tests/test_codebin2elf.py upstream/MH4UltimateDC/tests/test_compare_svc_traces.py
 ```
 
+En Windows, el toolchain host de referencia de E01 está en `.local/tools/`, ignorada por Git. Contiene CMake 3.31.6 en `cmake/data/bin/cmake.exe`, Ninja 1.11.1 en `bin/ninja.exe` y Zig 0.14.1 (Clang 19.1.7) en `ziglang/zig.exe`. Para recrearlo desde cero: `python -m pip install --target .local/tools cmake==3.31.6 ninja==1.11.1.4 ziglang==0.14.1`. Las versiones salen de los `dist-info` copiados. Este comando todavía no se ha ejecutado. Si se configura CMake con este toolchain, pasar `-DCMAKE_MAKE_PROGRAM` y `-DCMAKE_C_COMPILER` con esas rutas. Un `build/host` configurado antes del 20 de noviembre apunta a `%TEMP%` y debe regenerarse en una carpeta nueva.
+
 Esperar `68251476c441ef0c716967b8345f1b89988dc3c8`, una prueba CTest aprobada, `recomp_probe PASS arm=42 thumb=45 fallback=0` y diez pruebas Python aprobadas. Pasar `--cc` con la ruta real a GCC, Clang o Zig. La bandera `--emit-only` sirve para aislar la etapa de generación cuando no hay compilador. Para comparar el runtime alternativo sin mover el checkout de control:
 
 ```bash

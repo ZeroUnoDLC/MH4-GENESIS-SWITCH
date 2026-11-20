@@ -9,7 +9,22 @@
 | E03 | pytest sobre `test_build_function_table.py`, `test_codebin2elf.py` y `test_compare_svc_traces.py` del mismo upstream. Python 3.13.9. | 10 pruebas aprobadas. La ejecución usó un directorio temporal propio para pytest. | Runner diferencial de Azahar y programa multihilo de G04. |
 | E04 | Intervalos sintéticos 20, 40 y 60 ms en `tools/frame_times.py`. | Media 25 FPS, p95 60 ms y un intervalo mayor de 50 ms. | Captura de una escena real en Switch 1. |
 
-Los [comandos reproducibles](integration/arranque.md) usan un checkout dentro de `upstream/`. La investigación anterior utilizó copias temporales fuera del proyecto. La revisión automática interrumpió un intento adicional de clonación en la carpeta por límite de uso. El checkout temporal permitió completar E02 y E03. Docker Desktop recibió una orden de inicio al preparar el relevo. Quedan pendientes la comprobación del motor y del toolchain, el empaquetado del NRO y la prueba física.
+Los [comandos reproducibles](integration/arranque.md) usan un checkout dentro de `upstream/`. La investigación anterior utilizó copias temporales fuera del proyecto. La revisión automática interrumpió un intento adicional de clonación en la carpeta por límite de uso. El checkout temporal permitió completar E02 y E03. El toolchain host de E01 (CMake, Ninja y Zig instalados como paquetes pip) estaba en `%TEMP%\mh4genesis-probe-tools`. El 20 de noviembre se copió sin cambios a `.local/tools/` y se comprobaron sus versiones. El motor Docker y el empaquetado del NRO se verificaron en E05. La prueba física sigue pendiente.
+
+## Sprint 1
+
+| ID | Entrada y entorno | Resultado observado | Qué queda por validar |
+|---|---|---|---|
+| E05 · G02a | 2026-11-20, agente de build. Fuentes `21e5e28cb34e131234af04c99e7cb5b5e62a7f64`. Compilación cruzada en el contenedor `devkitpro/devkita64@sha256:1fc388c3a0d34bd2045a6dadcb1020e069d5f876a187fd705de14b4440c00282` (imagen del 2026-02-19) sobre Docker Desktop 29.8.2 en Windows. devkitA64 r29.2 con GCC 15.2.0, binutils 2.45.1 y newlib 4.6.0.20260123. libnx 4.12.0, switch-tools 1.13.1, switch-cmake 1.5.2, CMake 3.31.6 y Ninja 1.11.1. Release. | Enlace limpio sin avisos con `-Wall -Wextra -Wpedantic`. `build/switch/abi_probe.nro` mide 215 237 bytes, con SHA-256 `bfccc8917495f343e6306dff6d99eca15fc01621fab4ff2c052f6052660d7bf9` y magic `NRO0`. ELF64 AArch64 PIE: text 166 415, data 14 952, bss 19 424. Un build limpio en la misma ruta da bytes idénticos. En otra ruta difieren 40 bytes, que corresponden al build-id GNU (cabecera NRO `0x40–0x53` y `.note.gnu.build-id`), porque DWARF incluye el directorio de build. | G02b: ejecución física en portátil y dock con este hash. Opcional: `-ffile-prefix-map` para que el hash no dependa de la ruta. |
+
+Comando de E05, desde la raíz en Git Bash. `MSYS_NO_PATHCONV` evita que Git Bash reescriba `/src`. En la imagen, el gestor de paquetes se llama `dkp-pacman`. Artefactos y manifiesto (`dkp-pacman -Q`, log y hashes) en `artifacts/G02a-20261120/`.
+
+```bash
+MSYS_NO_PATHCONV=1 docker run --rm -v "$(pwd -W):/src" -w /src \
+  devkitpro/devkita64@sha256:1fc388c3a0d34bd2045a6dadcb1020e069d5f876a187fd705de14b4440c00282 \
+  bash -lc 'cmake -S . -B build/switch -G Ninja -DCMAKE_TOOLCHAIN_FILE="$DEVKITPRO/cmake/Switch.cmake" -DCMAKE_BUILD_TYPE=Release && cmake --build build/switch --target abi_probe_nro'
+sha256sum build/switch/abi_probe.nro
+```
 
 ## Formato de la próxima entrada
 
