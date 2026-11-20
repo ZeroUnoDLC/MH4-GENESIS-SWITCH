@@ -1,0 +1,21 @@
+cmake_minimum_required(VERSION 3.16)
+project(mh4_genesis_probe VERSION 0.1.0 LANGUAGES C)
+
+add_executable(abi_probe app/main.c tests/abi_probe.c)
+target_include_directories(abi_probe PRIVATE tests)
+set_target_properties(abi_probe PROPERTIES C_STANDARD 11 C_STANDARD_REQUIRED YES C_EXTENSIONS NO)
+if(MSVC)
+    target_compile_options(abi_probe PRIVATE /W4)
+else()
+    target_compile_options(abi_probe PRIVATE -Wall -Wextra -Wpedantic)
+endif()
+
+if(NINTENDO_SWITCH)
+    # libnx headers use GNU C extensions.
+    set_property(TARGET abi_probe PROPERTY C_EXTENSIONS YES)
+    nx_generate_nacp(OUTPUT abi_probe.nacp NAME "MH4 Genesis ABI Probe" AUTHOR "MH4 Genesis")
+    nx_create_nro(abi_probe OUTPUT abi_probe.nro NACP abi_probe.nacp)
+else()
+    enable_testing()
+    add_test(NAME synthetic_guest_abi COMMAND abi_probe)
+endif()

@@ -1,0 +1,26 @@
+# Material de trabajo privado, dependencias y resultados locales
+/.local/
+/upstream/
+/private/
+/baserom/
+/build/
+/build-*/
+/out/
+/artifacts/
+/.venv/
+__pycache__/
+.pytest_cache/
+*.cia
+*.cci
+*.3ds
+*.cxi
+*.nro
+*.nso
+*.elf
+*.sav
+*.dmp
+*.keys
+code.bin
+exheader.bin
+romfs.bin
+*.map
