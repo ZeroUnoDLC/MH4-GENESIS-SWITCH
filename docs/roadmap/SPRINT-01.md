@@ -1,6 +1,6 @@
 # Sprint 1 · Del resultado de escritorio a una prueba en Switch 1
 
-**Estado al 20 de noviembre de 2026.** G01 está verificada en esta máquina. G02a está verificada por compilación cruzada (E05). G02b está verificada en hardware en portátil (E06). El NRO puede lanzarse desde el PC con nxlink. Siguen abiertas **G04** y **G05**. El objetivo de la semana es producir evidencia que permita decidir cómo integrar CPU y servicios.
+**Estado al 20 de noviembre de 2026.** G01 está verificada en esta máquina. G02a está verificada por compilación cruzada (E05). G02b está verificada en hardware en portátil (E06). G02c (E07) permite lanzar el NRO desde el PC y leer su salida allí mismo. Siguen abiertas **G04** y **G05**. G05 ya tiene sus dependencias cumplidas. El objetivo de la semana es producir evidencia que permita decidir cómo integrar CPU y servicios.
 
 ## Encargo para copiar ahora
 
@@ -13,6 +13,7 @@
 | G01 · verificada | Agente de pruebas | Ninguna | E01–E03 registran 14 comprobaciones, dos rutinas traducidas y diez pruebas upstream. Repetir al cambiar el contrato o el entorno. |
 | G02a · verificada (compilación cruzada) | Agente económico de build | G01 | E05: NRO de 215 237 bytes con SHA-256 `bfccc891…0d7bf9`, devkitA64 r29.2 y libnx 4.12.0 en un contenedor fijado por digest. Un build limpio en la misma ruta es idéntico byte a byte. |
 | G02b · verificada en portátil, dock diferido | Director, 5–10 minutos por modo | G02a | E06: Switch OLED con hbmenu 3.6.0 abierto desde el Álbum. 14 comprobaciones y cero fallos en portátil, lanzado con nxlink, y + vuelve a hbmenu. El dock queda para la primera prueba gráfica o de rendimiento, porque la sonda no ejercita GPU ni salida de vídeo. |
+| G02c · verificada en hardware | Agente económico de build + director | G02b | E07: con `nxlink -s` la línea JSON 14/0 llega al PC y la app vuelve sola a hbmenu. El lanzamiento manual no cambia. Se corrigió un fatal 2168-0002 al salir, localizado con el crash report simbolizado. |
 | **G04 · lista** | Agente económico de pruebas | G01, Linux con LLVM o equivalente | Seguir el apartado 3 de arranque.md en un checkout fijado. Entregar salida completa de los casos ejecutados de test_port.py, incluidos los comparadores JIT/recomp y los skips. Aceptar con salida svc_test idéntica en ambos backends y caso de fallback intencionado aprobado. |
 | G03 · lista, secundaria | Agente de plataforma + director | Fuentes fijadas, NXVK y consola para parte física | Compilar Dekopon con LSFG deshabilitado. Registrar SHA del driver realmente enlazado, mapa y NRO. Ejecutar menú de equipo en el original con una copia privada compatible. Separar resultado del enlace y resultado físico. |
 | G05 · espera | Integrador económico | G02a/b y E02 | Enlazar en el NRO el C emitido para las dos funciones y la tabla RHost existente. Registrar valores 42 y 45 y cero destinos ausentes en consola. Un destino deliberadamente ausente debe quedar visible en el contador de diagnóstico. |

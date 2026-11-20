@@ -45,4 +45,4 @@ La receta usa `nx_generate_nacp` para metadatos y `nx_create_nro` para empaqueta
 
 ## Verificar en Switch 1
 
-Copiar el NRO a `sdmc:/switch/abi_probe/abi_probe.nro`, abrirlo desde hbmenu y registrar la línea JSON de la pantalla. Pulsar **+** para volver a hbmenu. Repetir en portátil y dock. Anotar el hash SHA-256 del NRO, modelo, versiones de sistema y hbmenu, modo de lanzamiento y si regresó al menú. El ensayo pasa cuando ambos modos muestran los mismos 14 aciertos y permiten salir. La sonda no necesita permisos de red ni modifica partidas.
+Copiar el NRO a `sdmc:/switch/abi_probe/abi_probe.nro`, abrirlo desde hbmenu y registrar la línea JSON de la pantalla. Pulsar **+** para volver a hbmenu. Repetir en portátil y dock. Anotar el hash SHA-256 del NRO, modelo, versiones de sistema y hbmenu, modo de lanzamiento y si regresó al menú. El ensayo pasa cuando ambos modos muestran los mismos 14 aciertos y permiten salir. Lanzada a mano, la sonda no usa la red ni modifica partidas. Lanzada con `nxlink -s`, envía la línea JSON al PC y vuelve sola a hbmenu, sin esperar +. Ver el [lanzamiento remoto](../testing/lanzamiento-remoto.md).

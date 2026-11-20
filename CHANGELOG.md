@@ -1,5 +1,9 @@
 # Historial
 
+## 2026-11-20 · G02c, salida remota con nxlink
+
+Lanzada con `nxlink -s`, la sonda envía su línea JSON al PC y vuelve sola a hbmenu. Se corrigió un fatal 2168-0002 al salir: stdout y stderr seguían apuntando a un socket cuyo dispositivo ya se había eliminado. La causa se localizó con el crash report simbolizado, y el arreglo se verificó en hardware. [E07](docs/EXPERIMENTOS.md) · [Incidencia](docs/troubleshooting/nxlink-stdio-fatal-2168-0002.md)
+
 ## 2026-11-20 · G02b en portátil
 
 Primera ejecución en Switch 1. El NRO de E05 se lanzó con nxlink en modo portátil y mostró 14 comprobaciones y cero fallos, el mismo resultado que en Windows. **+** volvió a hbmenu. El dock se pospuso a la fase gráfica. [E06](docs/EXPERIMENTOS.md) · [Lanzamiento remoto](docs/testing/lanzamiento-remoto.md)
