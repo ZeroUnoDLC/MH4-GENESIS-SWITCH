@@ -42,6 +42,15 @@ target_compile_options(abi_probe PRIVATE ${MH4G_WARNINGS})
 target_link_libraries(abi_probe PRIVATE mh4g_platform)
 mh4g_probe(abi_probe "MH4 Genesis ABI Probe" synthetic_guest_abi)
 
+# G07: Horizon's answer to the native runtime's memory contract (Switch only).
+if(NINTENDO_SWITCH)
+    add_executable(memory_probe app/memory_main.c tests/memory_probe.c)
+    target_include_directories(memory_probe PRIVATE tests)
+    target_compile_options(memory_probe PRIVATE ${MH4G_WARNINGS})
+    target_link_libraries(memory_probe PRIVATE mh4g_platform)
+    mh4g_probe(memory_probe "MH4 Genesis Memory Probe" memory_probe)
+endif()
+
 if(MH4G_RECOMP_OUT)
     if(MSVC)
         message(FATAL_ERROR "recomp_fixture uses upstream's GNU/Clang flags; configure with GCC or Clang")

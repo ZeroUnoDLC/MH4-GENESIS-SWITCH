@@ -18,7 +18,7 @@ La arquitectura es la del upstream: código emitido y pegamento por un lado, cal
 | | Decisión | Motivo | Revisar cuando |
 |---|---|---|---|
 | A | **Modo estricto.** Un destino sin traducir detiene el programa con `mh4g: recompiled code: strict mode: <dirección>`. | Dekopon no compila DynCom (`if (NOT DEKOPON)` en `src/core/CMakeLists.txt`), que es el intérprete de respaldo de upstream. El plan prevé el modo estricto, y `svc_test` está traducido entero. | Haya que repetir en Switch `test_interpreter_fallback_matches_jit`, o el juego tenga código sin traducir. Alternativas: volver a compilar DynCom en Dekopon, o usar Dynarmic como respaldo. |
-| B | **Pilas de 8 MiB por hilo invitado,** con `aligned_alloc` y sin página de guarda. | Horizon no tiene `mmap` ni `mprotect`. Para `svc_test` son unos 32 MiB. | G07: en Switch la memoria se compromete entera (no hay reserva perezosa) y el juego tiene decenas de hilos. Medir y valorar páginas de guarda con la API de Horizon. |
+| B | **Pilas de 8 MiB por hilo invitado,** con `aligned_alloc` y sin página de guarda. | Horizon no tiene `mmap` ni `mprotect`. Para `svc_test` son unos 32 MiB. | G07 (E15): en modo aplicación hay 3183 MiB de heap; en applet, 255 MiB. `svcSetMemoryPermission(Perm_None)` funciona sobre páginas del heap, así que se pueden añadir guardas a las pilas cuando el juego necesite diagnosticarlas. |
 | C | **Parches sobre los commits fijados** de Dekopon y MH4UltimateDC, más un módulo propio. | Se ve qué línea viene de upstream y cuál es propia, y se puede reproducir desde los dos SHA. | Los parches crezcan hasta que mantenerlos cueste más que una copia propia. |
 
 ## Prueba

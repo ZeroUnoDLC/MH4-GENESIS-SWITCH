@@ -1,5 +1,9 @@
 # Historial
 
+## 2026-11-22 · G07, memoria en Horizon
+
+`tests/memory_probe.c` mide en Switch el presupuesto según el modo de lanzamiento (aplicación 3189 MiB, applet 394 MiB) y qué partes del contrato de memoria de `native` ofrece Horizon a un homebrew. La reserva de 4 GiB cabe, pero el compromiso bajo demanda (`svcMapPhysicalMemory`) falla con `InvalidState`. `svcMapMemory` y `svcSetMemoryPermission` sí funcionan. [E15](docs/EXPERIMENTOS.md) · [Tabla](docs/platform/memoria-horizon.md)
+
 ## 2026-11-21 · G06b, accesos que cruzan una página
 
 `tests/guest/page_test.c` y `tools/build_guest.py` comprueban lecturas y escrituras desalineadas, dobles, múltiples y VFP que cruzan el borde de una página de 4 KiB. Las cuatro combinaciones (PC y Switch, cada una con JIT y con recomp) dan la misma salida, y los valores se comprobaron a mano. Con esto G06 queda completa. [E14](docs/EXPERIMENTOS.md)
