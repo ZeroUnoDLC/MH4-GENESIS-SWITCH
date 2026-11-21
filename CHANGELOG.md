@@ -1,5 +1,9 @@
 # Historial
 
+## 2026-11-21 · G06, código traducido dentro de Dekopon
+
+El backend recompilado de MH4UltimateDC (`ARM_Recomp` y sus fibras) corre dentro de Dekopon en Switch 1. Lo hacen posible dos ganchos en el núcleo (`SetCPUFactory`, `SetSVCObserver`), un parche que adapta el backend a Horizon y el código de `svc_test` enlazado estáticamente. La salida es idéntica a la referencia de PC, y la traza de 73 llamadas al sistema en 4 hilos es idéntica a la de Dynarmic. [E13](docs/EXPERIMENTOS.md) · [Diseño](docs/architecture/g06-backend-recompilado.md)
+
 ## 2026-11-20 · Lector de cabeceras de volcados
 
 `tools/rom_info.py` lee sólo la cabecera NCSD/NCCH de un volcado propio. Informa Title ID, región, código de producto, si está cifrado y si está completo, sin copiar contenido del juego. Tiene 5 pruebas sintéticas. Con él se identificó por qué Dekopon no listaba la copia del director: está cifrada. [E12](docs/EXPERIMENTOS.md)

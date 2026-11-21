@@ -1,0 +1,158 @@
+diff --git a/src/citra_switch/CMakeLists.txt b/src/citra_switch/CMakeLists.txt
+index 247f29f70..1bc194c1b 100644
+--- a/src/citra_switch/CMakeLists.txt
++++ b/src/citra_switch/CMakeLists.txt
+@@ -59,6 +59,14 @@ endif()
+ # oaknut_horizon_jit is pulled in transitively via oaknut
+ target_link_libraries(citra_switch PRIVATE citra_core citra_common inih usbhsfs)
+ 
++# MH4 Genesis G06: upstream's recompiled CPU backend (runtime/dekopon of MH4 Genesis).
++set(MH4G_RUNTIME_DIR "" CACHE PATH "MH4 Genesis runtime/dekopon directory")
++if (MH4G_RUNTIME_DIR)
++    add_subdirectory(${MH4G_RUNTIME_DIR} mh4g_runtime)
++    target_link_libraries(citra_switch PRIVATE mh4g_runtime)
++    target_compile_definitions(citra_switch PRIVATE MH4G_RUNTIME)
++endif()
++
+ if (ENABLE_LSFG)
+     target_link_libraries(citra_switch PRIVATE vulkan-headers)
+ endif()
+diff --git a/src/citra_switch/citra_switch.cpp b/src/citra_switch/citra_switch.cpp
+index b30b8d669..8e0884667 100644
+--- a/src/citra_switch/citra_switch.cpp
++++ b/src/citra_switch/citra_switch.cpp
+@@ -326,6 +326,10 @@ void RunGame(PadState& pad, const std::string& rom) {
+ 
+ } // namespace
+ 
++#ifdef MH4G_RUNTIME
++#include "mh4g_runtime.h"
++#endif
++
+ int main(int argc, char* argv[]) {
+     SwitchFrontend::SetUpdaterExecutablePath(argc > 0 && argv[0] != nullptr ? argv[0] : "");
+     const bool have_socket = R_SUCCEEDED(socketInitializeDefault());
+@@ -359,6 +363,9 @@ int main(int argc, char* argv[]) {
+     SwitchFrontend::InitializeInput();
+ 
+     std::string pending_rom = (argc > 1 && argv[1] != nullptr) ? argv[1] : std::string{};
++#ifdef MH4G_RUNTIME
++    MH4G::ParseArgs(argc, argv);
++#endif
+ 
+     while (appletMainLoop()) {
+         std::string rom;
+diff --git a/src/citra_switch/emulation.cpp b/src/citra_switch/emulation.cpp
+index b7793f6b4..35f7fa78b 100644
+--- a/src/citra_switch/emulation.cpp
++++ b/src/citra_switch/emulation.cpp
+@@ -23,6 +23,9 @@
+ #include "common/logging/log.h"
+ #include "common/settings.h"
+ #include "core/core.h"
++#ifdef MH4G_RUNTIME
++#include "mh4g_runtime.h"
++#endif
+ #include "core/core_timing.h"
+ #include "core/frontend/applets/default_applets.h"
+ #include "core/loader/loader.h"
+@@ -268,6 +271,9 @@ void EmuThread(std::string path) {
+             system.InsertCartridge(GetInsertedCartridge());
+         }
+ 
++#ifdef MH4G_RUNTIME
++        MH4G::BeforeLoad(system);
++#endif
+         const Core::System::ResultStatus load_result = system.Load(*window, path);
+         if (load_result != Core::System::ResultStatus::Success) {
+             s_artic_disconnected =
+diff --git a/src/core/core.cpp b/src/core/core.cpp
+index 6d896fe35..90f33223a 100644
+--- a/src/core/core.cpp
++++ b/src/core/core.cpp
+@@ -658,6 +658,11 @@ System::ResultStatus System::Init(Frontend::EmuWindow& emu_window,
+ 
+     exclusive_monitor = MakeExclusiveMonitor(*memory, num_cores);
+     cpu_cores.reserve(num_cores);
++    if (cpu_factory) {
++        for (u32 i = 0; i < num_cores; ++i) {
++            cpu_cores.push_back(cpu_factory(*this, *memory, i, timing->GetTimer(i)));
++        }
++    } else {
+ #ifdef __SWITCH__
+     if (!Settings::values.use_cpu_jit) {
+         LOG_WARNING(Core, "CPU JIT cannot be disabled on Switch");
+@@ -687,6 +692,7 @@ System::ResultStatus System::Init(Frontend::EmuWindow& emu_window,
+         }
+     }
+ #endif
++    }
+     running_core = cpu_cores[0].get();
+ 
+     kernel->SetCPUs(cpu_cores);
+diff --git a/src/core/core.h b/src/core/core.h
+index 8e9657a78..4dd92c5db 100644
+--- a/src/core/core.h
++++ b/src/core/core.h
+@@ -382,6 +382,15 @@ public:
+         return registered_image_interface;
+     }
+ 
++    /// Replaces the CPU backend chosen by the settings. Must be set before Load()
++    /// (MH4 Genesis G06: the recompiled backend of runtime/dekopon).
++    using CPUFactory = std::function<std::shared_ptr<ARM_Interface>(
++        System& system, Memory::MemorySystem& memory, u32 core_id,
++        std::shared_ptr<Core::Timing::Timer> timer)>;
++    void SetCPUFactory(CPUFactory factory) {
++        cpu_factory = std::move(factory);
++    }
++
+     /// Function for checking OS microphone permissions.
+     void RegisterMicPermissionCheck(const std::function<bool()>& permission_func) {
+         mic_permission_func = permission_func;
+@@ -551,6 +560,7 @@ private:
+     u32 defer_cache_invalidation = 0;
+ 
+     /// ARM11 CPU core
++    CPUFactory cpu_factory;
+     std::vector<std::shared_ptr<ARM_Interface>> cpu_cores;
+     ARM_Interface* running_core = nullptr;
+ 
+diff --git a/src/core/hle/kernel/svc.cpp b/src/core/hle/kernel/svc.cpp
+index 14d099854..b6615bef6 100644
+--- a/src/core/hle/kernel/svc.cpp
++++ b/src/core/hle/kernel/svc.cpp
+@@ -2427,8 +2427,17 @@ const SVC::FunctionDef* SVC::GetSVCInfo(u32 func_num) {
+ 
+ MICROPROFILE_DEFINE(Kernel_SVC, "Kernel", "SVC", MP_RGB(70, 200, 70));
+ 
++static SVCObserver svc_observer = nullptr;
++
++void SetSVCObserver(SVCObserver observer) {
++    svc_observer = observer;
++}
++
+ void SVC::CallSVC(u32 immediate) {
+     MICROPROFILE_SCOPE(Kernel_SVC);
++    if (svc_observer) {
++        svc_observer(system, immediate);
++    }
+     system.perf_stats->BeginSVCProcessing();
+ 
+     // Lock the kernel mutex when we enter the kernel HLE.
+diff --git a/src/core/hle/kernel/svc.h b/src/core/hle/kernel/svc.h
+index 4cf265400..5f9e9fef6 100644
+--- a/src/core/hle/kernel/svc.h
++++ b/src/core/hle/kernel/svc.h
+@@ -29,6 +29,11 @@ private:
+ class SVC_SyncCallback;
+ class SVC_IPCCallback;
+ 
++/// Optional observer of every system call, called before it runs with the calling CPU's
++/// registers available through the system (MH4 Genesis G06: per-thread traces).
++using SVCObserver = void (*)(Core::System& system, u32 immediate);
++void SetSVCObserver(SVCObserver observer);
++
+ } // namespace Kernel
+ 
+ BOOST_CLASS_EXPORT_KEY(Kernel::SVC_SyncCallback)

@@ -1,0 +1,245 @@
+diff --git a/arm_recomp.cpp b/arm_recomp.cpp
+index 3b1f352..955d2b4 100644
+--- a/arm_recomp.cpp
++++ b/arm_recomp.cpp
+@@ -1,6 +1,7 @@
+ #include "arm_recomp.h"
+ 
+ #include <algorithm>
++#include <cstdio>
+ #include <array>
+ #include <cstdlib>
+ #include <vector>
+@@ -8,15 +9,21 @@
+ 
+ #include "common/assert.h"
+ #include "common/logging/log.h"
++#ifndef __SWITCH__
+ #include "core/arm/dyncom/arm_dyncom.h"
+ #include "core/arm/skyeye_common/armstate.h"
++#endif
+ #include "core/core.h"
+ #include "core/core_timing.h"
+ #include "core/memory.h"
+ #include "fiber.h"
++#ifndef __SWITCH__
+ #include "hooks.h"
++#endif
+ 
++#ifndef __SWITCH__
+ #include "common/dynamic_library.h"
++#endif
+ 
+ // The C runtime contract; included last because it defines short macros (R, C_EQ, ...).
+ extern "C" {
+@@ -25,6 +32,15 @@ void rc_slow_write(RCtx* ctx, u32 a, u32 v, u32 size);
+ u32 rc_slow_read(RCtx* ctx, u32 a, u32 size);
+ }
+ 
++#ifdef __SWITCH__
++// The executable also links rc_dll.c, which defines the rc_* functions the generated code
++// calls; this backend's callbacks reach it through RHost under names of their own.
++#define RC_HOST(name) mh4g_host_##name
++extern "C" int rc_code_init(const RHost* host, RCodeInfo* info);
++#else
++#define RC_HOST(name) name
++#endif
++
+ namespace Port {
+ 
+ namespace {
+@@ -43,8 +59,10 @@ std::unordered_map<u32, RFunc> g_functions;
+ // starts on core 0 before anything can have changed its code; a core that starts later, as
+ // the threads the New 3DS's extra cores run, would see what Azahar's cheats wrote over it).
+ bool g_code_checked = false;
++#ifndef __SWITCH__
+ /// Keeps a loaded code library mapped.
+ std::unique_ptr<Common::DynamicLibrary> g_library;
++#endif
+ /// rc_call_counts() of a diagnostic code library (-DRC_CALL_COUNTS), or null.
+ using RCallCounts = u32 (*)(u32* out, u32 max);
+ RCallCounts g_call_counts = nullptr;
+@@ -140,6 +158,7 @@ std::vector<std::pair<u32, u32>> ARM_Recomp::CallCounts() {
+     return counts;
+ }
+ 
++#ifndef __SWITCH__
+ bool ARM_Recomp::LoadCode(const std::string& path, std::string& error) {
+     auto library = std::make_unique<Common::DynamicLibrary>();
+     if (!library->Load(path)) {
+@@ -187,6 +206,8 @@ bool ARM_Recomp::LoadCode(const std::string& path, std::string& error) {
+     return true;
+ }
+ 
++#endif
++
+ // ── execution ───────────────────────────────────────────────────────────────────────
+ 
+ void ARM_Recomp::Run() {
+@@ -292,6 +313,11 @@ void ARM_Recomp::Call(u32 target) {
+ // where it was or above. Slow, but the game keeps going; the address is logged so it can be
+ // added to the next recompilation (--extra).
+ void ARM_Recomp::Interpret(u32 target) {
++#ifdef __SWITCH__
++    // Dekopon builds no interpreter (DynCom): strict mode (G06 decision A).
++    Fail(fmt::format("strict mode: {:08X} is not recompiled code (lr {:08X})", target,
++                     ctx->r[14]));
++#else
+     if (missing_logged.insert(target).second) {
+         LOG_WARNING(Core_ARM11, "interpreting {:08X}, which is not recompiled code (lr {:08X})",
+                     target, ctx->r[14]);
+@@ -344,6 +370,7 @@ void ARM_Recomp::Interpret(u32 target) {
+     FromInterpreter();
+     slice_start = ctx->budget = GetTimer().GetDowncount();
+     rc_apply_rounding(ctx->fpscr);
++#endif
+ }
+ 
+ bool ARM_Recomp::ExitsThread() const {
+@@ -403,6 +430,10 @@ void ARM_Recomp::Budget() {
+ 
+ void ARM_Recomp::Fail(std::string message) {
+     LOG_CRITICAL(Core_ARM11, "recompiled code: {}", message);
++#ifdef __SWITCH__
++    std::printf("mh4g: recompiled code: %s\n", message.c_str());
++    std::fflush(stdout);
++#endif
+     failure = std::move(message);
+     SetBreakFlag();
+     running->finished = true;
+@@ -606,34 +637,51 @@ void ARM_Recomp::LoadContext(const ThreadContext& tc) {
+ 
+ extern "C" {
+ 
+-void rc_call(RCtx* ctx, u32 target) {
++void RC_HOST(rc_call)(RCtx* ctx, u32 target) {
+     Port::Self(ctx).Call(target);
+ }
+ 
+-void rc_svc(RCtx* ctx, u32 imm, u32 next_pc) {
++void RC_HOST(rc_svc)(RCtx* ctx, u32 imm, u32 next_pc) {
+     Port::Self(ctx).Svc(imm, next_pc);
+ }
+ 
+-void rc_trap(RCtx* ctx, u32 pc, u32 kind) {
++void RC_HOST(rc_trap)(RCtx* ctx, u32 pc, u32 kind) {
+     static const char* const kinds[] = {"?", "undefined instruction", "unsupported instruction",
+                                         "breakpoint", "bad jump"};
+     Port::Self(ctx).Fail(fmt::format("{} at {:08X}", kinds[kind < 5 ? kind : 0], pc));
+ }
+ 
+-void rc_bad_return(RCtx* ctx, u32 got, u32 expected) {
++void RC_HOST(rc_bad_return)(RCtx* ctx, u32 got, u32 expected) {
+     Port::Self(ctx).Fail(fmt::format("returned to {:08X}, expected {:08X}", got, expected));
+ }
+ 
+-void rc_budget(RCtx* ctx) {
++void RC_HOST(rc_budget)(RCtx* ctx) {
+     Port::Self(ctx).Budget();
+ }
+ 
+-u32 rc_slow_read(RCtx* ctx, u32 a, u32 size) {
++u32 RC_HOST(rc_slow_read)(RCtx* ctx, u32 a, u32 size) {
+     return Port::Self(ctx).SlowRead(a, size);
+ }
+ 
+-void rc_slow_write(RCtx* ctx, u32 a, u32 v, u32 size) {
++void RC_HOST(rc_slow_write)(RCtx* ctx, u32 a, u32 v, u32 size) {
+     Port::Self(ctx).SlowWrite(a, v, size);
+ }
+ 
+ } // extern "C"
++
++#ifdef __SWITCH__
++bool Port::ARM_Recomp::InitStaticCode(std::string& error) {
++    static const RHost host{RC_HOST_VERSION,          sizeof(RCtx),
++                            RC_HOST(rc_call),         RC_HOST(rc_svc),
++                            RC_HOST(rc_trap),         RC_HOST(rc_bad_return),
++                            RC_HOST(rc_budget),       RC_HOST(rc_slow_read),
++                            RC_HOST(rc_slow_write),   /*preempt_flag=*/nullptr};
++    RCodeInfo info{};
++    if (!rc_code_init(&host, &info)) {
++        error = "rc_code_init rejected this backend (RC_HOST_VERSION or sizeof(RCtx) differ)";
++        return false;
++    }
++    SetCode(info);
++    return true;
++}
++#endif
+diff --git a/arm_recomp.h b/arm_recomp.h
+index 23ed718..54e626e 100644
+--- a/arm_recomp.h
++++ b/arm_recomp.h
+@@ -76,6 +76,11 @@ public:
+     /// tools/recomp/build.py --shared.
+     static bool LoadCode(const std::string& path, std::string& error);
+     static void SetCode(const RCodeInfo& info);
++#ifdef __SWITCH__
++    /// Switch: the code is linked into the executable together with rc_dll.c (Horizon has
++    /// no dlopen); registers it through rc_code_init with this backend's callbacks.
++    static bool InitStaticCode(std::string& error);
++#endif
+     /// Number of recompiled functions available, and the program id they're for (0: any).
+     static std::size_t FunctionCount();
+     static u64 CodeTitleId();
+diff --git a/fiber.cpp b/fiber.cpp
+index 58e9fde..a837c91 100644
+--- a/fiber.cpp
++++ b/fiber.cpp
+@@ -14,6 +14,8 @@
+ #ifdef _WIN32
+ #define WIN32_LEAN_AND_MEAN
+ #include <windows.h>
++#elif defined(__SWITCH__)
++#include <cstring>
+ #else
+ #include <sys/mman.h>
+ #include <ucontext.h>
+@@ -71,7 +73,9 @@ void Fiber::SwitchTo(Fiber& next) {
+     SwitchToFiber(next.impl->handle);
+ }
+ 
+-#elif defined(__ANDROID__)
++#elif defined(__ANDROID__) || defined(__SWITCH__)
++
++// Horizon (Switch) reuses this AArch64 switch; it has no mmap, so stacks come from the heap.
+ 
+ // Android's bionic has <ucontext.h> but no getcontext/makecontext/swapcontext, so the
+ // context switch is the small AArch64 routine in fiber_arm64.S. Android builds here are
+@@ -123,6 +127,16 @@ std::unique_ptr<Fiber> Fiber::FromCurrentThread() {
+ std::unique_ptr<Fiber> Fiber::Create(std::function<void()> entry, std::size_t stack_size) {
+     auto impl = std::make_unique<Impl>();
+     impl->entry = std::move(entry);
++#if defined(__SWITCH__)
++    // Committed at once and without a guard page (G06 decision B; G07 measures the cost).
++    constexpr std::size_t page = 0x1000;
++    impl->stack_size = (stack_size + page - 1) / page * page;
++    impl->stack = std::aligned_alloc(page, impl->stack_size);
++    if (!impl->stack) {
++        std::fprintf(stderr, "fiber stack allocation failed\n");
++        std::abort();
++    }
++#else
+     const std::size_t page = static_cast<std::size_t>(sysconf(_SC_PAGESIZE));
+     stack_size = (stack_size + page - 1) / page * page;
+     impl->stack_size = stack_size + page;
+@@ -134,6 +148,7 @@ std::unique_ptr<Fiber> Fiber::Create(std::function<void()> entry, std::size_t st
+         std::abort();
+     }
+     mprotect(impl->stack, page, PROT_NONE);
++#endif
+     auto* top = static_cast<std::uint8_t*>(impl->stack) + impl->stack_size;
+     top = reinterpret_cast<std::uint8_t*>(reinterpret_cast<std::uintptr_t>(top) &
+                                           ~std::uintptr_t{15});
+@@ -146,7 +161,11 @@ std::unique_ptr<Fiber> Fiber::Create(std::function<void()> entry, std::size_t st
+ 
+ Fiber::~Fiber() {
+     if (impl->stack) {
++#if defined(__SWITCH__)
++        std::free(impl->stack);
++#else
+         munmap(impl->stack, impl->stack_size);
++#endif
+     }
+ }
+ 
