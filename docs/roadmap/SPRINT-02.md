@@ -12,7 +12,7 @@
 
 | Orden / estado | Responsable | Dependencias | Encargo acotado y criterio de aceptación |
 |---|---|---|---|
-| S2-01 · hecha | Director | — | E17: par EUR completo de la propia consola, guardado fuera de Git. Base `0004000000126100` (`CTR-P-BFGP`, descifrada y completa). Actualización `0004000E00126100` v1.1.0 (1040), un CIA de 2 contenidos, descifrado y completo, descargado en la 3DS del director y volcado desde ella. El primer CIA revisado era la actualización USA v1.3.0 y se descartó. |
+| S2-01 · hecha | Director | — | E17: par EUR completo de la propia consola, guardado fuera de Git. Base `0004000000126100` (`CTR-P-BFGP`): el primer volcado no arrancaba en Azahar; el segundo, de 4 GiB sin recortar, sí arranca. Hay que recortarlo si la SD es FAT32. Actualización `0004000E00126100` v1.1.0 (1040), un CIA de 2 contenidos, descifrado y completo, descargado en la 3DS del director y volcado desde ella. El primer CIA revisado era la actualización USA v1.3.0 y se descartó. |
 | **S2-02 · lista** | Director + agente | S2-01, E11 | G03 física según la [ficha](../testing/g03-control-dekopon.md): Dekopon original (`3ae817b7…`) con el juego, arranque, aldea y menú de equipo. Es el control con el que se comparará el híbrido. |
 | **S2-03 · lista** | Agente | S2-01 | Traducir la revisión del director con `tools/recompile.py` de upstream (`68251476`) en `private/`. Registrar funciones, instrucciones, trampas y problemas del informe. El C generado no entra en Git. |
 | S2-04 · espera S2-03 | Agente | S2-03 | Enlazar el código del juego en un NRO de `dekopon-g06`. Medir el tiempo de compilación, el tamaño del NRO y de sus secciones, la memoria al arrancar y los límites del enlazador (riesgo «Compilación cruzada»). |
