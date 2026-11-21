@@ -5,11 +5,18 @@
 # svc_test program and C that tests/test_port.py's builder wrote to /g04/svc in E10), the MH4
 # Genesis tree at /mh4g read-only, and logs and artifacts at /out. See docs/EXPERIMENTOS.md (E13).
 #
-#   g06_hybrid.sh prepare   reset dekopon-g06, apply runtime/dekopon/patches, stage the inputs
+#   g06_hybrid.sh prepare   apply runtime/dekopon/patches (once), stage the inputs
 #   g06_hybrid.sh build     configure and build citra_switch_nro with MH4G_RUNTIME_DIR
+#
+# The guest program comes from GUEST_IN (its emitted C in src/ and GUEST_ELF), default svc_test
+# from E10; the outputs are named after NAME (E13: g06, E14: g06b with tools/build_guest.py's
+# page_test in /g04/page).
 set -euo pipefail
 
 JOBS=${JOBS:-8}
+GUEST_IN=${GUEST_IN:-/g04/svc}
+GUEST_ELF=${GUEST_ELF:-svc_test.elf}
+NAME=${NAME:-g06}
 TREE=/work/dekopon-g06
 PORT=/work/g06-port
 GUEST=/work/g06-guest
@@ -18,11 +25,15 @@ OUT=/out
 mkdir -p "$OUT"
 
 prepare() {
-    # Dekopon: back to the pinned commit, then the G06 hooks.
+    # Dekopon: the pinned commit with the G06 hooks. Re-applying them would touch core.h and
+    # rebuild most of Dekopon, so a tree that already has exactly this patch is left alone.
+    local hooks="$PATCHES/0001-dekopon-mh4g-hooks.patch"
     test "$(git -C "$TREE" rev-parse HEAD)" = dfba28f5e5342310c1ccff5963363be8512862f6
-    git -C "$TREE" checkout -q -- .
-    git -C "$TREE" apply --check "$PATCHES/0001-dekopon-mh4g-hooks.patch"
-    git -C "$TREE" apply "$PATCHES/0001-dekopon-mh4g-hooks.patch"
+    if ! git -C "$TREE" apply --reverse --check "$hooks" 2>/dev/null; then
+        git -C "$TREE" checkout -q -- .
+        git -C "$TREE" apply --check "$hooks"
+        git -C "$TREE" apply "$hooks"
+    fi
     # Upstream's backend and fibers, adapted to Horizon.
     test "$(git -C /g04/mh4u rev-parse HEAD)" = 68251476c441ef0c716967b8345f1b89988dc3c8
     rm -rf "$PORT" && mkdir -p "$PORT"
@@ -31,14 +42,14 @@ prepare() {
         git apply "$PATCHES/0002-mh4u-port-switch.patch")
     # The guest program and its emitted C.
     rm -rf "$GUEST" && mkdir -p "$GUEST"
-    cp -r /g04/svc/src "$GUEST/"
-    cp /g04/svc/svc_test.elf "$OUT/svc_test.elf"
+    cp -r "$GUEST_IN/src" "$GUEST/"
+    cp "$GUEST_IN/$GUEST_ELF" "$OUT/$GUEST_ELF"
     {
         git -C "$TREE" diff --stat
         (cd "$PORT" && sha256sum ./*)
         (cd "$GUEST/src" && sha256sum ./*)
-        sha256sum "$OUT/svc_test.elf"
-    } > "$OUT/g06-inputs.txt"
+        sha256sum "$OUT/$GUEST_ELF"
+    } > "$OUT/$NAME-inputs.txt"
 }
 
 build() {
@@ -54,10 +65,10 @@ build() {
     local nro elf
     nro=$(find "$TREE/build/switch" -name '*.nro' -print -quit)
     elf=$(find "$TREE/build/switch" -name citra_switch.elf -print -quit)
-    cp "$nro" "$OUT/dekopon-g06.nro"
-    cp "$elf" "$OUT/citra_switch-g06.elf"
-    gzip -9c "$TREE/build/switch/citra_switch.map" > "$OUT/citra_switch-g06.map.gz"
-    sha256sum "$OUT/dekopon-g06.nro" "$OUT/citra_switch-g06.elf" > "$OUT/dekopon-g06-sha256.txt"
+    cp "$nro" "$OUT/dekopon-$NAME.nro"
+    cp "$elf" "$OUT/citra_switch-$NAME.elf"
+    gzip -9c "$TREE/build/switch/citra_switch.map" > "$OUT/citra_switch-$NAME.map.gz"
+    sha256sum "$OUT/dekopon-$NAME.nro" "$OUT/citra_switch-$NAME.elf" > "$OUT/dekopon-$NAME-sha256.txt"
 }
 
 case "${1:-}" in

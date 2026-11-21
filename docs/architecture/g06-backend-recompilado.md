@@ -32,3 +32,5 @@ nxlink -a <IP> -s --args "sdmc:/switch/mh4g/svc_test.elf --cpu recomp --trace" d
 ```
 
 Cuando el programa invitado termina, Dekopon se queda en negro: hay que salir con HOME. nxlink mantiene la conexión hasta que la aplicación se cierra.
+
+**Cruce de página (E14).** `tests/guest/page_test.c` se compila con `tools/build_guest.py` y se integra con `GUEST_IN=/g04/page GUEST_ELF=page_test.elf NAME=g06b tools/g06_hybrid.sh`. Da la misma salida en PC y en Switch, con JIT y con recomp. El NRO de cada programa invitado es distinto, porque el código emitido se enlaza estáticamente.

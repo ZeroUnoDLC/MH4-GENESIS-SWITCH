@@ -1,5 +1,9 @@
 # Historial
 
+## 2026-11-21 · G06b, accesos que cruzan una página
+
+`tests/guest/page_test.c` y `tools/build_guest.py` comprueban lecturas y escrituras desalineadas, dobles, múltiples y VFP que cruzan el borde de una página de 4 KiB. Las cuatro combinaciones (PC y Switch, cada una con JIT y con recomp) dan la misma salida, y los valores se comprobaron a mano. Con esto G06 queda completa. [E14](docs/EXPERIMENTOS.md)
+
 ## 2026-11-21 · G06, código traducido dentro de Dekopon
 
 El backend recompilado de MH4UltimateDC (`ARM_Recomp` y sus fibras) corre dentro de Dekopon en Switch 1. Lo hacen posible dos ganchos en el núcleo (`SetCPUFactory`, `SetSVCObserver`), un parche que adapta el backend a Horizon y el código de `svc_test` enlazado estáticamente. La salida es idéntica a la referencia de PC, y la traza de 73 llamadas al sistema en 4 hilos es idéntica a la de Dynarmic. [E13](docs/EXPERIMENTOS.md) · [Diseño](docs/architecture/g06-backend-recompilado.md)
