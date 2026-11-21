@@ -1,5 +1,9 @@
 # Historial
 
+## 2026-11-22 · Cierre del sprint 1: ruta híbrida
+
+El director acepta el ADR 001: Dekopon conserva su sistema y sustituye sólo la CPU por el backend recompilado de MH4UltimateDC. `native` queda como fuente de componentes. La decisión se apoya en E10 y E13–E15, y define tres condiciones de revisión. [ADR 001](docs/decisions/ADR-001-base-de-integracion.md)
+
 ## 2026-11-22 · G07, memoria en Horizon
 
 `tests/memory_probe.c` mide en Switch el presupuesto según el modo de lanzamiento (aplicación 3189 MiB, applet 394 MiB) y qué partes del contrato de memoria de `native` ofrece Horizon a un homebrew. La reserva de 4 GiB cabe, pero el compromiso bajo demanda (`svcMapPhysicalMemory`) falla con `InvalidState`. `svcMapMemory` y `svcSetMemoryPermission` sí funcionan. [E15](docs/EXPERIMENTOS.md) · [Tabla](docs/platform/memoria-horizon.md)
