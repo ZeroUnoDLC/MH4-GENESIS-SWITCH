@@ -1,5 +1,9 @@
 # Historial
 
+## 2026-11-22 · S2-07 y S2-08: salida automática y guardas de pila
+
+Con `--exit`, el híbrido sale de Dekopon cuando el programa invitado termina, y nxlink se cierra solo. Las pilas de fibra tienen una página de guarda. En Switch, `svc_test` sigue dando la salida de E10. [E16](docs/EXPERIMENTOS.md)
+
 ## 2026-11-22 · Cierre del sprint 1: ruta híbrida
 
 El director acepta el ADR 001: Dekopon conserva su sistema y sustituye sólo la CPU por el backend recompilado de MH4UltimateDC. `native` queda como fuente de componentes. La decisión se apoya en E10 y E13–E15, y define tres condiciones de revisión. [ADR 001](docs/decisions/ADR-001-base-de-integracion.md)

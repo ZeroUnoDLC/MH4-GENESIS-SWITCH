@@ -183,7 +183,7 @@ index 23ed718..54e626e 100644
      static std::size_t FunctionCount();
      static u64 CodeTitleId();
 diff --git a/fiber.cpp b/fiber.cpp
-index 58e9fde..a837c91 100644
+index 58e9fde..97aab76 100644
 --- a/fiber.cpp
 +++ b/fiber.cpp
 @@ -14,6 +14,8 @@
@@ -191,7 +191,7 @@ index 58e9fde..a837c91 100644
  #define WIN32_LEAN_AND_MEAN
  #include <windows.h>
 +#elif defined(__SWITCH__)
-+#include <cstring>
++#include <switch.h>
  #else
  #include <sys/mman.h>
  #include <ucontext.h>
@@ -206,24 +206,32 @@ index 58e9fde..a837c91 100644
  
  // Android's bionic has <ucontext.h> but no getcontext/makecontext/swapcontext, so the
  // context switch is the small AArch64 routine in fiber_arm64.S. Android builds here are
-@@ -123,6 +127,16 @@ std::unique_ptr<Fiber> Fiber::FromCurrentThread() {
+@@ -123,6 +127,24 @@ std::unique_ptr<Fiber> Fiber::FromCurrentThread() {
  std::unique_ptr<Fiber> Fiber::Create(std::function<void()> entry, std::size_t stack_size) {
      auto impl = std::make_unique<Impl>();
      impl->entry = std::move(entry);
 +#if defined(__SWITCH__)
-+    // Committed at once and without a guard page (G06 decision B; G07 measures the cost).
++    // Committed at once (Horizon has no lazy reservation); the lowest page is made
++    // inaccessible like the mmap path's guard page (G06 decision B, revised in S2-08).
 +    constexpr std::size_t page = 0x1000;
-+    impl->stack_size = (stack_size + page - 1) / page * page;
++    stack_size = (stack_size + page - 1) / page * page;
++    impl->stack_size = stack_size + page;
 +    impl->stack = std::aligned_alloc(page, impl->stack_size);
 +    if (!impl->stack) {
 +        std::fprintf(stderr, "fiber stack allocation failed\n");
 +        std::abort();
 +    }
++    const Result guard = svcSetMemoryPermission(impl->stack, page, Perm_None);
++    static bool reported = false;
++    if (!reported || R_FAILED(guard)) {
++        std::printf("mh4g: fiber guard page rc=0x%x\n", guard);
++        reported = true;
++    }
 +#else
      const std::size_t page = static_cast<std::size_t>(sysconf(_SC_PAGESIZE));
      stack_size = (stack_size + page - 1) / page * page;
      impl->stack_size = stack_size + page;
-@@ -134,6 +148,7 @@ std::unique_ptr<Fiber> Fiber::Create(std::function<void()> entry, std::size_t st
+@@ -134,6 +156,7 @@ std::unique_ptr<Fiber> Fiber::Create(std::function<void()> entry, std::size_t st
          std::abort();
      }
      mprotect(impl->stack, page, PROT_NONE);
@@ -231,11 +239,12 @@ index 58e9fde..a837c91 100644
      auto* top = static_cast<std::uint8_t*>(impl->stack) + impl->stack_size;
      top = reinterpret_cast<std::uint8_t*>(reinterpret_cast<std::uintptr_t>(top) &
                                            ~std::uintptr_t{15});
-@@ -146,7 +161,11 @@ std::unique_ptr<Fiber> Fiber::Create(std::function<void()> entry, std::size_t st
+@@ -146,7 +169,12 @@ std::unique_ptr<Fiber> Fiber::Create(std::function<void()> entry, std::size_t st
  
  Fiber::~Fiber() {
      if (impl->stack) {
 +#if defined(__SWITCH__)
++        svcSetMemoryPermission(impl->stack, 0x1000, Perm_Rw); // back to the heap
 +        std::free(impl->stack);
 +#else
          munmap(impl->stack, impl->stack_size);

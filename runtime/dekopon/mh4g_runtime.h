@@ -8,8 +8,16 @@ class System;
 
 namespace MH4G {
 
-/// Reads the options that follow the program path (argv[1]): `--cpu recomp|jit` and `--trace`.
+/// Reads the options that follow the program path (argv[1]): `--cpu recomp|jit`, `--trace` and
+/// `--exit` (leave Dekopon once the guest process exits, so nxlink -s ends by itself).
 void ParseArgs(int argc, char* argv[]);
+
+/// Whether the guest called svcExitProcess. Azahar's kernel keeps running afterwards, so the
+/// emulation loop asks after every RunLoop (S2-07).
+bool GuestExited();
+
+/// Whether to leave Dekopon now: `--exit` was given and the guest has exited.
+bool ExitAfterGuest();
 
 /// Called before System::Load. With `--cpu recomp`, registers the statically linked recompiled
 /// code and makes the system create upstream's ARM_Recomp cores instead of Dynarmic. With any

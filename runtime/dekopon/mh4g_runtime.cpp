@@ -23,9 +23,12 @@ enum class Cpu { Default, Jit, Recomp };
 
 Cpu g_cpu = Cpu::Default;
 bool g_trace = false;
+bool g_exit = false;
+bool g_guest_exited = false;
 bool g_have_start = false;
 u64 g_start_ticks = 0;
 
+constexpr u32 SVC_EXIT_PROCESS = 0x03;
 constexpr u32 SVC_OUTPUT_DEBUG_STRING = 0x3D;
 constexpr s32 MAX_DEBUG_STRING = 0x1000;
 
@@ -55,6 +58,10 @@ void ObserveSvc(Core::System& system, u32 imm) {
                     cpu.GetReg(0), cpu.GetReg(1), cpu.GetReg(2), cpu.GetReg(3),
                     static_cast<long long>(now - g_start_ticks));
     }
+    if (imm == SVC_EXIT_PROCESS) {
+        g_guest_exited = true;
+        std::printf("mh4g: guest exited\n");
+    }
     std::fflush(stdout);
 }
 
@@ -71,16 +78,27 @@ void ParseArgs(int argc, char* argv[]) {
             }
         } else if (std::strcmp(argv[i], "--trace") == 0) {
             g_trace = true;
+        } else if (std::strcmp(argv[i], "--exit") == 0) {
+            g_exit = true;
         }
     }
 }
 
+bool GuestExited() {
+    return g_guest_exited;
+}
+
+bool ExitAfterGuest() {
+    return g_exit && g_guest_exited;
+}
+
 void BeforeLoad(Core::System& system) {
-    if (g_cpu == Cpu::Default && !g_trace) {
+    if (g_cpu == Cpu::Default && !g_trace && !g_exit) {
         return;
     }
     Kernel::SetSVCObserver(ObserveSvc);
     g_have_start = false;
+    g_guest_exited = false;
     if (g_cpu != Cpu::Recomp) {
         std::printf("mh4g: cpu=jit (Dekopon's Dynarmic)\n");
         std::fflush(stdout);

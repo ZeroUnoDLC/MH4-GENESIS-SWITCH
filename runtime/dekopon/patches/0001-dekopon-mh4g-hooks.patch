@@ -18,7 +18,7 @@ index 247f29f70..1bc194c1b 100644
      target_link_libraries(citra_switch PRIVATE vulkan-headers)
  endif()
 diff --git a/src/citra_switch/citra_switch.cpp b/src/citra_switch/citra_switch.cpp
-index b30b8d669..8e0884667 100644
+index b30b8d669..f062d9cb5 100644
 --- a/src/citra_switch/citra_switch.cpp
 +++ b/src/citra_switch/citra_switch.cpp
 @@ -326,6 +326,10 @@ void RunGame(PadState& pad, const std::string& rom) {
@@ -42,8 +42,20 @@ index b30b8d669..8e0884667 100644
  
      while (appletMainLoop()) {
          std::string rom;
+@@ -375,6 +382,11 @@ int main(int argc, char* argv[]) {
+ 
+         if (!rom.empty()) {
+             RunGame(pad, rom);
++#ifdef MH4G_RUNTIME
++            if (MH4G::ExitAfterGuest()) {
++                break;
++            }
++#endif
+         }
+     }
+ 
 diff --git a/src/citra_switch/emulation.cpp b/src/citra_switch/emulation.cpp
-index b7793f6b4..35f7fa78b 100644
+index b7793f6b4..bbd3829c8 100644
 --- a/src/citra_switch/emulation.cpp
 +++ b/src/citra_switch/emulation.cpp
 @@ -23,6 +23,9 @@
@@ -66,6 +78,19 @@ index b7793f6b4..35f7fa78b 100644
          const Core::System::ResultStatus load_result = system.Load(*window, path);
          if (load_result != Core::System::ResultStatus::Success) {
              s_artic_disconnected =
+@@ -307,6 +313,12 @@ void EmuThread(std::string path) {
+         const Core::System::ResultStatus result = system.RunLoop();
+         ReportSaveStateEvent(system);
+         if (result == Core::System::ResultStatus::Success) {
++#ifdef MH4G_RUNTIME
++            if (MH4G::GuestExited()) {
++                LOG_INFO(Frontend, "Guest process exited (MH4 Genesis)");
++                break;
++            }
++#endif
+             continue;
+         }
+         // A rejected save or load leaves the guest untouched, so keep running.
 diff --git a/src/core/core.cpp b/src/core/core.cpp
 index 6d896fe35..90f33223a 100644
 --- a/src/core/core.cpp
