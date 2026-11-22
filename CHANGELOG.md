@@ -1,5 +1,9 @@
 # Historial
 
+## 2026-11-22 · S2-14: flags sólo donde se leen
+
+El traductor calcula, por función, qué flags NZCV se leen después de cada instrucción, y deja de guardarlos en retornos, llamadas y SVC cuando nadie los va a leer. Además lee la tabla de páginas una vez por función y aparta los caminos lentos. En PC se comporta igual que antes en las 40 562 funciones y en el juego. En AArch64, el código baja un 15 %: la función más llamada pasa de 48 a 39 instrucciones. Falta medirlo en la consola. [E26](docs/EXPERIMENTOS.md)
+
 ## 2026-11-22 · S2-11: tiempo de CPU medido en el núcleo
 
 `--perf` separa el tiempo del código del juego en los núcleos (`cpu_ms`) del resto del hilo de emulación (`other_ms`). En la misma escena quieta, el código traducido gasta 20,1 ms por VBlank y Dynarmic 14,2. En el video inicial el traducido es unas 2,6 veces más rápido. [E23](docs/EXPERIMENTOS.md)
