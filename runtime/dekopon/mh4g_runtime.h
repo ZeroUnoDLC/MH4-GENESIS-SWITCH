@@ -16,7 +16,9 @@ void ParseArgs(int argc, char* argv[]);
 /// Called by the emulation loop after every successful RunLoop. With `--perf`, prints at most once
 /// a second of wall time the statistics Dekopon computes every 30 guest VBlanks: emulation speed,
 /// VBlanks and GSP frames per second, where each VBlank interval went (S2-10), and the MiB malloc
-/// has handed out (`heap_mib`).
+/// has handed out (`heap_mib`). `rest_ms` splits into `cpu_ms`, the guest code in the CPU cores
+/// without its SVCs, and `other_ms`, the rest of the emulation thread: timing events such as audio,
+/// and the scheduler (S2-11). Nothing is printed until Dekopon has closed a 30-VBlank window.
 void AfterRunLoop(Core::System& system);
 
 /// Whether the guest called svcExitProcess. Azahar's kernel keeps running afterwards, so the

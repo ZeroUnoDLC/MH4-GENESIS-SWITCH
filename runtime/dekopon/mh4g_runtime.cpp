@@ -127,13 +127,18 @@ void AfterRunLoop(Core::System& system) {
     }
     g_last_perf = now;
     const Core::PerfStats::Results r = system.GetLastPerfStats();
+    if (r.system_fps <= 0.0) {
+        return; // No 30-VBlank window has closed yet: the numbers are not meaningful (E22).
+    }
     const Heap heap = ReadHeap();
     constexpr double ms = 1000.0;
     std::printf("perf speed=%.0f%% vblank_fps=%.1f game_fps=%.1f vblank_ms=%.2f svc_ms=%.2f "
-                "ipc_ms=%.2f gpu_ms=%.2f swap_ms=%.2f rest_ms=%.2f heap_mib=%zu\n",
+                "ipc_ms=%.2f gpu_ms=%.2f swap_ms=%.2f rest_ms=%.2f cpu_ms=%.2f other_ms=%.2f "
+                "heap_mib=%zu\n",
                 r.emulation_speed * 100.0, r.system_fps, r.game_fps, r.time_vblank_interval * ms,
                 r.time_hle_svc * ms, r.time_hle_ipc * ms, r.time_gpu * ms, r.time_swap * ms,
-                r.time_remaining * ms, heap.in_use);
+                r.time_remaining * ms, r.time_cpu * ms, (r.time_remaining - r.time_cpu) * ms,
+                heap.in_use);
     std::fflush(stdout);
 }
 

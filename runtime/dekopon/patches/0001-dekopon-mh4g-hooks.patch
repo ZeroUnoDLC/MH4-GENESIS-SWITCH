@@ -93,10 +93,38 @@ index b7793f6b4..ea3c91c6e 100644
          }
          // A rejected save or load leaves the guest untouched, so keep running.
 diff --git a/src/core/core.cpp b/src/core/core.cpp
-index 6d896fe35..90f33223a 100644
+index 6d896fe35..e94352f0e 100644
 --- a/src/core/core.cpp
 +++ b/src/core/core.cpp
-@@ -658,6 +658,11 @@ System::ResultStatus System::Init(Frontend::EmuWindow& emu_window,
+@@ -257,11 +257,13 @@ System::ResultStatus System::RunLoop(bool tight_loop) {
+             current_core_to_execute->GetTimer().Idle();
+             PrepareReschedule();
+         } else {
++            perf_stats->BeginCPUExecution();
+             if (tight_loop) {
+                 current_core_to_execute->Run();
+             } else {
+                 current_core_to_execute->Step();
+             }
++            perf_stats->EndCPUExecution();
+         }
+         Reschedule();
+     } else {
+@@ -293,11 +295,13 @@ System::ResultStatus System::RunLoop(bool tight_loop) {
+             } else {
+                 // In the rare case the break flag is set (due to exception thrown)
+                 // there is probably no need to adjust the timer accordingly.
++                perf_stats->BeginCPUExecution();
+                 if (tight_loop) {
+                     cpu_core->Run();
+                 } else {
+                     cpu_core->Step();
+                 }
++                perf_stats->EndCPUExecution();
+             }
+             max_slice = cpu_core->GetTimer().GetTicks() - start_ticks;
+             Reschedule();
+@@ -658,6 +662,11 @@ System::ResultStatus System::Init(Frontend::EmuWindow& emu_window,
  
      exclusive_monitor = MakeExclusiveMonitor(*memory, num_cores);
      cpu_cores.reserve(num_cores);
@@ -108,7 +136,7 @@ index 6d896fe35..90f33223a 100644
  #ifdef __SWITCH__
      if (!Settings::values.use_cpu_jit) {
          LOG_WARNING(Core, "CPU JIT cannot be disabled on Switch");
-@@ -687,6 +692,7 @@ System::ResultStatus System::Init(Frontend::EmuWindow& emu_window,
+@@ -687,6 +696,7 @@ System::ResultStatus System::Init(Frontend::EmuWindow& emu_window,
          }
      }
  #endif
@@ -182,3 +210,77 @@ index 4cf265400..5f9e9fef6 100644
  } // namespace Kernel
  
  BOOST_CLASS_EXPORT_KEY(Kernel::SVC_SyncCallback)
+diff --git a/src/core/perf_stats.cpp b/src/core/perf_stats.cpp
+index 613769265..2c75f239b 100644
+--- a/src/core/perf_stats.cpp
++++ b/src/core/perf_stats.cpp
+@@ -59,6 +59,14 @@ void PerfStats::EndSVCProcessing() {
+     accumulated_svc_time += (Clock::now() - start_svc_time);
+ }
+ 
++void PerfStats::BeginCPUExecution() {
++    start_cpu_time = Clock::now();
++}
++
++void PerfStats::EndCPUExecution() {
++    accumulated_cpu_time += (Clock::now() - start_cpu_time);
++}
++
+ void PerfStats::BeginIPCProcessing() {
+     start_ipc_time = Clock::now();
+ }
+@@ -171,6 +179,13 @@ PerfStats::Results PerfStats::GetAndResetStats(microseconds current_system_time_
+                              .count() /
+                          static_cast<double>(system_frames))
+                       : 0;
++    // SVCs run inside the core slices, so their time is taken out of the guest code's.
++    const auto cpu_time = accumulated_cpu_time > accumulated_svc_time
++                              ? accumulated_cpu_time - accumulated_svc_time
++                              : Clock::duration::zero();
++    last_stats.time_cpu = system_frames ? (duration_cast<DoubleSecs>(cpu_time).count() /
++                                           static_cast<double>(system_frames))
++                                        : 0;
+     last_stats.emulation_speed = system_us_per_second.count() / 1'000'000.0;
+     last_stats.artic_transmitted = static_cast<double>(artic_transmitted) / interval;
+     last_stats.artic_events.raw = artic_events.raw | prev_artic_event.raw;
+@@ -181,6 +196,7 @@ PerfStats::Results PerfStats::GetAndResetStats(microseconds current_system_time_
+     accumulated_frametime = Clock::duration::zero();
+     system_frames = 0;
+     accumulated_svc_time = Clock::duration::zero();
++    accumulated_cpu_time = Clock::duration::zero();
+     accumulated_ipc_time = Clock::duration::zero();
+     accumulated_gpu_time = Clock::duration::zero();
+     game_frames = 0;
+diff --git a/src/core/perf_stats.h b/src/core/perf_stats.h
+index f2aa9f318..8cd82ca8d 100644
+--- a/src/core/perf_stats.h
++++ b/src/core/perf_stats.h
+@@ -67,6 +67,9 @@ public:
+         double time_swap;
+         // Walltime in seconds of the vblank interval spent in other operations
+         double time_remaining;
++        // Walltime in seconds of the vblank interval spent running guest code in the CPU
++        // cores, excluding SVC processing (MH4 Genesis S2-11)
++        double time_cpu;
+         /// Ratio of walltime / emulated time elapsed
+         double emulation_speed;
+         /// Artic base bytes per second
+@@ -83,6 +86,8 @@ public:
+     void EndGPUProcessing();
+     void StartSwap();
+     void EndSwap();
++    void BeginCPUExecution();
++    void EndCPUExecution();
+     void BeginSystemFrame();
+     void EndSystemFrame();
+     void EndGameFrame();
+@@ -173,6 +178,9 @@ private:
+     Clock::time_point start_swap_time = reset_point;
+     std::atomic<s64> accumulated_swap_time_ns{};
+ 
++    Clock::time_point start_cpu_time = reset_point;
++    Clock::duration accumulated_cpu_time = Clock::duration::zero();
++
+     /// Last recorded performance statistics.
+     Results last_stats{};
+ };
