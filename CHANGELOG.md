@@ -1,5 +1,9 @@
 # Historial
 
+## 2026-11-22 · S2-15: la GPU de la escena quieta es trabajo de CPU
+
+Con el perfilador por zonas de Dekopon (`PROF=1`), el cuadro de 24,4 ms de la escena quieta se reparte en 12,4 ms de CPU del juego, 10,5 de GPU, 1,0 de SVC y 0,4 de audio, todo en el mismo hilo. De la GPU, sólo 0,55 ms son espera. El resto es emulación PICA (3,2 ms), gestión de Vulkan en 353 dibujos por cuadro (5,2) y subida de vértices (1,5). La CPU casi no espera a la GPU de la Switch. [E28](docs/EXPERIMENTOS.md) · [Reparto](docs/performance/reparto-escena-quieta.md)
+
 ## 2026-11-22 · S2-14: flags sólo donde se leen
 
 El traductor calcula, por función, qué flags NZCV se leen después de cada instrucción, y deja de guardarlos en retornos, llamadas y SVC cuando nadie los va a leer. Además lee la tabla de páginas una vez por función y aparta los caminos lentos. En PC se comporta igual que antes en las 40 562 funciones y en el juego. En AArch64, el código baja un 15 %: la función más llamada pasa de 48 a 39 instrucciones. En la consola, la escena quieta pasa de 31 a 42 FPS: el código del juego gasta 11,9 ms de CPU por VBlank, frente a 20,1 antes y 14,2 con Dynarmic. El video inicial pasa de 15,8 a 19,7 FPS. [E26, E27](docs/EXPERIMENTOS.md)
