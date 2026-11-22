@@ -1,5 +1,9 @@
 #include "mh4g_runtime.h"
 
+#include <malloc.h>
+
+#include <chrono>
+#include <cstddef>
 #include <cstdio>
 #include <cstring>
 #include <memory>
@@ -14,17 +18,44 @@
 #include "core/hle/kernel/svc.h"
 #include "core/hle/kernel/thread.h"
 #include "core/memory.h"
+#include "core/perf_stats.h"
+
+#ifdef __SWITCH__
+// newlib's sbrk range, which libnx sets to the heap hbloader hands the NRO (its heap override:
+// what remains of the application's budget after the NRO itself is loaded, E15 and E21).
+extern "C" char* fake_heap_start;
+extern "C" char* fake_heap_end;
+#endif
 
 namespace MH4G {
 
 namespace {
+
+constexpr std::size_t MIB = 1024 * 1024;
+
+/// The heap in MiB: in use (what malloc has handed out) and total (0 off Horizon).
+struct Heap {
+    std::size_t in_use;
+    std::size_t total;
+};
+
+Heap ReadHeap() {
+    const struct mallinfo info = mallinfo();
+    std::size_t total = 0;
+#ifdef __SWITCH__
+    total = static_cast<std::size_t>(fake_heap_end - fake_heap_start);
+#endif
+    return {info.uordblks / MIB, total / MIB};
+}
 
 enum class Cpu { Default, Jit, Recomp };
 
 Cpu g_cpu = Cpu::Default;
 bool g_trace = false;
 bool g_exit = false;
+bool g_perf = false;
 bool g_guest_exited = false;
+std::chrono::steady_clock::time_point g_last_perf{};
 bool g_have_start = false;
 u64 g_start_ticks = 0;
 
@@ -80,8 +111,30 @@ void ParseArgs(int argc, char* argv[]) {
             g_trace = true;
         } else if (std::strcmp(argv[i], "--exit") == 0) {
             g_exit = true;
+        } else if (std::strcmp(argv[i], "--perf") == 0) {
+            g_perf = true;
         }
     }
+}
+
+void AfterRunLoop(Core::System& system) {
+    if (!g_perf) {
+        return;
+    }
+    const auto now = std::chrono::steady_clock::now();
+    if (now - g_last_perf < std::chrono::seconds(1)) {
+        return;
+    }
+    g_last_perf = now;
+    const Core::PerfStats::Results r = system.GetLastPerfStats();
+    const Heap heap = ReadHeap();
+    constexpr double ms = 1000.0;
+    std::printf("perf speed=%.0f%% vblank_fps=%.1f game_fps=%.1f vblank_ms=%.2f svc_ms=%.2f "
+                "ipc_ms=%.2f gpu_ms=%.2f swap_ms=%.2f rest_ms=%.2f heap_mib=%zu\n",
+                r.emulation_speed * 100.0, r.system_fps, r.game_fps, r.time_vblank_interval * ms,
+                r.time_hle_svc * ms, r.time_hle_ipc * ms, r.time_gpu * ms, r.time_swap * ms,
+                r.time_remaining * ms, heap.in_use);
+    std::fflush(stdout);
 }
 
 bool GuestExited() {
@@ -93,12 +146,15 @@ bool ExitAfterGuest() {
 }
 
 void BeforeLoad(Core::System& system) {
-    if (g_cpu == Cpu::Default && !g_trace && !g_exit) {
+    if (g_cpu == Cpu::Default && !g_trace && !g_exit && !g_perf) {
         return;
     }
     Kernel::SetSVCObserver(ObserveSvc);
     g_have_start = false;
     g_guest_exited = false;
+    const Heap heap = ReadHeap();
+    std::printf("mh4g: heap total=%zu MiB, in use=%zu MiB before loading the game\n", heap.total,
+                heap.in_use);
     if (g_cpu != Cpu::Recomp) {
         std::printf("mh4g: cpu=jit (Dekopon's Dynarmic)\n");
         std::fflush(stdout);

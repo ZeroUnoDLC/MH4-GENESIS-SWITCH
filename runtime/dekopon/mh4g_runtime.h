@@ -8,9 +8,16 @@ class System;
 
 namespace MH4G {
 
-/// Reads the options that follow the program path (argv[1]): `--cpu recomp|jit`, `--trace` and
-/// `--exit` (leave Dekopon once the guest process exits, so nxlink -s ends by itself).
+/// Reads the options that follow the program path (argv[1]): `--cpu recomp|jit`, `--trace`,
+/// `--exit` (leave Dekopon once the guest process exits, so nxlink -s ends by itself) and `--perf`
+/// (print Azahar's performance statistics once a second).
 void ParseArgs(int argc, char* argv[]);
+
+/// Called by the emulation loop after every successful RunLoop. With `--perf`, prints at most once
+/// a second of wall time the statistics Dekopon computes every 30 guest VBlanks: emulation speed,
+/// VBlanks and GSP frames per second, where each VBlank interval went (S2-10), and the MiB malloc
+/// has handed out (`heap_mib`).
+void AfterRunLoop(Core::System& system);
 
 /// Whether the guest called svcExitProcess. Azahar's kernel keeps running afterwards, so the
 /// emulation loop asks after every RunLoop (S2-07).
@@ -21,8 +28,9 @@ bool ExitAfterGuest();
 
 /// Called before System::Load. With `--cpu recomp`, registers the statically linked recompiled
 /// code and makes the system create upstream's ARM_Recomp cores instead of Dynarmic. With any
-/// option, installs a system call observer that prints the guest's debug output, plus one line
-/// per system call with `--trace`, to stdout (which nxlink -s forwards to the PC).
+/// option, prints the heap hbloader left after loading the NRO and installs a system call observer
+/// that prints the guest's debug output, plus one line per system call with `--trace`, to stdout
+/// (which nxlink -s forwards to the PC).
 void BeforeLoad(Core::System& system);
 
 } // namespace MH4G
