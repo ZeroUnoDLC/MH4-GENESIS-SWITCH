@@ -9,16 +9,19 @@ class System;
 namespace MH4G {
 
 /// Reads the options that follow the program path (argv[1]): `--cpu recomp|jit`, `--trace`,
-/// `--exit` (leave Dekopon once the guest process exits, so nxlink -s ends by itself) and `--perf`
-/// (print Azahar's performance statistics once a second).
+/// `--exit` (leave Dekopon once the guest process exits, so nxlink -s ends by itself), `--perf`
+/// (print Azahar's performance statistics once a second) and `--async-gpu` (Dekopon's async GPU
+/// thread for this run, without changing the user's settings; S2-16).
 void ParseArgs(int argc, char* argv[]);
 
-/// Called by the emulation loop after every successful RunLoop. With `--perf`, prints at most once
-/// a second of wall time the statistics Dekopon computes every 30 guest VBlanks: emulation speed,
-/// VBlanks and GSP frames per second, where each VBlank interval went (S2-10), and the MiB malloc
-/// has handed out (`heap_mib`). `rest_ms` splits into `cpu_ms`, the guest code in the CPU cores
-/// without its SVCs, and `other_ms`, the rest of the emulation thread: timing events such as audio,
-/// and the scheduler (S2-11). Nothing is printed until Dekopon has closed a 30-VBlank window.
+/// Called by the emulation loop after every successful RunLoop. With `--async-gpu`, the first call
+/// puts the user's async GPU setting back, since the GPU already exists. With `--perf`, prints at
+/// most once a second of wall time the statistics Dekopon computes every 30 guest VBlanks:
+/// emulation speed, VBlanks and GSP frames per second, where each VBlank interval went (S2-10), and
+/// the MiB malloc has handed out (`heap_mib`). `rest_ms` splits into `cpu_ms`, the guest code in the
+/// CPU cores without its SVCs, and `other_ms`, the rest of the emulation thread: timing events such
+/// as audio, and the scheduler (S2-11). Nothing is printed until Dekopon has closed a 30-VBlank
+/// window.
 void AfterRunLoop(Core::System& system);
 
 /// Whether the guest called svcExitProcess. Azahar's kernel keeps running afterwards, so the

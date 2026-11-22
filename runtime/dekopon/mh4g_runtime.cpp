@@ -198,6 +198,11 @@ Cpu g_cpu = Cpu::Default;
 bool g_trace = false;
 bool g_exit = false;
 bool g_perf = false;
+// --async-gpu (S2-16): Dekopon's async GPU thread for this run only. The user's value comes back
+// once the GPU exists, because the menus write the settings to config.ini when they close.
+bool g_async_gpu = false;
+bool g_restore_async_gpu = false;
+bool g_saved_async_gpu = false;
 bool g_guest_exited = false;
 std::chrono::steady_clock::time_point g_last_perf{};
 bool g_have_start = false;
@@ -257,11 +262,18 @@ void ParseArgs(int argc, char* argv[]) {
             g_exit = true;
         } else if (std::strcmp(argv[i], "--perf") == 0) {
             g_perf = true;
+        } else if (std::strcmp(argv[i], "--async-gpu") == 0) {
+            g_async_gpu = true;
         }
     }
 }
 
 void AfterRunLoop(Core::System& system) {
+    // VideoCore::GPU reads the setting only in its constructor, inside System::Load.
+    if (g_restore_async_gpu) {
+        Settings::values.async_gpu_emulation = g_saved_async_gpu;
+        g_restore_async_gpu = false;
+    }
     if (!g_perf) {
         return;
     }
@@ -300,8 +312,13 @@ bool ExitAfterGuest() {
 }
 
 void BeforeLoad(Core::System& system) {
-    if (g_cpu == Cpu::Default && !g_trace && !g_exit && !g_perf) {
+    if (g_cpu == Cpu::Default && !g_trace && !g_exit && !g_perf && !g_async_gpu) {
         return;
+    }
+    if (g_async_gpu) {
+        g_saved_async_gpu = Settings::values.async_gpu_emulation.GetValue();
+        Settings::values.async_gpu_emulation = true;
+        g_restore_async_gpu = true;
     }
     Kernel::SetSVCObserver(ObserveSvc);
     g_have_start = false;
