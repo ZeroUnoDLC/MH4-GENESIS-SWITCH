@@ -11,6 +11,10 @@ edits only add code under Dekopon's zone profiler (DEKOPON_PROFILING, ENABLE_ZON
   what the caller was doing (a memory flush and its guest physical range, or a register read).
   Every 10 s the stacks that waited longest go to stdout as `mh4g-wait` lines with raw return
   addresses; tools/wait_report.py resolves them with the ELF's symbols.
+- S2-18, ceiling experiment only: with VideoCore::mh4g_flush_no_wait set (mh4g_runtime's
+  --flush-no-wait), a CPU read of at most 8 bytes skips GPU::FlushRegion's drain and flush while
+  the async GPU thread is busy, and counts as the zone "GPU/Flush skipped". A read of memory the
+  GPU wrote would then see stale data, which is why this stays in the profiler build.
 
 The patch touches none of the files of 0001, so tools/g06_hybrid.sh can reset its files to the
 pinned commit and apply a new version over an old one.
@@ -193,6 +197,11 @@ struct WaitReason {
 };
 #define MH4G_WAIT_REASON(kind, addr, size)                                                         \\
     const ::VideoCore::WaitReason mh4g_wait_reason{kind, addr, size}
+
+// MH4 Genesis S2-18, ceiling experiment only (mh4g_runtime's --flush-no-wait): CPU reads of at most
+// 8 bytes skip GPU::FlushRegion's drain and flush while the async GPU thread is busy. A read of
+// memory the GPU wrote would see stale data.
+inline std::atomic_bool mh4g_flush_no_wait{false};
 #else
 #define MH4G_WAIT_REASON(kind, addr, size) static_cast<void>(0)
 #endif
@@ -245,9 +254,24 @@ EDITS = {
          "#endif\n"),
     ],
     "src/video_core/gpu.cpp": [
+        ('#include "video_core/video_core.h"\n\nnamespace VideoCore {\n',
+         '#include "video_core/video_core.h"\n'
+         '\n'
+         '// MH4 Genesis S2-18: reads that skipped FlushRegion (see mh4g_flush_no_wait).\n'
+         'MICROPROFILE_DEFINE(GPU_FlushSkipped, "GPU", "Flush skipped", MP_RGB(100, 255, 100));\n'
+         '\n'
+         'namespace VideoCore {\n'),
         ("void GPU::FlushRegion(PAddr addr, u32 size) {\n    SyncGpuThread();\n",
          "void GPU::FlushRegion(PAddr addr, u32 size) {\n"
          "    MH4G_WAIT_REASON(1, addr, size); // MH4 Genesis S2-17\n"
+         "#ifdef DEKOPON_PROFILING\n"
+         "    // MH4 Genesis S2-18, ceiling experiment only: see mh4g_flush_no_wait.\n"
+         "    if (size <= 8 && mh4g_flush_no_wait.load(std::memory_order_relaxed) &&\n"
+         "        impl->gpu_thread && !impl->gpu_thread->IsCurrent() && !impl->gpu_thread->IsIdle()) {\n"
+         "        MICROPROFILE_SCOPE(GPU_FlushSkipped);\n"
+         "        return;\n"
+         "    }\n"
+         "#endif\n"
          "    SyncGpuThread();\n"),
         ("void GPU::FlushAndInvalidateRegion(PAddr addr, u32 size) {\n    SyncGpuThread();\n",
          "void GPU::FlushAndInvalidateRegion(PAddr addr, u32 size) {\n"

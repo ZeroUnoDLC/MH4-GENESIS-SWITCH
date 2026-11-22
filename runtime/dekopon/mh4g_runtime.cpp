@@ -21,6 +21,9 @@
 #include "core/hle/kernel/thread.h"
 #include "core/memory.h"
 #include "core/perf_stats.h"
+#ifdef DEKOPON_PROFILING
+#include "video_core/gpu_thread.h"
+#endif
 
 #ifdef MH4G_RC_STATS
 #include <algorithm>
@@ -204,6 +207,8 @@ bool g_perf = false;
 bool g_async_gpu = false;
 bool g_restore_async_gpu = false;
 bool g_saved_async_gpu = false;
+// --flush-no-wait (S2-18): the ceiling experiment of patches/0005, profiler builds only.
+bool g_flush_no_wait = false;
 bool g_guest_exited = false;
 std::chrono::steady_clock::time_point g_last_perf{};
 bool g_have_start = false;
@@ -265,6 +270,8 @@ void ParseArgs(int argc, char* argv[]) {
             g_perf = true;
         } else if (std::strcmp(argv[i], "--async-gpu") == 0) {
             g_async_gpu = true;
+        } else if (std::strcmp(argv[i], "--flush-no-wait") == 0) {
+            g_flush_no_wait = true;
         }
     }
 }
@@ -313,8 +320,19 @@ bool ExitAfterGuest() {
 }
 
 void BeforeLoad(Core::System& system) {
-    if (g_cpu == Cpu::Default && !g_trace && !g_exit && !g_perf && !g_async_gpu) {
+    if (g_cpu == Cpu::Default && !g_trace && !g_exit && !g_perf && !g_async_gpu &&
+        !g_flush_no_wait) {
         return;
+    }
+    if (g_flush_no_wait) {
+#ifdef DEKOPON_PROFILING
+        // Small CPU reads stop waiting for the async GPU thread: a read of memory the GPU wrote
+        // would see stale data. A measurement of the ceiling, never a fix.
+        VideoCore::mh4g_flush_no_wait.store(true, std::memory_order_relaxed);
+        std::printf("mh4g: flush-no-wait on (S2-18 ceiling experiment)\n");
+#else
+        std::printf("mh4g: --flush-no-wait needs the profiler build (PROF=1); ignored\n");
+#endif
     }
     if (g_async_gpu) {
         g_saved_async_gpu = Settings::values.async_gpu_emulation.GetValue();

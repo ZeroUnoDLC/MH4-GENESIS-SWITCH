@@ -10,8 +10,10 @@ namespace MH4G {
 
 /// Reads the options that follow the program path (argv[1]): `--cpu recomp|jit`, `--trace`,
 /// `--exit` (leave Dekopon once the guest process exits, so nxlink -s ends by itself), `--perf`
-/// (print Azahar's performance statistics once a second) and `--async-gpu` (Dekopon's async GPU
-/// thread for this run, without changing the user's settings; S2-16).
+/// (print Azahar's performance statistics once a second), `--async-gpu` (Dekopon's async GPU
+/// thread for this run, without changing the user's settings; S2-16) and `--flush-no-wait` (the
+/// S2-18 ceiling experiment of patches/0005: small CPU reads stop waiting for the async GPU
+/// thread; profiler builds only, and wrong whenever the game reads what the GPU wrote).
 void ParseArgs(int argc, char* argv[]);
 
 /// Called by the emulation loop after every successful RunLoop. With `--async-gpu`, the first call

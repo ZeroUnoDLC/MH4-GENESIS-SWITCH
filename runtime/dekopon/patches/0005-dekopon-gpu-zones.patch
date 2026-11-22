@@ -19,7 +19,7 @@
          Flush();
 --- a/src/video_core/gpu_thread.h
 +++ b/src/video_core/gpu_thread.h
-@@ -182,4 +182,25 @@
+@@ -182,4 +182,30 @@
      std::thread thread;
  };
  
@@ -40,6 +40,11 @@
 +};
 +#define MH4G_WAIT_REASON(kind, addr, size)                                                         \
 +    const ::VideoCore::WaitReason mh4g_wait_reason{kind, addr, size}
++
++// MH4 Genesis S2-18, ceiling experiment only (mh4g_runtime's --flush-no-wait): CPU reads of at most
++// 8 bytes skip GPU::FlushRegion's drain and flush while the async GPU thread is busy. A read of
++// memory the GPU wrote would see stale data.
++inline std::atomic_bool mh4g_flush_no_wait{false};
 +#else
 +#define MH4G_WAIT_REASON(kind, addr, size) static_cast<void>(0)
 +#endif
@@ -238,15 +243,33 @@
          if (fence_completed.load(std::memory_order_acquire) >= target) {
 --- a/src/video_core/gpu.cpp
 +++ b/src/video_core/gpu.cpp
-@@ -185,6 +185,7 @@
+@@ -33,6 +33,9 @@
+ #include "video_core/right_eye_disabler.h"
+ #include "video_core/video_core.h"
+ 
++// MH4 Genesis S2-18: reads that skipped FlushRegion (see mh4g_flush_no_wait).
++MICROPROFILE_DEFINE(GPU_FlushSkipped, "GPU", "Flush skipped", MP_RGB(100, 255, 100));
++
+ namespace VideoCore {
+ 
+ constexpr VAddr VADDR_LCD = 0x1ED02000;
+@@ -185,6 +188,15 @@
  
  // The CPU is about to read what the GPU produced, so the queue has to drain either way.
  void GPU::FlushRegion(PAddr addr, u32 size) {
 +    MH4G_WAIT_REASON(1, addr, size); // MH4 Genesis S2-17
++#ifdef DEKOPON_PROFILING
++    // MH4 Genesis S2-18, ceiling experiment only: see mh4g_flush_no_wait.
++    if (size <= 8 && mh4g_flush_no_wait.load(std::memory_order_relaxed) &&
++        impl->gpu_thread && !impl->gpu_thread->IsCurrent() && !impl->gpu_thread->IsIdle()) {
++        MICROPROFILE_SCOPE(GPU_FlushSkipped);
++        return;
++    }
++#endif
      SyncGpuThread();
      impl->rasterizer->FlushRegion(addr, size);
  }
-@@ -223,6 +224,7 @@
+@@ -223,6 +235,7 @@
  }
  
  void GPU::FlushAndInvalidateRegion(PAddr addr, u32 size) {
@@ -254,7 +277,7 @@
      SyncGpuThread();
      impl->rasterizer->FlushAndInvalidateRegion(addr, size);
  }
-@@ -484,6 +486,7 @@
+@@ -484,6 +497,7 @@
  }
  
  u32 GPU::ReadReg(VAddr addr) {
