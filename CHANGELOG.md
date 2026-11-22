@@ -1,5 +1,9 @@
 # Historial
 
+## 2026-11-22 · G08: el juego corre en Switch con su código traducido
+
+En la consola, el híbrido con las 40 562 funciones traducidas llega del arranque a la partida sin ninguna parada del modo estricto, y se comporta como el Dekopon de control. El medidor `--perf` muestra que el juego va a ~55 % de velocidad con los dos backends. En el video inicial, que es CPU pura, el código traducido necesita unas 2,5 veces menos tiempo que Dynarmic. hbloader deja 2926 MiB y el juego usa como máximo 950. [E22](docs/EXPERIMENTOS.md)
+
 ## 2026-11-22 · S2-04: el código del juego dentro del NRO
 
 Las 40 562 funciones traducidas del juego se compilan para AArch64 y se enlazan estáticamente en el híbrido, sin avisos sobre el código. El build tarda 26 minutos, el enlace 45 s, y el NRO pesa 267 MB. Lleva además el medidor `--perf` de S2-10, que aún no se ha ejecutado. El NRO contiene código del juego y no sale del equipo del director. [E21](docs/EXPERIMENTOS.md)

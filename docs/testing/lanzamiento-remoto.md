@@ -14,7 +14,7 @@ Protocolo para enviar un NRO desde el PC y ejecutarlo en Switch 1 sin mover la t
 2. En la consola, abrir hbmenu y pulsar **Y**. Aparece `Waiting for nxlink to connect...` junto a la IP y el puerto 28280.
 3. En el PC: `nxlink -a <IP_DE_LA_CONSOLA> -r 5 <archivo.nro>`. Esperar `Sending <archivo>, <n> bytes`, el recuento comprimido y el código de salida 0. El porcentaje que imprime es la proporción comprimida, no un envío parcial.
 4. Con `-s`, nxlink queda escuchando en el puerto TCP 28771 del PC y muestra lo que la app escribe en stdout y stderr. La sonda lo admite desde G02c: imprime la línea JSON en el PC y vuelve sola a hbmenu. Al terminar, nxlink imprime `exiting ...` y `socket error 0x0 on poll`, que es el cierre normal (código 0). La primera vez puede aparecer el firewall de Windows pidiendo permitir la conexión entrante.
-5. Al salir de la app, hbmenu vuelve a la lista normal. El netloader **no** se reactiva solo, así que hay que pulsar Y antes de cada envío. El netloader también guarda el NRO recibido en la SD, y queda en la lista de hbmenu para lanzarlo a mano.
+5. Al salir de la app, hbmenu vuelve a la lista normal. El netloader **no** se reactiva solo, así que hay que pulsar Y antes de cada envío. El netloader también guarda el NRO recibido en la SD, en `sdmc:/switch/<nombre>.nro`, y queda en la lista de hbmenu para lanzarlo a mano. Si se envía otra vez con el mismo nombre, lo sobrescribe y no ocupa espacio extra. Con `-p <ruta>` se puede elegir otra ruta, pero hbmenu no crea carpetas: si no existe, muestra `open: err=2` / `No such file or directory` y nxlink termina en un segundo sin enviar nada ni imprimir error (S2-06).
 
 ## Encontrar la IP de la consola
 
