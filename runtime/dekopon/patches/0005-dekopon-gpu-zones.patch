@@ -1,0 +1,133 @@
+--- a/src/video_core/renderer_vulkan/vk_scheduler.cpp
++++ b/src/video_core/renderer_vulkan/vk_scheduler.cpp
+@@ -15,6 +15,8 @@
+ 
+ MICROPROFILE_DEFINE(Vulkan_WaitForWorker, "Vulkan", "Wait for worker", MP_RGB(255, 192, 192));
+ MICROPROFILE_DEFINE(Vulkan_Submit, "Vulkan", "Submit Exectution", MP_RGB(255, 192, 255));
++// MH4 Genesis S2-15: time the CPU spends waiting for the GPU to finish a submission.
++MICROPROFILE_DEFINE(Vulkan_WaitGPU, "Vulkan", "Wait for GPU", MP_RGB(255, 128, 128));
+ 
+ namespace Vulkan {
+ 
+@@ -92,6 +94,7 @@
+ }
+ 
+ void Scheduler::Wait(u64 tick) {
++    MICROPROFILE_SCOPE(Vulkan_WaitGPU);
+     if (tick >= master_semaphore->CurrentTick()) {
+         // Make sure we are not waiting for the current tick without signalling
+         Flush();
+--- a/src/video_core/gpu_thread.cpp
++++ b/src/video_core/gpu_thread.cpp
+@@ -7,9 +7,13 @@
+ #include "common/assert.h"
+ #include "common/horizon_thread.h"
+ #include "common/logging/log.h"
++#include "common/microprofile.h"
+ #include "common/thread.h"
+ #include "core/frontend/emu_window.h"
+ #include "video_core/gpu_thread.h"
++
++// MH4 Genesis S2-15: time a caller waits for the async GPU thread to reach a fence.
++MICROPROFILE_DEFINE(GPU_WaitThread, "GPU", "Wait for GPU thread", MP_RGB(255, 100, 100));
+ 
+ namespace VideoCore {
+ 
+@@ -133,6 +137,7 @@
+     if (IsCurrent() || fence_completed.load(std::memory_order_acquire) >= target) {
+         return;
+     }
++    MICROPROFILE_SCOPE(GPU_WaitThread);
+ 
+     for (u32 spin = 0; spin < SpinCount; ++spin) {
+         if (fence_completed.load(std::memory_order_acquire) >= target) {
+--- a/src/video_core/renderer_vulkan/vk_rasterizer.cpp
++++ b/src/video_core/renderer_vulkan/vk_rasterizer.cpp
+@@ -31,6 +31,11 @@
+ MICROPROFILE_DEFINE(Vulkan_VertexArray, "Vulkan", "Vertex array upload", MP_RGB(60, 160, 200));
+ MICROPROFILE_DEFINE(Vulkan_VertexFlush, "Vulkan", "Vertex range flush", MP_RGB(60, 200, 160));
+ MICROPROFILE_DEFINE(Vulkan_VertexCompact, "Vulkan", "Vertex compaction", MP_RGB(160, 60, 200));
++// MH4 Genesis S2-15: the parts of Draw.
++MICROPROFILE_DEFINE(Vulkan_Framebuffer, "Vulkan", "Framebuffer surfaces", MP_RGB(200, 160, 60));
++MICROPROFILE_DEFINE(Vulkan_Textures, "Vulkan", "Texture units", MP_RGB(160, 200, 60));
++MICROPROFILE_DEFINE(Vulkan_Uniforms, "Vulkan", "LUTs and uniforms", MP_RGB(60, 200, 200));
++MICROPROFILE_DEFINE(Vulkan_BeginRendering, "Vulkan", "Begin rendering", MP_RGB(200, 60, 160));
+ CITRA_PROFILE_COUNTER_DEFINE(compacted_span, "Draw", "compacted vertices");
+ 
+ using TriangleTopology = Pica::PipelineRegs::TriangleTopology;
+@@ -661,7 +666,10 @@
+         (write_depth_fb || regs.framebuffer.output_merger.depth_test_enable != 0 ||
+          (has_stencil && pipeline_info.state.depth_stencil.stencil_test_enable));
+ 
+-    const auto fb_helper = res_cache.GetFramebufferSurfaces(using_color_fb, using_depth_fb);
++    const auto fb_helper = [&] {
++        MICROPROFILE_SCOPE(Vulkan_Framebuffer);
++        return res_cache.GetFramebufferSurfaces(using_color_fb, using_depth_fb);
++    }();
+     const Framebuffer* framebuffer = fb_helper.Framebuffer();
+     if (!framebuffer->Handle()) {
+         return true;
+@@ -683,20 +691,29 @@
+     }
+ 
+     // Sync and bind the texture surfaces
+-    SyncTextureUnits(framebuffer);
+-    SyncUtilityTextures(framebuffer);
++    {
++        MICROPROFILE_SCOPE(Vulkan_Textures);
++        SyncTextureUnits(framebuffer);
++        SyncUtilityTextures(framebuffer);
++    }
+ 
+     // Sync and bind the shader
+     pipeline_cache.UseFragmentShader(regs, user_config);
+ 
+     // Sync the LUTs within the texture buffer
+-    SyncAndUploadLUTs();
+-    SyncAndUploadLUTsLF();
+-    UploadUniforms(accelerate);
++    {
++        MICROPROFILE_SCOPE(Vulkan_Uniforms);
++        SyncAndUploadLUTs();
++        SyncAndUploadLUTsLF();
++        UploadUniforms(accelerate);
++    }
+ 
+     // Begin rendering
+     const auto draw_rect = fb_helper.DrawRect();
+-    renderpass_cache.BeginRendering(framebuffer, draw_rect);
++    {
++        MICROPROFILE_SCOPE(Vulkan_BeginRendering);
++        renderpass_cache.BeginRendering(framebuffer, draw_rect);
++    }
+ 
+     // Configure viewport and scissor
+     const auto viewport = fb_helper.Viewport();
+--- a/src/common/zone_profiler.cpp
++++ b/src/common/zone_profiler.cpp
+@@ -7,6 +7,7 @@
+ #ifdef DEKOPON_PROFILING
+ 
+ #include <algorithm>
++#include <cstdio>
+ #include <cstring>
+ #include <mutex>
+ #include <vector>
+@@ -230,8 +231,15 @@
+     if (report.empty()) {
+         return {};
+     }
+-    return fmt::format("Zone profile over {:.1f} s, {} frames:{}", interval_ms / 1000.0, frames,
+-                       report);
++    std::string result = fmt::format("Zone profile over {:.1f} s, {} frames:{}",
++                                     interval_ms / 1000.0, frames, report);
++#ifdef __SWITCH__
++    // MH4 Genesis S2-15: the log only reaches the SD card; nxlink -s shows stdout.
++    std::fputs(result.c_str(), stdout);
++    std::fputc('\n', stdout);
++    std::fflush(stdout);
++#endif
++    return result;
+ }
+ 
+ } // namespace Common::Profiling

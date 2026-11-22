@@ -10,6 +10,7 @@
 #include <string>
 
 #include "arm_recomp.h"
+#include "common/settings.h"
 #include "core/arm/arm_interface.h"
 #include "core/core.h"
 #include "core/core_timing.h"
@@ -308,6 +309,18 @@ void BeforeLoad(Core::System& system) {
     const Heap heap = ReadHeap();
     std::printf("mh4g: heap total=%zu MiB, in use=%zu MiB before loading the game\n", heap.total,
                 heap.in_use);
+    // The graphics settings the run uses (Dekopon's presets change them, S2-15).
+    const auto& s = Settings::values;
+    std::printf("mh4g: graphics api=%d res=%u hw_shader=%d async_gpu=%d async_shaders=%d "
+                "accurate_mul=%d right_eye_off=%d filter=%d vsync=%d fastmem=%d skip_slow_draw=%d "
+                "skip_texture_copy=%d skip_cpu_write=%d render_delay_us=%u\n",
+                static_cast<int>(Settings::GetWorkingGraphicsAPI()), s.resolution_factor.GetValue(),
+                s.use_hw_shader.GetValue(), s.async_gpu_emulation.GetValue(),
+                s.async_shader_compilation.GetValue(), s.shaders_accurate_mul.GetValue(),
+                s.disable_right_eye_render.GetValue(), static_cast<int>(s.texture_filter.GetValue()),
+                s.use_vsync.GetValue(), s.fastmem.GetValue(), s.skip_slow_draw.GetValue(),
+                s.skip_texture_copy.GetValue(), s.skip_cpu_write.GetValue(),
+                static_cast<unsigned>(s.delay_game_render_thread_us.GetValue()));
     if (g_cpu != Cpu::Recomp) {
         std::printf("mh4g: cpu=jit (Dekopon's Dynarmic)\n");
         std::fflush(stdout);

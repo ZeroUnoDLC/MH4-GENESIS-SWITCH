@@ -13,6 +13,8 @@
 #
 # DIAG=1 builds the S2-12 diagnostic NRO (MH4G_RC_STATS, the runtime of diag-runtime) in its own
 # build directory, so the normal build keeps its objects. It needs the inputs of prepare.
+# PROF=1 builds the S2-15 NRO with Dekopon's zone profiler (ENABLE_ZONE_PROFILER, plus the zones
+# of patches/0005) in another directory; the profile goes to stdout every 10 s.
 # The game's C for S2-14 and later comes from upstream's tools with patches/0004 applied
 # (tools/emit_game.py); 0004's recomp.h also compiles C emitted without it.
 #
@@ -28,6 +30,7 @@ GUEST_IN=${GUEST_IN:-/g04/svc}
 GUEST_ELF=${GUEST_ELF-svc_test.elf}
 NAME=${NAME:-g06}
 DIAG=${DIAG:-0}
+PROF=${PROF:-0}
 TREE=/work/dekopon-g06
 PORT=/work/g06-port
 GUEST=/work/g06-guest
@@ -70,6 +73,12 @@ prepare() {
         git -C "$TREE" apply --check "$hooks"
         git -C "$TREE" apply "$hooks"
     fi
+    # S2-15's profiler zones, on top. Without ENABLE_ZONE_PROFILER they compile to nothing.
+    local zones="$PATCHES/0005-dekopon-gpu-zones.patch"
+    if ! git -C "$TREE" apply --reverse --check "$zones" 2>/dev/null; then
+        git -C "$TREE" apply --check "$zones"
+        git -C "$TREE" apply "$zones"
+    fi
     port_sources
     runtime_sources
     # The guest program and its emitted C.
@@ -102,17 +111,25 @@ diag_runtime() {
 build() {
     export SOURCE_DATE_EPOCH
     SOURCE_DATE_EPOCH=$(git -C "$TREE" log -1 --format=%ct)
-    local dir="$TREE/build/switch" runtime="$RUNTIME" stats=OFF
+    local dir="$TREE/build/switch" runtime="$RUNTIME" stats=OFF prof=OFF
+    if [ "$DIAG" = 1 ] && [ "$PROF" = 1 ]; then
+        echo "DIAG=1 and PROF=1 are separate builds" >&2
+        exit 2
+    fi
     if [ "$DIAG" = 1 ]; then
         dir="$TREE/build/switch-diag" runtime="$DIAG_RUNTIME" stats=ON
         test -f "$DIAG_RUNTIME/rc_dll.c"
+    fi
+    if [ "$PROF" = 1 ]; then
+        dir="$TREE/build/switch-prof" prof=ON
     fi
     cmake -S "$TREE" -B "$dir" -G Ninja \
         -DCMAKE_TOOLCHAIN_FILE="$DEVKITPRO/cmake/Switch.cmake" -DCMAKE_BUILD_TYPE=Release \
         -DCMAKE_POLICY_VERSION_MINIMUM=3.5 -DNXVK_ROOT=/work/nxvk -DENABLE_LSFG=OFF \
         -DCMAKE_EXE_LINKER_FLAGS_RELEASE="-Wl,-Map=$dir/citra_switch.map" \
         -DMH4G_RUNTIME_DIR=/mh4g/runtime/dekopon -DMH4G_PORT_SRC="$PORT" \
-        -DMH4G_RECOMP_RUNTIME="$runtime" -DMH4G_RECOMP_SRC="$GUEST/src" -DMH4G_RC_STATS="$stats"
+        -DMH4G_RECOMP_RUNTIME="$runtime" -DMH4G_RECOMP_SRC="$GUEST/src" -DMH4G_RC_STATS="$stats" \
+        -DENABLE_ZONE_PROFILER="$prof"
     cmake --build "$dir" --target citra_switch_nro --parallel "$JOBS"
     local nro elf
     nro=$(find "$dir" -name '*.nro' -print -quit)
