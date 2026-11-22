@@ -1,5 +1,5 @@
 diff --git a/arm_recomp.cpp b/arm_recomp.cpp
-index 3b1f352..955d2b4 100644
+index 3b1f352..c56c47a 100644
 --- a/arm_recomp.cpp
 +++ b/arm_recomp.cpp
 @@ -1,6 +1,7 @@
@@ -32,7 +32,7 @@ index 3b1f352..955d2b4 100644
  
  // The C runtime contract; included last because it defines short macros (R, C_EQ, ...).
  extern "C" {
-@@ -25,6 +32,15 @@ void rc_slow_write(RCtx* ctx, u32 a, u32 v, u32 size);
+@@ -25,6 +32,73 @@ void rc_slow_write(RCtx* ctx, u32 a, u32 v, u32 size);
  u32 rc_slow_read(RCtx* ctx, u32 a, u32 size);
  }
  
@@ -45,10 +45,68 @@ index 3b1f352..955d2b4 100644
 +#define RC_HOST(name) name
 +#endif
 +
++#ifdef MH4G_RC_STATS
++// MH4 Genesis S2-13 (diagnostic build only): what the recompiled code costs on the host side,
++// read by runtime/dekopon through mh4g_host_stats(). Times are steady_clock nanoseconds.
++#include <chrono>
++namespace {
++enum HostStat : unsigned {
++    HOST_SLOW_NS,       // inside SlowRead/SlowWrite (Azahar's memory system)
++    HOST_SLOW_N,
++    HOST_SVC_NS,        // inside Svc(), without the time parked in YieldToHost
++    HOST_SVC_KERNEL_NS, // of which inside the kernel's CallSVC
++    HOST_SVC_N,
++    HOST_YIELDS,        // guest fiber -> host fiber switches
++    HOST_EXECUTES,      // Run/Step slices
++    HOST_STAT_COUNT
++};
++constexpr unsigned HOST_SVC_IDS = 128; // then one counter per SVC number
++u64 g_host_stats[HOST_STAT_COUNT + HOST_SVC_IDS];
++u64 HostNow() {
++    return static_cast<u64>(std::chrono::duration_cast<std::chrono::nanoseconds>(
++                                std::chrono::steady_clock::now().time_since_epoch())
++                                .count());
++}
++struct HostTimer {
++    unsigned stat;
++    u64 start = HostNow();
++    explicit HostTimer(unsigned s) : stat(s) {}
++    ~HostTimer() {
++        g_host_stats[stat] += HostNow() - start;
++    }
++};
++} // namespace
++extern "C" unsigned mh4g_host_stats(u64* out, unsigned max) {
++    constexpr unsigned n = HOST_STAT_COUNT + HOST_SVC_IDS;
++    for (unsigned i = 0; i < n && i < max; ++i) {
++        out[i] = g_host_stats[i];
++    }
++    return n;
++}
++#define MH4G_COUNT(k) (++g_host_stats[(k)])
++#define MH4G_TIMED(k) const HostTimer mh4g_timer_{(k)}
++#define MH4G_SVC_BEGIN(imm)                                                                   \
++    u64 mh4g_svc_start = HostNow();                                                           \
++    ++g_host_stats[HOST_SVC_N];                                                               \
++    ++g_host_stats[HOST_STAT_COUNT + ((imm) & (HOST_SVC_IDS - 1))]
++#define MH4G_SVC_PAUSE() (g_host_stats[HOST_SVC_NS] += HostNow() - mh4g_svc_start)
++#define MH4G_SVC_RESUME() (mh4g_svc_start = HostNow())
++#define MH4G_KERNEL_BEGIN() const u64 mh4g_kernel_start = HostNow()
++#define MH4G_KERNEL_END() (g_host_stats[HOST_SVC_KERNEL_NS] += HostNow() - mh4g_kernel_start)
++#else
++#define MH4G_COUNT(k) ((void)0)
++#define MH4G_TIMED(k) ((void)0)
++#define MH4G_SVC_BEGIN(imm) ((void)0)
++#define MH4G_SVC_PAUSE() ((void)0)
++#define MH4G_SVC_RESUME() ((void)0)
++#define MH4G_KERNEL_BEGIN() ((void)0)
++#define MH4G_KERNEL_END() ((void)0)
++#endif
++
  namespace Port {
  
  namespace {
-@@ -43,8 +59,10 @@ std::unordered_map<u32, RFunc> g_functions;
+@@ -43,8 +117,10 @@ std::unordered_map<u32, RFunc> g_functions;
  // starts on core 0 before anything can have changed its code; a core that starts later, as
  // the threads the New 3DS's extra cores run, would see what Azahar's cheats wrote over it).
  bool g_code_checked = false;
@@ -59,7 +117,7 @@ index 3b1f352..955d2b4 100644
  /// rc_call_counts() of a diagnostic code library (-DRC_CALL_COUNTS), or null.
  using RCallCounts = u32 (*)(u32* out, u32 max);
  RCallCounts g_call_counts = nullptr;
-@@ -140,6 +158,7 @@ std::vector<std::pair<u32, u32>> ARM_Recomp::CallCounts() {
+@@ -140,6 +216,7 @@ std::vector<std::pair<u32, u32>> ARM_Recomp::CallCounts() {
      return counts;
  }
  
@@ -67,7 +125,7 @@ index 3b1f352..955d2b4 100644
  bool ARM_Recomp::LoadCode(const std::string& path, std::string& error) {
      auto library = std::make_unique<Common::DynamicLibrary>();
      if (!library->Load(path)) {
-@@ -187,6 +206,8 @@ bool ARM_Recomp::LoadCode(const std::string& path, std::string& error) {
+@@ -187,6 +264,8 @@ bool ARM_Recomp::LoadCode(const std::string& path, std::string& error) {
      return true;
  }
  
@@ -76,7 +134,23 @@ index 3b1f352..955d2b4 100644
  // ── execution ───────────────────────────────────────────────────────────────────────
  
  void ARM_Recomp::Run() {
-@@ -292,6 +313,11 @@ void ARM_Recomp::Call(u32 target) {
+@@ -201,6 +280,7 @@ void ARM_Recomp::Execute(s64 budget) {
+     if (break_flag || HasFailed() || !loaded) {
+         return;
+     }
++    MH4G_COUNT(HOST_EXECUTES);
+     if (!host) {
+         host = Fiber::FromCurrentThread(); // the emulation thread, created lazily
+     }
+@@ -265,6 +345,7 @@ void ARM_Recomp::GuestMain() {
+ }
+ 
+ void ARM_Recomp::YieldToHost() {
++    MH4G_COUNT(HOST_YIELDS);
+     running->fiber->SwitchTo(*host);
+ }
+ 
+@@ -292,6 +373,11 @@ void ARM_Recomp::Call(u32 target) {
  // where it was or above. Slow, but the game keeps going; the address is logged so it can be
  // added to the next recompilation (--extra).
  void ARM_Recomp::Interpret(u32 target) {
@@ -88,7 +162,7 @@ index 3b1f352..955d2b4 100644
      if (missing_logged.insert(target).second) {
          LOG_WARNING(Core_ARM11, "interpreting {:08X}, which is not recompiled code (lr {:08X})",
                      target, ctx->r[14]);
-@@ -344,6 +370,7 @@ void ARM_Recomp::Interpret(u32 target) {
+@@ -344,6 +430,7 @@ void ARM_Recomp::Interpret(u32 target) {
      FromInterpreter();
      slice_start = ctx->budget = GetTimer().GetDowncount();
      rc_apply_rounding(ctx->fpscr);
@@ -96,7 +170,36 @@ index 3b1f352..955d2b4 100644
  }
  
  bool ARM_Recomp::ExitsThread() const {
-@@ -403,6 +430,10 @@ void ARM_Recomp::Budget() {
+@@ -377,11 +464,14 @@ void ARM_Recomp::FromInterpreter() {
+ }
+ 
+ void ARM_Recomp::Svc(u32 imm, u32 next_pc) {
++    MH4G_SVC_BEGIN(imm);
+     SyncTicks();
+     ctx->r[15] = next_pc & ~1u;
+     thumb = (next_pc & 1) != 0;
+     rc_apply_rounding(0); // Azahar's own code runs with the default rounding
++    MH4G_KERNEL_BEGIN();
+     svc_context.CallSVC(imm);
++    MH4G_KERNEL_END();
+     if (imm == SVC_EXIT_THREAD || imm == SVC_EXIT_PROCESS) {
+         running->finished = true;
+         YieldToHost();
+@@ -390,10 +480,13 @@ void ARM_Recomp::Svc(u32 imm, u32 next_pc) {
+     if (reschedule || loaded != running_context) {
+         // The kernel wants another thread (or another core) to run, or already switched
+         // threads during the call: park this one until its context is loaded again.
++        MH4G_SVC_PAUSE();
+         YieldToHost();
++        MH4G_SVC_RESUME();
+     }
+     slice_start = ctx->budget = GetTimer().GetDowncount();
+     rc_apply_rounding(ctx->fpscr);
++    MH4G_SVC_PAUSE();
+ }
+ 
+ void ARM_Recomp::Budget() {
+@@ -403,6 +496,10 @@ void ARM_Recomp::Budget() {
  
  void ARM_Recomp::Fail(std::string message) {
      LOG_CRITICAL(Core_ARM11, "recompiled code: {}", message);
@@ -107,7 +210,25 @@ index 3b1f352..955d2b4 100644
      failure = std::move(message);
      SetBreakFlag();
      running->finished = true;
-@@ -606,34 +637,51 @@ void ARM_Recomp::LoadContext(const ThreadContext& tc) {
+@@ -426,6 +523,8 @@ std::shared_ptr<Memory::PageTable> ARM_Recomp::GetPageTable() const {
+ }
+ 
+ u32 ARM_Recomp::SlowRead(u32 addr, u32 size) {
++    MH4G_TIMED(HOST_SLOW_NS);
++    MH4G_COUNT(HOST_SLOW_N);
+     const bool crosses = (addr & Memory::CITRA_PAGE_MASK) > Memory::CITRA_PAGE_SIZE - size;
+     if (size == 1) {
+         return memory.Read8(addr);
+@@ -441,6 +540,8 @@ u32 ARM_Recomp::SlowRead(u32 addr, u32 size) {
+ }
+ 
+ void ARM_Recomp::SlowWrite(u32 addr, u32 value, u32 size) {
++    MH4G_TIMED(HOST_SLOW_NS);
++    MH4G_COUNT(HOST_SLOW_N);
+     const bool crosses = (addr & Memory::CITRA_PAGE_MASK) > Memory::CITRA_PAGE_SIZE - size;
+     if (size == 1) {
+         memory.Write8(addr, static_cast<u8>(value));
+@@ -606,34 +707,51 @@ void ARM_Recomp::LoadContext(const ThreadContext& tc) {
  
  extern "C" {
  

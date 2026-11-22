@@ -30,6 +30,8 @@
 // Diagnostic code library: upstream's RC_CALL_COUNTS and patches/0003-recomp-runtime-stats.patch.
 extern "C" u32 rc_call_counts(u32* out, u32 max);
 extern "C" u32 rc_stat_counts(u64* out, u32 max);
+// Host-side costs of the recompiled code (patches/0002-mh4u-port-switch.patch, S2-13).
+extern "C" unsigned mh4g_host_stats(u64* out, unsigned max);
 #endif
 
 #ifdef __SWITCH__
@@ -62,19 +64,67 @@ Heap ReadHeap() {
 
 #ifdef MH4G_RC_STATS
 // Same order as the RC_STAT_* enum of patches/0003-recomp-runtime-stats.patch.
-constexpr const char* STAT_NAMES[] = {"mem",    "slow_read", "slow_write", "icall",
-                                      "ic_miss", "lookup",   "budget",     "svc"};
+constexpr const char* STAT_NAMES[] = {"mem",    "slow_read", "slow_write", "icall", "ic_miss",
+                                      "lookup", "budget",    "svc",        "vfp",   "fpscr_set"};
 constexpr u32 STAT_COUNT = static_cast<u32>(std::size(STAT_NAMES));
 constexpr auto STATS_INTERVAL = std::chrono::seconds(10);
 constexpr std::size_t HOT_COUNT = 20;
+// Same layout as the HostStat enum of patches/0002: seven counters, then one per SVC number.
+enum HostStat : u32 {
+    HOST_SLOW_NS,
+    HOST_SLOW_N,
+    HOST_SVC_NS,
+    HOST_SVC_KERNEL_NS,
+    HOST_SVC_N,
+    HOST_YIELDS,
+    HOST_EXECUTES,
+    HOST_STAT_COUNT
+};
+constexpr u32 HOST_SVC_IDS = 128;
+constexpr u32 HOST_COUNTERS = HOST_STAT_COUNT + HOST_SVC_IDS;
+constexpr std::size_t TOP_SVCS = 8;
 
 struct StatsWindow {
     std::chrono::steady_clock::time_point wall{};
     s64 guest_us = -1; // -1: no baseline yet
     std::array<u64, STAT_COUNT> events{};
+    std::array<u64, HOST_COUNTERS> host{};
     std::unordered_map<u32, u32> calls; // guest function address -> calls so far
 };
 StatsWindow g_stats;
+
+/// The host-side line: time and count of the slow memory path and of the SVC path (with the
+/// kernel's part), fiber switches and slices per VBlank, then the most frequent SVC numbers.
+void PrintHostStats(const std::array<u64, HOST_COUNTERS>& now,
+                    const std::array<u64, HOST_COUNTERS>& before, double vblanks) {
+    const auto delta = [&](u32 i) { return static_cast<double>(now[i] - before[i]); };
+    const double slow_n = delta(HOST_SLOW_N);
+    const double svc_n = delta(HOST_SVC_N);
+    const double svc_ns = delta(HOST_SVC_NS);
+    const double kernel_ns = delta(HOST_SVC_KERNEL_NS);
+    std::printf("host slow/vb=%.0f slow_us/vb=%.1f slow_ns_each=%.0f svc/vb=%.0f svc_us/vb=%.1f "
+                "kernel_us/vb=%.1f svc_overhead_ns_each=%.0f yields/vb=%.0f slices/vb=%.0f\n",
+                slow_n / vblanks, delta(HOST_SLOW_NS) / vblanks / 1000.0,
+                slow_n ? delta(HOST_SLOW_NS) / slow_n : 0.0, svc_n / vblanks,
+                svc_ns / vblanks / 1000.0, kernel_ns / vblanks / 1000.0,
+                svc_n ? (svc_ns - kernel_ns) / svc_n : 0.0, delta(HOST_YIELDS) / vblanks,
+                delta(HOST_EXECUTES) / vblanks);
+    std::vector<std::pair<double, u32>> svcs; // (calls in this window, SVC number)
+    for (u32 id = 0; id < HOST_SVC_IDS; ++id) {
+        const double n = delta(HOST_STAT_COUNT + id);
+        if (n > 0) {
+            svcs.emplace_back(n, id);
+        }
+    }
+    const std::size_t top = std::min(TOP_SVCS, svcs.size());
+    std::partial_sort(svcs.begin(), svcs.begin() + static_cast<std::ptrdiff_t>(top), svcs.end(),
+                      [](const auto& a, const auto& b) { return a.first > b.first; });
+    std::printf("svcs");
+    for (std::size_t i = 0; i < top; ++i) {
+        std::printf(" %02X=%.0f", svcs[i].second, svcs[i].first / vblanks);
+    }
+    std::printf(" (per vblank)\n");
+}
 
 /// Every 10 s of wall time, prints what the recompiled code did per guest VBlank since the last
 /// print: calls into translated functions, the event counters and the hottest functions (S2-12).
@@ -86,6 +136,8 @@ void PrintStats(Core::System& system) {
     const s64 guest_us = system.CoreTiming().GetGlobalTimeUs().count();
     std::array<u64, STAT_COUNT> events{};
     const u32 stat_count = rc_stat_counts(events.data(), STAT_COUNT);
+    std::array<u64, HOST_COUNTERS> host{};
+    const unsigned host_count = mh4g_host_stats(host.data(), HOST_COUNTERS);
     std::vector<u32> pairs(2 * static_cast<std::size_t>(rc_call_counts(nullptr, 0)) + 64);
     const u32 functions = rc_call_counts(pairs.data(), static_cast<u32>(pairs.size() / 2));
     std::vector<std::pair<u32, u32>> deltas; // (calls in this window, address)
@@ -106,15 +158,17 @@ void PrintStats(Core::System& system) {
                            SCREEN_REFRESH_RATE;
     const double seconds = std::chrono::duration<double>(wall - g_stats.wall).count();
     const auto previous = g_stats.events;
+    const auto previous_host = g_stats.host;
     g_stats.wall = wall;
     g_stats.guest_us = guest_us;
     g_stats.events = events;
+    g_stats.host = host;
     if (baseline || vblanks <= 0.0) {
         return;
     }
-    if (stat_count != STAT_COUNT) {
-        std::printf("stats: the code library has %u event counters, this runtime expects %u\n",
-                    stat_count, STAT_COUNT);
+    if (stat_count != STAT_COUNT || host_count != HOST_COUNTERS) {
+        std::printf("stats: counters differ: code library %u (runtime expects %u), host %u (%u)\n",
+                    stat_count, STAT_COUNT, host_count, HOST_COUNTERS);
     }
     std::printf("stats wall_s=%.1f vblanks=%.0f functions=%u calls/vb=%.0f", seconds, vblanks,
                 functions, static_cast<double>(calls) / vblanks);
@@ -123,6 +177,7 @@ void PrintStats(Core::System& system) {
                     static_cast<double>(events[i] - previous[i]) / vblanks);
     }
     std::printf("\n");
+    PrintHostStats(host, previous_host, vblanks);
     const std::size_t hot = std::min(HOT_COUNT, deltas.size());
     std::partial_sort(deltas.begin(), deltas.begin() + static_cast<std::ptrdiff_t>(hot),
                       deltas.end(), [](const auto& a, const auto& b) { return a.first > b.first; });

@@ -6,6 +6,7 @@
 # Genesis tree at /mh4g read-only, and logs and artifacts at /out. See docs/EXPERIMENTOS.md (E13).
 #
 #   g06_hybrid.sh prepare       apply runtime/dekopon/patches (once), stage the inputs
+#   g06_hybrid.sh port          re-stage only upstream's port/src with patches/0002
 #   g06_hybrid.sh diag-runtime  copy upstream's recomp runtime and apply patches/0003 (S2-12)
 #   g06_hybrid.sh build         configure and build citra_switch_nro with MH4G_RUNTIME_DIR
 #
@@ -33,6 +34,16 @@ PATCHES=/mh4g/runtime/dekopon/patches
 OUT=/out
 mkdir -p "$OUT"
 
+port_sources() {
+    # Upstream's backend and fibers, adapted to Horizon. On its own (stage `port`) it leaves the
+    # guest's emitted C alone, so neither build directory recompiles the game for a 0002 change.
+    test "$(git -C /g04/mh4u rev-parse HEAD)" = 68251476c441ef0c716967b8345f1b89988dc3c8
+    rm -rf "$PORT" && mkdir -p "$PORT"
+    cp /g04/mh4u/port/src/{arm_recomp.h,arm_recomp.cpp,fiber.h,fiber.cpp,fiber_arm64.S} "$PORT/"
+    (cd "$PORT" && git apply --check "$PATCHES/0002-mh4u-port-switch.patch" &&
+        git apply "$PATCHES/0002-mh4u-port-switch.patch")
+}
+
 prepare() {
     # Dekopon: the pinned commit with the G06 hooks. Re-applying them would touch core.h and
     # rebuild most of Dekopon, so a tree that already has exactly this patch is left alone.
@@ -43,12 +54,7 @@ prepare() {
         git -C "$TREE" apply --check "$hooks"
         git -C "$TREE" apply "$hooks"
     fi
-    # Upstream's backend and fibers, adapted to Horizon.
-    test "$(git -C /g04/mh4u rev-parse HEAD)" = 68251476c441ef0c716967b8345f1b89988dc3c8
-    rm -rf "$PORT" && mkdir -p "$PORT"
-    cp /g04/mh4u/port/src/{arm_recomp.h,arm_recomp.cpp,fiber.h,fiber.cpp,fiber_arm64.S} "$PORT/"
-    (cd "$PORT" && git apply --check "$PATCHES/0002-mh4u-port-switch.patch" &&
-        git apply "$PATCHES/0002-mh4u-port-switch.patch")
+    port_sources
     # The guest program and its emitted C.
     rm -rf "$GUEST" && mkdir -p "$GUEST"
     cp -r "$GUEST_IN/src" "$GUEST/"
@@ -101,7 +107,8 @@ build() {
 
 case "${1:-}" in
     prepare) prepare ;;
+    port) port_sources ;;
     diag-runtime) diag_runtime ;;
     build) build ;;
-    *) echo "usage: $0 prepare|diag-runtime|build" >&2; exit 2 ;;
+    *) echo "usage: $0 prepare|port|diag-runtime|build" >&2; exit 2 ;;
 esac
