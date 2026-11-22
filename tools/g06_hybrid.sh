@@ -7,11 +7,14 @@
 #
 #   g06_hybrid.sh prepare       apply runtime/dekopon/patches (once), stage the inputs
 #   g06_hybrid.sh port          re-stage only upstream's port/src with patches/0002
-#   g06_hybrid.sh diag-runtime  copy upstream's recomp runtime and apply patches/0003 (S2-12)
+#   g06_hybrid.sh runtime       re-stage only upstream's recomp runtime with 0004's recomp.h (S2-14)
+#   g06_hybrid.sh diag-runtime  that runtime plus patches/0003 (S2-12)
 #   g06_hybrid.sh build         configure and build citra_switch_nro with MH4G_RUNTIME_DIR
 #
 # DIAG=1 builds the S2-12 diagnostic NRO (MH4G_RC_STATS, the runtime of diag-runtime) in its own
 # build directory, so the normal build keeps its objects. It needs the inputs of prepare.
+# The game's C for S2-14 and later comes from upstream's tools with patches/0004 applied
+# (tools/emit_game.py); 0004's recomp.h also compiles C emitted without it.
 #
 # The guest program comes from GUEST_IN (its emitted C in src/ and GUEST_ELF), default svc_test
 # from E10; the outputs are named after NAME (E13: g06, E14: g06b with tools/build_guest.py's
@@ -28,7 +31,9 @@ DIAG=${DIAG:-0}
 TREE=/work/dekopon-g06
 PORT=/work/g06-port
 GUEST=/work/g06-guest
-RUNTIME=/g04/mh4u/tools/recomp/runtime
+UPSTREAM_RUNTIME=/g04/mh4u/tools/recomp/runtime
+RUNTIME_ROOT=/work/g06-runtime
+RUNTIME=$RUNTIME_ROOT/tools/recomp/runtime
 DIAG_RUNTIME=/work/g06-runtime-diag
 PATCHES=/mh4g/runtime/dekopon/patches
 OUT=/out
@@ -44,6 +49,17 @@ port_sources() {
         git apply "$PATCHES/0002-mh4u-port-switch.patch")
 }
 
+runtime_sources() {
+    # Upstream's recomp.h and rc_dll.c, with the runtime part of patches/0004 (S2-14: RC_TICKF,
+    # the page table copy, cold slow paths). The patch is relative to upstream's root.
+    rm -rf "$RUNTIME_ROOT" && mkdir -p "$RUNTIME"
+    cp "$UPSTREAM_RUNTIME"/{recomp.h,rc_dll.c} "$RUNTIME/"
+    local only="--include=tools/recomp/runtime/recomp.h"
+    (cd "$RUNTIME_ROOT" && git apply "$only" --check "$PATCHES/0004-recomp-nzcv-liveness.patch" &&
+        git apply "$only" "$PATCHES/0004-recomp-nzcv-liveness.patch")
+    grep -q "RC_TICKF" "$RUNTIME/recomp.h"
+}
+
 prepare() {
     # Dekopon: the pinned commit with the G06 hooks. Re-applying them would touch core.h and
     # rebuild most of Dekopon, so a tree that already has exactly this patch is left alone.
@@ -55,6 +71,7 @@ prepare() {
         git -C "$TREE" apply "$hooks"
     fi
     port_sources
+    runtime_sources
     # The guest program and its emitted C.
     rm -rf "$GUEST" && mkdir -p "$GUEST"
     cp -r "$GUEST_IN/src" "$GUEST/"
@@ -73,7 +90,8 @@ prepare() {
 }
 
 diag_runtime() {
-    # Upstream's recomp.h and rc_dll.c with the S2-12 event counters (all under RC_CALL_COUNTS).
+    # The runtime of runtime_sources with the S2-12 event counters (all under RC_CALL_COUNTS).
+    test -f "$RUNTIME/recomp.h"
     rm -rf "$DIAG_RUNTIME" && mkdir -p "$DIAG_RUNTIME"
     cp "$RUNTIME"/{recomp.h,rc_dll.c} "$DIAG_RUNTIME/"
     (cd "$DIAG_RUNTIME" && git apply --check "$PATCHES/0003-recomp-runtime-stats.patch" &&
@@ -108,7 +126,8 @@ build() {
 case "${1:-}" in
     prepare) prepare ;;
     port) port_sources ;;
+    runtime) runtime_sources ;;
     diag-runtime) diag_runtime ;;
     build) build ;;
-    *) echo "usage: $0 prepare|port|diag-runtime|build" >&2; exit 2 ;;
+    *) echo "usage: $0 prepare|port|runtime|diag-runtime|build" >&2; exit 2 ;;
 esac

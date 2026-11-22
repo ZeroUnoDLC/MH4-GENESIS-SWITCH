@@ -1,0 +1,754 @@
+diff --git a/tools/recomp/emit.py b/tools/recomp/emit.py
+old mode 100644
+new mode 100755
+index 216540c..17a1805
+--- a/tools/recomp/emit.py
++++ b/tools/recomp/emit.py
+@@ -1,6 +1,7 @@
+ """C generation for analysed functions (and for single-instruction fuzz functions)."""
+ from __future__ import annotations
+ 
++import collections
+ import re
+ 
+ from .insn import (AL, B, BL, COND_NAMES, ICALL, IJUMP, JTAB, OP, RET, SVC, TRAP, Insn, hexc)
+@@ -24,12 +25,83 @@ LOCALS_PREAMBLE = """#undef R
+ #define RC_GE rc_ge
+ #undef RC_FLUSH
+ #undef RC_RELOAD
++#undef RC_PAGES
++#define RC_PAGES rc_pages
+ """
+ FLUSH, RELOAD = "RC_FLUSH();", "RC_RELOAD();"
+ _USES_FLAGS = re.compile(r"\bRC_F[NZCV]\b|\bC_[A-Z]{2}\b|\brc_adds\b|\brc_subs\b|\bRC_NZ\b|\bRC_CPSR\b|\bRC_SET_CPSR\b")
+ _USES_Q = re.compile(r"\bRC_FQ\b|\brc_q(add|sub)\b|\brc_[su]sat\b|\brc_sat_s32\b|\bRC_CPSR\b|\bRC_SET_CPSR\b")
+ _USES_GE = re.compile(r"\bRC_GE\b|\brc_parallel\b|\brc_sel\b|\bRC_CPSR\b|\bRC_SET_CPSR\b")
+ 
++# ── NZCV liveness (MH4 Genesis S2-14) ────────────────────────────────────
++# A function keeps N, Z, C and V in locals and used to write all four back to the RCtx at every
++# call, return and yield, so the C compiler had to compute every flag of every flag-setting
++# instruction. Here the flags are tracked as live or dead: a site writes back only the flags
++# that are read later, and a return writes back none, because AAPCS callers don't expect flags
++# to survive a call. The exceptions come out of a whole-program fixed point (analyze_flags):
++# functions whose callers read flags after the call (RVCT's __aeabi_cfcmp* helpers, say) keep
++# returning them, and functions that read flags on entry get them from their callers.
++# Masks: N=8, Z=4, C=2, V=1.
++NZCV = 0xF
++_FLAG_BIT = {"n": 8, "z": 4, "c": 2, "v": 1}
++_COND_FLAGS = {"EQ": 4, "NE": 4, "CS": 2, "CC": 2, "MI": 8, "PL": 8, "VS": 1, "VC": 1,
++               "HI": 6, "LS": 6, "GE": 9, "LT": 9, "GT": 13, "LE": 13}
++_FLAG_TOKEN = re.compile(r"\bRC_F([NZCV])\b(\s*=(?!=))?")
++_COND_TOKEN = re.compile(r"\bC_([A-Z]{2})\b")
++_SETS_ALL = re.compile(r"\brc_(adds|subs)\(")
++_SETS_NZ = re.compile(r"\bRC_NZ\(")
++_READS_CPSR = re.compile(r"\bRC_CPSR\b|\bRC_SET_CPSR\b")
++_FLAG_SITE = re.compile(r"@F([SL])(\d+)@")
++# A shift by a register leaves C as it was when the amount is 0: the shifter helpers take the
++# old C (rc_lsl_rc(x, s, RC_FC)) only to produce the new one (RC_FC = sc).
++_CARRY_THROUGH = re.compile(r"\brc_\w+_rc\((?:[^()]|\([^()]*\))*\bRC_FC\b")
++# `add rB, pc, #imm` as emitted: the base of a table of offsets relative to itself, which
++# hand-written code jumps through (ldr rT, [rB, rI, lsl #2]; add rB, rB, rT; mov pc, rB)
++_PC_BASE = re.compile(r"u32 b = 0x([0-9a-f]{8})u; u32 a = 0x([0-9a-f]{8})u; u32 r = a \+ b;")
++
++
++def flag_effects(ins: Insn) -> tuple[int, int]:
++    """(NZCV the instruction reads, NZCV it always overwrites). An overwrite counts only when the
++    instruction is unconditional and has no inner `if`; RC_SET_CPSR's effect depends on its mask,
++    so it reads every flag and overwrites none."""
++    text = " ".join(ins.body) + " " + (ins.pcexpr or "")
++    reads = writes = 0
++    if ins.cond != AL:
++        reads |= _COND_FLAGS.get(COND_NAMES[ins.cond], NZCV)
++    for m in _COND_TOKEN.finditer(text):
++        reads |= _COND_FLAGS.get(m.group(1), NZCV)
++    c_reads = 0
++    for m in _FLAG_TOKEN.finditer(text):
++        bit = _FLAG_BIT[m.group(1).lower()]
++        if m.group(2):
++            writes |= bit
++        else:
++            reads |= bit
++            c_reads += bit == 2
++    # C only passing through a shifter (and nowhere else read): transparent, neither read nor
++    # overwritten, so it is live before exactly when it is live after
++    if c_reads and c_reads == len(_CARRY_THROUGH.findall(text)) and re.search(r"\bRC_FC = sc\b", text):
++        reads &= ~2
++        writes &= ~2
++    if _SETS_ALL.search(text):
++        writes |= NZCV
++    if _SETS_NZ.search(text):
++        writes |= 0xC
++    if _READS_CPSR.search(text):
++        reads |= NZCV
++        if "RC_SET_CPSR" in text:
++            writes = 0
++    if ins.cond != AL or "if (" in text:
++        writes = 0
++    return reads, writes
++
++
++def _flag_expr(mask: int, store: bool) -> str:
++    """The comma expression that writes the flags in `mask` back to the RCtx, or reloads them."""
++    parts = [(f"ctx->f{x} = rc_f{x}" if store else f"rc_f{x} = ctx->f{x}")
++             for x, bit in _FLAG_BIT.items() if mask & bit]
++    return f"({', '.join(parts)})" if parts else "(void)0"
++
+ 
+ def fname(addr: int) -> str:
+     return f"f_{addr:08x}"
+@@ -80,11 +152,251 @@ class FunctionEmitter:
+     def __init__(self, known: dict[int, str], hooks: dict[int, int] | None = None):
+         self.known = known
+         self.hooks = hooks or {}        # entry address -> hook point index (rc_hooks[])
++        # NZCV liveness: until analyze_flags runs, every function returns its flags and every
++        # site writes all of them back, as before S2-14.
++        self.all_fr = True
++        self.fr: set[int] = set()       # functions whose callers read flags after the call
++        self.fe: dict[int, int] = {}    # entry address -> NZCV the function reads on entry
++        self.fe_any = NZCV              # NZCV any indirectly called function may read on entry
++        self.flag_stats: dict[str, int] = {}
++        self._site = None               # (live_in, after) of the function being emitted
+ 
+-    def call(self, target: int, mode: str) -> str:
++    def call(self, target: int, mode: str, store: int = 0, load: int = 0) -> str:
++        """A call with the flags in `store` written back before it and those in `load` reloaded
++        after it (both 0 in functions that write every flag back, as before)."""
++        fs = f" @FS{store}@;" if store else ""
++        fl = f" @FL{load}@;" if load else ""
+         if self.known.get(target) == mode:
+-            return f"{FLUSH} {fname(target)}(ctx); {RELOAD}"
+-        return f"{FLUSH} rc_call(ctx, {hexc(target | (1 if mode == 'thumb' else 0))}); {RELOAD}"
++            return f"{FLUSH}{fs} {fname(target)}(ctx); {RELOAD}{fl}"
++        return f"{FLUSH}{fs} rc_call(ctx, {hexc(target | (1 if mode == 'thumb' else 0))}); {RELOAD}{fl}"
++
++    # ── NZCV liveness ────────────────────────────────────────────────────
++
++    def returns_flags(self, f) -> bool:
++        """Whether `f` writes its flags back when it returns (and at every site, as before)."""
++        return self.all_fr or f.entry in self.fr or bool(f.mret)
++
++    def _entry_flags(self, target: int) -> int:
++        """NZCV `target` reads on entry. The fixed point grows from nothing (a function not yet
++        analysed reads none), which gives the least solution; an unknown target gets them all."""
++        if self.all_fr:
++            return NZCV
++        return self.fe.get(target, 0) if target in self.known else NZCV
++
++    def _flow(self, f, ins: Insn):
++        """(successors, NZCV live at the exits taken from `ins`, its call, tail targets). The call
++        is ('direct', target), ('indirect',), ('svc',), ('all',) or None; tail targets are the
++        functions entered without coming back here (None: unknown). A tail call needs only the
++        flags its target reads on entry: whether the target returns flags follows from ours
++        (analyze_flags makes the tail targets of a function that returns flags return them)."""
++        k, a = ins.kind, ins.addr
++        succ, exit_live, call, tails = [], 0, None, []
++        if self.falls_through(f, ins):
++            succ.append(ins.next)
++        if k == SVC:
++            call = ("svc",)
++        elif k == B:
++            if a in f.link_calls:
++                call = ("direct", ins.target)
++                succ.append(f.link_calls[a])
++            elif a in f.tails:
++                exit_live = self._entry_flags(ins.target)
++                tails.append(ins.target)
++            else:
++                succ.append(ins.target)
++        elif k == BL:
++            call = ("direct", ins.target)
++            if a in f.mret_calls:
++                # the callee continues at one of the continuations after its descriptor word, or
++                # returns to our caller (RC_RET(R(15)))
++                succ += f.mret_calls[a]
++                if self.returns_flags(f):
++                    exit_live = NZCV
++        elif k == ICALL:
++            call = ("indirect",)
++        elif k == RET:
++            if self.returns_flags(f):
++                exit_live = NZCV
++        elif k == IJUMP:
++            if a in f.link_calls:
++                call = ("indirect",)
++                succ.append(f.link_calls[a])
++            elif f.mret and a not in f.ijump_targets:
++                exit_live = NZCV        # RC_RET_TO: a return (to another address), not a tail call
++            else:
++                # a return, or a tail call to somewhere not known statically
++                exit_live = (NZCV if self.returns_flags(f) else 0) | self.fe_any
++                succ += f.ijump_targets.get(a, [])
++                tails.append(None)
++        elif k == JTAB:
++            succ += f.jtabs[a]
++        if a in f.fall_tail:
++            exit_live |= self._entry_flags(f.fall_tail[a])
++            tails.append(f.fall_tail[a])
++        return [s for s in dict.fromkeys(succ) if s in f.insns], exit_live, call, tails
++
++    def _liveness(self, f):
++        """live_in: NZCV live before each instruction; after: NZCV live after each call."""
++        flows = {a: self._flow(f, ins) for a, ins in f.insns.items()}
++        effects = {a: flag_effects(ins) for a, ins in f.insns.items()}
++        preds = collections.defaultdict(list)
++        for a, (succ, _, _, _) in flows.items():
++            for s in succ:
++                preds[s].append(a)
++        live_in = dict.fromkeys(f.insns, 0)
++        after = {}
++        work = sorted(f.insns)          # popped from the end: last instruction first
++        queued = set(work)
++        while work:
++            a = work.pop()
++            queued.discard(a)
++            succ, exit_live, call, _ = flows[a]
++            out = exit_live
++            for s in succ:
++                out |= live_in[s]
++            if call is None:
++                need = out
++            else:
++                after[a] = out if call[0] != "all" else NZCV
++                if call[0] == "all":
++                    need = NZCV
++                elif call[0] == "svc":
++                    need = out          # the kernel only parks the flags: the live ones suffice
++                elif call[0] == "direct":
++                    need = out | self._entry_flags(call[1])
++                else:
++                    need = out | self.fe_any
++            reads, writes = effects[a]
++            new = reads | (need & ~writes)
++            if new != live_in[a]:
++                live_in[a] = new
++                for p in preds[a]:
++                    if p not in queued:
++                        queued.add(p)
++                        work.append(p)
++        return live_in, after, flows
++
++    def _relative_table_targets(self, f, img) -> set[int]:
++        """Functions reached through a table of self-relative offsets whose base `f` computes
++        from the PC (hand-written code's computed jumps): every consecutive entry that lands on a
++        function entry of `f`'s instruction set. Empty if there is none."""
++        targets = set()
++        for ins in f.insns.values():
++            m = _PC_BASE.search(" ".join(ins.body))
++            if not m:
++                continue
++            base = (int(m.group(1), 16) + int(m.group(2), 16)) & 0xFFFFFFFF
++            for i in range(256):
++                w = img.read32(base + 4 * i)
++                t = (base + w) & 0xFFFFFFFF if w is not None else None
++                if t is None or self.known.get(t) != f.mode:
++                    break
++                targets.add(t)
++        return targets
++
++    def analyze_flags(self, funcs: dict, log=None, taken: set[int] | None = None, img=None) -> None:
++        """Whole-program fixed point for which functions return flags and which read them on entry.
++        `taken`: the functions an indirect call may reach (address held in data or code); what
++        they read on entry is what an indirect call or an unknown tail call must hand over.
++        None: every function."""
++        self.all_fr = False
++        # Hook points need no seed: a native hook reads no guest flags, and if a caller read flags
++        # after calling one, the demand below would add it like any other function.
++        self.fr = set()
++        self.fe = {}
++        self.fe_any = 0
++        self.flag_reasons = collections.Counter()
++        self.resolved_tables: dict[int, int] = {}
++        self.table_targets: set[int] = set()
++        self.family_jumps = collections.Counter()
++        rounds = 0
++        while True:
++            rounds += 1
++            fr, fe, indirect_fr = set(self.fr), dict(self.fe), False
++            for a, f in funcs.items():
++                live_in, after, flows = self._liveness(f)
++                # a native hook reads no guest flags: its function's entry needs are its body's
++                fe[a] = live_in.get(f.entry, 0)
++                for site, live in after.items():
++                    if not live:
++                        continue
++                    call = flows[site][2]
++                    if call[0] == "direct":
++                        if call[1] in self.known:   # (an unknown target stops in strict mode)
++                            fr.add(call[1])
++                    elif call[0] == "indirect":
++                        indirect_fr = True
++                        self.flag_reasons[f"flags read after an indirect call in {fname(a)}"] += 1
++                if self.returns_flags(f):
++                    for _, (_, _, _, tails) in flows.items():
++                        for t in tails:
++                            if t is None:
++                                # whoever we jump to returns to our caller, who reads its flags
++                                resolved = self._relative_table_targets(f, img) if img is not None else set()
++                                if resolved:
++                                    fr |= resolved
++                                    self.resolved_tables[a] = len(resolved)
++                                    self.table_targets |= resolved
++                                elif a in self.table_targets:
++                                    # a handler of a resolved table: its own computed jumps stay among
++                                    # that state machine's handlers, which all return flags
++                                    self.family_jumps[a] += 1
++                                else:
++                                    indirect_fr = True
++                                    self.flag_reasons[f"unknown tail call in {fname(a)}, which returns flags"] += 1
++                            elif t in self.known:
++                                fr.add(t)
++            if indirect_fr:
++                # a caller reads flags after an indirect call: every function must return them
++                self.all_fr, self.fe_any = True, NZCV
++                break
++            # An indirect call hands over no flags. A function that reads flags on entry relies on
++            # its caller's: code that falls into it or calls it directly can know that (and gets
++            # exactly those flags above), an indirect caller can't, so no compiled code expects
++            # one to provide them (AAPCS, as for flags after a call). The functions concerned are
++            # counted and listed in the log.
++            if fr == self.fr and fe == self.fe:
++                break
++            self.fr, self.fe = fr, fe
++        taken_fe = sorted(a for a, v in self.fe.items() if v and (taken is None or a in taken))
++        self.flag_stats = {"rounds": rounds, "all_return_flags": int(self.all_fr),
++                           "return_flags": len(funcs) if self.all_fr else len(self.fr),
++                           "read_flags_on_entry": sum(1 for v in self.fe.values() if v),
++                           "of_them_address_taken": len(taken_fe)}
++        if log:
++            log("  flags: " + ", ".join(f"{k} {v}" for k, v in self.flag_stats.items()))
++            for reason, n in self.flag_reasons.most_common(10):
++                log(f"    {reason} ({n})")
++            for a in taken_fe:
++                log(f"    reads NZCV {self.fe[a]:x} on entry, address taken: {fname(a)}")
++            for a, n in sorted(self.resolved_tables.items()):
++                log(f"    {fname(a)} returns flags and jumps through a relative table: its {n} targets do too")
++            for a in sorted(self.family_jumps):
++                log(f"    {fname(a)}: a handler of such a table whose computed jump is taken to stay among them")
++
++    def _sites(self, a: int) -> tuple[int, int]:
++        """(NZCV live before instruction `a`, NZCV live after its call) in the function being emitted."""
++        if self._site is None:
++            return 0, 0
++        live_in, after = self._site
++        return live_in.get(a, 0), after.get(a, 0)
++
++    def _call_masks(self, a: int, kind: str, target: int | None = None) -> tuple[int, int]:
++        """(flags written back before the call at `a`, flags reloaded after it)."""
++        if self._site is None:
++            return 0, 0
++        live = self._site[1].get(a, 0)
++        if kind == "direct":
++            return live | self._entry_flags(target), live
++        if kind == "indirect":
++            return live | self.fe_any, live
++        if kind == "svc":
++            return live, live
++        if kind == "all":
++            return NZCV, NZCV
++        if kind == "tail":              # what the function entered next reads on entry
++            return self._entry_flags(target), 0
++        return self.fe_any, 0           # a tail call to an unknown function
+ 
+     def falls_through(self, f, ins: Insn) -> bool:
+         if ins.addr in f.fall_tail:
+@@ -103,43 +415,63 @@ class FunctionEmitter:
+         return False
+ 
+     def insn(self, f, ins: Insn) -> list[str]:
+-        k = ins.kind
+-        if k in (OP, SVC, TRAP):
++        k, a = ins.kind, ins.addr
++        # Flags written back / reloaded at this instruction's call (all 0 when the function
++        # writes every flag back through RC_FLUSH/RC_RELOAD, as before S2-14).
++        def fs(mask: int) -> str:
++            return f"@FS{mask}@;" if mask else ""
++
++        def fl(mask: int) -> str:
++            return f"@FL{mask}@;" if mask else ""
++        unknown_tail = self._call_masks(a, "tailind")[0]
++        if k == SVC and self._site is not None:
++            store, load = self._call_masks(a, "svc")
++            out = wrap(ins, [FLUSH, fs(store),
++                             f"rc_svc(ctx, {hexc(ins.imm)}, {hexc(ins.next | (1 if ins.mode == 'thumb' else 0))});",
++                             RELOAD, fl(load)])
++        elif k in (OP, SVC, TRAP):
+             out = straight_line(ins)
+         elif k == B:
+-            if ins.addr in f.link_calls:
+-                ret = f.link_calls[ins.addr]
+-                out = wrap(ins, [self.call(ins.target, ins.target_mode)] +
++            if a in f.link_calls:
++                ret = f.link_calls[a]
++                out = wrap(ins, [self.call(ins.target, ins.target_mode, *self._call_masks(a, "direct", ins.target))] +
+                            ([] if ret == ins.next else [f"goto {label(ret)};"]))
+-            elif ins.addr in f.tails:
+-                out = wrap(ins, ["RC_FALL_EXPECT();", self.call(ins.target, ins.target_mode), "return;"])
++            elif a in f.tails:
++                out = wrap(ins, ["RC_FALL_EXPECT();",
++                                 self.call(ins.target, ins.target_mode, self._call_masks(a, "tail", ins.target)[0]),
++                                 "return;"])
+             elif ins.cond == AL:
+                 out = [f"goto {label(ins.target)};"]
+             else:
+                 out = [f"if (C_{COND_NAMES[ins.cond]}) goto {label(ins.target)};"]
+-        elif k == BL and ins.addr in f.mret_calls:
++        elif k == BL and a in f.mret_calls:
+             # the callee continues at one of the continuations after its descriptor word,
+             # or returns to our caller (see Analyzer.inline_arg_callee)
+-            cases = " ".join(f"case {hexc(t)}: goto {label(t)};" for t in f.mret_calls[ins.addr])
+-            out = wrap(ins, [f"R(14) = {hexc(_lr_value(ins))};", self.call(ins.target, ins.target_mode),
++            cases = " ".join(f"case {hexc(t)}: goto {label(t)};" for t in f.mret_calls[a])
++            out = wrap(ins, [f"R(14) = {hexc(_lr_value(ins))};",
++                             self.call(ins.target, ins.target_mode, *self._call_masks(a, "direct", ins.target)),
+                              f"switch (R(15)) {{ {cases} default: RC_RET(R(15)); }}"])
+         elif k == BL:
+-            out = wrap(ins, [f"R(14) = {hexc(_lr_value(ins))};", self.call(ins.target, ins.target_mode)])
++            out = wrap(ins, [f"R(14) = {hexc(_lr_value(ins))};",
++                             self.call(ins.target, ins.target_mode, *self._call_masks(a, "direct", ins.target))])
+         elif k == ICALL:
++            store, load = self._call_masks(a, "indirect")
+             out = wrap(ins, ins.body + [f"u32 t_ = {ins.pcexpr};", f"R(14) = {hexc(_lr_value(ins))};", FLUSH,
+-                                        "RC_ICALL(t_);", RELOAD])
++                                        fs(store), "RC_ICALL(t_);", RELOAD, fl(load)])
+         elif k == RET:
+             out = wrap(ins, ins.body + [f"{'RC_RET_TO' if f.mret else 'RC_RET'}({ins.pcexpr});"])
+         elif k == IJUMP:
+-            if ins.addr in f.link_calls:
+-                ret = f.link_calls[ins.addr]
++            if a in f.link_calls:
++                ret = f.link_calls[a]
+                 tail = [] if ret == ins.next else [f"goto {label(ret)};"]
+-                out = wrap(ins, ins.body + [f"u32 t_ = {ins.pcexpr};", FLUSH, "rc_call(ctx, t_);", RELOAD] + tail)
+-            elif ins.addr in f.ijump_targets:
+-                cases = " ".join(f"case {hexc(t)}: goto {label(t)};" for t in dict.fromkeys(f.ijump_targets[ins.addr]))
++                store, load = self._call_masks(a, "indirect")
++                out = wrap(ins, ins.body + [f"u32 t_ = {ins.pcexpr};", FLUSH, fs(store), "rc_call(ctx, t_);",
++                                            RELOAD, fl(load)] + tail)
++            elif a in f.ijump_targets:
++                cases = " ".join(f"case {hexc(t)}: goto {label(t)};" for t in dict.fromkeys(f.ijump_targets[a]))
+                 out = wrap(ins, ins.body + [f"u32 t_ = {ins.pcexpr};",
+                                             f"switch (t_) {{ {cases} default: if (RC_IS_RETURN(t_)) RC_RET(t_); "
+-                                            f"RC_FALL_EXPECT(); {FLUSH} rc_call(ctx, t_); return; }}"])
++                                            f"RC_FALL_EXPECT(); {FLUSH} {fs(unknown_tail)} rc_call(ctx, t_); return; }}"])
+             elif f.mret:
+                 out = wrap(ins, ins.body + [f"RC_RET_TO({ins.pcexpr});"])
+             else:
+@@ -147,7 +479,7 @@ class FunctionEmitter:
+                 # other is a tail call: the callee returns where we would (it learns where
+                 # through expect_next, as LR may hold something else by now)
+                 out = wrap(ins, ins.body + [f"u32 t_ = {ins.pcexpr};", "if (RC_IS_RETURN(t_)) RC_RET(t_);",
+-                                            "RC_FALL_EXPECT();", FLUSH, "rc_call(ctx, t_);", "return;"])
++                                            "RC_FALL_EXPECT();", FLUSH, fs(unknown_tail), "rc_call(ctx, t_);", "return;"])
+         elif k == JTAB:
+             cases = " ".join(f"case {i}u: goto {label(t)};" for i, t in enumerate(f.jtabs[ins.addr]))
+             out = wrap(ins, [f"switch (R({ins.jt_index})) {{ {cases} default: "
+@@ -157,8 +489,8 @@ class FunctionEmitter:
+         if ins.addr in f.fall_tail:
+             # running into the next function's code: it returns where we would return
+             t = f.fall_tail[ins.addr]
+-            out = out + ["RC_FALL_EXPECT();", self.call(t, f.mode), "return;"]
+-        return out
++            out = out + ["RC_FALL_EXPECT();", self.call(t, f.mode, self._call_masks(a, "tail", t)[0]), "return;"]
++        return [line for line in out if line]
+ 
+     def function(self, f) -> list[str]:
+         addrs = sorted(f.insns)
+@@ -193,6 +525,9 @@ class FunctionEmitter:
+                 cur, n = None, 0
+         if cur is not None:
+             ticks[cur] = n
++        # NZCV liveness for this function's sites, unless it writes every flag back (as before)
++        opt = not self.returns_flags(f)
++        self._site = self._liveness(f)[:2] if opt else None
+         out = []
+         if entry_jump:
+             out.append(f"    goto {label(f.entry)};")
+@@ -201,7 +536,12 @@ class FunctionEmitter:
+             if a in labels:
+                 out.append(f"{label(a)}:;")
+             if a in ticks:
+-                out.append(f"    RC_TICK({ticks[a]});")
++                live = self._sites(a)[0]
++                if live:
++                    # a yield here parks the thread: the live flags go to the RCtx and back
++                    out.append(f"    RC_TICKF({ticks[a]}, @FS{live}@, @FL{live}@);")
++                else:
++                    out.append(f"    RC_TICK({ticks[a]});")
+             code = self.insn(f, ins)
+             if code:
+                 out.append(f"    {comment(ins)} {' '.join(code)}")
+@@ -215,13 +555,23 @@ class FunctionEmitter:
+         # labels for targets that aren't instructions of this function (shouldn't happen)
+         for t in sorted(labels - set(addrs)):
+             out.append(f"{label(t)}: {FLUSH} rc_trap(ctx, {hexc(t)}, RC_TRAP_BAD_JUMP); return;")
+-        return self._with_locals(f, out, self.hooks.get(f.entry))
++        self._site = None
++        # The flag sites: real stores and reloads if the function keeps NZCV in locals; nothing
++        # otherwise (the RCtx already holds the flags, which this function never changes).
++        nzcv_locals = bool(_USES_FLAGS.search(_FLAG_SITE.sub("", "\n".join(out))))
++
++        def site(m: re.Match) -> str:
++            return _flag_expr(int(m.group(2)), m.group(1) == "S") if nzcv_locals else "(void)0"
++        out = [_FLAG_SITE.sub(site, line) for line in out]
++        return self._with_locals(f, out, self.hooks.get(f.entry), nzcv_in_flush=not opt)
+ 
+     @staticmethod
+-    def _with_locals(f, body: list[str], hook: int | None = None) -> list[str]:
++    def _with_locals(f, body: list[str], hook: int | None = None, nzcv_in_flush: bool = True) -> list[str]:
+         """Wrap the body: registers and flags it touches become locals (see LOCALS_PREAMBLE),
+         with this function's RC_FLUSH (write back what it may change) and RC_RELOAD. A hook
+-        point's body becomes static fb_<addr>, entered through a check of rc_hooks[hook]."""
++        point's body becomes static fb_<addr>, entered through a check of rc_hooks[hook].
++        Without `nzcv_in_flush`, N, Z, C and V stay out of RC_FLUSH/RC_RELOAD: the body writes
++        them back and reloads them where they are live (S2-14)."""
+         text = "\n".join(body)
+         used = sorted({int(n) for n in re.findall(r"\bR\((\d+)\)", text)})
+         written = sorted({int(n) for n in re.findall(r"\bR\((\d+)\) = ", text)})
+@@ -232,8 +582,9 @@ class FunctionEmitter:
+             flags.append("fq")
+         if _USES_GE.search(text):
+             flags.append("ge")
+-        flush = [f"ctx->r[{n}] = rc_r{n}" for n in written] + [f"ctx->{x} = rc_{x}" for x in flags]
+-        reload = [f"rc_r{n} = ctx->r[{n}]" for n in used] + [f"rc_{x} = ctx->{x}" for x in flags]
++        synced = [x for x in flags if nzcv_in_flush or x not in ("fn", "fz", "fc", "fv")]
++        flush = [f"ctx->r[{n}] = rc_r{n}" for n in written] + [f"ctx->{x} = rc_{x}" for x in synced]
++        reload = [f"rc_r{n} = ctx->r[{n}]" for n in used] + [f"rc_{x} = ctx->{x}" for x in synced]
+         out = [f"#define RC_FLUSH() ({', '.join(flush) if flush else '(void)0'})",
+                f"#define RC_RELOAD() ({', '.join(reload) if reload else '(void)0'})",
+                (f"static void fb_{f.entry:08x}(RCtx *ctx) {{" if hook is not None
+diff --git a/tools/recomp/gametest.py b/tools/recomp/gametest.py
+old mode 100644
+new mode 100755
+index e92234f..2ed5aa4
+--- a/tools/recomp/gametest.py
++++ b/tools/recomp/gametest.py
+@@ -100,8 +100,14 @@ TEXT_RANGE = (0, 1 << 32)
+ 
+ 
+ class Tester:
+-    def __init__(self, lib: str, fixed: list[Region], rw: list[Region], seed: int):
++    def __init__(self, lib: str, fixed: list[Region], rw: list[Region], seed: int,
++                 abi_flags: set[int] | None = None):
+         self.missing: set[int] = set()
++        # MH4 Genesis S2-14: with --abi-flags, a function outside this set may return (or stop at
++        # a system call) with stale N, Z, C and V where they are dead (AAPCS: callers don't read
++        # flags after a call), so they aren't compared there; a wrong live flag still shows as
++        # different registers, memory or exit
++        self.abi_flags = abi_flags
+         self.rw = rw
+         regions = fixed + rw
+         self.ref = RefMachine(regions)
+@@ -168,6 +174,9 @@ class Tester:
+         if a.status == ST_SVC and (a.info0 != b.info0 or a.info1 != b.info1):
+             return "fail-svc", f"svc {a.info0:#x}@{a.info1:#x} vs {b.info0:#x}@{b.info1:#x}"
+         d = diff_states(a.state, b.state)
++        # (also at a system call: the generated code parks only the flags read after it there)
++        if a.status in (ST_RETURN, ST_SVC) and self.abi_flags is not None and addr not in self.abi_flags:
++            d = [x for x in d if x.split(":")[0] not in ("n", "z", "c", "v")]
+         if d:
+             return "fail-state", "; ".join(d[:5])
+         m = self.memory_diff()
+@@ -204,8 +213,14 @@ def main(argv=None) -> int:
+     ap.add_argument("--only", default="")
+     ap.add_argument("--seed", type=int, default=1)
+     ap.add_argument("--report", default="")
++    ap.add_argument("--abi-flags", default="",
++                    help="flags_return.txt of recompile.py: only these functions' returned NZCV is compared")
+     ap.add_argument("-v", "--verbose", action="store_true")
+     args = ap.parse_args(argv)
++    abi_flags = None
++    if args.abi_flags:
++        with open(args.abi_flags) as f:
++            abi_flags = {int(l.split()[0], 16) for l in f if l.strip() and not l.startswith("#")}
+ 
+     with open(args.exheader, "rb") as f:
+         header = exh.parse(f.read())
+@@ -215,7 +230,7 @@ def main(argv=None) -> int:
+     global TEXT_RANGE
+     import recompile    # the range build_game.py recompiles: with a code mod's new code after the code too
+     TEXT_RANGE = (header.text.address, header.text.address + recompile.code_size(header, code))
+-    tester = Tester(args.lib, fixed, rw, args.seed)
++    tester = Tester(args.lib, fixed, rw, args.seed, abi_flags)
+     funcs = tester.funcs
+     if args.only:
+         wanted = {int(x, 16) for x in args.only.split(",")}
+diff --git a/tools/recomp/runtime/recomp.h b/tools/recomp/runtime/recomp.h
+old mode 100644
+new mode 100755
+index 4c1578c..36e4a82
+--- a/tools/recomp/runtime/recomp.h
++++ b/tools/recomp/runtime/recomp.h
+@@ -67,14 +67,26 @@ typedef struct {
+     RFunc fn;
+ } RFuncEntry;
+ 
++/* MH4 Genesis S2-14: the runtime's rare paths are cold and the fast paths likely, so the
++ * compiler keeps the slow calls out of line and away from the registers of the fast path. */
++#if defined(__GNUC__) || defined(__clang__)
++#define RC_COLD __attribute__((cold))
++#define RC_LIKELY(x) __builtin_expect(!!(x), 1)
++#define RC_UNLIKELY(x) __builtin_expect(!!(x), 0)
++#else
++#define RC_COLD
++#define RC_LIKELY(x) (x)
++#define RC_UNLIKELY(x) (x)
++#endif
++
+ void rc_call(RCtx *ctx, u32 target);
+ /* rc_call for a call site with an inline cache: on success also stores the target and its
+  * function in *ic_target / *ic_fn so the site can call it directly next time. */
+ void rc_call_ic(RCtx *ctx, u32 target, u32 *ic_target, void (**ic_fn)(RCtx *));
+ void rc_svc(RCtx *ctx, u32 imm, u32 next_pc);
+-void rc_trap(RCtx *ctx, u32 pc, u32 kind);
+-void rc_bad_return(RCtx *ctx, u32 got, u32 expected);
+-void rc_budget(RCtx *ctx);
++RC_COLD void rc_trap(RCtx *ctx, u32 pc, u32 kind);
++RC_COLD void rc_bad_return(RCtx *ctx, u32 got, u32 expected);
++RC_COLD void rc_budget(RCtx *ctx);
+ 
+ enum { RC_TRAP_UNDEF = 1, RC_TRAP_UNSUPPORTED = 2, RC_TRAP_BKPT = 3, RC_TRAP_BAD_JUMP = 4 };
+ 
+@@ -155,34 +167,49 @@ RC_INLINE void rc_hook_return(RCtx *ctx) {
+ /* Guest memory through a page table (e.g. Azahar's PageTable::pointers.raw). Pages that
+  * are NULL (unmapped, or watched by the GPU cache) and accesses crossing a page go
+  * through the runtime's slow path. */
+-u32 rc_slow_read(RCtx *ctx, u32 a, u32 size);
+-void rc_slow_write(RCtx *ctx, u32 a, u32 v, u32 size);
+-#define RC_PAGE(a) (ctx->pages[(u32)(a) >> 12])
+-#define RC_FAST(a, n) (RC_PAGE(a) && ((u32)(a) & 0xFFF) <= 0x1000u - (n))
+-RC_INLINE u32 rd32(RCtx *ctx, u32 a) {
+-    if (RC_FAST(a, 4)) { u32 v; memcpy(&v, RC_PAGE(a) + (a & 0xFFF), 4); return v; }
++RC_COLD u32 rc_slow_read(RCtx *ctx, u32 a, u32 size);
++RC_COLD void rc_slow_write(RCtx *ctx, u32 a, u32 v, u32 size);
++/* The page table: ctx->pages, or the copy that generated functions take on entry (RC_ENTRY,
++ * emit.py's LOCALS_PREAMBLE). It doesn't change while a function runs, but a store to guest
++ * memory may alias ctx->pages as far as the compiler knows, so without the copy it reloads the
++ * pointer after every store and each access walks ctx -> table -> page (MH4 Genesis S2-14). */
++#ifndef RC_PAGES
++#define RC_PAGES (ctx->pages)
++#endif
++#define RC_PAGE_P(p, a) ((p)[(u32)(a) >> 12])
++#define RC_FAST_P(p, a, n) RC_LIKELY(RC_PAGE_P(p, a) && ((u32)(a) & 0xFFF) <= 0x1000u - (n))
++#define RC_PAGE(a) RC_PAGE_P(RC_PAGES, a)
++#define RC_FAST(a, n) RC_FAST_P(RC_PAGES, a, n)
++RC_INLINE u32 rc_rd32p(RCtx *ctx, u8 **p, u32 a) {
++    if (RC_FAST_P(p, a, 4)) { u32 v; memcpy(&v, RC_PAGE_P(p, a) + (a & 0xFFF), 4); return v; }
+     return rc_slow_read(ctx, a, 4);
+ }
+-RC_INLINE u32 rd16(RCtx *ctx, u32 a) {
+-    if (RC_FAST(a, 2)) { u16 v; memcpy(&v, RC_PAGE(a) + (a & 0xFFF), 2); return v; }
++RC_INLINE u32 rc_rd16p(RCtx *ctx, u8 **p, u32 a) {
++    if (RC_FAST_P(p, a, 2)) { u16 v; memcpy(&v, RC_PAGE_P(p, a) + (a & 0xFFF), 2); return v; }
+     return rc_slow_read(ctx, a, 2);
+ }
+-RC_INLINE u32 rd8(RCtx *ctx, u32 a) {
+-    if (RC_PAGE(a)) return RC_PAGE(a)[a & 0xFFF];
++RC_INLINE u32 rc_rd8p(RCtx *ctx, u8 **p, u32 a) {
++    if (RC_LIKELY(RC_PAGE_P(p, a) != 0)) return RC_PAGE_P(p, a)[a & 0xFFF];
+     return rc_slow_read(ctx, a, 1);
+ }
+-RC_INLINE void wr32(RCtx *ctx, u32 a, u32 v) {
+-    if (RC_FAST(a, 4)) { memcpy(RC_PAGE(a) + (a & 0xFFF), &v, 4); return; }
++RC_INLINE void rc_wr32p(RCtx *ctx, u8 **p, u32 a, u32 v) {
++    if (RC_FAST_P(p, a, 4)) { memcpy(RC_PAGE_P(p, a) + (a & 0xFFF), &v, 4); return; }
+     rc_slow_write(ctx, a, v, 4);
+ }
+-RC_INLINE void wr16(RCtx *ctx, u32 a, u32 v) {
+-    if (RC_FAST(a, 2)) { u16 h = (u16)v; memcpy(RC_PAGE(a) + (a & 0xFFF), &h, 2); return; }
++RC_INLINE void rc_wr16p(RCtx *ctx, u8 **p, u32 a, u32 v) {
++    if (RC_FAST_P(p, a, 2)) { u16 h = (u16)v; memcpy(RC_PAGE_P(p, a) + (a & 0xFFF), &h, 2); return; }
+     rc_slow_write(ctx, a, v, 2);
+ }
+-RC_INLINE void wr8(RCtx *ctx, u32 a, u32 v) {
+-    if (RC_PAGE(a)) { RC_PAGE(a)[a & 0xFFF] = (u8)v; return; }
++RC_INLINE void rc_wr8p(RCtx *ctx, u8 **p, u32 a, u32 v) {
++    if (RC_LIKELY(RC_PAGE_P(p, a) != 0)) { RC_PAGE_P(p, a)[a & 0xFFF] = (u8)v; return; }
+     rc_slow_write(ctx, a, v, 1);
+ }
++#define rd32(ctx, a) rc_rd32p((ctx), RC_PAGES, (a))
++#define rd16(ctx, a) rc_rd16p((ctx), RC_PAGES, (a))
++#define rd8(ctx, a) rc_rd8p((ctx), RC_PAGES, (a))
++#define wr32(ctx, a, v) rc_wr32p((ctx), RC_PAGES, (a), (v))
++#define wr16(ctx, a, v) rc_wr16p((ctx), RC_PAGES, (a), (v))
++#define wr8(ctx, a, v) rc_wr8p((ctx), RC_PAGES, (a), (v))
+ #else
+ /* Flat mode: guest address A lives at ctx->mem + A (4 GiB host reservation). */
+ #define MEMP(a) (ctx->mem + (u32)(a))
+@@ -193,8 +220,9 @@ RC_INLINE void wr32(RCtx *ctx, u32 a, u32 v) { memcpy(MEMP(a), &v, 4); }
+ RC_INLINE void wr16(RCtx *ctx, u32 a, u32 v) { u16 h = (u16)v; memcpy(MEMP(a), &h, 2); }
+ RC_INLINE void wr8(RCtx *ctx, u32 a, u32 v) { *MEMP(a) = (u8)v; }
+ #endif
+-RC_INLINE u32 rds16(RCtx *ctx, u32 a) { return (u32)(s32)(s16)(u16)rd16(ctx, a); }
+-RC_INLINE u32 rds8(RCtx *ctx, u32 a) { return (u32)(s32)(s8)(u8)rd8(ctx, a); }
++/* macros, so that they read through the caller's RC_PAGES */
++#define rds16(ctx, a) ((u32)(s32)(s16)(u16)rd16((ctx), (a)))
++#define rds8(ctx, a) ((u32)(s32)(s8)(u8)rd8((ctx), (a)))
+ 
+ /* ── conditions ────────────────────────────────────────────────────────── */
+ /* Where flags live. Generated functions may keep registers and flags in local variables
+@@ -620,8 +648,14 @@ RC_INLINE double rc_d2d(u32 fpscr, u64 a) { return u2d(RC_IN64(fpscr, a)); }
+  * previous function runs into without a call, that function's own return address. Returns
+  * leave their target in r15, so whoever made the outermost call can check where the guest
+  * really went (tail calls return through their callee). */
++#ifdef RC_PAGED
++/* rc_pages: the function's copy of the page table pointer (see RC_PAGES) */
++#define RC_ENTRY() u8 **const rc_pages = ctx->pages; (void)rc_pages; u32 rc_entry_lr = ctx->r[14]; \
++    if (ctx->expect_next) { rc_entry_lr = ctx->expect_next; ctx->expect_next = 0; }
++#else
+ #define RC_ENTRY() u32 rc_entry_lr = ctx->r[14]; \
+     if (ctx->expect_next) { rc_entry_lr = ctx->expect_next; ctx->expect_next = 0; }
++#endif
+ #define RC_FALL_EXPECT() (ctx->expect_next = rc_entry_lr)
+ 
+ /* Call counts, for a diagnostic build only (-DRC_CALL_COUNTS): each function counts its
+@@ -644,10 +678,15 @@ void rc_count_first(RCallCount *c);
+ #define RC_RET(v) do { u32 _rv = (v); RC_FLUSH(); ctx->r[15] = _rv; return; } while (0)
+ #endif
+ 
++/* RC_TICKF: RC_TICK where the given N, Z, C and V stores and reloads go with RC_FLUSH and
++ * RC_RELOAD, because the function keeps the flags out of them (MH4 Genesis S2-14). */
+ #ifdef RC_NO_BUDGET
+ #define RC_TICK(n) ((void)0)
++#define RC_TICKF(n, store, load) ((void)0)
+ #else
+-#define RC_TICK(n) do { if ((ctx->budget -= (n)) < 0) { RC_FLUSH(); rc_budget(ctx); RC_RELOAD(); } } while (0)
++#define RC_TICK(n) do { if (RC_UNLIKELY((ctx->budget -= (n)) < 0)) { RC_FLUSH(); rc_budget(ctx); RC_RELOAD(); } } while (0)
++#define RC_TICKF(n, store, load) do { if (RC_UNLIKELY((ctx->budget -= (n)) < 0)) { \
++        RC_FLUSH(); store; rc_budget(ctx); RC_RELOAD(); load; } } while (0)
+ #endif
+ 
+ #endif /* RECOMP_H */
+diff --git a/tools/recompile.py b/tools/recompile.py
+old mode 100644
+new mode 100755
+index ff820fa..f888144
+--- a/tools/recompile.py
++++ b/tools/recompile.py
+@@ -287,6 +287,27 @@ def recompile(img: Image, entries: dict[int, str], out: str, log=print,
+     tunable_addrs, tunable_problems = apply_tunables(funcs, tunables or {})
+     hook_addrs = sorted(a for a in hooks if a in funcs)
+     em = FunctionEmitter(known, {a: i for i, a in enumerate(hook_addrs)})
++    # MH4 Genesis S2-14: which functions return NZCV (whole program); gametest --abi-flags reads it.
++    # Indirect calls can only reach functions whose address the program holds somewhere: in data
++    # (vtables, callback tables), in a literal loaded by code, or in the init table (relative).
++    t_flags = time.time()
++    taken = set(inits)
++    for start, size in data_segments or []:
++        for x in range(start, start + size - 3, 4):
++            v = img.read32(x)
++            if v is not None and (v & ~1) in funcs:
++                taken.add(v & ~1)
++    for f in funcs.values():
++        for i in f.insns.values():
++            if i.literal is not None and (i.literal & ~1) in funcs:
++                taken.add(i.literal & ~1)
++    log(f"  {len(taken)} functions with their address taken")
++    em.analyze_flags(funcs, log, taken, img)
++    log(f"  flag analysis {time.time() - t_flags:.1f}s")
++    os.makedirs(out, exist_ok=True)
++    with open(os.path.join(out, "flags_return.txt"), "w") as fh:
++        fh.write("# functions that write NZCV back when they return (MH4 Genesis S2-14)\n")
++        fh.write("".join(f"0x{a:08x}\n" for a in sorted(funcs) if em.returns_flags(funcs[a])))
+     src = os.path.join(out, "src")
+     os.makedirs(src, exist_ok=True)
+ 
