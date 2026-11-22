@@ -1,5 +1,9 @@
 # Historial
 
+## 2026-11-22 · S2-21: la aldea a 31 FPS
+
+Con un experimento del build del perfilador (`--dup-flush`), los VBlanks sin cuadro nuevo se envían a la GPU sin esperar a que termine, como ya se hacía con los que se presentan. Junto con la GPU asíncrona y el experimento de E31, la aldea pasa de 20 a 31 FPS: el juego entrega un cuadro cada dos VBlanks, su propio ritmo. La GPU real sigue gastando ~15 ms por cuadro. Son experimentos; los arreglos definitivos quedan pendientes de un ADR. La aldea es la escena de referencia desde hoy. [E34](docs/EXPERIMENTOS.md) · [Aldea](docs/performance/aldea.md)
+
 ## 2026-11-22 · S2-20: la GPU real está ociosa; la cola se serializa
 
 El build del perfilador mide con marcas de tiempo de Vulkan cuánto trabaja la GPU de la Switch. En la aldea son ~15 ms por cuadro del juego, el 30 % del tiempo, pero el juego va a 20 FPS con la emulación a tiempo real. La espera está en un solo sitio: cuando un VBlank no trae cuadro nuevo, Dekopon no lo presenta y llama a `scheduler.Finish()`, que espera a que la GPU termine todo, dos veces por cuadro del juego. [E33](docs/EXPERIMENTOS.md)
