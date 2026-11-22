@@ -4,6 +4,7 @@
 
 #include <chrono>
 #include <cstddef>
+#include <cstdint>
 #include <cstdio>
 #include <cstring>
 #include <memory>
@@ -326,6 +327,12 @@ void BeforeLoad(Core::System& system) {
     const Heap heap = ReadHeap();
     std::printf("mh4g: heap total=%zu MiB, in use=%zu MiB before loading the game\n", heap.total,
                 heap.in_use);
+#ifdef DEKOPON_PROFILING
+    // Where the NRO was loaded: tools/wait_report.py subtracts the ELF's address of ParseArgs from
+    // this one to resolve the return addresses of the mh4g-wait lines (S2-17).
+    std::printf("mh4g: anchor ParseArgs=%llx\n",
+                static_cast<unsigned long long>(reinterpret_cast<std::uintptr_t>(&ParseArgs)));
+#endif
     // The graphics settings the run uses (Dekopon's presets change them, S2-15).
     const auto& s = Settings::values;
     std::printf("mh4g: graphics api=%d res=%u hw_shader=%d async_gpu=%d async_shaders=%d "

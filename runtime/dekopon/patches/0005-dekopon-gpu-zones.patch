@@ -17,9 +17,37 @@
      if (tick >= master_semaphore->CurrentTick()) {
          // Make sure we are not waiting for the current tick without signalling
          Flush();
+--- a/src/video_core/gpu_thread.h
++++ b/src/video_core/gpu_thread.h
+@@ -182,4 +182,25 @@
+     std::thread thread;
+ };
+ 
++#ifdef DEKOPON_PROFILING
++// MH4 Genesis S2-17: what the calling thread is about to wait for, so that a wait on the async
++// GPU thread that blocks can be reported with it. kind: 1 memory flush, 2 flush and invalidate,
++// 3 register read (addr and size are the guest physical range, or the register's address and 4);
++// 0 clears it.
++void NoteWaitReason(u32 kind, u32 addr, u32 size);
++
++struct WaitReason {
++    WaitReason(u32 kind, u32 addr, u32 size) {
++        NoteWaitReason(kind, addr, size);
++    }
++    ~WaitReason() {
++        NoteWaitReason(0, 0, 0);
++    }
++};
++#define MH4G_WAIT_REASON(kind, addr, size)                                                         \
++    const ::VideoCore::WaitReason mh4g_wait_reason{kind, addr, size}
++#else
++#define MH4G_WAIT_REASON(kind, addr, size) static_cast<void>(0)
++#endif
++
+ } // namespace VideoCore
 --- a/src/video_core/gpu_thread.cpp
 +++ b/src/video_core/gpu_thread.cpp
-@@ -7,9 +7,13 @@
+@@ -7,9 +7,164 @@
  #include "common/assert.h"
  #include "common/horizon_thread.h"
  #include "common/logging/log.h"
@@ -30,17 +58,210 @@
 +
 +// MH4 Genesis S2-15: time a caller waits for the async GPU thread to reach a fence.
 +MICROPROFILE_DEFINE(GPU_WaitThread, "GPU", "Wait for GPU thread", MP_RGB(255, 100, 100));
++
++#ifdef DEKOPON_PROFILING
++#include <algorithm>
++#include <chrono>
++#include <cstdint>
++#include <cstdio>
++#include <mutex>
++#include <unwind.h>
++
++// MH4 Genesis S2-17: who blocks on the async GPU thread. Each wait that has to block records the
++// host return addresses and the reason the caller noted (VideoCore::NoteWaitReason). Every 10 s
++// the stacks that waited longest go to stdout; tools/wait_report.py resolves the addresses.
++namespace {
++
++constexpr std::size_t WaitDepth = 24;
++constexpr std::size_t WaitSlots = 64;
++constexpr std::size_t WaitPrinted = 8;
++constexpr auto WaitInterval = std::chrono::seconds(10);
++
++struct WaitReasonState {
++    u32 kind;
++    u32 addr;
++    u32 size;
++};
++
++struct WaitStack {
++    std::array<std::uintptr_t, WaitDepth> frames;
++    std::size_t depth;
++    u32 kind;
++    u64 count;
++    double ms;
++    u32 addr_min;
++    u32 addr_end;
++};
++
++thread_local WaitReasonState t_wait_reason{};
++
++std::mutex g_wait_mutex;
++std::array<WaitStack, WaitSlots> g_wait_stacks{};
++std::size_t g_wait_used = 0;
++u64 g_wait_dropped = 0;
++std::chrono::steady_clock::time_point g_wait_since{};
++
++struct FrameCollector {
++    std::array<std::uintptr_t, WaitDepth>* frames;
++    std::size_t depth;
++};
++
++_Unwind_Reason_Code CollectFrame(_Unwind_Context* context, void* arg) {
++    auto* collector = static_cast<FrameCollector*>(arg);
++    const std::uintptr_t ip = _Unwind_GetIP(context);
++    if (ip == 0 || collector->depth == collector->frames->size()) {
++        return _URC_END_OF_STACK;
++    }
++    (*collector->frames)[collector->depth++] = ip;
++    return _URC_NO_REASON;
++}
++
++// Called with g_wait_mutex held.
++void PrintWaits(std::chrono::steady_clock::time_point now) {
++    std::sort(g_wait_stacks.begin(), g_wait_stacks.begin() + g_wait_used,
++              [](const WaitStack& a, const WaitStack& b) { return a.ms > b.ms; });
++    u64 waits = 0;
++    double ms = 0;
++    for (std::size_t i = 0; i < g_wait_used; ++i) {
++        waits += g_wait_stacks[i].count;
++        ms += g_wait_stacks[i].ms;
++    }
++    static constexpr const char* Kinds[] = {"other", "flush", "flush+invalidate", "reg-read"};
++    std::printf("mh4g-waits over %.1f s: %llu waits, %.2f ms, %zu stacks, %llu dropped\n",
++                std::chrono::duration<double>(now - g_wait_since).count(),
++                static_cast<unsigned long long>(waits), ms, g_wait_used,
++                static_cast<unsigned long long>(g_wait_dropped));
++    for (std::size_t i = 0; i < std::min(g_wait_used, WaitPrinted); ++i) {
++        const WaitStack& stack = g_wait_stacks[i];
++        std::printf("mh4g-wait %zu: %llu waits %.2f ms %s", i + 1,
++                    static_cast<unsigned long long>(stack.count), stack.ms,
++                    Kinds[stack.kind < 4 ? stack.kind : 0]);
++        if (stack.kind != 0) {
++            std::printf(" range=%08x-%08x", stack.addr_min, stack.addr_end);
++        }
++        std::printf(" stack");
++        for (std::size_t f = 0; f < stack.depth; ++f) {
++            std::printf(" %llx", static_cast<unsigned long long>(stack.frames[f]));
++        }
++        std::printf("\n");
++    }
++    std::fflush(stdout);
++    g_wait_used = 0;
++    g_wait_dropped = 0;
++    g_wait_since = now;
++}
++
++void RecordWait(const std::array<std::uintptr_t, WaitDepth>& frames, std::size_t depth,
++                double ms) {
++    const auto now = std::chrono::steady_clock::now();
++    const WaitReasonState reason = t_wait_reason;
++    std::scoped_lock lock{g_wait_mutex};
++    if (g_wait_since == std::chrono::steady_clock::time_point{}) {
++        g_wait_since = now;
++    }
++    WaitStack* slot = nullptr;
++    for (std::size_t i = 0; i < g_wait_used; ++i) {
++        WaitStack& stack = g_wait_stacks[i];
++        if (stack.depth == depth && stack.kind == reason.kind &&
++            std::equal(frames.begin(), frames.begin() + depth, stack.frames.begin())) {
++            slot = &stack;
++            break;
++        }
++    }
++    if (slot == nullptr && g_wait_used < WaitSlots) {
++        slot = &g_wait_stacks[g_wait_used++];
++        *slot = WaitStack{frames, depth, reason.kind, 0, 0.0, UINT32_MAX, 0};
++    }
++    if (slot == nullptr) {
++        ++g_wait_dropped;
++    } else {
++        ++slot->count;
++        slot->ms += ms;
++        if (reason.kind != 0) {
++            slot->addr_min = std::min(slot->addr_min, reason.addr);
++            slot->addr_end = std::max(slot->addr_end, reason.addr + reason.size);
++        }
++    }
++    if (now - g_wait_since >= WaitInterval) {
++        PrintWaits(now);
++    }
++}
++
++// Records the enclosing wait when it goes out of scope, whichever way WaitForFence returns.
++struct WaitRecord {
++    std::array<std::uintptr_t, WaitDepth> frames{};
++    std::size_t depth{};
++    std::chrono::steady_clock::time_point start{};
++
++    WaitRecord() {
++        FrameCollector collector{&frames, 0};
++        _Unwind_Backtrace(CollectFrame, &collector);
++        depth = collector.depth;
++        start = std::chrono::steady_clock::now();
++    }
++    ~WaitRecord() {
++        RecordWait(frames, depth,
++                   std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() -
++                                                             start)
++                       .count());
++    }
++};
++
++} // namespace
++#endif
  
  namespace VideoCore {
  
-@@ -133,6 +137,7 @@
+@@ -125,6 +280,12 @@
+     return fence;
+ }
+ 
++#ifdef DEKOPON_PROFILING
++void NoteWaitReason(u32 kind, u32 addr, u32 size) {
++    t_wait_reason = {kind, addr, size};
++}
++#endif
++
+ void GPUThread::WaitIdle() {
+     WaitForFence(fence_enqueued);
+ }
+@@ -133,6 +294,10 @@
      if (IsCurrent() || fence_completed.load(std::memory_order_acquire) >= target) {
          return;
      }
 +    MICROPROFILE_SCOPE(GPU_WaitThread);
++#ifdef DEKOPON_PROFILING
++    const WaitRecord wait_record;
++#endif
  
      for (u32 spin = 0; spin < SpinCount; ++spin) {
          if (fence_completed.load(std::memory_order_acquire) >= target) {
+--- a/src/video_core/gpu.cpp
++++ b/src/video_core/gpu.cpp
+@@ -185,6 +185,7 @@
+ 
+ // The CPU is about to read what the GPU produced, so the queue has to drain either way.
+ void GPU::FlushRegion(PAddr addr, u32 size) {
++    MH4G_WAIT_REASON(1, addr, size); // MH4 Genesis S2-17
+     SyncGpuThread();
+     impl->rasterizer->FlushRegion(addr, size);
+ }
+@@ -223,6 +224,7 @@
+ }
+ 
+ void GPU::FlushAndInvalidateRegion(PAddr addr, u32 size) {
++    MH4G_WAIT_REASON(2, addr, size); // MH4 Genesis S2-17
+     SyncGpuThread();
+     impl->rasterizer->FlushAndInvalidateRegion(addr, size);
+ }
+@@ -484,6 +486,7 @@
+ }
+ 
+ u32 GPU::ReadReg(VAddr addr) {
++    MH4G_WAIT_REASON(3, addr, 4); // MH4 Genesis S2-17
+     SyncGpuThread();
+ 
+     switch (addr & 0xFFFFF000) {
 --- a/src/video_core/renderer_vulkan/vk_rasterizer.cpp
 +++ b/src/video_core/renderer_vulkan/vk_rasterizer.cpp
 @@ -31,6 +31,11 @@

@@ -6,6 +6,7 @@
 # Genesis tree at /mh4g read-only, and logs and artifacts at /out. See docs/EXPERIMENTOS.md (E13).
 #
 #   g06_hybrid.sh prepare       apply runtime/dekopon/patches (once), stage the inputs
+#   g06_hybrid.sh zones         re-apply only patches/0005 to the Dekopon tree (S2-15, S2-17)
 #   g06_hybrid.sh port          re-stage only upstream's port/src with patches/0002
 #   g06_hybrid.sh runtime       re-stage only upstream's recomp runtime with 0004's recomp.h (S2-14)
 #   g06_hybrid.sh diag-runtime  that runtime plus patches/0003 (S2-12)
@@ -14,7 +15,7 @@
 # DIAG=1 builds the S2-12 diagnostic NRO (MH4G_RC_STATS, the runtime of diag-runtime) in its own
 # build directory, so the normal build keeps its objects. It needs the inputs of prepare.
 # PROF=1 builds the S2-15 NRO with Dekopon's zone profiler (ENABLE_ZONE_PROFILER, plus the zones
-# of patches/0005) in another directory; the profile goes to stdout every 10 s.
+# and S2-17's wait report of patches/0005) in another directory; both go to stdout every 10 s.
 # The game's C for S2-14 and later comes from upstream's tools with patches/0004 applied
 # (tools/emit_game.py); 0004's recomp.h also compiles C emitted without it.
 #
@@ -41,6 +42,20 @@ DIAG_RUNTIME=/work/g06-runtime-diag
 PATCHES=/mh4g/runtime/dekopon/patches
 OUT=/out
 mkdir -p "$OUT"
+
+zones_patch() {
+    # The profiler zones and the wait report of patches/0005 (tools/dekopon_zones.py), on top of
+    # 0001. Without ENABLE_ZONE_PROFILER they compile to nothing. 0005 touches none of 0001's files,
+    # so an older 0005 is undone by restoring its files to the pinned commit. On its own (stage
+    # `zones`) it leaves the guest's C alone, so the game's code is not recompiled.
+    local zones="$PATCHES/0005-dekopon-gpu-zones.patch"
+    if ! git -C "$TREE" apply --reverse --check "$zones" 2>/dev/null; then
+        # shellcheck disable=SC2046 # one path per line, no spaces
+        git -C "$TREE" checkout -q -- $(sed -n 's|^+++ b/||p' "$zones")
+        git -C "$TREE" apply --check "$zones"
+        git -C "$TREE" apply "$zones"
+    fi
+}
 
 port_sources() {
     # Upstream's backend and fibers, adapted to Horizon. On its own (stage `port`) it leaves the
@@ -73,12 +88,7 @@ prepare() {
         git -C "$TREE" apply --check "$hooks"
         git -C "$TREE" apply "$hooks"
     fi
-    # S2-15's profiler zones, on top. Without ENABLE_ZONE_PROFILER they compile to nothing.
-    local zones="$PATCHES/0005-dekopon-gpu-zones.patch"
-    if ! git -C "$TREE" apply --reverse --check "$zones" 2>/dev/null; then
-        git -C "$TREE" apply --check "$zones"
-        git -C "$TREE" apply "$zones"
-    fi
+    zones_patch
     port_sources
     runtime_sources
     # The guest program and its emitted C.
@@ -142,9 +152,10 @@ build() {
 
 case "${1:-}" in
     prepare) prepare ;;
+    zones) zones_patch ;;
     port) port_sources ;;
     runtime) runtime_sources ;;
     diag-runtime) diag_runtime ;;
     build) build ;;
-    *) echo "usage: $0 prepare|port|runtime|diag-runtime|build" >&2; exit 2 ;;
+    *) echo "usage: $0 prepare|zones|port|runtime|diag-runtime|build" >&2; exit 2 ;;
 esac
