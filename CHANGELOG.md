@@ -1,5 +1,9 @@
 # Historial
 
+## 2026-11-22 · S2-17: qué espera al hilo de GPU
+
+El build del perfilador registra la pila y el motivo de cada espera al hilo de GPU, y `tools/wait_report.py` la resuelve con los símbolos del ELF. En la escena quieta, los 9,7 ms de espera por cuadro son lecturas de 4 bytes del código del juego sobre cinco zonas de memoria; una de ellas, una vez por cuadro, se lleva el 69 %. Ninguna lectura descarga datos de la GPU: Dekopon vacía la cola antes de comprobar si hace falta. [E30](docs/EXPERIMENTOS.md)
+
 ## 2026-11-22 · S2-16: la GPU asíncrona, probada en la escena quieta
 
 `--async-gpu` enciende la GPU asíncrona de Dekopon para una corrida sin tocar la configuración guardada. La imagen es la misma y el video pasa de 20,0 a 21,6 FPS, pero la escena quieta sigue en 41: el hilo de emulación espera al hilo de GPU 10,1 ms por cuadro, mientras ejecuta el código del juego. Dekopon vacía la cola de la GPU cada vez que la CPU lee memoria que usa la GPU; falta saber qué lectura del juego provoca las esperas. [E29](docs/EXPERIMENTOS.md)
