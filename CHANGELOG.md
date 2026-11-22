@@ -1,5 +1,9 @@
 # Historial
 
+## 2026-11-22 · S2-20: la GPU real está ociosa; la cola se serializa
+
+El build del perfilador mide con marcas de tiempo de Vulkan cuánto trabaja la GPU de la Switch. En la aldea son ~15 ms por cuadro del juego, el 30 % del tiempo, pero el juego va a 20 FPS con la emulación a tiempo real. La espera está en un solo sitio: cuando un VBlank no trae cuadro nuevo, Dekopon no lo presenta y llama a `scheduler.Finish()`, que espera a que la GPU termine todo, dos veces por cuadro del juego. [E33](docs/EXPERIMENTOS.md)
+
 ## 2026-11-22 · S2-19: el límite no es el vsync
 
 Con `--no-vsync` (sólo en el build del perfilador, sin tocar la configuración), la swapchain usa el modo immediate, pero la escena quieta sigue en 42 cuadros por segundo. La presentación y el hilo de GPU esperan lo mismo que con vsync. Falta medir el tiempo real de la GPU por cuadro. [E32](docs/EXPERIMENTOS.md)
