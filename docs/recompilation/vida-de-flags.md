@@ -70,3 +70,15 @@ La función más llamada de E25, `f_0068fbd0`, mejora en su camino rápido:
 - **Escrituras al `RCtx` al salir:** escribe 2 valores (r0 y r14) en vez de 6.
 
 En x86 con clang, la biblioteca de código de PC crece de 283,5 a 291,0 MB de `.text`, y el arnés baja de 182,9 a 148,3 MB. Eso no afecta al NRO, que compila GCC.
+
+## En la consola (E27)
+
+El NRO completo tiene un 12 % menos de `.text`. Medias por VBlank en la escena quieta de E23 (60 ventanas):
+
+| | `cpu_ms` | GPU | FPS | Velocidad |
+|---|---|---|---|---|
+| Recomp de E23 | 20,13 | 9,55 | 31,0 | 52 % |
+| Dynarmic (E23) | 14,16 | 9,38 | 35,7 | 60 % |
+| **Recomp con `0004`** | **11,85** | 9,45 | **42,0** | **70 %** |
+
+En el video inicial, `cpu_ms` baja de 25,7 a 17,1 ms y el juego pasa de 15,8 a 19,7 FPS.
