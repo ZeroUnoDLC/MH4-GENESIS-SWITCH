@@ -1,5 +1,9 @@
 # Historial
 
+## 2026-11-22 · S2-04: el código del juego dentro del NRO
+
+Las 40 562 funciones traducidas del juego se compilan para AArch64 y se enlazan estáticamente en el híbrido, sin avisos sobre el código. El build tarda 26 minutos, el enlace 45 s, y el NRO pesa 267 MB. Lleva además el medidor `--perf` de S2-10, que aún no se ha ejecutado. El NRO contiene código del juego y no sale del equipo del director. [E21](docs/EXPERIMENTOS.md)
+
 ## 2026-11-22 · S2-07 y S2-08: salida automática y guardas de pila
 
 Con `--exit`, el híbrido sale de Dekopon cuando el programa invitado termina, y nxlink se cierra solo. Las pilas de fibra tienen una página de guarda. En Switch, `svc_test` sigue dando la salida de E10. [E16](docs/EXPERIMENTOS.md)
