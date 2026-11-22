@@ -1,6 +1,6 @@
 --- a/src/video_core/renderer_vulkan/vk_scheduler.cpp
 +++ b/src/video_core/renderer_vulkan/vk_scheduler.cpp
-@@ -9,14 +9,160 @@
+@@ -9,14 +9,163 @@
  #include "common/thread.h"
  #include "video_core/renderer_vulkan/vk_instance.h"
  #include "video_core/renderer_vulkan/vk_scheduler.h"
@@ -143,10 +143,13 @@
 +        g_gpu.since = now;
 +    } else if (now - g_gpu.since >= GpuInterval) {
 +        const double seconds = std::chrono::duration<double>(now - g_gpu.since).count();
++        // ADR-002's set of GPU-written memory, which only grows (revision condition 2).
++        const VideoCore::GpuWrittenStats written = VideoCore::GetGpuWrittenStats();
 +        std::printf("mh4g-gpu over %.1f s: %llu submits, busy %.2f ms (%.2f ms/s), gaps %.2f ms, "
-+                    "longest %.2f ms\n",
++                    "longest %.2f ms; gpu-written %zu intervals, %.1f KiB\n",
 +                    seconds, static_cast<unsigned long long>(g_gpu.submits), g_gpu.busy_ms,
-+                    g_gpu.busy_ms / seconds, g_gpu.gap_ms, g_gpu.longest_ms);
++                    g_gpu.busy_ms / seconds, g_gpu.gap_ms, g_gpu.longest_ms, written.intervals,
++                    static_cast<double>(written.bytes) / 1024.0);
 +        std::fflush(stdout);
 +        g_gpu.submits = 0;
 +        g_gpu.busy_ms = 0.0;
@@ -161,7 +164,7 @@
  
  namespace {
  
-@@ -51,6 +197,9 @@
+@@ -51,6 +200,9 @@
  Scheduler::Scheduler(const Instance& instance)
      : master_semaphore{MakeMasterSemaphore(instance)},
        command_pool{instance, master_semaphore.get()}, use_worker_thread{true} {
@@ -171,7 +174,7 @@
      AllocateWorkerCommandBuffers();
      if (use_worker_thread) {
          AcquireNewChunk();
-@@ -92,6 +241,14 @@
+@@ -92,6 +244,14 @@
  }
  
  void Scheduler::Wait(u64 tick) {
@@ -186,7 +189,7 @@
      if (tick >= master_semaphore->CurrentTick()) {
          // Make sure we are not waiting for the current tick without signalling
          Flush();
-@@ -177,6 +334,9 @@
+@@ -177,6 +337,9 @@
  
      current_cmdbuf = command_pool.Commit();
      current_cmdbuf.begin(begin_info);
@@ -196,7 +199,7 @@
  }
  
  void Scheduler::SubmitExecution(vk::Semaphore signal_semaphore, vk::Semaphore wait_semaphore) {
-@@ -188,7 +348,13 @@
+@@ -188,7 +351,13 @@
      Record([signal_semaphore, wait_semaphore, signal_value, this](vk::CommandBuffer cmdbuf) {
          MICROPROFILE_SCOPE(Vulkan_Submit);
          std::scoped_lock lock{submit_mutex};
@@ -212,9 +215,9 @@
      master_semaphore->Refresh();
 --- a/src/video_core/gpu_thread.h
 +++ b/src/video_core/gpu_thread.h
-@@ -182,4 +182,53 @@
-     std::thread thread;
+@@ -195,4 +195,48 @@
  };
+ [[nodiscard]] GpuWrittenStats GetGpuWrittenStats();
  
 +#ifdef DEKOPON_PROFILING
 +// MH4 Genesis S2-17: what the calling thread is about to wait for, so that a wait on the async
@@ -252,11 +255,6 @@
 +    std::int64_t start_ns{};
 +    u32 kind;
 +};
-+
-+// MH4 Genesis S2-18, ceiling experiment only (mh4g_runtime's --flush-no-wait): CPU reads of at most
-+// 8 bytes skip GPU::FlushRegion's drain and flush while the async GPU thread is busy. A read of
-+// memory the GPU wrote would see stale data.
-+inline std::atomic_bool mh4g_flush_no_wait{false};
 +
 +// MH4 Genesis S2-19, experiment only (mh4g_runtime's --no-vsync): the Vulkan swapchain behaves as
 +// if VSync were off (immediate or mailbox present mode), without touching the user's setting.
@@ -417,10 +415,10 @@
 +} // namespace
 +#endif
  
- namespace VideoCore {
- 
-@@ -125,6 +266,24 @@
-     return fence;
+ #include <mutex>
+ #include <boost/icl/interval_set.hpp>
+@@ -157,6 +298,24 @@
+     return {g_gpu_written.iterative_size(), static_cast<u64>(boost::icl::length(g_gpu_written))};
  }
  
 +#ifdef DEKOPON_PROFILING
@@ -444,7 +442,7 @@
  void GPUThread::WaitIdle() {
      WaitForFence(fence_enqueued);
  }
-@@ -133,6 +292,10 @@
+@@ -165,6 +324,10 @@
      if (IsCurrent() || fence_completed.load(std::memory_order_acquire) >= target) {
          return;
      }
@@ -457,33 +455,15 @@
          if (fence_completed.load(std::memory_order_acquire) >= target) {
 --- a/src/video_core/gpu.cpp
 +++ b/src/video_core/gpu.cpp
-@@ -33,6 +33,9 @@
- #include "video_core/right_eye_disabler.h"
- #include "video_core/video_core.h"
- 
-+// MH4 Genesis S2-18: reads that skipped FlushRegion (see mh4g_flush_no_wait).
-+MICROPROFILE_DEFINE(GPU_FlushSkipped, "GPU", "Flush skipped", MP_RGB(100, 255, 100));
-+
- namespace VideoCore {
- 
- constexpr VAddr VADDR_LCD = 0x1ED02000;
-@@ -185,6 +188,15 @@
- 
- // The CPU is about to read what the GPU produced, so the queue has to drain either way.
+@@ -214,6 +214,7 @@
+ // thread busy, a read of memory the GPU never wrote has nothing to wait for or to download
+ // (the cache's dirty regions are part of what it wrote), so only those reads drain the queue.
  void GPU::FlushRegion(PAddr addr, u32 size) {
 +    MH4G_WAIT_REASON(1, addr, size); // MH4 Genesis S2-17
-+#ifdef DEKOPON_PROFILING
-+    // MH4 Genesis S2-18, ceiling experiment only: see mh4g_flush_no_wait.
-+    if (size <= 8 && mh4g_flush_no_wait.load(std::memory_order_relaxed) &&
-+        impl->gpu_thread && !impl->gpu_thread->IsCurrent() && !impl->gpu_thread->IsIdle()) {
-+        MICROPROFILE_SCOPE(GPU_FlushSkipped);
-+        return;
-+    }
-+#endif
-     SyncGpuThread();
-     impl->rasterizer->FlushRegion(addr, size);
- }
-@@ -223,6 +235,7 @@
+     if (impl->gpu_thread && !impl->gpu_thread->IsCurrent() && !impl->gpu_thread->IsIdle() &&
+         !GpuWrote(addr, size)) {
+         MICROPROFILE_SCOPE(GPU_FlushSkipped);
+@@ -257,6 +258,7 @@
  }
  
  void GPU::FlushAndInvalidateRegion(PAddr addr, u32 size) {
@@ -491,7 +471,7 @@
      SyncGpuThread();
      impl->rasterizer->FlushAndInvalidateRegion(addr, size);
  }
-@@ -484,6 +497,7 @@
+@@ -526,6 +528,7 @@
  }
  
  u32 GPU::ReadReg(VAddr addr) {

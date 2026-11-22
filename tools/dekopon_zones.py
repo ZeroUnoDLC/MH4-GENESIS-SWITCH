@@ -11,10 +11,8 @@ edits only add code under Dekopon's zone profiler (DEKOPON_PROFILING, ENABLE_ZON
   what the caller was doing (a memory flush and its guest physical range, or a register read).
   Every 10 s the stacks that waited longest go to stdout as `mh4g-wait` lines with raw return
   addresses; tools/wait_report.py resolves them with the ELF's symbols.
-- S2-18, ceiling experiment only: with VideoCore::mh4g_flush_no_wait set (mh4g_runtime's
-  --flush-no-wait), a CPU read of at most 8 bytes skips GPU::FlushRegion's drain and flush while
-  the async GPU thread is busy, and counts as the zone "GPU/Flush skipped". A read of memory the
-  GPU wrote would then see stale data, which is why this stays in the profiler build.
+- S2-18's --flush-no-wait ceiling experiment was replaced by step 3 of patches/0006 (ADR-002),
+  which only skips reads of memory the GPU never wrote, and left this patch.
 - S2-19, experiment only: with VideoCore::mh4g_no_vsync set (mh4g_runtime's --no-vsync), the
   Vulkan swapchain picks its present mode as if VSync were off, without touching the user's
   setting (Dekopon reads it every frame and saves it when a menu closes). Every present mode
@@ -235,11 +233,6 @@ private:
     u32 kind;
 };
 
-// MH4 Genesis S2-18, ceiling experiment only (mh4g_runtime's --flush-no-wait): CPU reads of at most
-// 8 bytes skip GPU::FlushRegion's drain and flush while the async GPU thread is busy. A read of
-// memory the GPU wrote would see stale data.
-inline std::atomic_bool mh4g_flush_no_wait{false};
-
 // MH4 Genesis S2-19, experiment only (mh4g_runtime's --no-vsync): the Vulkan swapchain behaves as
 // if VSync were off (immediate or mailbox present mode), without touching the user's setting.
 inline std::atomic_bool mh4g_no_vsync{false};
@@ -370,10 +363,13 @@ void GpuCollect(const MasterSemaphore& semaphore) {
         g_gpu.since = now;
     } else if (now - g_gpu.since >= GpuInterval) {
         const double seconds = std::chrono::duration<double>(now - g_gpu.since).count();
+        // ADR-002's set of GPU-written memory, which only grows (revision condition 2).
+        const VideoCore::GpuWrittenStats written = VideoCore::GetGpuWrittenStats();
         std::printf("mh4g-gpu over %.1f s: %llu submits, busy %.2f ms (%.2f ms/s), gaps %.2f ms, "
-                    "longest %.2f ms\n",
+                    "longest %.2f ms; gpu-written %zu intervals, %.1f KiB\n",
                     seconds, static_cast<unsigned long long>(g_gpu.submits), g_gpu.busy_ms,
-                    g_gpu.busy_ms / seconds, g_gpu.gap_ms, g_gpu.longest_ms);
+                    g_gpu.busy_ms / seconds, g_gpu.gap_ms, g_gpu.longest_ms, written.intervals,
+                    static_cast<double>(written.bytes) / 1024.0);
         std::fflush(stdout);
         g_gpu.submits = 0;
         g_gpu.busy_ms = 0.0;
@@ -470,25 +466,9 @@ EDITS = {
          "#endif\n"),
     ],
     "src/video_core/gpu.cpp": [
-        ('#include "video_core/video_core.h"\n\nnamespace VideoCore {\n',
-         '#include "video_core/video_core.h"\n'
-         '\n'
-         '// MH4 Genesis S2-18: reads that skipped FlushRegion (see mh4g_flush_no_wait).\n'
-         'MICROPROFILE_DEFINE(GPU_FlushSkipped, "GPU", "Flush skipped", MP_RGB(100, 255, 100));\n'
-         '\n'
-         'namespace VideoCore {\n'),
-        ("void GPU::FlushRegion(PAddr addr, u32 size) {\n    SyncGpuThread();\n",
+        ("void GPU::FlushRegion(PAddr addr, u32 size) {\n",
          "void GPU::FlushRegion(PAddr addr, u32 size) {\n"
-         "    MH4G_WAIT_REASON(1, addr, size); // MH4 Genesis S2-17\n"
-         "#ifdef DEKOPON_PROFILING\n"
-         "    // MH4 Genesis S2-18, ceiling experiment only: see mh4g_flush_no_wait.\n"
-         "    if (size <= 8 && mh4g_flush_no_wait.load(std::memory_order_relaxed) &&\n"
-         "        impl->gpu_thread && !impl->gpu_thread->IsCurrent() && !impl->gpu_thread->IsIdle()) {\n"
-         "        MICROPROFILE_SCOPE(GPU_FlushSkipped);\n"
-         "        return;\n"
-         "    }\n"
-         "#endif\n"
-         "    SyncGpuThread();\n"),
+         "    MH4G_WAIT_REASON(1, addr, size); // MH4 Genesis S2-17\n"),
         ("void GPU::FlushAndInvalidateRegion(PAddr addr, u32 size) {\n    SyncGpuThread();\n",
          "void GPU::FlushAndInvalidateRegion(PAddr addr, u32 size) {\n"
          "    MH4G_WAIT_REASON(2, addr, size); // MH4 Genesis S2-17\n"

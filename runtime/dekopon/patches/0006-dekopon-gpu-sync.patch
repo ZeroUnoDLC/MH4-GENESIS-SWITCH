@@ -1,3 +1,182 @@
+--- a/src/video_core/gpu_thread.h
++++ b/src/video_core/gpu_thread.h
+@@ -182,4 +182,17 @@
+     std::thread thread;
+ };
+ 
++// MH4 Genesis ADR-002: the guest physical memory the GPU has written (render targets, fills,
++// texture copies and display transfers). The rasterizer cache and GSP's command handler add to it,
++// and it only grows. GPU::FlushRegion skips waiting for the busy async GPU thread when a read does
++// not touch it.
++void NoteGpuWrite(PAddr addr, u32 size);
++[[nodiscard]] bool GpuWrote(PAddr addr, u32 size);
++
++struct GpuWrittenStats {
++    std::size_t intervals;
++    u64 bytes;
++};
++[[nodiscard]] GpuWrittenStats GetGpuWrittenStats();
++
+ } // namespace VideoCore
+--- a/src/video_core/gpu_thread.cpp
++++ b/src/video_core/gpu_thread.cpp
+@@ -10,6 +10,9 @@
+ #include "common/thread.h"
+ #include "core/frontend/emu_window.h"
+ #include "video_core/gpu_thread.h"
++
++#include <mutex>
++#include <boost/icl/interval_set.hpp>
+ 
+ namespace VideoCore {
+ 
+@@ -125,6 +128,35 @@
+     return fence;
+ }
+ 
++// MH4 Genesis ADR-002: the memory the GPU has written, see NoteGpuWrite.
++namespace {
++std::mutex g_gpu_written_mutex;
++boost::icl::interval_set<PAddr> g_gpu_written;
++} // Anonymous namespace
++
++void NoteGpuWrite(PAddr addr, u32 size) {
++    if (size == 0) {
++        return;
++    }
++    const auto interval = boost::icl::interval<PAddr>::right_open(addr, addr + size);
++    std::scoped_lock lock{g_gpu_written_mutex};
++    g_gpu_written.add(interval);
++}
++
++bool GpuWrote(PAddr addr, u32 size) {
++    if (size == 0) {
++        return false;
++    }
++    const auto interval = boost::icl::interval<PAddr>::right_open(addr, addr + size);
++    std::scoped_lock lock{g_gpu_written_mutex};
++    return boost::icl::intersects(g_gpu_written, interval);
++}
++
++GpuWrittenStats GetGpuWrittenStats() {
++    std::scoped_lock lock{g_gpu_written_mutex};
++    return {g_gpu_written.iterative_size(), static_cast<u64>(boost::icl::length(g_gpu_written))};
++}
++
+ void GPUThread::WaitIdle() {
+     WaitForFence(fence_enqueued);
+ }
+--- a/src/video_core/rasterizer_cache/rasterizer_cache.h
++++ b/src/video_core/rasterizer_cache/rasterizer_cache.h
+@@ -14,6 +14,7 @@
+ #include "common/settings.h"
+ #include "core/memory.h"
+ #include "video_core/custom_textures/custom_tex_manager.h"
++#include "video_core/gpu_thread.h"
+ #include "video_core/pica/regs_external.h"
+ #include "video_core/pica/regs_internal.h"
+ #include "video_core/rasterizer_cache/rasterizer_cache_base.h"
+@@ -1370,6 +1371,7 @@
+ 
+     if (region_owner_id) {
+         dirty_regions.set({invalid_interval, region_owner_id});
++        VideoCore::NoteGpuWrite(addr, size); // MH4 Genesis ADR-002
+     } else {
+         dirty_regions.erase(invalid_interval);
+     }
+--- a/src/video_core/gpu.cpp
++++ b/src/video_core/gpu.cpp
+@@ -33,10 +33,37 @@
+ #include "video_core/right_eye_disabler.h"
+ #include "video_core/video_core.h"
+ 
++// MH4 Genesis ADR-002: reads that skipped FlushRegion because the GPU never wrote there.
++MICROPROFILE_DEFINE(GPU_FlushSkipped, "GPU", "Flush skipped", MP_RGB(100, 255, 100));
++
+ namespace VideoCore {
+ 
+ constexpr VAddr VADDR_LCD = 0x1ED02000;
+ constexpr VAddr VADDR_GPU = 0x1EF00000;
++
++namespace {
++
++// MH4 Genesis ADR-002: the bytes a GSP transfer can write from its output address, published
++// before it is queued. A texture copy writes its size plus the output gap after each line, as the
++// software blitter does; a display transfer at most 4 bytes per output pixel.
++u32 TransferOutputSpan(const Pica::DisplayTransferConfig& config) {
++    if (config.is_texture_copy) {
++        const u32 size = config.texture_copy.size & ~0xFu;
++        const u32 gap = config.texture_copy.output_gap * 16;
++        const u32 width = config.texture_copy.output_width * 16;
++        if (gap == 0 || width == 0) {
++            return size;
++        }
++        return (size + width - 1) / width * (width + gap);
++    }
++    return config.output_width * config.output_height * 4;
++}
++
++u32 FillSpan(u32 start, u32 end) {
++    return end > start ? end - start : 0;
++}
++
++} // Anonymous namespace
+ 
+ class DelayGenerator {
+ private:
+@@ -183,8 +210,15 @@
+     impl->signal_interrupt = handler;
+ }
+ 
+-// The CPU is about to read what the GPU produced, so the queue has to drain either way.
++// The CPU is about to read what the GPU produced. MH4 Genesis ADR-002: with the async GPU
++// thread busy, a read of memory the GPU never wrote has nothing to wait for or to download
++// (the cache's dirty regions are part of what it wrote), so only those reads drain the queue.
+ void GPU::FlushRegion(PAddr addr, u32 size) {
++    if (impl->gpu_thread && !impl->gpu_thread->IsCurrent() && !impl->gpu_thread->IsIdle() &&
++        !GpuWrote(addr, size)) {
++        MICROPROFILE_SCOPE(GPU_FlushSkipped);
++        return;
++    }
+     SyncGpuThread();
+     impl->rasterizer->FlushRegion(addr, size);
+ }
+@@ -337,6 +371,8 @@
+             memfill[0].address_end = VirtualToPhysicalAddress(params.end1) >> 3;
+             memfill[0].value_32bit = params.value1;
+             memfill[0].control = params.control1;
++            NoteGpuWrite(memfill[0].GetStartAddress(), // MH4 Genesis ADR-002
++                         FillSpan(memfill[0].GetStartAddress(), memfill[0].GetEndAddress()));
+             const u32 interrupt_index = has_both_bufs ? std::numeric_limits<u32>::max() : 0;
+             if (ShouldUseAsync()) {
+                 QueueAsync(MemoryFillCommand{memfill[0], 0, interrupt_index});
+@@ -351,6 +387,8 @@
+             memfill[1].address_end = VirtualToPhysicalAddress(params.end2) >> 3;
+             memfill[1].value_32bit = params.value2;
+             memfill[1].control = params.control2;
++            NoteGpuWrite(memfill[1].GetStartAddress(), // MH4 Genesis ADR-002
++                         FillSpan(memfill[1].GetStartAddress(), memfill[1].GetEndAddress()));
+             const u32 interrupt_index = has_both_bufs ? 0 : 1;
+             if (ShouldUseAsync()) {
+                 QueueAsync(MemoryFillCommand{memfill[1], 1, interrupt_index});
+@@ -376,6 +414,8 @@
+         display_transfer.output_size = params.out_buffer_size;
+         display_transfer.flags = params.flags;
+         display_transfer.trigger.Assign(1);
++        NoteGpuWrite(display_transfer.GetPhysicalOutputAddress(), // MH4 Genesis ADR-002
++                     TransferOutputSpan(display_transfer));
+ 
+         if (ShouldUseAsync()) {
+             QueueAsync(MemoryTransferCommand{display_transfer});
+@@ -401,6 +441,8 @@
+         texture_copy.texture_copy.output_size = params.out_width_gap;
+         texture_copy.flags = params.flags;
+         texture_copy.trigger.Assign(1);
++        NoteGpuWrite(texture_copy.GetPhysicalOutputAddress(), // MH4 Genesis ADR-002
++                     TransferOutputSpan(texture_copy));
+ 
+         if (ShouldUseAsync()) {
+             QueueAsync(MemoryTransferCommand{texture_copy});
 --- a/src/video_core/renderer_vulkan/renderer_vulkan.cpp
 +++ b/src/video_core/renderer_vulkan/renderer_vulkan.cpp
 @@ -2270,7 +2270,10 @@

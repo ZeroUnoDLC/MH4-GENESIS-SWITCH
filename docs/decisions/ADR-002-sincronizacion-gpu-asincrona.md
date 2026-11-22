@@ -46,11 +46,18 @@ En ninguna corrida de la escena del barco ni de la aldea (E28–E36) aparece una
 - La GPU asíncrona es la opción que Dekopon describe como «más rápida a costa de precisión». A partir de ahora, cada escena nueva hay que mirarla con esa configuración.
 - Un error de coherencia daría datos viejos en lecturas de la CPU. Se vería como algo que aparece un cuadro tarde o mal, y sólo en ciertas escenas.
 
-**Verificación.** Antes de escribir el paso 3, hay que confirmar en el código que la zona se publica antes de que se señale la interrupción de fin, en los dibujos, los rellenos, las copias y las transferencias. Después, en la consola, una corrida por paso:
+**Verificación.** Antes de escribir el paso 3, hay que confirmar en el código que la zona se publica antes de que se señale la interrupción de fin, en los dibujos, los rellenos, las copias y las transferencias. *Confirmado el 2026-11-22*:
+- **Dibujos:** marcan el framebuffer en el destructor de `FramebufferHelper`, al terminar cada dibujo. La P3D llega después, con el registro `irq_request` de la lista (`PicaCore::HandleSpecialReg`).
+- **Rellenos:** `GPU::MemoryFill` llama a `AccelerateFill` antes de señalar PSC0 o PSC1.
+- **Copias y transferencias:** `GPU::MemoryTransfer` llama a `AccelerateTextureCopy` o `AccelerateDisplayTransfer` antes de la PPF.
+
+El plan original era una corrida por paso:
 1. Paso 1 con la configuración de E33 (`--async-gpu --flush-no-wait`, sin `--dup-flush`): la aldea igual o mejor que E34 y la misma imagen. Con la GPU síncrona, el juego dibuja un cuadro por VBlank (E36) y el `Finish` casi no se ejecuta, así que esa configuración no distinguiría el cambio. Con la de E33 costaba 25 ms por cuadro.
 2. Pasos 1 y 2, sin interruptores: en la aldea vuelven las esperas de lectura, como en E35. Sirve de control. Con `--sync-gpu`, la aldea igual que E36.
 3. Pasos 1, 2 y 3, sin interruptores: la aldea igual o mejor que E34 (31 FPS a velocidad completa), sin esperas de lectura que no descarguen y con la misma imagen. El perfilador cuenta las lecturas que saltan la espera y las que esperan, y el tamaño del conjunto publicado.
 4. Antes de dar el cambio por cerrado: título, selección de personaje, video, menús, guardado y una misión o cacería.
+
+Tras verificar el paso 1 (E37), el director decidió el 2026-11-22 escribir juntos los pasos 2 y 3 y verificarlos con dos corridas: una sin interruptores y otra con `--sync-gpu`. La corrida de control del paso 2 solo habría repetido E35, que ya midió esa combinación (GPU asíncrona y `Flush`, sin coherencia). La línea de ajustes del log confirma que la GPU asíncrona queda activada por defecto.
 
 **Condiciones de revisión.** La decisión se reabre si ocurre alguno de estos casos:
 1. Aparece un error gráfico o de comportamiento atribuible a una lectura con datos viejos.

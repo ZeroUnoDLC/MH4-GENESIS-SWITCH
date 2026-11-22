@@ -202,13 +202,13 @@ Cpu g_cpu = Cpu::Default;
 bool g_trace = false;
 bool g_exit = false;
 bool g_perf = false;
-// --async-gpu (S2-16): Dekopon's async GPU thread for this run only. The user's value comes back
-// once the GPU exists, because the menus write the settings to config.ini when they close.
-bool g_async_gpu = false;
+// Dekopon's async GPU thread is on for every run of the hybrid (ADR-002, step 2); --sync-gpu turns
+// it off to compare, and --async-gpu (S2-16) is still accepted. It holds for this run only: the
+// user's value comes back once the GPU exists, because the menus write the settings to config.ini
+// when they close.
+bool g_sync_gpu = false;
 bool g_restore_async_gpu = false;
 bool g_saved_async_gpu = false;
-// --flush-no-wait (S2-18): the ceiling experiment of patches/0005, profiler builds only.
-bool g_flush_no_wait = false;
 // --no-vsync (S2-19): the swapchain behaves as if VSync were off; profiler builds only.
 bool g_no_vsync = false;
 bool g_guest_exited = false;
@@ -271,9 +271,9 @@ void ParseArgs(int argc, char* argv[]) {
         } else if (std::strcmp(argv[i], "--perf") == 0) {
             g_perf = true;
         } else if (std::strcmp(argv[i], "--async-gpu") == 0) {
-            g_async_gpu = true;
-        } else if (std::strcmp(argv[i], "--flush-no-wait") == 0) {
-            g_flush_no_wait = true;
+            g_sync_gpu = false;
+        } else if (std::strcmp(argv[i], "--sync-gpu") == 0) {
+            g_sync_gpu = true;
         } else if (std::strcmp(argv[i], "--no-vsync") == 0) {
             g_no_vsync = true;
         }
@@ -324,8 +324,7 @@ bool ExitAfterGuest() {
 }
 
 void BeforeLoad(Core::System& system) {
-    if (g_cpu == Cpu::Default && !g_trace && !g_exit && !g_perf && !g_async_gpu &&
-        !g_flush_no_wait && !g_no_vsync) {
+    if (g_cpu == Cpu::Default && !g_trace && !g_exit && !g_perf && !g_sync_gpu && !g_no_vsync) {
         return;
     }
     if (g_no_vsync) {
@@ -338,21 +337,9 @@ void BeforeLoad(Core::System& system) {
         std::printf("mh4g: --no-vsync needs the profiler build (PROF=1); ignored\n");
 #endif
     }
-    if (g_flush_no_wait) {
-#ifdef DEKOPON_PROFILING
-        // Small CPU reads stop waiting for the async GPU thread: a read of memory the GPU wrote
-        // would see stale data. A measurement of the ceiling, never a fix.
-        VideoCore::mh4g_flush_no_wait.store(true, std::memory_order_relaxed);
-        std::printf("mh4g: flush-no-wait on (S2-18 ceiling experiment)\n");
-#else
-        std::printf("mh4g: --flush-no-wait needs the profiler build (PROF=1); ignored\n");
-#endif
-    }
-    if (g_async_gpu) {
-        g_saved_async_gpu = Settings::values.async_gpu_emulation.GetValue();
-        Settings::values.async_gpu_emulation = true;
-        g_restore_async_gpu = true;
-    }
+    g_saved_async_gpu = Settings::values.async_gpu_emulation.GetValue();
+    Settings::values.async_gpu_emulation = !g_sync_gpu;
+    g_restore_async_gpu = true;
     Kernel::SetSVCObserver(ObserveSvc);
     g_have_start = false;
     g_guest_exited = false;

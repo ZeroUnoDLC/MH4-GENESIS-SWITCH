@@ -10,16 +10,14 @@ namespace MH4G {
 
 /// Reads the options that follow the program path (argv[1]): `--cpu recomp|jit`, `--trace`,
 /// `--exit` (leave Dekopon once the guest process exits, so nxlink -s ends by itself), `--perf`
-/// (print Azahar's performance statistics once a second), `--async-gpu` (Dekopon's async GPU
-/// thread for this run, without changing the user's settings; S2-16), `--flush-no-wait` (the
-/// S2-18 ceiling experiment of patches/0005: small CPU reads stop waiting for the async GPU
-/// thread; profiler builds only, and wrong whenever the game reads what the GPU wrote) and
-/// `--no-vsync` (S2-19, profiler builds only: the swapchain behaves as if VSync were off).
-/// S2-21's `--dup-flush` became permanent in patches/0006 (ADR-002, step 1).
+/// (print Azahar's performance statistics once a second), `--sync-gpu` (turn off Dekopon's async
+/// GPU thread, which the hybrid uses by default since ADR-002; `--async-gpu` is still accepted)
+/// and `--no-vsync` (S2-19, profiler builds only: the swapchain behaves as if VSync were off).
+/// The S2-18 and S2-21 experiments `--flush-no-wait` and `--dup-flush` became patches/0006.
 void ParseArgs(int argc, char* argv[]);
 
-/// Called by the emulation loop after every successful RunLoop. With `--async-gpu`, the first call
-/// puts the user's async GPU setting back, since the GPU already exists. With `--perf`, prints at
+/// Called by the emulation loop after every successful RunLoop. The first call puts the user's
+/// async GPU setting back, since the GPU already exists (ADR-002, step 2). With `--perf`, prints at
 /// most once a second of wall time the statistics Dekopon computes every 30 guest VBlanks:
 /// emulation speed, VBlanks and GSP frames per second, where each VBlank interval went (S2-10), and
 /// the MiB malloc has handed out (`heap_mib`). `rest_ms` splits into `cpu_ms`, the guest code in the
