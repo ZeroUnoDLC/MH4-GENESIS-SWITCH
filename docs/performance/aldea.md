@@ -28,7 +28,9 @@ Todas las cifras están medidas por cuadro del juego.
 
 Con los tres interruptores (E34), el juego entrega un cuadro cada dos VBlanks a velocidad completa. Sin `--flush-no-wait` (E35), vuelven las esperas en las lecturas de la CPU y el juego se ve en cámara lenta. Con la GPU síncrona y `--dup-flush` (E36), el juego va a 27,6 FPS con la emulación al 46 %, porque cada VBlank gasta 20,2 ms de emulación de GPU en el hilo de emulación. En ese modo dibuja un cuadro por VBlank. El ritmo de un cuadro cada dos VBlanks de E34 viene de la demora de la GPU asíncrona en tiempo emulado. En ninguna corrida se descargan superficies de la GPU.
 
-Los tres interruptores son experimentos del build del perfilador. `--flush-no-wait` es incorrecto en general, porque una lectura de algo que escribió la GPU vería datos viejos. Los arreglos definitivos quedan pendientes de un ADR.
+**Tras el ADR 002** (E39), la configuración por defecto del híbrido, sin interruptores, da 28,8 FPS a velocidad completa con 773 dibujos por cuadro. El hilo de GPU cuesta 33,2 µs por dibujo (E37: 33,0) y no hay ninguna espera de lectura. Como el número de dibujos de la aldea varía ~3 % entre corridas, conviene comparar el coste por dibujo. Con `--sync-gpu` (E40), el resultado es el de E36.
+
+Los tres interruptores de E33–E35 eran experimentos del build del perfilador. `--flush-no-wait` es incorrecto en general, porque una lectura de algo que escribió la GPU vería datos viejos. Los arreglos definitivos quedan pendientes de un ADR.
 
 ## Para más resolución
 

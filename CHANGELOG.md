@@ -1,5 +1,9 @@
 # Historial
 
+## 2026-11-22 · ADR 002, pasos 2 y 3: la aldea a velocidad completa sin interruptores
+
+El híbrido usa por defecto la GPU asíncrona de Dekopon, sin tocar la configuración guardada (`--sync-gpu` la apaga). Las lecturas de la CPU sólo esperan al hilo de GPU si tocan memoria que la GPU escribió. Esa memoria la anotan la caché del rasterizador y los comandos de GSP, y en la aldea son 6 zonas y 3 MiB. Sin ningún interruptor, la aldea va a 28,8 FPS a velocidad completa, sin una sola espera de lectura, y el arreglo no cuesta nada medible por dibujo. Con la GPU síncrona, todo sigue como antes. Los experimentos `--flush-no-wait` y `--async-gpu` quedan sustituidos. [E38–E40](docs/EXPERIMENTOS.md) · [ADR 002](docs/decisions/ADR-002-sincronizacion-gpu-asincrona.md)
+
 ## 2026-11-22 · ADR 002, paso 1: los VBlanks repetidos ya no esperan a la GPU
 
 Primer arreglo definitivo del ADR 002, en un parche nuevo que se aplica en todos los builds (`0006`). Cuando un VBlank no trae cuadro nuevo, Dekopon envía el trabajo a la GPU sin esperar a que termine, como ya hacía con los cuadros que presenta. En la aldea, con la GPU asíncrona, el hilo de GPU pasa de esperar 25,4 ms por cuadro a 0,24, y el juego va a 30 FPS a velocidad completa. El experimento `--dup-flush` queda retirado. [E37](docs/EXPERIMENTOS.md) · [ADR 002](docs/decisions/ADR-002-sincronizacion-gpu-asincrona.md)
