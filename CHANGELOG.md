@@ -1,5 +1,9 @@
 # Historial
 
+## 2026-11-22 · S2-22: en la aldea hace falta el arreglo de coherencia
+
+Con la GPU asíncrona y `--dup-flush`, pero sin `--flush-no-wait`, la aldea cae a 26 FPS con la emulación al 44 %: el hilo de emulación vuelve a esperar 22,8 ms por cuadro en lecturas de memoria que no descargan nada de la GPU. Con la GPU asíncrona, el arreglo correcto de esas esperas es necesario. [E35](docs/EXPERIMENTOS.md)
+
 ## 2026-11-22 · S2-21: la aldea a 31 FPS
 
 Con un experimento del build del perfilador (`--dup-flush`), los VBlanks sin cuadro nuevo se envían a la GPU sin esperar a que termine, como ya se hacía con los que se presentan. Junto con la GPU asíncrona y el experimento de E31, la aldea pasa de 20 a 31 FPS: el juego entrega un cuadro cada dos VBlanks, su propio ritmo. La GPU real sigue gastando ~15 ms por cuadro. Son experimentos; los arreglos definitivos quedan pendientes de un ADR. La aldea es la escena de referencia desde hoy. [E34](docs/EXPERIMENTOS.md) · [Aldea](docs/performance/aldea.md)
