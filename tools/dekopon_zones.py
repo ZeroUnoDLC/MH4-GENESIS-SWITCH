@@ -23,10 +23,9 @@ edits only add code under Dekopon's zone profiler (DEKOPON_PROFILING, ENABLE_ZON
   and prints, every 10 s, an `mh4g-gpu` line with the submissions, the milliseconds the GPU ran
   them, the gaps between them and the longest one. A Scheduler::Wait that blocks on the real GPU
   joins the wait report as kind `vk-wait` (VideoCore::WaitScope).
-- S2-21, experiment only: with VideoCore::mh4g_dup_flush set (mh4g_runtime's --dup-flush),
-  RendererVulkan::SwapBuffers submits a VBlank that brought no new frame with Scheduler::Flush
-  instead of Scheduler::Finish, as the presenting path does, so the GPU thread stops waiting for
-  the real GPU to finish everything (E33).
+- S2-21's --dup-flush experiment became step 1 of patches/0006 (ADR-002) and left this patch.
+
+0005 applies on top of 0006 (tools/dekopon_gpu_sync.py): each file is diffed from its 0006 state.
 
 The patch touches none of the files of 0001, so tools/g06_hybrid.sh can reset its files to the
 pinned commit and apply a new version over an old one.
@@ -34,8 +33,9 @@ pinned commit and apply a new version over an old one.
 usage: dekopon_zones.py <dekopon tree> <output patch>
 """
 import difflib
-import subprocess
 import sys
+
+import dekopon_gpu_sync  # tools/, next to this script
 
 TREE, OUT = sys.argv[1], sys.argv[2]
 
@@ -243,10 +243,6 @@ inline std::atomic_bool mh4g_flush_no_wait{false};
 // MH4 Genesis S2-19, experiment only (mh4g_runtime's --no-vsync): the Vulkan swapchain behaves as
 // if VSync were off (immediate or mailbox present mode), without touching the user's setting.
 inline std::atomic_bool mh4g_no_vsync{false};
-
-// MH4 Genesis S2-21, experiment only (mh4g_runtime's --dup-flush): a VBlank that brought no new
-// frame is submitted with Scheduler::Flush instead of Scheduler::Finish, as the presenting path is.
-inline std::atomic_bool mh4g_dup_flush{false};
 #else
 #define MH4G_WAIT_REASON(kind, addr, size) static_cast<void>(0)
 #endif
@@ -542,29 +538,6 @@ EDITS = {
          "#endif\n"
          "    const bool size_changed"),
     ],
-    "src/video_core/renderer_vulkan/renderer_vulkan.cpp": [
-        ('#include "video_core/renderer_vulkan/renderer_vulkan.h"\n',
-         '#include "video_core/renderer_vulkan/renderer_vulkan.h"\n'
-         '#ifdef DEKOPON_PROFILING\n'
-         '#include "video_core/gpu_thread.h"\n'
-         '#endif\n'),
-        ("    if (!screenRendered) {\n"
-         "        scheduler.Finish();\n"
-         "    }\n",
-         "    if (!screenRendered) {\n"
-         "#ifdef DEKOPON_PROFILING\n"
-         "        // MH4 Genesis S2-21, experiment only (--dup-flush): submit without waiting for the\n"
-         "        // GPU, as the presenting path does.\n"
-         "        if (VideoCore::mh4g_dup_flush.load(std::memory_order_relaxed)) {\n"
-         "            scheduler.Flush();\n"
-         "        } else {\n"
-         "            scheduler.Finish();\n"
-         "        }\n"
-         "#else\n"
-         "        scheduler.Finish();\n"
-         "#endif\n"
-         "    }\n"),
-    ],
     "src/video_core/renderer_vulkan/vk_rasterizer.cpp": [
         ('MICROPROFILE_DEFINE(Vulkan_VertexCompact, "Vulkan", "Vertex compaction", MP_RGB(160, 60, 200));\n',
          'MICROPROFILE_DEFINE(Vulkan_VertexCompact, "Vulkan", "Vertex compaction", MP_RGB(160, 60, 200));\n'
@@ -620,8 +593,8 @@ EDITS = {
 
 out = []
 for path, edits in EDITS.items():
-    original = subprocess.run(["git", "-C", TREE, "show", f"HEAD:{path}"], check=True,
-                              capture_output=True, text=True).stdout
+    # The file as patches/0006 leaves it: 0005 applies on top.
+    original = dekopon_gpu_sync.apply(path, dekopon_gpu_sync.pinned(TREE, path))
     text = original
     for old, new in edits:
         count = text.count(old)

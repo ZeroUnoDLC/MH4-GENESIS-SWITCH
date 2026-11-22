@@ -6,7 +6,7 @@
 # Genesis tree at /mh4g read-only, and logs and artifacts at /out. See docs/EXPERIMENTOS.md (E13).
 #
 #   g06_hybrid.sh prepare       apply runtime/dekopon/patches (once), stage the inputs
-#   g06_hybrid.sh zones         re-apply only patches/0005 to the Dekopon tree (S2-15, S2-17)
+#   g06_hybrid.sh zones         re-apply only patches/0006 and 0005 to the Dekopon tree (ADR-002)
 #   g06_hybrid.sh port          re-stage only upstream's port/src with patches/0002
 #   g06_hybrid.sh runtime       re-stage only upstream's recomp runtime with 0004's recomp.h (S2-14)
 #   g06_hybrid.sh diag-runtime  that runtime plus patches/0003 (S2-12)
@@ -44,17 +44,25 @@ OUT=/out
 mkdir -p "$OUT"
 
 zones_patch() {
-    # The profiler zones and the wait report of patches/0005 (tools/dekopon_zones.py), on top of
-    # 0001. Without ENABLE_ZONE_PROFILER they compile to nothing. 0005 touches none of 0001's files,
-    # so an older 0005 is undone by restoring its files to the pinned commit. On its own (stage
-    # `zones`) it leaves the guest's C alone, so the game's code is not recompiled.
-    local zones="$PATCHES/0005-dekopon-gpu-zones.patch"
-    if ! git -C "$TREE" apply --reverse --check "$zones" 2>/dev/null; then
-        # shellcheck disable=SC2046 # one path per line, no spaces
-        git -C "$TREE" checkout -q -- $(sed -n 's|^+++ b/||p' "$zones")
-        git -C "$TREE" apply --check "$zones"
-        git -C "$TREE" apply "$zones"
+    # On top of 0001: patches/0006, ADR-002's GPU synchronization for every build
+    # (tools/dekopon_gpu_sync.py), and over it 0005, the profiler's zones, reports and experiments
+    # (tools/dekopon_zones.py), which compile to nothing without ENABLE_ZONE_PROFILER. Neither
+    # touches 0001's files, so their files go back to the pinned commit and both are applied again
+    # whenever one of them changed. A stamp with both hashes avoids rewriting (and recompiling) the
+    # files otherwise. On its own (stage `zones`) it leaves the guest's C alone.
+    local sync="$PATCHES/0006-dekopon-gpu-sync.patch" zones="$PATCHES/0005-dekopon-gpu-zones.patch"
+    local stamp="$TREE/.mh4g-gpu-patches" want
+    want=$(sha256sum "$sync" "$zones" | cut -d' ' -f1 | tr '\n' ' ')
+    if [ "$(cat "$stamp" 2>/dev/null)" = "$want" ]; then
+        return
     fi
+    # shellcheck disable=SC2046 # one path per line, no spaces
+    git -C "$TREE" checkout -q -- $(sed -n 's|^+++ b/||p' "$sync" "$zones" | sort -u)
+    git -C "$TREE" apply --check "$sync"
+    git -C "$TREE" apply "$sync"
+    git -C "$TREE" apply --check "$zones"
+    git -C "$TREE" apply "$zones"
+    echo "$want" > "$stamp"
 }
 
 port_sources() {

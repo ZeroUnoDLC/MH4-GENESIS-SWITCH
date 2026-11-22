@@ -1,0 +1,14 @@
+--- a/src/video_core/renderer_vulkan/renderer_vulkan.cpp
++++ b/src/video_core/renderer_vulkan/renderer_vulkan.cpp
+@@ -2270,7 +2270,10 @@
+     }
+ #endif
+     if (!screenRendered) {
+-        scheduler.Finish();
++        // MH4 Genesis ADR-002: submit without waiting for the GPU, as the presenting path
++        // does. Finish here made the GPU thread wait for the whole GPU on every VBlank that
++        // repeated a frame (E33).
++        scheduler.Flush();
+     }
+ 
+     system.perf_stats->EndSwap();
