@@ -10,12 +10,14 @@
 #
 # The guest program comes from GUEST_IN (its emitted C in src/ and GUEST_ELF), default svc_test
 # from E10; the outputs are named after NAME (E13: g06, E14: g06b with tools/build_guest.py's
-# page_test in /g04/page).
+# page_test in /g04/page). For the game (S2-04), GUEST_IN=/g04/game/recomp (build_game.py, private)
+# and GUEST_ELF= empty: the NRO then contains game code and stays on this machine.
 set -euo pipefail
 
 JOBS=${JOBS:-8}
 GUEST_IN=${GUEST_IN:-/g04/svc}
-GUEST_ELF=${GUEST_ELF:-svc_test.elf}
+# Without the colon: an explicitly empty GUEST_ELF (the game) must stay empty.
+GUEST_ELF=${GUEST_ELF-svc_test.elf}
 NAME=${NAME:-g06}
 TREE=/work/dekopon-g06
 PORT=/work/g06-port
@@ -43,12 +45,17 @@ prepare() {
     # The guest program and its emitted C.
     rm -rf "$GUEST" && mkdir -p "$GUEST"
     cp -r "$GUEST_IN/src" "$GUEST/"
-    cp "$GUEST_IN/$GUEST_ELF" "$OUT/$GUEST_ELF"
+    # The game has no ELF: Dekopon loads the director's dump from the SD (S2-04, GUEST_ELF=).
+    if [ -n "$GUEST_ELF" ]; then
+        cp "$GUEST_IN/$GUEST_ELF" "$OUT/$GUEST_ELF"
+    fi
     {
         git -C "$TREE" diff --stat
         (cd "$PORT" && sha256sum ./*)
-        (cd "$GUEST/src" && sha256sum ./*)
-        sha256sum "$OUT/$GUEST_ELF"
+        echo "guest C: $(ls "$GUEST/src" | wc -l) files, $(du -sh "$GUEST/src" | cut -f1)"
+        if [ -n "$GUEST_ELF" ]; then
+            sha256sum "$OUT/$GUEST_ELF"
+        fi
     } > "$OUT/$NAME-inputs.txt"
 }
 
