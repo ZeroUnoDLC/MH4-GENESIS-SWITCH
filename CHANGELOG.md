@@ -1,5 +1,9 @@
 # Historial
 
+## 2026-11-22 · S2-19: el límite no es el vsync
+
+Con `--no-vsync` (sólo en el build del perfilador, sin tocar la configuración), la swapchain usa el modo immediate, pero la escena quieta sigue en 42 cuadros por segundo. La presentación y el hilo de GPU esperan lo mismo que con vsync. Falta medir el tiempo real de la GPU por cuadro. [E32](docs/EXPERIMENTOS.md)
+
 ## 2026-11-22 · S2-18: el techo sin las esperas inútiles
 
 Un experimento del build del perfilador (`--flush-no-wait`) deja que las lecturas chicas de la CPU no esperen al hilo de GPU. En la escena quieta, la emulación pasa del 69 % al 92 % de velocidad, pero los cuadros visibles siguen en 42 por segundo: el límite pasa al hilo de GPU, que espera a la GPU real y a la presentación. No es un arreglo: sería incorrecto si el juego leyera algo escrito por la GPU. [E31](docs/EXPERIMENTOS.md)
