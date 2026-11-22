@@ -1,5 +1,9 @@
 # Historial
 
+## 2026-11-22 · S2-16: la GPU asíncrona, probada en la escena quieta
+
+`--async-gpu` enciende la GPU asíncrona de Dekopon para una corrida sin tocar la configuración guardada. La imagen es la misma y el video pasa de 20,0 a 21,6 FPS, pero la escena quieta sigue en 41: el hilo de emulación espera al hilo de GPU 10,1 ms por cuadro, mientras ejecuta el código del juego. Dekopon vacía la cola de la GPU cada vez que la CPU lee memoria que usa la GPU; falta saber qué lectura del juego provoca las esperas. [E29](docs/EXPERIMENTOS.md)
+
 ## 2026-11-22 · S2-15: la GPU de la escena quieta es trabajo de CPU
 
 Con el perfilador por zonas de Dekopon (`PROF=1`), el cuadro de 24,4 ms de la escena quieta se reparte en 12,4 ms de CPU del juego, 10,5 de GPU, 1,0 de SVC y 0,4 de audio, todo en el mismo hilo. De la GPU, sólo 0,55 ms son espera. El resto es emulación PICA (3,2 ms), gestión de Vulkan en 353 dibujos por cuadro (5,2) y subida de vértices (1,5). La CPU casi no espera a la GPU de la Switch. [E28](docs/EXPERIMENTOS.md) · [Reparto](docs/performance/reparto-escena-quieta.md)
