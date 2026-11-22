@@ -1,5 +1,9 @@
 # Historial
 
+## 2026-11-22 · S2-18: el techo sin las esperas inútiles
+
+Un experimento del build del perfilador (`--flush-no-wait`) deja que las lecturas chicas de la CPU no esperen al hilo de GPU. En la escena quieta, la emulación pasa del 69 % al 92 % de velocidad, pero los cuadros visibles siguen en 42 por segundo: el límite pasa al hilo de GPU, que espera a la GPU real y a la presentación. No es un arreglo: sería incorrecto si el juego leyera algo escrito por la GPU. [E31](docs/EXPERIMENTOS.md)
+
 ## 2026-11-22 · S2-17: qué espera al hilo de GPU
 
 El build del perfilador registra la pila y el motivo de cada espera al hilo de GPU, y `tools/wait_report.py` la resuelve con los símbolos del ELF. En la escena quieta, los 9,7 ms de espera por cuadro son lecturas de 4 bytes del código del juego sobre cinco zonas de memoria; una de ellas, una vez por cuadro, se lleva el 69 %. Ninguna lectura descarga datos de la GPU: Dekopon vacía la cola antes de comprobar si hace falta. [E30](docs/EXPERIMENTOS.md)
