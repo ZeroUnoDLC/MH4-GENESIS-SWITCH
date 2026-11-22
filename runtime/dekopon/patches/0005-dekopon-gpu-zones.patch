@@ -417,7 +417,7 @@
  
  #include <mutex>
  #include <boost/icl/interval_set.hpp>
-@@ -157,6 +298,24 @@
+@@ -176,6 +317,24 @@
      return {g_gpu_written.iterative_size(), static_cast<u64>(boost::icl::length(g_gpu_written))};
  }
  
@@ -442,7 +442,7 @@
  void GPUThread::WaitIdle() {
      WaitForFence(fence_enqueued);
  }
-@@ -165,6 +324,10 @@
+@@ -184,6 +343,10 @@
      if (IsCurrent() || fence_completed.load(std::memory_order_acquire) >= target) {
          return;
      }

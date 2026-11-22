@@ -54,9 +54,28 @@ void NoteGpuWrite(PAddr addr, u32 size) {
     if (size == 0) {
         return;
     }
+    // Every draw notes its render targets, almost always the same ones (E38). The set only grows,
+    // so a region this thread already noted is still in it: the repeats return without the lock.
+    struct Noted {
+        PAddr addr;
+        u32 size;
+    };
+    thread_local std::array<Noted, 8> recent{};
+    thread_local std::size_t next = 0;
+    for (const Noted& noted : recent) {
+        if (noted.addr == addr && noted.size == size) {
+            return;
+        }
+    }
     const auto interval = boost::icl::interval<PAddr>::right_open(addr, addr + size);
-    std::scoped_lock lock{g_gpu_written_mutex};
-    g_gpu_written.add(interval);
+    {
+        std::scoped_lock lock{g_gpu_written_mutex};
+        if (!boost::icl::contains(g_gpu_written, interval)) {
+            g_gpu_written.add(interval);
+        }
+    }
+    recent[next] = {addr, size};
+    next = (next + 1) % recent.size();
 }
 
 bool GpuWrote(PAddr addr, u32 size) {
