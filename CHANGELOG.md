@@ -1,5 +1,9 @@
 # Historial
 
+## 2026-11-22 · S2-11: tiempo de CPU medido en el núcleo
+
+`--perf` separa el tiempo del código del juego en los núcleos (`cpu_ms`) del resto del hilo de emulación (`other_ms`). En la misma escena quieta, el código traducido gasta 20,1 ms por VBlank y Dynarmic 14,2. En el video inicial el traducido es unas 2,6 veces más rápido. [E23](docs/EXPERIMENTOS.md)
+
 ## 2026-11-22 · G08: el juego corre en Switch con su código traducido
 
 En la consola, el híbrido con las 40 562 funciones traducidas llega del arranque a la partida sin ninguna parada del modo estricto, y se comporta como el Dekopon de control. El medidor `--perf` muestra que el juego va a ~55 % de velocidad con los dos backends. En el video inicial, que es CPU pura, el código traducido necesita unas 2,5 veces menos tiempo que Dynarmic. hbloader deja 2926 MiB y el juego usa como máximo 950. [E22](docs/EXPERIMENTOS.md)
