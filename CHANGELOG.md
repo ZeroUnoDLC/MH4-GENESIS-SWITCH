@@ -1,5 +1,9 @@
 # Historial
 
+## 2026-11-22 · ADR 002, paso 1: los VBlanks repetidos ya no esperan a la GPU
+
+Primer arreglo definitivo del ADR 002, en un parche nuevo que se aplica en todos los builds (`0006`). Cuando un VBlank no trae cuadro nuevo, Dekopon envía el trabajo a la GPU sin esperar a que termine, como ya hacía con los cuadros que presenta. En la aldea, con la GPU asíncrona, el hilo de GPU pasa de esperar 25,4 ms por cuadro a 0,24, y el juego va a 30 FPS a velocidad completa. El experimento `--dup-flush` queda retirado. [E37](docs/EXPERIMENTOS.md) · [ADR 002](docs/decisions/ADR-002-sincronizacion-gpu-asincrona.md)
+
 ## 2026-11-22 · S2-22: los tres arreglos hacen falta
 
 Con la GPU síncrona de Dekopon y sólo el arreglo de los VBlanks repetidos, la aldea va a 27,6 FPS con la emulación al 46 %: cada VBlank gasta 20,2 ms de emulación de GPU en el mismo hilo que el juego. La GPU asíncrona es imprescindible, y con ella el arreglo de las lecturas de E35. [E36](docs/EXPERIMENTOS.md)
