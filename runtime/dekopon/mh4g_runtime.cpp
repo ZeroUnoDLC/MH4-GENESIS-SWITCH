@@ -20,6 +20,18 @@
 #include "core/memory.h"
 #include "core/perf_stats.h"
 
+#ifdef MH4G_RC_STATS
+#include <algorithm>
+#include <array>
+#include <iterator>
+#include <unordered_map>
+#include <vector>
+
+// Diagnostic code library: upstream's RC_CALL_COUNTS and patches/0003-recomp-runtime-stats.patch.
+extern "C" u32 rc_call_counts(u32* out, u32 max);
+extern "C" u32 rc_stat_counts(u64* out, u32 max);
+#endif
+
 #ifdef __SWITCH__
 // newlib's sbrk range, which libnx sets to the heap hbloader hands the NRO (its heap override:
 // what remains of the application's budget after the NRO itself is loaded, E15 and E21).
@@ -47,6 +59,82 @@ Heap ReadHeap() {
 #endif
     return {info.uordblks / MIB, total / MIB};
 }
+
+#ifdef MH4G_RC_STATS
+// Same order as the RC_STAT_* enum of patches/0003-recomp-runtime-stats.patch.
+constexpr const char* STAT_NAMES[] = {"mem",    "slow_read", "slow_write", "icall",
+                                      "ic_miss", "lookup",   "budget",     "svc"};
+constexpr u32 STAT_COUNT = static_cast<u32>(std::size(STAT_NAMES));
+constexpr auto STATS_INTERVAL = std::chrono::seconds(10);
+constexpr std::size_t HOT_COUNT = 20;
+
+struct StatsWindow {
+    std::chrono::steady_clock::time_point wall{};
+    s64 guest_us = -1; // -1: no baseline yet
+    std::array<u64, STAT_COUNT> events{};
+    std::unordered_map<u32, u32> calls; // guest function address -> calls so far
+};
+StatsWindow g_stats;
+
+/// Every 10 s of wall time, prints what the recompiled code did per guest VBlank since the last
+/// print: calls into translated functions, the event counters and the hottest functions (S2-12).
+void PrintStats(Core::System& system) {
+    const auto wall = std::chrono::steady_clock::now();
+    if (g_stats.guest_us >= 0 && wall - g_stats.wall < STATS_INTERVAL) {
+        return;
+    }
+    const s64 guest_us = system.CoreTiming().GetGlobalTimeUs().count();
+    std::array<u64, STAT_COUNT> events{};
+    const u32 stat_count = rc_stat_counts(events.data(), STAT_COUNT);
+    std::vector<u32> pairs(2 * static_cast<std::size_t>(rc_call_counts(nullptr, 0)) + 64);
+    const u32 functions = rc_call_counts(pairs.data(), static_cast<u32>(pairs.size() / 2));
+    std::vector<std::pair<u32, u32>> deltas; // (calls in this window, address)
+    u64 calls = 0;
+    for (u32 i = 0; i < functions && 2 * i + 1 < pairs.size(); ++i) {
+        const u32 address = pairs[2 * i];
+        const u32 count = pairs[2 * i + 1];
+        u32& last = g_stats.calls[address];
+        const u32 delta = count - last; // unsigned: survives one wrap per window
+        last = count;
+        calls += delta;
+        if (delta != 0) {
+            deltas.emplace_back(delta, address);
+        }
+    }
+    const bool baseline = g_stats.guest_us < 0;
+    const double vblanks = static_cast<double>(guest_us - g_stats.guest_us) * 1e-6 *
+                           SCREEN_REFRESH_RATE;
+    const double seconds = std::chrono::duration<double>(wall - g_stats.wall).count();
+    const auto previous = g_stats.events;
+    g_stats.wall = wall;
+    g_stats.guest_us = guest_us;
+    g_stats.events = events;
+    if (baseline || vblanks <= 0.0) {
+        return;
+    }
+    if (stat_count != STAT_COUNT) {
+        std::printf("stats: the code library has %u event counters, this runtime expects %u\n",
+                    stat_count, STAT_COUNT);
+    }
+    std::printf("stats wall_s=%.1f vblanks=%.0f functions=%u calls/vb=%.0f", seconds, vblanks,
+                functions, static_cast<double>(calls) / vblanks);
+    for (u32 i = 0; i < STAT_COUNT; ++i) {
+        std::printf(" %s/vb=%.0f", STAT_NAMES[i],
+                    static_cast<double>(events[i] - previous[i]) / vblanks);
+    }
+    std::printf("\n");
+    const std::size_t hot = std::min(HOT_COUNT, deltas.size());
+    std::partial_sort(deltas.begin(), deltas.begin() + static_cast<std::ptrdiff_t>(hot),
+                      deltas.end(), [](const auto& a, const auto& b) { return a.first > b.first; });
+    for (std::size_t i = 0; i < hot; ++i) {
+        std::printf("hot %02zu f_%08x calls/vb=%.0f share=%.1f%%\n", i + 1, deltas[i].second,
+                    static_cast<double>(deltas[i].first) / vblanks,
+                    calls ? 100.0 * static_cast<double>(deltas[i].first) / static_cast<double>(calls)
+                          : 0.0);
+    }
+    std::fflush(stdout);
+}
+#endif
 
 enum class Cpu { Default, Jit, Recomp };
 
@@ -121,6 +209,11 @@ void AfterRunLoop(Core::System& system) {
     if (!g_perf) {
         return;
     }
+#ifdef MH4G_RC_STATS
+    if (g_cpu == Cpu::Recomp) {
+        PrintStats(system);
+    }
+#endif
     const auto now = std::chrono::steady_clock::now();
     if (now - g_last_perf < std::chrono::seconds(1)) {
         return;

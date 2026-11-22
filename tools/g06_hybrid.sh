@@ -5,8 +5,12 @@
 # svc_test program and C that tests/test_port.py's builder wrote to /g04/svc in E10), the MH4
 # Genesis tree at /mh4g read-only, and logs and artifacts at /out. See docs/EXPERIMENTOS.md (E13).
 #
-#   g06_hybrid.sh prepare   apply runtime/dekopon/patches (once), stage the inputs
-#   g06_hybrid.sh build     configure and build citra_switch_nro with MH4G_RUNTIME_DIR
+#   g06_hybrid.sh prepare       apply runtime/dekopon/patches (once), stage the inputs
+#   g06_hybrid.sh diag-runtime  copy upstream's recomp runtime and apply patches/0003 (S2-12)
+#   g06_hybrid.sh build         configure and build citra_switch_nro with MH4G_RUNTIME_DIR
+#
+# DIAG=1 builds the S2-12 diagnostic NRO (MH4G_RC_STATS, the runtime of diag-runtime) in its own
+# build directory, so the normal build keeps its objects. It needs the inputs of prepare.
 #
 # The guest program comes from GUEST_IN (its emitted C in src/ and GUEST_ELF), default svc_test
 # from E10; the outputs are named after NAME (E13: g06, E14: g06b with tools/build_guest.py's
@@ -19,9 +23,12 @@ GUEST_IN=${GUEST_IN:-/g04/svc}
 # Without the colon: an explicitly empty GUEST_ELF (the game) must stay empty.
 GUEST_ELF=${GUEST_ELF-svc_test.elf}
 NAME=${NAME:-g06}
+DIAG=${DIAG:-0}
 TREE=/work/dekopon-g06
 PORT=/work/g06-port
 GUEST=/work/g06-guest
+RUNTIME=/g04/mh4u/tools/recomp/runtime
+DIAG_RUNTIME=/work/g06-runtime-diag
 PATCHES=/mh4g/runtime/dekopon/patches
 OUT=/out
 mkdir -p "$OUT"
@@ -59,27 +66,42 @@ prepare() {
     } > "$OUT/$NAME-inputs.txt"
 }
 
+diag_runtime() {
+    # Upstream's recomp.h and rc_dll.c with the S2-12 event counters (all under RC_CALL_COUNTS).
+    rm -rf "$DIAG_RUNTIME" && mkdir -p "$DIAG_RUNTIME"
+    cp "$RUNTIME"/{recomp.h,rc_dll.c} "$DIAG_RUNTIME/"
+    (cd "$DIAG_RUNTIME" && git apply --check "$PATCHES/0003-recomp-runtime-stats.patch" &&
+        git apply "$PATCHES/0003-recomp-runtime-stats.patch")
+    (cd "$DIAG_RUNTIME" && sha256sum ./*) > "$OUT/$NAME-diag-runtime.txt"
+}
+
 build() {
     export SOURCE_DATE_EPOCH
     SOURCE_DATE_EPOCH=$(git -C "$TREE" log -1 --format=%ct)
-    cmake -S "$TREE" -B "$TREE/build/switch" -G Ninja \
+    local dir="$TREE/build/switch" runtime="$RUNTIME" stats=OFF
+    if [ "$DIAG" = 1 ]; then
+        dir="$TREE/build/switch-diag" runtime="$DIAG_RUNTIME" stats=ON
+        test -f "$DIAG_RUNTIME/rc_dll.c"
+    fi
+    cmake -S "$TREE" -B "$dir" -G Ninja \
         -DCMAKE_TOOLCHAIN_FILE="$DEVKITPRO/cmake/Switch.cmake" -DCMAKE_BUILD_TYPE=Release \
         -DCMAKE_POLICY_VERSION_MINIMUM=3.5 -DNXVK_ROOT=/work/nxvk -DENABLE_LSFG=OFF \
-        -DCMAKE_EXE_LINKER_FLAGS_RELEASE="-Wl,-Map=$TREE/build/switch/citra_switch.map" \
+        -DCMAKE_EXE_LINKER_FLAGS_RELEASE="-Wl,-Map=$dir/citra_switch.map" \
         -DMH4G_RUNTIME_DIR=/mh4g/runtime/dekopon -DMH4G_PORT_SRC="$PORT" \
-        -DMH4G_RECOMP_RUNTIME=/g04/mh4u/tools/recomp/runtime -DMH4G_RECOMP_SRC="$GUEST/src"
-    cmake --build "$TREE/build/switch" --target citra_switch_nro --parallel "$JOBS"
+        -DMH4G_RECOMP_RUNTIME="$runtime" -DMH4G_RECOMP_SRC="$GUEST/src" -DMH4G_RC_STATS="$stats"
+    cmake --build "$dir" --target citra_switch_nro --parallel "$JOBS"
     local nro elf
-    nro=$(find "$TREE/build/switch" -name '*.nro' -print -quit)
-    elf=$(find "$TREE/build/switch" -name citra_switch.elf -print -quit)
+    nro=$(find "$dir" -name '*.nro' -print -quit)
+    elf=$(find "$dir" -name citra_switch.elf -print -quit)
     cp "$nro" "$OUT/dekopon-$NAME.nro"
     cp "$elf" "$OUT/citra_switch-$NAME.elf"
-    gzip -9c "$TREE/build/switch/citra_switch.map" > "$OUT/citra_switch-$NAME.map.gz"
+    gzip -9c "$dir/citra_switch.map" > "$OUT/citra_switch-$NAME.map.gz"
     sha256sum "$OUT/dekopon-$NAME.nro" "$OUT/citra_switch-$NAME.elf" > "$OUT/dekopon-$NAME-sha256.txt"
 }
 
 case "${1:-}" in
     prepare) prepare ;;
+    diag-runtime) diag_runtime ;;
     build) build ;;
-    *) echo "usage: $0 prepare|build" >&2; exit 2 ;;
+    *) echo "usage: $0 prepare|diag-runtime|build" >&2; exit 2 ;;
 esac

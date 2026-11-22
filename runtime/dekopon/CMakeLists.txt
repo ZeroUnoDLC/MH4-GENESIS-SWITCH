@@ -40,3 +40,13 @@ target_include_directories(mh4g_runtime
 target_link_libraries(mh4g_runtime PRIVATE citra_core citra_common)
 # Upstream's backend is built under Dekopon's warning flags; warnings are reported, not fatal.
 target_compile_options(mh4g_runtime PRIVATE -Wno-error)
+
+# S2-12 diagnostic build: per-function call counts (upstream's RC_CALL_COUNTS) and the event
+# counters of patches/0003-recomp-runtime-stats.patch, which MH4G_RECOMP_RUNTIME must contain.
+# --perf then prints them every 10 s. Every guest function pays a counter, so the speed of this
+# build is not representative; only the counts per VBlank are.
+option(MH4G_RC_STATS "Count calls and recompiled-code events (diagnostic build, S2-12)" OFF)
+if(MH4G_RC_STATS)
+    target_compile_definitions(mh4g_guest_code PRIVATE RC_CALL_COUNTS)
+    target_compile_definitions(mh4g_runtime PRIVATE MH4G_RC_STATS)
+endif()

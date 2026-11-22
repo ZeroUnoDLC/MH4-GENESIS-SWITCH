@@ -1,0 +1,117 @@
+diff --git a/rc_dll.c b/rc_dll.c
+index c304607..930a3bc 100644
+--- a/rc_dll.c
++++ b/rc_dll.c
+@@ -49,12 +49,14 @@ static RFunc lookup(u32 key) {
+ }
+ 
+ void rc_call(RCtx *ctx, u32 target) {
++    RC_STAT(RC_STAT_LOOKUP);
+     RFunc fn = lookup(target);
+     if (fn) fn(ctx);
+     else host.call(ctx, target);
+ }
+ 
+ void rc_call_ic(RCtx *ctx, u32 target, u32 *ic_target, RFunc *ic_fn) {
++    RC_STAT(RC_STAT_IC_MISS);
+     RFunc fn = lookup(target);
+     if (!fn) {
+         host.call(ctx, target);
+@@ -64,12 +66,12 @@ void rc_call_ic(RCtx *ctx, u32 target, u32 *ic_target, RFunc *ic_fn) {
+     *ic_fn = fn;
+     fn(ctx);
+ }
+-void rc_svc(RCtx *ctx, u32 imm, u32 next_pc) { host.svc(ctx, imm, next_pc); }
++void rc_svc(RCtx *ctx, u32 imm, u32 next_pc) { RC_STAT(RC_STAT_SVC); host.svc(ctx, imm, next_pc); }
+ void rc_trap(RCtx *ctx, u32 pc, u32 kind) { host.trap(ctx, pc, kind); }
+ void rc_bad_return(RCtx *ctx, u32 got, u32 expected) { host.bad_return(ctx, got, expected); }
+-void rc_budget(RCtx *ctx) { host.budget(ctx); }
+-u32 rc_slow_read(RCtx *ctx, u32 a, u32 size) { return host.slow_read(ctx, a, size); }
+-void rc_slow_write(RCtx *ctx, u32 a, u32 v, u32 size) { host.slow_write(ctx, a, v, size); }
++void rc_budget(RCtx *ctx) { RC_STAT(RC_STAT_BUDGET); host.budget(ctx); }
++u32 rc_slow_read(RCtx *ctx, u32 a, u32 size) { RC_STAT(RC_STAT_SLOW_READ); return host.slow_read(ctx, a, size); }
++void rc_slow_write(RCtx *ctx, u32 a, u32 v, u32 size) { RC_STAT(RC_STAT_SLOW_WRITE); host.slow_write(ctx, a, v, size); }
+ 
+ static int set_hook(u32 addr, RHookFn hook) {
+     for (u32 i = 0; i < rc_hook_count; i++) {
+@@ -83,6 +85,14 @@ static int set_hook(u32 addr, RHookFn hook) {
+ 
+ #ifdef RC_CALL_COUNTS
+ static RCallCount *count_list;
++u64 rc_stats[RC_STAT_COUNT];
++
++/* MH4 Genesis S2-12: the event counters in out[0..max); returns how many there are. */
++RC_EXPORT u32 rc_stat_counts(u64 *out, u32 max) {
++    for (u32 i = 0; i < RC_STAT_COUNT && i < max; i++) out[i] = rc_stats[i];
++    return RC_STAT_COUNT;
++}
++
+ void rc_count_first(RCallCount *c) { c->next = count_list; count_list = c; }
+ 
+ /* Diagnostic builds only: the functions that have run so far, as (address, calls) pairs in
+diff --git a/recomp.h b/recomp.h
+index 4c1578c..882612a 100644
+--- a/recomp.h
++++ b/recomp.h
+@@ -150,6 +150,19 @@ RC_INLINE void rc_hook_return(RCtx *ctx) {
+     ctx->r[15] = ret;
+ }
+ 
++/* MH4 Genesis S2-12: event counters for a diagnostic build only (-DRC_CALL_COUNTS), read by
++ * the host through rc_stat_counts() (rc_dll.c). Memory counts every rd/wr call (fast or slow);
++ * icall every inline-cached indirect call, ic_miss the ones that had to look the target up;
++ * lookup the uncached indirect calls (rc_call). */
++#ifdef RC_CALL_COUNTS
++enum { RC_STAT_MEM, RC_STAT_SLOW_READ, RC_STAT_SLOW_WRITE, RC_STAT_ICALL, RC_STAT_IC_MISS,
++       RC_STAT_LOOKUP, RC_STAT_BUDGET, RC_STAT_SVC, RC_STAT_COUNT };
++extern u64 rc_stats[RC_STAT_COUNT];
++#define RC_STAT(k) (rc_stats[k]++)
++#else
++#define RC_STAT(k) ((void)0)
++#endif
++
+ /* ── memory ────────────────────────────────────────────────────────────── */
+ #ifdef RC_PAGED
+ /* Guest memory through a page table (e.g. Azahar's PageTable::pointers.raw). Pages that
+@@ -160,26 +173,32 @@ void rc_slow_write(RCtx *ctx, u32 a, u32 v, u32 size);
+ #define RC_PAGE(a) (ctx->pages[(u32)(a) >> 12])
+ #define RC_FAST(a, n) (RC_PAGE(a) && ((u32)(a) & 0xFFF) <= 0x1000u - (n))
+ RC_INLINE u32 rd32(RCtx *ctx, u32 a) {
++    RC_STAT(RC_STAT_MEM);
+     if (RC_FAST(a, 4)) { u32 v; memcpy(&v, RC_PAGE(a) + (a & 0xFFF), 4); return v; }
+     return rc_slow_read(ctx, a, 4);
+ }
+ RC_INLINE u32 rd16(RCtx *ctx, u32 a) {
++    RC_STAT(RC_STAT_MEM);
+     if (RC_FAST(a, 2)) { u16 v; memcpy(&v, RC_PAGE(a) + (a & 0xFFF), 2); return v; }
+     return rc_slow_read(ctx, a, 2);
+ }
+ RC_INLINE u32 rd8(RCtx *ctx, u32 a) {
++    RC_STAT(RC_STAT_MEM);
+     if (RC_PAGE(a)) return RC_PAGE(a)[a & 0xFFF];
+     return rc_slow_read(ctx, a, 1);
+ }
+ RC_INLINE void wr32(RCtx *ctx, u32 a, u32 v) {
++    RC_STAT(RC_STAT_MEM);
+     if (RC_FAST(a, 4)) { memcpy(RC_PAGE(a) + (a & 0xFFF), &v, 4); return; }
+     rc_slow_write(ctx, a, v, 4);
+ }
+ RC_INLINE void wr16(RCtx *ctx, u32 a, u32 v) {
++    RC_STAT(RC_STAT_MEM);
+     if (RC_FAST(a, 2)) { u16 h = (u16)v; memcpy(RC_PAGE(a) + (a & 0xFFF), &h, 2); return; }
+     rc_slow_write(ctx, a, v, 2);
+ }
+ RC_INLINE void wr8(RCtx *ctx, u32 a, u32 v) {
++    RC_STAT(RC_STAT_MEM);
+     if (RC_PAGE(a)) { RC_PAGE(a)[a & 0xFFF] = (u8)v; return; }
+     rc_slow_write(ctx, a, v, 1);
+ }
+@@ -613,7 +632,7 @@ RC_INLINE double rc_d2d(u32 fpscr, u64 a) { return u2d(RC_IN64(fpscr, a)); }
+ #define RC_RET_TO(v) do { u32 _rv = (v); RC_FLUSH(); ctx->r[15] = _rv; return; } while (0)
+ 
+ /* Indirect call through a per-site inline cache (one target remembered per call site). */
+-#define RC_ICALL(t) do { static u32 ic_t_ = 1; static RFunc ic_f_; const u32 _t = (t); \
++#define RC_ICALL(t) do { RC_STAT(RC_STAT_ICALL); static u32 ic_t_ = 1; static RFunc ic_f_; const u32 _t = (t); \
+         if (_t == ic_t_) ic_f_(ctx); else rc_call_ic(ctx, _t, &ic_t_, &ic_f_); } while (0)
+ 
+ /* Every function knows the address it should return to: LR at entry, or, for code that the
