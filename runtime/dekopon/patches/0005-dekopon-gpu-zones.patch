@@ -212,7 +212,7 @@
      master_semaphore->Refresh();
 --- a/src/video_core/gpu_thread.h
 +++ b/src/video_core/gpu_thread.h
-@@ -182,4 +182,53 @@
+@@ -182,4 +182,57 @@
      std::thread thread;
  };
  
@@ -261,6 +261,10 @@
 +// MH4 Genesis S2-19, experiment only (mh4g_runtime's --no-vsync): the Vulkan swapchain behaves as
 +// if VSync were off (immediate or mailbox present mode), without touching the user's setting.
 +inline std::atomic_bool mh4g_no_vsync{false};
++
++// MH4 Genesis S2-21, experiment only (mh4g_runtime's --dup-flush): a VBlank that brought no new
++// frame is submitted with Scheduler::Flush instead of Scheduler::Finish, as the presenting path is.
++inline std::atomic_bool mh4g_dup_flush{false};
 +#else
 +#define MH4G_WAIT_REASON(kind, addr, size) static_cast<void>(0)
 +#endif
@@ -559,6 +563,36 @@
      const bool size_changed = swapchain.GetWidth() != frame->present_width ||
                                swapchain.GetHeight() != frame->present_height;
      const bool vsync_changed = vsync_enabled != use_vsync;
+--- a/src/video_core/renderer_vulkan/renderer_vulkan.cpp
++++ b/src/video_core/renderer_vulkan/renderer_vulkan.cpp
+@@ -15,6 +15,9 @@
+ #include "video_core/overlay.h"
+ #include "video_core/pica/pica_core.h"
+ #include "video_core/renderer_vulkan/renderer_vulkan.h"
++#ifdef DEKOPON_PROFILING
++#include "video_core/gpu_thread.h"
++#endif
+ #include "video_core/renderer_vulkan/vk_memory_util.h"
+ #include "video_core/renderer_vulkan/vk_shader_util.h"
+ 
+@@ -2270,7 +2273,17 @@
+     }
+ #endif
+     if (!screenRendered) {
++#ifdef DEKOPON_PROFILING
++        // MH4 Genesis S2-21, experiment only (--dup-flush): submit without waiting for the
++        // GPU, as the presenting path does.
++        if (VideoCore::mh4g_dup_flush.load(std::memory_order_relaxed)) {
++            scheduler.Flush();
++        } else {
++            scheduler.Finish();
++        }
++#else
+         scheduler.Finish();
++#endif
+     }
+ 
+     system.perf_stats->EndSwap();
 --- a/src/video_core/renderer_vulkan/vk_rasterizer.cpp
 +++ b/src/video_core/renderer_vulkan/vk_rasterizer.cpp
 @@ -31,6 +31,11 @@

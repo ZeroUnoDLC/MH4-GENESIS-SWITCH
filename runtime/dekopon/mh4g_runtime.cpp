@@ -211,6 +211,8 @@ bool g_saved_async_gpu = false;
 bool g_flush_no_wait = false;
 // --no-vsync (S2-19): the swapchain behaves as if VSync were off; profiler builds only.
 bool g_no_vsync = false;
+// --dup-flush (S2-21): a VBlank with no new frame is flushed, not finished; profiler builds only.
+bool g_dup_flush = false;
 bool g_guest_exited = false;
 std::chrono::steady_clock::time_point g_last_perf{};
 bool g_have_start = false;
@@ -276,6 +278,8 @@ void ParseArgs(int argc, char* argv[]) {
             g_flush_no_wait = true;
         } else if (std::strcmp(argv[i], "--no-vsync") == 0) {
             g_no_vsync = true;
+        } else if (std::strcmp(argv[i], "--dup-flush") == 0) {
+            g_dup_flush = true;
         }
     }
 }
@@ -325,8 +329,16 @@ bool ExitAfterGuest() {
 
 void BeforeLoad(Core::System& system) {
     if (g_cpu == Cpu::Default && !g_trace && !g_exit && !g_perf && !g_async_gpu &&
-        !g_flush_no_wait && !g_no_vsync) {
+        !g_flush_no_wait && !g_no_vsync && !g_dup_flush) {
         return;
+    }
+    if (g_dup_flush) {
+#ifdef DEKOPON_PROFILING
+        VideoCore::mh4g_dup_flush.store(true, std::memory_order_relaxed);
+        std::printf("mh4g: dup-flush on (S2-21 experiment)\n");
+#else
+        std::printf("mh4g: --dup-flush needs the profiler build (PROF=1); ignored\n");
+#endif
     }
     if (g_no_vsync) {
 #ifdef DEKOPON_PROFILING

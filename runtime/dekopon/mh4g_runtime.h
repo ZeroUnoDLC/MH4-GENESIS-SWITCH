@@ -13,8 +13,10 @@ namespace MH4G {
 /// (print Azahar's performance statistics once a second), `--async-gpu` (Dekopon's async GPU
 /// thread for this run, without changing the user's settings; S2-16), `--flush-no-wait` (the
 /// S2-18 ceiling experiment of patches/0005: small CPU reads stop waiting for the async GPU
-/// thread; profiler builds only, and wrong whenever the game reads what the GPU wrote) and
-/// `--no-vsync` (S2-19, profiler builds only: the swapchain behaves as if VSync were off).
+/// thread; profiler builds only, and wrong whenever the game reads what the GPU wrote),
+/// `--no-vsync` (S2-19, profiler builds only: the swapchain behaves as if VSync were off) and
+/// `--dup-flush` (S2-21, profiler builds only: a VBlank with no new frame is submitted without
+/// waiting for the GPU).
 void ParseArgs(int argc, char* argv[]);
 
 /// Called by the emulation loop after every successful RunLoop. With `--async-gpu`, the first call
