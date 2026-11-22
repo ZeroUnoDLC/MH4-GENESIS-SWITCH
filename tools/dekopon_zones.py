@@ -19,6 +19,10 @@ edits only add code under Dekopon's zone profiler (DEKOPON_PROFILING, ENABLE_ZON
   Vulkan swapchain picks its present mode as if VSync were off, without touching the user's
   setting (Dekopon reads it every frame and saves it when a menu closes). Every present mode
   chosen is printed as `mh4g: present mode`.
+- S2-20: the Vulkan scheduler's worker thread brackets each command buffer with GPU timestamps
+  and prints, every 10 s, an `mh4g-gpu` line with the submissions, the milliseconds the GPU ran
+  them, the gaps between them and the longest one. A Scheduler::Wait that blocks on the real GPU
+  joins the wait report as kind `vk-wait` (VideoCore::WaitScope).
 
 The patch touches none of the files of 0001, so tools/g06_hybrid.sh can reset its files to the
 pinned commit and apply a new version over an old one.
@@ -45,9 +49,9 @@ WAIT_REPORT = r'''
 // the stacks that waited longest go to stdout; tools/wait_report.py resolves the addresses.
 namespace {
 
-constexpr std::size_t WaitDepth = 24;
+constexpr std::size_t WaitDepth = VideoCore::WaitScope::Depth;
 constexpr std::size_t WaitSlots = 64;
-constexpr std::size_t WaitPrinted = 8;
+constexpr std::size_t WaitPrinted = 12;
 constexpr auto WaitInterval = std::chrono::seconds(10);
 
 struct WaitReasonState {
@@ -99,7 +103,8 @@ void PrintWaits(std::chrono::steady_clock::time_point now) {
         waits += g_wait_stacks[i].count;
         ms += g_wait_stacks[i].ms;
     }
-    static constexpr const char* Kinds[] = {"other", "flush", "flush+invalidate", "reg-read"};
+    static constexpr const char* Kinds[] = {"other", "flush", "flush+invalidate", "reg-read",
+                                            "vk-wait"};
     std::printf("mh4g-waits over %.1f s: %llu waits, %.2f ms, %zu stacks, %llu dropped\n",
                 std::chrono::duration<double>(now - g_wait_since).count(),
                 static_cast<unsigned long long>(waits), ms, g_wait_used,
@@ -108,8 +113,8 @@ void PrintWaits(std::chrono::steady_clock::time_point now) {
         const WaitStack& stack = g_wait_stacks[i];
         std::printf("mh4g-wait %zu: %llu waits %.2f ms %s", i + 1,
                     static_cast<unsigned long long>(stack.count), stack.ms,
-                    Kinds[stack.kind < 4 ? stack.kind : 0]);
-        if (stack.kind != 0) {
+                    Kinds[stack.kind < 5 ? stack.kind : 0]);
+        if (stack.kind >= 1 && stack.kind <= 3) {
             std::printf(" range=%08x-%08x", stack.addr_min, stack.addr_end);
         }
         std::printf(" stack");
@@ -125,9 +130,8 @@ void PrintWaits(std::chrono::steady_clock::time_point now) {
 }
 
 void RecordWait(const std::array<std::uintptr_t, WaitDepth>& frames, std::size_t depth,
-                double ms) {
+                double ms, const WaitReasonState& reason) {
     const auto now = std::chrono::steady_clock::now();
-    const WaitReasonState reason = t_wait_reason;
     std::scoped_lock lock{g_wait_mutex};
     if (g_wait_since == std::chrono::steady_clock::time_point{}) {
         g_wait_since = now;
@@ -150,7 +154,7 @@ void RecordWait(const std::array<std::uintptr_t, WaitDepth>& frames, std::size_t
     } else {
         ++slot->count;
         slot->ms += ms;
-        if (reason.kind != 0) {
+        if (reason.kind >= 1 && reason.kind <= 3) {
             slot->addr_min = std::min(slot->addr_min, reason.addr);
             slot->addr_end = std::max(slot->addr_end, reason.addr + reason.size);
         }
@@ -160,28 +164,34 @@ void RecordWait(const std::array<std::uintptr_t, WaitDepth>& frames, std::size_t
     }
 }
 
-// Records the enclosing wait when it goes out of scope, whichever way WaitForFence returns.
-struct WaitRecord {
-    std::array<std::uintptr_t, WaitDepth> frames{};
-    std::size_t depth{};
-    std::chrono::steady_clock::time_point start{};
-
-    WaitRecord() {
-        FrameCollector collector{&frames, 0};
-        _Unwind_Backtrace(CollectFrame, &collector);
-        depth = collector.depth;
-        start = std::chrono::steady_clock::now();
-    }
-    ~WaitRecord() {
-        RecordWait(frames, depth,
-                   std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() -
-                                                             start)
-                       .count());
-    }
-};
+std::int64_t NowNs() {
+    return std::chrono::duration_cast<std::chrono::nanoseconds>(
+               std::chrono::steady_clock::now().time_since_epoch())
+        .count();
+}
 
 } // namespace
 #endif
+'''
+
+WAIT_SCOPE_IMPL = '''#ifdef DEKOPON_PROFILING
+void NoteWaitReason(u32 kind, u32 addr, u32 size) {
+    t_wait_reason = {kind, addr, size};
+}
+
+WaitScope::WaitScope(u32 kind_) : kind{kind_} {
+    FrameCollector collector{&frames, 0};
+    _Unwind_Backtrace(CollectFrame, &collector);
+    depth = collector.depth;
+    start_ns = NowNs();
+}
+
+WaitScope::~WaitScope() {
+    const WaitReasonState reason = kind == 0 ? t_wait_reason : WaitReasonState{kind, 0, 0};
+    RecordWait(frames, depth, static_cast<double>(NowNs() - start_ns) / 1e6, reason);
+}
+#endif
+
 '''
 
 WAIT_REASON_DECL = '''#ifdef DEKOPON_PROFILING
@@ -202,6 +212,25 @@ struct WaitReason {
 #define MH4G_WAIT_REASON(kind, addr, size)                                                         \\
     const ::VideoCore::WaitReason mh4g_wait_reason{kind, addr, size}
 
+// MH4 Genesis S2-17, S2-20: records the enclosing wait that blocks, with the caller's host stack,
+// for the mh4g-wait report. kind 0 takes the reason noted with NoteWaitReason (a wait on the async
+// GPU thread); kind 4 is a Vulkan Scheduler::Wait that blocks on the real GPU.
+class WaitScope {
+public:
+    static constexpr std::size_t Depth = 24;
+
+    explicit WaitScope(u32 kind);
+    ~WaitScope();
+    WaitScope(const WaitScope&) = delete;
+    WaitScope& operator=(const WaitScope&) = delete;
+
+private:
+    std::array<std::uintptr_t, Depth> frames{};
+    std::size_t depth{};
+    std::int64_t start_ns{};
+    u32 kind;
+};
+
 // MH4 Genesis S2-18, ceiling experiment only (mh4g_runtime's --flush-no-wait): CPU reads of at most
 // 8 bytes skip GPU::FlushRegion's drain and flush while the async GPU thread is busy. A read of
 // memory the GPU wrote would see stale data.
@@ -217,15 +246,196 @@ inline std::atomic_bool mh4g_no_vsync{false};
 } // namespace VideoCore
 '''
 
+GPU_TIMESTAMPS = r'''
+#ifdef DEKOPON_PROFILING
+// MH4 Genesis S2-20: how long the real GPU runs each submission. The worker thread writes a
+// timestamp when it begins a command buffer and another just before submitting it, and reads both
+// once the submission's tick is done. Every 10 s the totals go to stdout as an mh4g-gpu line.
+// There is one Scheduler per renderer, and only the worker thread touches this after the
+// constructor, so the state is file-local and unlocked.
+namespace {
+
+constexpr u32 GpuQueryPairs = 64;
+constexpr auto GpuInterval = std::chrono::seconds(10);
+
+struct GpuSubmission {
+    u32 pair;
+    u64 tick;
+};
+
+struct GpuTimestamps {
+    vk::Device device{};
+    vk::QueryPool pool{};
+    double ns_per_tick = 0.0;
+    u64 valid_mask = 0;
+    u32 next_pair = 0;
+    u32 open_pair = UINT32_MAX;
+    std::array<GpuSubmission, GpuQueryPairs> pending{};
+    u32 pending_head = 0;
+    u32 pending_count = 0;
+    u64 last_end = 0;
+    u64 submits = 0;
+    double busy_ms = 0.0;
+    double gap_ms = 0.0;
+    double longest_ms = 0.0;
+    std::chrono::steady_clock::time_point since{};
+};
+
+GpuTimestamps g_gpu;
+
+void GpuInit(const Instance& instance) {
+    const auto families = instance.GetPhysicalDevice().getQueueFamilyProperties();
+    const u32 family = instance.GetGraphicsQueueFamilyIndex();
+    const u32 bits = family < families.size() ? families[family].timestampValidBits : 0;
+    if (bits == 0) {
+        std::printf("mh4g-gpu: the graphics queue has no timestamps\n");
+        return;
+    }
+    g_gpu.valid_mask = bits >= 64 ? ~u64(0) : (u64(1) << bits) - 1;
+    g_gpu.ns_per_tick = instance.GetPhysicalDevice().getProperties().limits.timestampPeriod;
+    g_gpu.device = instance.GetDevice();
+    try {
+        g_gpu.pool = g_gpu.device.createQueryPool(vk::QueryPoolCreateInfo{
+            .queryType = vk::QueryType::eTimestamp,
+            .queryCount = GpuQueryPairs * 2,
+        });
+    } catch (const vk::SystemError& err) {
+        std::printf("mh4g-gpu: no timestamp pool (%s)\n", err.what());
+        return;
+    }
+    std::printf("mh4g-gpu: timestamps on, %u valid bits, %.3f ns per tick\n", bits,
+                g_gpu.ns_per_tick);
+    std::fflush(stdout);
+}
+
+void GpuBegin(vk::CommandBuffer cmdbuf) {
+    if (!g_gpu.pool || g_gpu.pending_count + 1 >= GpuQueryPairs) {
+        g_gpu.open_pair = UINT32_MAX;
+        return;
+    }
+    const u32 pair = g_gpu.next_pair;
+    g_gpu.next_pair = (pair + 1) % GpuQueryPairs;
+    cmdbuf.resetQueryPool(g_gpu.pool, pair * 2, 2);
+    cmdbuf.writeTimestamp(vk::PipelineStageFlagBits::eTopOfPipe, g_gpu.pool, pair * 2);
+    g_gpu.open_pair = pair;
+}
+
+void GpuEnd(vk::CommandBuffer cmdbuf, u64 tick) {
+    if (g_gpu.open_pair == UINT32_MAX) {
+        return;
+    }
+    cmdbuf.writeTimestamp(vk::PipelineStageFlagBits::eBottomOfPipe, g_gpu.pool,
+                          g_gpu.open_pair * 2 + 1);
+    g_gpu.pending[(g_gpu.pending_head + g_gpu.pending_count) % GpuQueryPairs] = {g_gpu.open_pair,
+                                                                                  tick};
+    ++g_gpu.pending_count;
+    g_gpu.open_pair = UINT32_MAX;
+}
+
+void GpuCollect(const MasterSemaphore& semaphore) {
+    if (!g_gpu.pool) {
+        return;
+    }
+    while (g_gpu.pending_count > 0 && semaphore.IsFree(g_gpu.pending[g_gpu.pending_head].tick)) {
+        const u32 pair = g_gpu.pending[g_gpu.pending_head].pair;
+        std::array<u64, 2> stamps{};
+        const vk::Result result = g_gpu.device.getQueryPoolResults(
+            g_gpu.pool, pair * 2, 2, sizeof(stamps), stamps.data(), sizeof(u64),
+            vk::QueryResultFlagBits::e64);
+        if (result != vk::Result::eSuccess) {
+            break;
+        }
+        g_gpu.pending_head = (g_gpu.pending_head + 1) % GpuQueryPairs;
+        --g_gpu.pending_count;
+        const u64 begin = stamps[0] & g_gpu.valid_mask;
+        const u64 end = stamps[1] & g_gpu.valid_mask;
+        if (end >= begin) {
+            const double ms = static_cast<double>(end - begin) * g_gpu.ns_per_tick / 1e6;
+            g_gpu.busy_ms += ms;
+            g_gpu.longest_ms = std::max(g_gpu.longest_ms, ms);
+            if (g_gpu.last_end != 0 && begin >= g_gpu.last_end) {
+                g_gpu.gap_ms +=
+                    static_cast<double>(begin - g_gpu.last_end) * g_gpu.ns_per_tick / 1e6;
+            }
+            g_gpu.last_end = end;
+            ++g_gpu.submits;
+        }
+    }
+    const auto now = std::chrono::steady_clock::now();
+    if (g_gpu.since == std::chrono::steady_clock::time_point{}) {
+        g_gpu.since = now;
+    } else if (now - g_gpu.since >= GpuInterval) {
+        const double seconds = std::chrono::duration<double>(now - g_gpu.since).count();
+        std::printf("mh4g-gpu over %.1f s: %llu submits, busy %.2f ms (%.2f ms/s), gaps %.2f ms, "
+                    "longest %.2f ms\n",
+                    seconds, static_cast<unsigned long long>(g_gpu.submits), g_gpu.busy_ms,
+                    g_gpu.busy_ms / seconds, g_gpu.gap_ms, g_gpu.longest_ms);
+        std::fflush(stdout);
+        g_gpu.submits = 0;
+        g_gpu.busy_ms = 0.0;
+        g_gpu.gap_ms = 0.0;
+        g_gpu.longest_ms = 0.0;
+        g_gpu.since = now;
+    }
+}
+
+} // namespace
+#endif
+'''
+
 EDITS = {
     "src/video_core/renderer_vulkan/vk_scheduler.cpp": [
+        ('#include "video_core/renderer_vulkan/vk_scheduler.h"\n',
+         '#include "video_core/renderer_vulkan/vk_scheduler.h"\n'
+         '#ifdef DEKOPON_PROFILING\n'
+         '#include <algorithm>\n'
+         '#include <array>\n'
+         '#include <chrono>\n'
+         '#include <cstdint>\n'
+         '#include <cstdio>\n'
+         '#include <optional>\n'
+         '#include "video_core/gpu_thread.h"\n'
+         '#endif\n'),
         ('MICROPROFILE_DEFINE(Vulkan_Submit, "Vulkan", "Submit Exectution", MP_RGB(255, 192, 255));\n',
          'MICROPROFILE_DEFINE(Vulkan_Submit, "Vulkan", "Submit Exectution", MP_RGB(255, 192, 255));\n'
          '// MH4 Genesis S2-15: time the CPU spends waiting for the GPU to finish a submission.\n'
          'MICROPROFILE_DEFINE(Vulkan_WaitGPU, "Vulkan", "Wait for GPU", MP_RGB(255, 128, 128));\n'),
+        ("namespace Vulkan {\n\nnamespace {\n",
+         "namespace Vulkan {\n" + GPU_TIMESTAMPS + "\nnamespace {\n"),
+        ("      command_pool{instance, master_semaphore.get()}, use_worker_thread{true} {\n"
+         "    AllocateWorkerCommandBuffers();\n",
+         "      command_pool{instance, master_semaphore.get()}, use_worker_thread{true} {\n"
+         "#ifdef DEKOPON_PROFILING\n"
+         "    GpuInit(instance); // MH4 Genesis S2-20\n"
+         "#endif\n"
+         "    AllocateWorkerCommandBuffers();\n"),
         ("void Scheduler::Wait(u64 tick) {\n",
          "void Scheduler::Wait(u64 tick) {\n"
-         "    MICROPROFILE_SCOPE(Vulkan_WaitGPU);\n"),
+         "    MICROPROFILE_SCOPE(Vulkan_WaitGPU);\n"
+         "#ifdef DEKOPON_PROFILING\n"
+         "    // MH4 Genesis S2-20: who blocks on the real GPU.\n"
+         "    std::optional<VideoCore::WaitScope> wait_scope;\n"
+         "    if (!master_semaphore->IsFree(tick)) {\n"
+         "        wait_scope.emplace(4);\n"
+         "    }\n"
+         "#endif\n"),
+        ("    current_cmdbuf = command_pool.Commit();\n"
+         "    current_cmdbuf.begin(begin_info);\n",
+         "    current_cmdbuf = command_pool.Commit();\n"
+         "    current_cmdbuf.begin(begin_info);\n"
+         "#ifdef DEKOPON_PROFILING\n"
+         "    GpuBegin(current_cmdbuf); // MH4 Genesis S2-20\n"
+         "#endif\n"),
+        ("        std::scoped_lock lock{submit_mutex};\n"
+         "        master_semaphore->SubmitWork(cmdbuf, wait_semaphore, signal_semaphore, signal_value);\n",
+         "        std::scoped_lock lock{submit_mutex};\n"
+         "#ifdef DEKOPON_PROFILING\n"
+         "        GpuEnd(cmdbuf, signal_value); // MH4 Genesis S2-20\n"
+         "#endif\n"
+         "        master_semaphore->SubmitWork(cmdbuf, wait_semaphore, signal_semaphore, signal_value);\n"
+         "#ifdef DEKOPON_PROFILING\n"
+         "        GpuCollect(*master_semaphore);\n"
+         "#endif\n"),
     ],
     "src/video_core/gpu_thread.h": [
         ("} // namespace VideoCore\n", WAIT_REASON_DECL),
@@ -241,13 +451,7 @@ EDITS = {
          'MICROPROFILE_DEFINE(GPU_WaitThread, "GPU", "Wait for GPU thread", MP_RGB(255, 100, 100));\n'
          + WAIT_REPORT),
         ("void GPUThread::WaitIdle() {\n",
-         "#ifdef DEKOPON_PROFILING\n"
-         "void NoteWaitReason(u32 kind, u32 addr, u32 size) {\n"
-         "    t_wait_reason = {kind, addr, size};\n"
-         "}\n"
-         "#endif\n"
-         "\n"
-         "void GPUThread::WaitIdle() {\n"),
+         WAIT_SCOPE_IMPL + "void GPUThread::WaitIdle() {\n"),
         ("void GPUThread::WaitForFence(u64 target) {\n"
          "    if (IsCurrent() || fence_completed.load(std::memory_order_acquire) >= target) {\n"
          "        return;\n"
@@ -258,7 +462,7 @@ EDITS = {
          "    }\n"
          "    MICROPROFILE_SCOPE(GPU_WaitThread);\n"
          "#ifdef DEKOPON_PROFILING\n"
-         "    const WaitRecord wait_record;\n"
+         "    const WaitScope wait_scope{0};\n"
          "#endif\n"),
     ],
     "src/video_core/gpu.cpp": [
