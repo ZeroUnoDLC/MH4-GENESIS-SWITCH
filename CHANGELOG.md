@@ -1,12 +1,16 @@
 # Historial
 
+## 2026-11-22 · S2-22: los tres arreglos hacen falta
+
+Con la GPU síncrona de Dekopon y sólo el arreglo de los VBlanks repetidos, la aldea va a 27,6 FPS con la emulación al 46 %: cada VBlank gasta 20,2 ms de emulación de GPU en el mismo hilo que el juego. La GPU asíncrona es imprescindible, y con ella el arreglo de las lecturas de E35. [E36](docs/EXPERIMENTOS.md)
+
 ## 2026-11-22 · S2-22: en la aldea hace falta el arreglo de coherencia
 
 Con la GPU asíncrona y `--dup-flush`, pero sin `--flush-no-wait`, la aldea cae a 26 FPS con la emulación al 44 %: el hilo de emulación vuelve a esperar 22,8 ms por cuadro en lecturas de memoria que no descargan nada de la GPU. Con la GPU asíncrona, el arreglo correcto de esas esperas es necesario. [E35](docs/EXPERIMENTOS.md)
 
 ## 2026-11-22 · S2-21: la aldea a 31 FPS
 
-Con un experimento del build del perfilador (`--dup-flush`), los VBlanks sin cuadro nuevo se envían a la GPU sin esperar a que termine, como ya se hacía con los que se presentan. Junto con la GPU asíncrona y el experimento de E31, la aldea pasa de 20 a 31 FPS: el juego entrega un cuadro cada dos VBlanks, su propio ritmo. La GPU real sigue gastando ~15 ms por cuadro. Son experimentos; los arreglos definitivos quedan pendientes de un ADR. La aldea es la escena de referencia desde hoy. [E34](docs/EXPERIMENTOS.md) · [Aldea](docs/performance/aldea.md)
+Con un experimento del build del perfilador (`--dup-flush`), los VBlanks sin cuadro nuevo se envían a la GPU sin esperar a que termine, como ya se hacía con los que se presentan. Junto con la GPU asíncrona y el experimento de E31, la aldea pasa de 20 a 31 FPS a velocidad completa: el juego entrega un cuadro cada dos VBlanks (según E36, por la GPU asíncrona, no por un tope del juego). La GPU real sigue gastando ~15 ms por cuadro. Son experimentos; los arreglos definitivos quedan pendientes de un ADR. La aldea es la escena de referencia desde hoy. [E34](docs/EXPERIMENTOS.md) · [Aldea](docs/performance/aldea.md)
 
 ## 2026-11-22 · S2-20: la GPU real está ociosa; la cola se serializa
 

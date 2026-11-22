@@ -16,17 +16,17 @@ El NRO del perfilador se compila con `PROF=1 NAME=game-prof tools/g06_hybrid.sh 
 
 Todas las cifras están medidas por cuadro del juego.
 
-| | E33 | E34 | E35 |
-|---|---:|---:|---:|
-| Interruptores | `--async-gpu --flush-no-wait` | E33 más `--dup-flush` | `--async-gpu --dup-flush` |
-| Cuadros del juego por segundo | 19,9 | **31,0** | 26,0 |
-| Velocidad de emulación | 99 % | 105 % | 44 % |
-| GPU real (marcas de tiempo) | ~15 ms | ~15 ms | ~15 ms |
-| Hilo de GPU: trabajo | 24,7 ms | 24,5 ms | 23,4 ms |
-| Hilo de GPU: espera a la GPU real | 25,4 ms | 0,18 ms | 0,18 ms |
-| Hilo de emulación: espera al hilo de GPU | 30,9 ms (`SwapBuffers`) | 4,9 ms (`SwapBuffers`) | 22,8 ms (lecturas) |
+| | E33 | E34 | E35 | E36 |
+|---|---:|---:|---:|---:|
+| Interruptores | `--async-gpu --flush-no-wait` | E33 más `--dup-flush` | `--async-gpu --dup-flush` | `--dup-flush` (GPU síncrona) |
+| Cuadros del juego por segundo | 19,9 | **31,0** | 26,0 | 27,6 |
+| Velocidad de emulación | 99 % | 105 % | 44 % | 46 % |
+| GPU real (marcas de tiempo) | ~15 ms | ~15 ms | ~15 ms | ~15 ms |
+| Trabajo de GPU emulada | 24,7 ms (hilo `GPU`) | 24,5 ms (hilo `GPU`) | 23,4 ms (hilo `GPU`) | 20,2 ms por VBlank (hilo de emulación) |
+| Espera a la GPU real | 25,4 ms | 0,18 ms | 0,18 ms | 0,18 ms |
+| Hilo de emulación: espera al hilo de GPU | 30,9 ms (`SwapBuffers`) | 4,9 ms (`SwapBuffers`) | 22,8 ms (lecturas) | — |
 
-Con los tres interruptores (E34), el juego entrega un cuadro cada dos VBlanks, que es su ritmo de 30 FPS. Sin `--flush-no-wait` (E35), vuelven las esperas en las lecturas de la CPU y el juego se ve en cámara lenta. En ninguna de las tres corridas se descargan superficies de la GPU.
+Con los tres interruptores (E34), el juego entrega un cuadro cada dos VBlanks a velocidad completa. Sin `--flush-no-wait` (E35), vuelven las esperas en las lecturas de la CPU y el juego se ve en cámara lenta. Con la GPU síncrona y `--dup-flush` (E36), el juego va a 27,6 FPS con la emulación al 46 %, porque cada VBlank gasta 20,2 ms de emulación de GPU en el hilo de emulación. En ese modo dibuja un cuadro por VBlank. El ritmo de un cuadro cada dos VBlanks de E34 viene de la demora de la GPU asíncrona en tiempo emulado. En ninguna corrida se descargan superficies de la GPU.
 
 Los tres interruptores son experimentos del build del perfilador. `--flush-no-wait` es incorrecto en general, porque una lectura de algo que escribió la GPU vería datos viejos. Los arreglos definitivos quedan pendientes de un ADR.
 
