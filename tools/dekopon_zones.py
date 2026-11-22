@@ -15,6 +15,10 @@ edits only add code under Dekopon's zone profiler (DEKOPON_PROFILING, ENABLE_ZON
   --flush-no-wait), a CPU read of at most 8 bytes skips GPU::FlushRegion's drain and flush while
   the async GPU thread is busy, and counts as the zone "GPU/Flush skipped". A read of memory the
   GPU wrote would then see stale data, which is why this stays in the profiler build.
+- S2-19, experiment only: with VideoCore::mh4g_no_vsync set (mh4g_runtime's --no-vsync), the
+  Vulkan swapchain picks its present mode as if VSync were off, without touching the user's
+  setting (Dekopon reads it every frame and saves it when a menu closes). Every present mode
+  chosen is printed as `mh4g: present mode`.
 
 The patch touches none of the files of 0001, so tools/g06_hybrid.sh can reset its files to the
 pinned commit and apply a new version over an old one.
@@ -202,6 +206,10 @@ struct WaitReason {
 // 8 bytes skip GPU::FlushRegion's drain and flush while the async GPU thread is busy. A read of
 // memory the GPU wrote would see stale data.
 inline std::atomic_bool mh4g_flush_no_wait{false};
+
+// MH4 Genesis S2-19, experiment only (mh4g_runtime's --no-vsync): the Vulkan swapchain behaves as
+// if VSync were off (immediate or mailbox present mode), without touching the user's setting.
+inline std::atomic_bool mh4g_no_vsync{false};
 #else
 #define MH4G_WAIT_REASON(kind, addr, size) static_cast<void>(0)
 #endif
@@ -281,6 +289,46 @@ EDITS = {
          "u32 GPU::ReadReg(VAddr addr) {\n"
          "    MH4G_WAIT_REASON(3, addr, 4); // MH4 Genesis S2-17\n"
          "    SyncGpuThread();\n"),
+    ],
+    "src/video_core/renderer_vulkan/vk_swapchain.cpp": [
+        ('#include "video_core/renderer_vulkan/vk_swapchain.h"\n',
+         '#include "video_core/renderer_vulkan/vk_swapchain.h"\n'
+         '#ifdef DEKOPON_PROFILING\n'
+         '#include <cstdio>\n'
+         '#include "video_core/gpu_thread.h"\n'
+         '#endif\n'),
+        ("    const bool use_vsync = Settings::values.use_vsync.GetValue();\n"
+         "    const auto find_mode = [&modes](vk::PresentModeKHR requested) {\n",
+         "    bool use_vsync = Settings::values.use_vsync.GetValue();\n"
+         "#ifdef DEKOPON_PROFILING\n"
+         "    // MH4 Genesis S2-19: --no-vsync (VideoCore::mh4g_no_vsync), and the mode the run got.\n"
+         "    use_vsync = use_vsync && !VideoCore::mh4g_no_vsync.load(std::memory_order_relaxed);\n"
+         "    struct PrintMode {\n"
+         "        const vk::PresentModeKHR& mode;\n"
+         "        const bool& vsync;\n"
+         "        ~PrintMode() {\n"
+         '            std::printf("mh4g: present mode %d (0 immediate, 1 mailbox, 2 fifo), vsync=%d\\n",\n'
+         "                        static_cast<int>(mode), vsync ? 1 : 0);\n"
+         "            std::fflush(stdout);\n"
+         "        }\n"
+         "    } print_mode{present_mode, use_vsync};\n"
+         "#endif\n"
+         "    const auto find_mode = [&modes](vk::PresentModeKHR requested) {\n"),
+    ],
+    "src/video_core/renderer_vulkan/vk_present_window.cpp": [
+        ('#include "video_core/renderer_vulkan/vk_swapchain.h"\n',
+         '#include "video_core/renderer_vulkan/vk_swapchain.h"\n'
+         '#ifdef DEKOPON_PROFILING\n'
+         '#include "video_core/gpu_thread.h"\n'
+         '#endif\n'),
+        ("    const bool use_vsync = Settings::values.use_vsync.GetValue();\n"
+         "    const bool size_changed",
+         "    bool use_vsync = Settings::values.use_vsync.GetValue();\n"
+         "#ifdef DEKOPON_PROFILING\n"
+         "    // MH4 Genesis S2-19: --no-vsync, see VideoCore::mh4g_no_vsync.\n"
+         "    use_vsync = use_vsync && !VideoCore::mh4g_no_vsync.load(std::memory_order_relaxed);\n"
+         "#endif\n"
+         "    const bool size_changed"),
     ],
     "src/video_core/renderer_vulkan/vk_rasterizer.cpp": [
         ('MICROPROFILE_DEFINE(Vulkan_VertexCompact, "Vulkan", "Vertex compaction", MP_RGB(160, 60, 200));\n',

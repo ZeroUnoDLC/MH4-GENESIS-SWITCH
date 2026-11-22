@@ -209,6 +209,8 @@ bool g_restore_async_gpu = false;
 bool g_saved_async_gpu = false;
 // --flush-no-wait (S2-18): the ceiling experiment of patches/0005, profiler builds only.
 bool g_flush_no_wait = false;
+// --no-vsync (S2-19): the swapchain behaves as if VSync were off; profiler builds only.
+bool g_no_vsync = false;
 bool g_guest_exited = false;
 std::chrono::steady_clock::time_point g_last_perf{};
 bool g_have_start = false;
@@ -272,6 +274,8 @@ void ParseArgs(int argc, char* argv[]) {
             g_async_gpu = true;
         } else if (std::strcmp(argv[i], "--flush-no-wait") == 0) {
             g_flush_no_wait = true;
+        } else if (std::strcmp(argv[i], "--no-vsync") == 0) {
+            g_no_vsync = true;
         }
     }
 }
@@ -321,8 +325,18 @@ bool ExitAfterGuest() {
 
 void BeforeLoad(Core::System& system) {
     if (g_cpu == Cpu::Default && !g_trace && !g_exit && !g_perf && !g_async_gpu &&
-        !g_flush_no_wait) {
+        !g_flush_no_wait && !g_no_vsync) {
         return;
+    }
+    if (g_no_vsync) {
+#ifdef DEKOPON_PROFILING
+        // Dekopon reads use_vsync every frame and saves it when a menu closes, so the swapchain
+        // gets its own switch instead of a changed setting.
+        VideoCore::mh4g_no_vsync.store(true, std::memory_order_relaxed);
+        std::printf("mh4g: no-vsync on (S2-19 experiment)\n");
+#else
+        std::printf("mh4g: --no-vsync needs the profiler build (PROF=1); ignored\n");
+#endif
     }
     if (g_flush_no_wait) {
 #ifdef DEKOPON_PROFILING
