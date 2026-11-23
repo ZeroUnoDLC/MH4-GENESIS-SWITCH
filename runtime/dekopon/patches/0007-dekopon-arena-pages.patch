@@ -1,0 +1,113 @@
+--- a/src/core/arm/dynarmic/horizon_fastmem.h
++++ b/src/core/arm/dynarmic/horizon_fastmem.h
+@@ -16,6 +16,14 @@
+ 
+ bool IsActive();
+ 
++// MH4 Genesis ADR-003 (M1): the active arena's map of guest pages, one byte per 4 KiB page,
++// nonzero while the arena mirrors exactly the memory that page's page table entry points to.
++// Code that cannot be fixed up after a fault (the recompiled CPU backend) tests it before
++// reaching guest memory through the arena. The memory system changes it on the emulation
++// thread only. nullptr while no arena is active.
++void SetActiveArenaPages(const std::uint8_t* pages);
++const std::uint8_t* ActiveArenaPages();
++
+ }  // namespace Core::HorizonFastmem
+ 
+ // True when fastmem is live and addr lands inside the active arena.
+--- a/src/core/arm/dynarmic/horizon_fastmem.cpp
++++ b/src/core/arm/dynarmic/horizon_fastmem.cpp
+@@ -9,6 +9,7 @@
+ namespace {
+ std::atomic<std::uintptr_t> g_arena_base{0};
+ std::atomic<std::size_t> g_arena_size{0};
++std::atomic<const std::uint8_t*> g_arena_pages{nullptr}; // MH4 Genesis ADR-003 (M1)
+ }  // namespace
+ 
+ namespace Core::HorizonFastmem {
+@@ -22,6 +23,14 @@
+     return g_arena_size.load(std::memory_order_acquire) != 0;
+ }
+ 
++void SetActiveArenaPages(const std::uint8_t* pages) {
++    g_arena_pages.store(pages, std::memory_order_release);
++}
++
++const std::uint8_t* ActiveArenaPages() {
++    return g_arena_pages.load(std::memory_order_acquire);
++}
++
+ }  // namespace Core::HorizonFastmem
+ 
+ extern "C" bool DekoponFastmemArenaContains(std::uintptr_t addr) {
+--- a/src/core/memory.cpp
++++ b/src/core/memory.cpp
+@@ -2,6 +2,7 @@
+ // Licensed under GPLv2 or any later version
+ // Refer to the license.txt file included.
+ 
++#include <algorithm>
+ #include <array>
+ #include <chrono>
+ #include <csignal>
+@@ -237,7 +238,15 @@
+     // The kernel needs the exact (dest, source) pair to unmap, and reconciliation needs the previous source,
+     // so it is tracked explicitly rather than recomputed.
+     std::vector<u8*> arena_shadow;
++    // MH4 Genesis ADR-003 (M1): one byte per page, nonzero while arena_shadow[p] is a live
++    // alias of exactly what the page table points to (Core::HorizonFastmem::ActiveArenaPages).
++    std::vector<u8> arena_pages;
+     LogThrottle arena_log_throttle;
++
++    void MarkArenaPages(u32 first, u32 last, bool mirrored) {
++        std::fill(arena_pages.begin() + first, arena_pages.begin() + last,
++                  static_cast<u8>(mirrored ? 1 : 0));
++    }
+ 
+     std::uintptr_t ArenaVA(u32 page) const {
+         return reinterpret_cast<std::uintptr_t>(arena_base) +
+@@ -286,6 +295,10 @@
+                 }
+                 ++k;
+             }
++            // MH4 Genesis ADR-003 (M1): out of the recompiled code's fast path before the
++            // alias goes, and still out if the unmap fails: that code then keeps using the page
++            // table, which already points to the new memory.
++            MarkArenaPages(p, k, false);
+             if (Core::Horizon::Arena::UnmapAlias(ArenaVA(p),
+                                                  reinterpret_cast<std::uintptr_t>(cur),
+                                                  static_cast<std::size_t>(k - p) *
+@@ -324,6 +337,7 @@
+                 for (u32 j = p; j < k; ++j) {
+                     arena_shadow[j] = des + static_cast<std::uint64_t>(j - p) * CITRA_PAGE_SIZE;
+                 }
++                MarkArenaPages(p, k, true); // MH4 Genesis ADR-003 (M1): mirrored now
+             } else if (const auto suppressed = arena_log_throttle.Acquire()) {
+                 LOG_ERROR(HW_Memory,
+                           "Could not map arena alias for guest page 0x{:08X} (+{} suppressed)",
+@@ -356,6 +370,7 @@
+         arena_handle = handle;
+         arena_size = ARENA_SIZE;
+         arena_shadow.assign(PAGE_TABLE_NUM_ENTRIES, nullptr);
++        arena_pages.assign(PAGE_TABLE_NUM_ENTRIES, 0);
+         for (auto& sp : page_table_list) {
+             if (sp.get() == &page_table) {
+                 fastmem_pt_shared = sp;
+@@ -364,6 +379,7 @@
+         }
+         fastmem_pt_raw = &page_table;
+         Core::HorizonFastmem::SetActiveArena(reinterpret_cast<std::uintptr_t>(base), ARENA_SIZE);
++        Core::HorizonFastmem::SetActiveArenaPages(arena_pages.data());
+         UpdateArenaRange(page_table, 0, PAGE_TABLE_NUM_ENTRIES);
+         LOG_INFO(HW_Memory, "Fastmem arena: 4096 MiB at 0x{:016X}",
+                  reinterpret_cast<std::uintptr_t>(base));
+@@ -380,6 +396,9 @@
+             return;
+         }
+         Core::HorizonFastmem::SetActiveArena(0, 0);
++        // MH4 Genesis ADR-003 (M1): nothing mirrored any more.
++        Core::HorizonFastmem::SetActiveArenaPages(nullptr);
++        std::fill(arena_pages.begin(), arena_pages.end(), static_cast<u8>(0));
+         for (u32 p = 0; p < PAGE_TABLE_NUM_ENTRIES;) {
+             u8* const src = arena_shadow[p];
+             if (!src) {

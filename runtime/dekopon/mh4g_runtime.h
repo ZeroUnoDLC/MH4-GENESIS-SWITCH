@@ -13,14 +13,17 @@ namespace MH4G {
 /// (print Azahar's performance statistics once a second), `--sync-gpu` (turn off Dekopon's async
 /// GPU thread, which the hybrid uses by default since ADR-002; `--async-gpu` is still accepted),
 /// `--async-shaders` (S2-24: Dekopon's async shader compilation for this run, without changing the
-/// user's settings), `--fastmem` (S3-01: Dekopon's fastmem arena for this run, the same way; the
-/// first AfterRunLoop prints whether the arena exists) and `--no-vsync` (S2-19, profiler builds
-/// only: the swapchain behaves as if VSync were off).
+/// user's settings), `--fastmem` and `--no-fastmem` (Dekopon's fastmem arena on or off for this
+/// run, the same way: S3-01 for any CPU; with `--cpu recomp` it is on unless `--no-fastmem`,
+/// because the recompiled code reaches guest RAM through it since S3-02, ADR-003 M1; the first
+/// AfterRunLoop prints whether the arena exists and how many pages it mirrors) and `--no-vsync`
+/// (S2-19, profiler builds only: the swapchain behaves as if VSync were off).
 /// The S2-18 and S2-21 experiments `--flush-no-wait` and `--dup-flush` became patches/0006.
 void ParseArgs(int argc, char* argv[]);
 
 /// Called by the emulation loop after every successful RunLoop. The first call puts the user's
-/// async GPU setting back, since the GPU already exists (ADR-002, step 2). With `--perf`, prints at
+/// async GPU setting back, since the GPU already exists (ADR-002, step 2), and the other settings
+/// the run changed (async shaders, fastmem). With `--perf`, prints at
 /// most once a second of wall time the statistics Dekopon computes every 30 guest VBlanks:
 /// emulation speed, VBlanks and GSP frames per second, where each VBlank interval went (S2-10), and
 /// the MiB malloc has handed out (`heap_mib`). `rest_ms` splits into `cpu_ms`, the guest code in the

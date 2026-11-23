@@ -6,9 +6,11 @@
 # Genesis tree at /mh4g read-only, and logs and artifacts at /out. See docs/EXPERIMENTOS.md (E13).
 #
 #   g06_hybrid.sh prepare       apply runtime/dekopon/patches (once), stage the inputs
-#   g06_hybrid.sh zones         re-apply only patches/0006 and 0005 to the Dekopon tree (ADR-002)
+#   g06_hybrid.sh zones         re-apply only patches/0006 and 0005 (ADR-002) and 0007 (ADR-003) to
+#                               the Dekopon tree
 #   g06_hybrid.sh port          re-stage only upstream's port/src with patches/0002
 #   g06_hybrid.sh runtime       re-stage only upstream's recomp runtime with 0004's recomp.h (S2-14)
+#                               and 0008 (ADR-003 M1)
 #   g06_hybrid.sh diag-runtime  that runtime plus patches/0003 (S2-12)
 #   g06_hybrid.sh build         configure and build citra_switch_nro with MH4G_RUNTIME_DIR
 #
@@ -43,26 +45,34 @@ PATCHES=/mh4g/runtime/dekopon/patches
 OUT=/out
 mkdir -p "$OUT"
 
-zones_patch() {
-    # On top of 0001: patches/0006, ADR-002's GPU synchronization for every build
-    # (tools/dekopon_gpu_sync.py), and over it 0005, the profiler's zones, reports and experiments
-    # (tools/dekopon_zones.py), which compile to nothing without ENABLE_ZONE_PROFILER. Neither
-    # touches 0001's files, so their files go back to the pinned commit and both are applied again
-    # whenever one of them changed. A stamp with both hashes avoids rewriting (and recompiling) the
-    # files otherwise. On its own (stage `zones`) it leaves the guest's C alone.
-    local sync="$PATCHES/0006-dekopon-gpu-sync.patch" zones="$PATCHES/0005-dekopon-gpu-zones.patch"
-    local stamp="$TREE/.mh4g-gpu-patches" want
-    want=$(sha256sum "$sync" "$zones" | cut -d' ' -f1 | tr '\n' ' ')
+tree_patches() {
+    # Patches over 0001 that touch none of its files, applied in order: their files go back to the
+    # pinned commit and all of them are applied again whenever one changed. A stamp with their
+    # hashes avoids rewriting (and recompiling) the files otherwise.
+    local stamp="$TREE/$1" want patch
+    shift
+    want=$(sha256sum "$@" | cut -d' ' -f1 | tr '\n' ' ')
     if [ "$(cat "$stamp" 2>/dev/null)" = "$want" ]; then
         return
     fi
     # shellcheck disable=SC2046 # one path per line, no spaces
-    git -C "$TREE" checkout -q -- $(sed -n 's|^+++ b/||p' "$sync" "$zones" | sort -u)
-    git -C "$TREE" apply --check "$sync"
-    git -C "$TREE" apply "$sync"
-    git -C "$TREE" apply --check "$zones"
-    git -C "$TREE" apply "$zones"
+    git -C "$TREE" checkout -q -- $(sed -n 's|^+++ b/||p' "$@" | sort -u)
+    for patch in "$@"; do
+        git -C "$TREE" apply --check "$patch"
+        git -C "$TREE" apply "$patch"
+    done
     echo "$want" > "$stamp"
+}
+
+zones_patch() {
+    # patches/0006, ADR-002's GPU synchronization for every build (tools/dekopon_gpu_sync.py), and
+    # over it 0005, the profiler's zones, reports and experiments (tools/dekopon_zones.py), which
+    # compile to nothing without ENABLE_ZONE_PROFILER. Apart, so that neither group rewrites the
+    # other's files: 0007, ADR-003's map of the pages the fastmem arena mirrors
+    # (tools/dekopon_fastmem.py). On its own (stage `zones`) it leaves the guest's C alone.
+    tree_patches .mh4g-gpu-patches "$PATCHES/0006-dekopon-gpu-sync.patch" \
+        "$PATCHES/0005-dekopon-gpu-zones.patch"
+    tree_patches .mh4g-fastmem-patches "$PATCHES/0007-dekopon-arena-pages.patch"
 }
 
 port_sources() {
@@ -77,13 +87,18 @@ port_sources() {
 
 runtime_sources() {
     # Upstream's recomp.h and rc_dll.c, with the runtime part of patches/0004 (S2-14: RC_TICKF,
-    # the page table copy, cold slow paths). The patch is relative to upstream's root.
+    # the page table copy, cold slow paths), relative to upstream's root, and over it 0008
+    # (ADR-003 M1: accesses through the fastmem arena, tools/recomp_arena.py), relative to the
+    # runtime's folder. A change here recompiles all of the game's C.
     rm -rf "$RUNTIME_ROOT" && mkdir -p "$RUNTIME"
     cp "$UPSTREAM_RUNTIME"/{recomp.h,rc_dll.c} "$RUNTIME/"
     local only="--include=tools/recomp/runtime/recomp.h"
     (cd "$RUNTIME_ROOT" && git apply "$only" --check "$PATCHES/0004-recomp-nzcv-liveness.patch" &&
         git apply "$only" "$PATCHES/0004-recomp-nzcv-liveness.patch")
+    (cd "$RUNTIME" && git apply --check "$PATCHES/0008-recomp-arena.patch" &&
+        git apply "$PATCHES/0008-recomp-arena.patch")
     grep -q "RC_TICKF" "$RUNTIME/recomp.h"
+    grep -q "RC_ARENA" "$RUNTIME/recomp.h"
 }
 
 prepare() {

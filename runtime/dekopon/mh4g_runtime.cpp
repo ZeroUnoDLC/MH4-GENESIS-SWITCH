@@ -13,6 +13,7 @@
 #include "arm_recomp.h"
 #include "common/settings.h"
 #include "core/arm/arm_interface.h"
+#include "core/arm/dynarmic/horizon_fastmem.h"
 #include "core/core.h"
 #include "core/core_timing.h"
 #include "core/hle/kernel/kernel.h"
@@ -213,11 +214,17 @@ bool g_saved_async_gpu = false;
 // The renderer and its pipeline cache copy the setting when they are built, inside System::Load.
 bool g_async_shaders = false;
 bool g_saved_async_shaders = false;
-// --fastmem (S3-01, ADR-003 stage 0): Dekopon's fastmem arena for this run, restored the same way.
-// Dekopon reads the setting only inside System::Load, when it builds the memory (MemorySystem,
-// aliasable guest RAM) and the arena (EnableFastmem).
-bool g_fastmem = false;
+// Dekopon's fastmem arena (ADR-003), for this run and restored the same way. With --cpu recomp it
+// is on (S3-02, M1: the recompiled code reaches guest RAM through it); --fastmem turns it on for
+// any CPU (S3-01) and --no-fastmem off, to compare. Dekopon reads the setting only inside
+// System::Load, when it builds the memory (MemorySystem, aliasable guest RAM) and the arena
+// (EnableFastmem).
+enum class Fastmem { Default, On, Off };
+Fastmem g_fastmem = Fastmem::Default;
+bool g_set_fastmem = false;
 bool g_saved_fastmem = false;
+std::size_t g_arena_pages = 0;
+unsigned g_arena_check = 0;
 // --no-vsync (S2-19): the swapchain behaves as if VSync were off; profiler builds only.
 bool g_no_vsync = false;
 bool g_guest_exited = false;
@@ -262,6 +269,30 @@ void ObserveSvc(Core::System& system, u32 imm) {
     std::fflush(stdout);
 }
 
+/// Says on stdout whether the fastmem arena exists (Dekopon only logs it to the SD card) and how
+/// many guest pages it mirrors: those the recompiled code reaches through it (ADR-003 M1). After
+/// the first call, only when the count changed.
+void PrintArena(Core::System& system, bool first) {
+    const auto process = system.Kernel().GetCurrentProcess();
+    const std::uintptr_t base =
+        process ? system.Memory().GetFastmemBase(*process->vm_manager.page_table) : 0;
+    const u8* const pages = base ? Core::HorizonFastmem::ActiveArenaPages() : nullptr;
+    std::size_t mirrored = 0;
+    if (pages) {
+        for (std::size_t p = 0; p < Memory::PAGE_TABLE_NUM_ENTRIES; ++p) {
+            mirrored += pages[p] != 0;
+        }
+    }
+    if (!first && mirrored == g_arena_pages) {
+        return;
+    }
+    g_arena_pages = mirrored;
+    std::printf("mh4g: fastmem arena %s, base 0x%llx, %zu pages mirrored (%zu MiB)%s\n",
+                base ? "active" : "NOT active", static_cast<unsigned long long>(base), mirrored,
+                mirrored / 256, g_cpu == Cpu::Recomp && pages ? ", used by the recompiled code" : "");
+    std::fflush(stdout);
+}
+
 } // namespace
 
 void ParseArgs(int argc, char* argv[]) {
@@ -286,7 +317,9 @@ void ParseArgs(int argc, char* argv[]) {
         } else if (std::strcmp(argv[i], "--async-shaders") == 0) {
             g_async_shaders = true;
         } else if (std::strcmp(argv[i], "--fastmem") == 0) {
-            g_fastmem = true;
+            g_fastmem = Fastmem::On;
+        } else if (std::strcmp(argv[i], "--no-fastmem") == 0) {
+            g_fastmem = Fastmem::Off;
         } else if (std::strcmp(argv[i], "--no-vsync") == 0) {
             g_no_vsync = true;
         }
@@ -300,15 +333,9 @@ void AfterRunLoop(Core::System& system) {
         if (g_async_shaders) {
             Settings::values.async_shader_compilation = g_saved_async_shaders;
         }
-        if (g_fastmem) {
+        if (g_set_fastmem) {
             Settings::values.fastmem = g_saved_fastmem;
-            // Dekopon only logs the arena to the SD card; say on stdout whether it exists.
-            const auto process = system.Kernel().GetCurrentProcess();
-            const std::uintptr_t base =
-                process ? system.Memory().GetFastmemBase(*process->vm_manager.page_table) : 0;
-            std::printf("mh4g: fastmem arena %s, base 0x%llx\n", base ? "active" : "NOT active",
-                        static_cast<unsigned long long>(base));
-            std::fflush(stdout);
+            PrintArena(system, true);
         }
         g_restore_async_gpu = false;
     }
@@ -339,6 +366,11 @@ void AfterRunLoop(Core::System& system) {
                 r.time_remaining * ms, r.time_cpu * ms, (r.time_remaining - r.time_cpu) * ms,
                 heap.in_use);
     std::fflush(stdout);
+    // The game maps memory after the first slice: say again how much the arena mirrors when it
+    // changes, looking every ~10 s because counting reads the whole 1 MiB map.
+    if (g_set_fastmem && ++g_arena_check % 10 == 0) {
+        PrintArena(system, false);
+    }
 }
 
 bool GuestExited() {
@@ -351,7 +383,7 @@ bool ExitAfterGuest() {
 
 void BeforeLoad(Core::System& system) {
     if (g_cpu == Cpu::Default && !g_trace && !g_exit && !g_perf && !g_sync_gpu && !g_no_vsync &&
-        !g_async_shaders && !g_fastmem) {
+        !g_async_shaders && g_fastmem == Fastmem::Default) {
         return;
     }
     if (g_no_vsync) {
@@ -370,10 +402,13 @@ void BeforeLoad(Core::System& system) {
         g_saved_async_shaders = Settings::values.async_shader_compilation.GetValue();
         Settings::values.async_shader_compilation = true;
     }
-    if (g_fastmem) {
+    g_set_fastmem = g_fastmem != Fastmem::Default || g_cpu == Cpu::Recomp;
+    if (g_set_fastmem) {
         g_saved_fastmem = Settings::values.fastmem.GetValue();
-        Settings::values.fastmem = true;
+        Settings::values.fastmem = g_fastmem != Fastmem::Off;
     }
+    g_arena_pages = 0;
+    g_arena_check = 0;
     g_restore_async_gpu = true;
     Kernel::SetSVCObserver(ObserveSvc);
     g_have_start = false;

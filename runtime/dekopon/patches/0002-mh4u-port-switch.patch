@@ -1,5 +1,5 @@
 diff --git a/arm_recomp.cpp b/arm_recomp.cpp
-index 3b1f352..c56c47a 100644
+index 3b1f352..02a24df 100644
 --- a/arm_recomp.cpp
 +++ b/arm_recomp.cpp
 @@ -1,6 +1,7 @@
@@ -10,7 +10,7 @@ index 3b1f352..c56c47a 100644
  #include <array>
  #include <cstdlib>
  #include <vector>
-@@ -8,15 +9,21 @@
+@@ -8,15 +9,24 @@
  
  #include "common/assert.h"
  #include "common/logging/log.h"
@@ -21,6 +21,9 @@ index 3b1f352..c56c47a 100644
  #include "core/core.h"
  #include "core/core_timing.h"
  #include "core/memory.h"
++#ifdef __SWITCH__
++#include "core/arm/dynarmic/horizon_fastmem.h"
++#endif
  #include "fiber.h"
 +#ifndef __SWITCH__
  #include "hooks.h"
@@ -32,7 +35,7 @@ index 3b1f352..c56c47a 100644
  
  // The C runtime contract; included last because it defines short macros (R, C_EQ, ...).
  extern "C" {
-@@ -25,6 +32,73 @@ void rc_slow_write(RCtx* ctx, u32 a, u32 v, u32 size);
+@@ -25,6 +35,73 @@ void rc_slow_write(RCtx* ctx, u32 a, u32 v, u32 size);
  u32 rc_slow_read(RCtx* ctx, u32 a, u32 size);
  }
  
@@ -106,7 +109,7 @@ index 3b1f352..c56c47a 100644
  namespace Port {
  
  namespace {
-@@ -43,8 +117,10 @@ std::unordered_map<u32, RFunc> g_functions;
+@@ -43,8 +120,10 @@ std::unordered_map<u32, RFunc> g_functions;
  // starts on core 0 before anything can have changed its code; a core that starts later, as
  // the threads the New 3DS's extra cores run, would see what Azahar's cheats wrote over it).
  bool g_code_checked = false;
@@ -117,7 +120,7 @@ index 3b1f352..c56c47a 100644
  /// rc_call_counts() of a diagnostic code library (-DRC_CALL_COUNTS), or null.
  using RCallCounts = u32 (*)(u32* out, u32 max);
  RCallCounts g_call_counts = nullptr;
-@@ -140,6 +216,7 @@ std::vector<std::pair<u32, u32>> ARM_Recomp::CallCounts() {
+@@ -140,6 +219,7 @@ std::vector<std::pair<u32, u32>> ARM_Recomp::CallCounts() {
      return counts;
  }
  
@@ -125,7 +128,7 @@ index 3b1f352..c56c47a 100644
  bool ARM_Recomp::LoadCode(const std::string& path, std::string& error) {
      auto library = std::make_unique<Common::DynamicLibrary>();
      if (!library->Load(path)) {
-@@ -187,6 +264,8 @@ bool ARM_Recomp::LoadCode(const std::string& path, std::string& error) {
+@@ -187,6 +267,8 @@ bool ARM_Recomp::LoadCode(const std::string& path, std::string& error) {
      return true;
  }
  
@@ -134,7 +137,7 @@ index 3b1f352..c56c47a 100644
  // ── execution ───────────────────────────────────────────────────────────────────────
  
  void ARM_Recomp::Run() {
-@@ -201,6 +280,7 @@ void ARM_Recomp::Execute(s64 budget) {
+@@ -201,6 +283,7 @@ void ARM_Recomp::Execute(s64 budget) {
      if (break_flag || HasFailed() || !loaded) {
          return;
      }
@@ -142,7 +145,7 @@ index 3b1f352..c56c47a 100644
      if (!host) {
          host = Fiber::FromCurrentThread(); // the emulation thread, created lazily
      }
-@@ -265,6 +345,7 @@ void ARM_Recomp::GuestMain() {
+@@ -265,6 +348,7 @@ void ARM_Recomp::GuestMain() {
  }
  
  void ARM_Recomp::YieldToHost() {
@@ -150,7 +153,7 @@ index 3b1f352..c56c47a 100644
      running->fiber->SwitchTo(*host);
  }
  
-@@ -292,6 +373,11 @@ void ARM_Recomp::Call(u32 target) {
+@@ -292,6 +376,11 @@ void ARM_Recomp::Call(u32 target) {
  // where it was or above. Slow, but the game keeps going; the address is logged so it can be
  // added to the next recompilation (--extra).
  void ARM_Recomp::Interpret(u32 target) {
@@ -162,7 +165,7 @@ index 3b1f352..c56c47a 100644
      if (missing_logged.insert(target).second) {
          LOG_WARNING(Core_ARM11, "interpreting {:08X}, which is not recompiled code (lr {:08X})",
                      target, ctx->r[14]);
-@@ -344,6 +430,7 @@ void ARM_Recomp::Interpret(u32 target) {
+@@ -344,6 +433,7 @@ void ARM_Recomp::Interpret(u32 target) {
      FromInterpreter();
      slice_start = ctx->budget = GetTimer().GetDowncount();
      rc_apply_rounding(ctx->fpscr);
@@ -170,7 +173,7 @@ index 3b1f352..c56c47a 100644
  }
  
  bool ARM_Recomp::ExitsThread() const {
-@@ -377,11 +464,14 @@ void ARM_Recomp::FromInterpreter() {
+@@ -377,11 +467,14 @@ void ARM_Recomp::FromInterpreter() {
  }
  
  void ARM_Recomp::Svc(u32 imm, u32 next_pc) {
@@ -185,7 +188,7 @@ index 3b1f352..c56c47a 100644
      if (imm == SVC_EXIT_THREAD || imm == SVC_EXIT_PROCESS) {
          running->finished = true;
          YieldToHost();
-@@ -390,10 +480,13 @@ void ARM_Recomp::Svc(u32 imm, u32 next_pc) {
+@@ -390,10 +483,13 @@ void ARM_Recomp::Svc(u32 imm, u32 next_pc) {
      if (reschedule || loaded != running_context) {
          // The kernel wants another thread (or another core) to run, or already switched
          // threads during the call: park this one until its context is loaded again.
@@ -199,7 +202,7 @@ index 3b1f352..c56c47a 100644
  }
  
  void ARM_Recomp::Budget() {
-@@ -403,6 +496,10 @@ void ARM_Recomp::Budget() {
+@@ -403,6 +499,10 @@ void ARM_Recomp::Budget() {
  
  void ARM_Recomp::Fail(std::string message) {
      LOG_CRITICAL(Core_ARM11, "recompiled code: {}", message);
@@ -210,7 +213,25 @@ index 3b1f352..c56c47a 100644
      failure = std::move(message);
      SetBreakFlag();
      running->finished = true;
-@@ -426,6 +523,8 @@ std::shared_ptr<Memory::PageTable> ARM_Recomp::GetPageTable() const {
+@@ -419,6 +519,17 @@ void ARM_Recomp::PrepareReschedule() {
+ void ARM_Recomp::SetPageTable(const std::shared_ptr<Memory::PageTable>& page_table_) {
+     page_table = page_table_;
+     ctx->pages = page_table ? page_table->GetPointerArray().data() : nullptr;
++#ifdef __SWITCH__
++    // MH4 Genesis ADR-003 (M1): Dekopon's fastmem arena for this page table, if it made
++    // one, and its map of the pages it mirrors; recomp.h reaches those pages at arena +
++    // guest address. Without an arena the map is all zeros, and every access takes the
++    // page table path as before.
++    static const std::vector<u8> no_arena(Memory::PAGE_TABLE_NUM_ENTRIES, 0);
++    const std::uintptr_t base = page_table ? memory.GetFastmemBase(*page_table) : 0;
++    const u8* const mirrored = base ? Core::HorizonFastmem::ActiveArenaPages() : nullptr;
++    ctx->arena = mirrored ? reinterpret_cast<u8*>(base) : nullptr;
++    ctx->arena_pages = mirrored ? mirrored : no_arena.data();
++#endif
+ }
+ 
+ std::shared_ptr<Memory::PageTable> ARM_Recomp::GetPageTable() const {
+@@ -426,6 +537,8 @@ std::shared_ptr<Memory::PageTable> ARM_Recomp::GetPageTable() const {
  }
  
  u32 ARM_Recomp::SlowRead(u32 addr, u32 size) {
@@ -219,7 +240,7 @@ index 3b1f352..c56c47a 100644
      const bool crosses = (addr & Memory::CITRA_PAGE_MASK) > Memory::CITRA_PAGE_SIZE - size;
      if (size == 1) {
          return memory.Read8(addr);
-@@ -441,6 +540,8 @@ u32 ARM_Recomp::SlowRead(u32 addr, u32 size) {
+@@ -441,6 +554,8 @@ u32 ARM_Recomp::SlowRead(u32 addr, u32 size) {
  }
  
  void ARM_Recomp::SlowWrite(u32 addr, u32 value, u32 size) {
@@ -228,7 +249,7 @@ index 3b1f352..c56c47a 100644
      const bool crosses = (addr & Memory::CITRA_PAGE_MASK) > Memory::CITRA_PAGE_SIZE - size;
      if (size == 1) {
          memory.Write8(addr, static_cast<u8>(value));
-@@ -606,34 +707,51 @@ void ARM_Recomp::LoadContext(const ThreadContext& tc) {
+@@ -606,34 +721,51 @@ void ARM_Recomp::LoadContext(const ThreadContext& tc) {
  
  extern "C" {
  

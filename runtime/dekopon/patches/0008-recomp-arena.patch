@@ -1,0 +1,117 @@
+diff --git a/recomp.h b/recomp.h
+index 36e4a82..4ee17f0 100755
+--- a/recomp.h
++++ b/recomp.h
+@@ -56,6 +56,11 @@ typedef struct RCtx {
+     void *user;
+     u32 expect_next;         /* return address for the next function entered by falling
+                                 into it (see RC_FALL_EXPECT); 0 = use LR */
++    /* MH4 Genesis ADR-003 (M1), RC_ARENA builds: the host's fastmem arena, where guest
++       address A lives at arena + A when arena_pages[A >> 12] is nonzero, and that map of
++       mirrored pages, never NULL (all zeros without an arena). Other builds ignore them. */
++    u8 *arena;
++    const u8 *arena_pages;
+ } RCtx;
+ 
+ typedef void (*RFunc)(RCtx *ctx);
+@@ -169,6 +174,78 @@ RC_INLINE void rc_hook_return(RCtx *ctx) {
+  * through the runtime's slow path. */
+ RC_COLD u32 rc_slow_read(RCtx *ctx, u32 a, u32 size);
+ RC_COLD void rc_slow_write(RCtx *ctx, u32 a, u32 v, u32 size);
++/* MH4 Genesis ADR-003 (M1): guest memory through the host's fastmem arena. Dekopon mirrors
++ * every page of ordinary guest RAM at arena + its guest address, and arena_pages[page] is nonzero
++ * while that mirror is exactly the memory the page table points to. The pages the GPU caches, I/O,
++ * unmapped pages and memory Dekopon doesn't alias have no mirror; they, and accesses that cross a
++ * page, take RC_PAGED's page table path out of line (rc_arena_miss_*) and then the runtime's slow
++ * path. A byte per page and not a bit: testing a byte is the same shift, load and branch as the
++ * page table's pointer test, a bit two instructions more, at 1.6 million access sites in the game
++ * (S3-02). The load no longer waits for the page table: its address is arena + A. The map only
++ * changes on the emulation thread, which is the one running this code. */
++#if defined(__SWITCH__) && !defined(RC_NO_ARENA)
++#define RC_ARENA 1
++#endif
++#ifdef RC_ARENA
++typedef struct RMem { u8 *arena; const u8 *pages; } RMem;
++RC_INLINE RMem rc_mem(const RCtx *ctx) {
++    RMem m;
++    m.arena = ctx->arena;
++    m.pages = ctx->arena_pages;
++    return m;
++}
++#ifndef RC_PAGES
++#define RC_PAGES rc_mem(ctx)
++#endif
++#define RC_MIRRORED(m, a) ((m).pages[(u32)(a) >> 12])
++#define RC_ARENA_HIT(m, a, n) RC_LIKELY(RC_MIRRORED(m, a) && ((u32)(a) & 0xFFF) <= 0x1000u - (n))
++static RC_COLD __attribute__((noinline, unused)) u32 rc_arena_miss_read(RCtx *ctx, u32 a, u32 n) {
++    u8 *const p = ctx->pages[a >> 12];
++    if (p && (a & 0xFFF) <= 0x1000u - n) {
++        const u8 *const q = p + (a & 0xFFF);
++        if (n == 4) { u32 v; memcpy(&v, q, 4); return v; }
++        if (n == 2) { u16 v; memcpy(&v, q, 2); return v; }
++        return *q;
++    }
++    return rc_slow_read(ctx, a, n);
++}
++static RC_COLD __attribute__((noinline, unused)) void rc_arena_miss_write(RCtx *ctx, u32 a, u32 v,
++                                                                         u32 n) {
++    u8 *const p = ctx->pages[a >> 12];
++    if (p && (a & 0xFFF) <= 0x1000u - n) {
++        u8 *const q = p + (a & 0xFFF);
++        if (n == 4) { memcpy(q, &v, 4); return; }
++        if (n == 2) { u16 h = (u16)v; memcpy(q, &h, 2); return; }
++        *q = (u8)v;
++        return;
++    }
++    rc_slow_write(ctx, a, v, n);
++}
++RC_INLINE u32 rc_rd32p(RCtx *ctx, RMem m, u32 a) {
++    if (RC_ARENA_HIT(m, a, 4)) { u32 v; memcpy(&v, m.arena + a, 4); return v; }
++    return rc_arena_miss_read(ctx, a, 4);
++}
++RC_INLINE u32 rc_rd16p(RCtx *ctx, RMem m, u32 a) {
++    if (RC_ARENA_HIT(m, a, 2)) { u16 v; memcpy(&v, m.arena + a, 2); return v; }
++    return rc_arena_miss_read(ctx, a, 2);
++}
++RC_INLINE u32 rc_rd8p(RCtx *ctx, RMem m, u32 a) {
++    if (RC_LIKELY(RC_MIRRORED(m, a))) return m.arena[a];
++    return rc_arena_miss_read(ctx, a, 1);
++}
++RC_INLINE void rc_wr32p(RCtx *ctx, RMem m, u32 a, u32 v) {
++    if (RC_ARENA_HIT(m, a, 4)) { memcpy(m.arena + a, &v, 4); return; }
++    rc_arena_miss_write(ctx, a, v, 4);
++}
++RC_INLINE void rc_wr16p(RCtx *ctx, RMem m, u32 a, u32 v) {
++    if (RC_ARENA_HIT(m, a, 2)) { u16 h = (u16)v; memcpy(m.arena + a, &h, 2); return; }
++    rc_arena_miss_write(ctx, a, v, 2);
++}
++RC_INLINE void rc_wr8p(RCtx *ctx, RMem m, u32 a, u32 v) {
++    if (RC_LIKELY(RC_MIRRORED(m, a))) { m.arena[a] = (u8)v; return; }
++    rc_arena_miss_write(ctx, a, v, 1);
++}
++#else
+ /* The page table: ctx->pages, or the copy that generated functions take on entry (RC_ENTRY,
+  * emit.py's LOCALS_PREAMBLE). It doesn't change while a function runs, but a store to guest
+  * memory may alias ctx->pages as far as the compiler knows, so without the copy it reloads the
+@@ -204,6 +281,7 @@ RC_INLINE void rc_wr8p(RCtx *ctx, u8 **p, u32 a, u32 v) {
+     if (RC_LIKELY(RC_PAGE_P(p, a) != 0)) { RC_PAGE_P(p, a)[a & 0xFFF] = (u8)v; return; }
+     rc_slow_write(ctx, a, v, 1);
+ }
++#endif /* RC_ARENA */
+ #define rd32(ctx, a) rc_rd32p((ctx), RC_PAGES, (a))
+ #define rd16(ctx, a) rc_rd16p((ctx), RC_PAGES, (a))
+ #define rd8(ctx, a) rc_rd8p((ctx), RC_PAGES, (a))
+@@ -648,7 +726,12 @@ RC_INLINE double rc_d2d(u32 fpscr, u64 a) { return u2d(RC_IN64(fpscr, a)); }
+  * previous function runs into without a call, that function's own return address. Returns
+  * leave their target in r15, so whoever made the outermost call can check where the guest
+  * really went (tail calls return through their callee). */
+-#ifdef RC_PAGED
++#ifdef RC_ARENA
++/* rc_pages: the function's copy of the arena and its page map (see RC_PAGES) */
++#define RC_ENTRY() const RMem rc_pages = rc_mem(ctx); (void)rc_pages; \
++    u32 rc_entry_lr = ctx->r[14]; \
++    if (ctx->expect_next) { rc_entry_lr = ctx->expect_next; ctx->expect_next = 0; }
++#elif defined(RC_PAGED)
+ /* rc_pages: the function's copy of the page table pointer (see RC_PAGES) */
+ #define RC_ENTRY() u8 **const rc_pages = ctx->pages; (void)rc_pages; u32 rc_entry_lr = ctx->r[14]; \
+     if (ctx->expect_next) { rc_entry_lr = ctx->expect_next; ctx->expect_next = 0; }

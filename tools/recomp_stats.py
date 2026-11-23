@@ -4,7 +4,10 @@ stages it. `git diff` in that copy is patches/0003-recomp-runtime-stats.patch. E
 RC_CALL_COUNTS, upstream's switch for diagnostic code libraries.
 
 S2-25 moved it to tools/ and onto 0004's recomp.h, whose paged memory accessors are
-rc_rd32p/rc_wr32p (with the function's local page table pointer) instead of rd32/wr32."""
+rc_rd32p/rc_wr32p (with the function's local page table pointer) instead of rd32/wr32.
+S3-02: the copy also has patches/0008 (tools/recomp_arena.py), whose RC_ARENA accessors take the
+arena and its page map (RMem) instead; both sets count. RC_STAT_SLOW_* still count only the
+runtime's slow path, not the accesses the arena misses and the page table serves."""
 import pathlib
 import sys
 
@@ -44,13 +47,14 @@ STATS = (
 
 def recomp_h(s):
     s = once(s, "/* ── memory ──", STATS + "/* ── memory ──")
-    for head in ("RC_INLINE u32 rc_rd32p(RCtx *ctx, u8 **p, u32 a) {\n",
-                 "RC_INLINE u32 rc_rd16p(RCtx *ctx, u8 **p, u32 a) {\n",
-                 "RC_INLINE u32 rc_rd8p(RCtx *ctx, u8 **p, u32 a) {\n",
-                 "RC_INLINE void rc_wr32p(RCtx *ctx, u8 **p, u32 a, u32 v) {\n",
-                 "RC_INLINE void rc_wr16p(RCtx *ctx, u8 **p, u32 a, u32 v) {\n",
-                 "RC_INLINE void rc_wr8p(RCtx *ctx, u8 **p, u32 a, u32 v) {\n"):
-        s = once(s, head, head + "    RC_STAT(RC_STAT_MEM);\n")
+    for mem in ("u8 **p", "RMem m"):
+        for head in (f"RC_INLINE u32 rc_rd32p(RCtx *ctx, {mem}, u32 a) {{\n",
+                     f"RC_INLINE u32 rc_rd16p(RCtx *ctx, {mem}, u32 a) {{\n",
+                     f"RC_INLINE u32 rc_rd8p(RCtx *ctx, {mem}, u32 a) {{\n",
+                     f"RC_INLINE void rc_wr32p(RCtx *ctx, {mem}, u32 a, u32 v) {{\n",
+                     f"RC_INLINE void rc_wr16p(RCtx *ctx, {mem}, u32 a, u32 v) {{\n",
+                     f"RC_INLINE void rc_wr8p(RCtx *ctx, {mem}, u32 a, u32 v) {{\n"):
+            s = once(s, head, head + "    RC_STAT(RC_STAT_MEM);\n")
     s = once(s, "#define RC_ICALL(t) do { static u32 ic_t_ = 1;",
              "#define RC_ICALL(t) do { RC_STAT(RC_STAT_ICALL); static u32 ic_t_ = 1;")
     # S2-13: VFP helpers (the two binary-operation macros cover vadd/vsub/vmul/vdiv).

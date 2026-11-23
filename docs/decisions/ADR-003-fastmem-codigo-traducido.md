@@ -1,6 +1,6 @@
 # ADR 003 · *Fastmem* para el código traducido
 
-**Estado:** aceptada por el director el 2026-11-23, con M1 en tres etapas (la 2, condicional), como primera línea del [sprint 3](../roadmap/SPRINT-03.md). Cambia cómo el código traducido ve la memoria del invitado, que según `AGENTS.md` es una decisión de arquitectura.
+**Estado:** aceptada por el director el 2026-11-23, con M1 en tres etapas (la 2, condicional), como primera línea del [sprint 3](../roadmap/SPRINT-03.md). Cambia cómo el código traducido ve la memoria del invitado, que según `AGENTS.md` es una decisión de arquitectura. La etapa 0 se cumplió en E46. La etapa 1 está implementada (S3-02) y espera su prueba en la consola.
 
 **Contexto.** En el mapa grande, la CPU del juego no llega a tiempo real: ~16 ms por VBlank y ~84 % de velocidad (E43, E44). E45 muestra que el aumento frente a la aldea es volumen de código: ×1,83 llamadas y ×1,65 accesos a memoria (750 000 por VBlank), repartidos en cientos de funciones. La VFP crece ×1,29 y las salidas al host poco. Para llegar a tiempo real hacen falta ~3 ms menos de CPU por VBlank.
 
@@ -34,6 +34,22 @@ Son ~8 instrucciones por acceso (E25), más un fallo de caché cuando la entrada
    - accesos en ensamblador en línea, con una tabla de excepciones al estilo de Linux (`__ex_table`) que lleve cada sitio que falla a su arreglo;
    - un enlace en `HorizonExceptionDispatch` antes de Dynarmic;
    - mapear en sólo lectura las páginas cacheadas que la GPU no escribe, para no fallar miles de veces por VBlank. Que Horizon permita ese mapeo de sólo lectura sobre un alias está por comprobar.
+
+**Implementación de la etapa 1 (S3-02).** Cuatro parches, cada uno con su generador en `tools/`:
+- **`0007` (`dekopon_fastmem.py`)**, en Dekopon: `UpdateArenaRange` mantiene un **mapa de un byte por página** (1 MiB). Apaga una tanda de páginas antes de quitar su alias, y si el `UnmapAlias` falla, la tanda queda apagada. Las enciende después de un `MapAlias` correcto. `Core::HorizonFastmem` publica el mapa junto a la arena activa, así que `core/memory.h`, que incluyen 61 ficheros, no cambia.
+- **`0002` (`port_switch.py`)**, en el puente de la CPU: `SetPageTable` copia la base de la arena y el mapa en dos campos nuevos de `RCtx`. `System::Load` llama a `EnableFastmem` antes de `SetCurrentProcess`, así que los núcleos ya ven la arena. El generador reproduce el `0002` anterior byte a byte y quedó versionado.
+- **`0008` (`recomp_arena.py`)**, en el `recomp.h` de `0004`, sólo con `RC_PAGED` en Switch (`RC_ARENA`):
+  - cada acceso mira el byte de su página y lee o escribe en `arena + dirección`;
+  - si no hay byte o el acceso cruza de página, va fuera de línea por la tabla de páginas (`rc_arena_miss_*`) y después por el camino lento de siempre.
+
+  El C generado no se vuelve a emitir: ya redefine `RC_PAGES` como `rc_pages`, la copia que toma `RC_ENTRY`, y esa copia pasa a ser la arena y su mapa.
+- **`0003` (`recomp_stats.py`)** cuenta los accesos de los dos juegos de accesores.
+
+**Un byte por página, no un bit.** Este es el único cambio frente a la decisión. El C del juego tiene **1,6 millones de accesos** (927 782 `rd32` y 506 397 `wr32`, entre otros). Comprobar un bit en AArch64 cuesta cinco instrucciones: desplazamiento, carga, extracción del índice, desplazamiento por registro y salto. Comprobar un byte cuesta tres, las mismas que la comprobación del puntero de hoy. El bit sumaría unos 12,8 MB de código justo donde E45 señala el volumen de código. Una sonda sintética compilada como el C del juego (`-O1`, devkitA64) da **las mismas 7 instrucciones por acceso de 4 bytes que la tabla de páginas**, y una menos en los de 1 byte, porque la arena no necesita separar el desplazamiento dentro de la página. Además, la carga del dato ya no depende de la carga de la tabla: su dirección es `arena + A`, así que el procesador la emite en paralelo con la comprobación. El mapa de 1 MiB sigue siendo ocho veces menor que la tabla. Su parte caliente es pequeña: 30 MiB de memoria tocada ocupan ~7,5 KiB del mapa, frente a ~60 KiB de la tabla.
+
+**Por defecto.** El híbrido con `--cpu recomp` activa el `fastmem` de Dekopon para la corrida y restaura el valor del usuario, como en S2-16. `--no-fastmem` lo apaga para comparar. Sin arena, el mapa queda a cero y cada acceso sale de línea hacia la tabla de páginas, así que va más lento que antes de S3-02. El primer `AfterRunLoop` imprime cuántas páginas espeja la arena, y con `--perf` vuelve a imprimirlo, cada ~10 s, cuando el número cambia.
+
+**Límite conocido.** Cargar un estado guardado de Dekopon reescribe los punteros de la tabla sin pasar por `UpdateArenaRange`. Al *fastmem* de Dynarmic le pasa lo mismo. El resto de escrituras sí pasa por esa función: `MapPages`, los puntos de observación, `RasterizerMarkRegionCached` y `VMManager::Reset`, que llega a ella a través de `UnmapRegion`. El híbrido no usa estados guardados.
 
 **Alternativas.**
 - **M1 (propuesta):** quita del camino rápido la tabla de 8 MiB y conserva una comprobación barata sobre una tabla 64 veces menor. Es el riesgo más bajo:
