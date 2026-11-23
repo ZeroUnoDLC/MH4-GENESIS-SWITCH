@@ -1,6 +1,6 @@
 # ADR 003 · *Fastmem* para el código traducido
 
-**Estado:** aceptada por el director el 2026-11-23, con M1 en tres etapas (la 2, condicional), como primera línea del [sprint 3](../roadmap/SPRINT-03.md). Cambia cómo el código traducido ve la memoria del invitado, que según `AGENTS.md` es una decisión de arquitectura. La etapa 0 se cumplió en E46. La etapa 1 está implementada (S3-02) y espera su prueba en la consola.
+**Estado:** aceptada por el director el 2026-11-23, con M1 en tres etapas (la 2, condicional), como primera línea del [sprint 3](../roadmap/SPRINT-03.md). Cambia cómo el código traducido ve la memoria del invitado, que según `AGENTS.md` es una decisión de arquitectura. La etapa 0 se cumplió en E46. La etapa 1 (S3-02) es correcta, pero no acelera el mapa grande (E47), así que **se reabre** por su condición de revisión: falta decidir la etapa 2.
 
 **Contexto.** En el mapa grande, la CPU del juego no llega a tiempo real: ~16 ms por VBlank y ~84 % de velocidad (E43, E44). E45 muestra que el aumento frente a la aldea es volumen de código: ×1,83 llamadas y ×1,65 accesos a memoria (750 000 por VBlank), repartidos en cientos de funciones. La VFP crece ×1,29 y las salidas al host poco. Para llegar a tiempo real hacen falta ~3 ms menos de CPU por VBlank.
 
@@ -50,6 +50,12 @@ Son ~8 instrucciones por acceso (E25), más un fallo de caché cuando la entrada
 **Por defecto.** El híbrido con `--cpu recomp` activa el `fastmem` de Dekopon para la corrida y restaura el valor del usuario, como en S2-16. `--no-fastmem` lo apaga para comparar. Sin arena, el mapa queda a cero y cada acceso sale de línea hacia la tabla de páginas, así que va más lento que antes de S3-02. El primer `AfterRunLoop` imprime cuántas páginas espeja la arena, y con `--perf` vuelve a imprimirlo, cada ~10 s, cuando el número cambia.
 
 **Límite conocido.** Cargar un estado guardado de Dekopon reescribe los punteros de la tabla sin pasar por `UpdateArenaRange`. Al *fastmem* de Dynarmic le pasa lo mismo. El resto de escrituras sí pasa por esa función: `MapPages`, los puntos de observación, `RasterizerMarkRegionCached` y `VMManager::Reset`, que llega a ella a través de `UnmapRegion`. El híbrido no usa estados guardados.
+
+**Resultado de la etapa 1 (E47).** En la consola, M1 corre sin errores ni paradas. La comparación A/B se hizo con el NRO de E46 (la misma memoria del invitado, accesos por la tabla de páginas), quieto en los mismos puntos:
+- **Zona lenta del mapa grande:** `cpu_ms` por VBlank de 15,733 ± 0,015 con E46 y de **15,740 ± 0,011 con M1, es decir, 0,0 %**.
+- **Aldea:** −1,6 % por cuadro del juego.
+
+Así que la hipótesis del contexto era falsa. La carga de la tabla de 8 MiB y su espera no eran el coste, porque el procesador ya las ocultaba fuera de orden. La cifra de ~25–30 ns por acceso de E45 es `cpu_ms` dividido por los accesos, que incluye todo el código; no mide lo que cuesta un acceso. Lo que M1 no cambia son las 7 instrucciones de cada acceso, y eso es lo único que M2 quitaría (quedarían 1 o 2). M1 se mantiene activado por defecto: es correcto, gana un poco en la aldea y es la base que necesita M2 (la arena y su mapa).
 
 **Alternativas.**
 - **M1 (propuesta):** quita del camino rápido la tabla de 8 MiB y conserva una comprobación barata sobre una tabla 64 veces menor. Es el riesgo más bajo:

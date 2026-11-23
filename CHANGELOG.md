@@ -1,5 +1,9 @@
 # Historial
 
+## 2026-11-23 · S3-02: el código traducido accede a la memoria por la arena *fastmem*
+
+Con `--cpu recomp`, el híbrido activa la arena *fastmem* de Dekopon. Las 40 562 funciones traducidas leen y escriben la memoria del invitado en `arena + dirección`, mirando un mapa de un byte por página, sin pasar por la tabla de páginas. Corre sin errores ni paradas. En una comparación quieta contra el NRO anterior, la aldea gasta un 1,6 % menos de CPU por cuadro, y la zona lenta del mapa grande no cambia (15,7 ms por VBlank, 88 % de velocidad). `--no-fastmem` la apaga. [E47](docs/EXPERIMENTOS.md)
+
 ## 2026-11-23 · S2-24: sin tirones por shaders nuevos
 
 Los congelamientos de medio segundo tenían dos causas: la compilación de shaders la primera vez que aparece un efecto (el primer golpe a un monstruo) y la carga de texturas al cambiar de zona. Con la compilación asíncrona de Dekopon (`--async-shaders`), los shaders se compilan sin frenar el juego. Además, ahora los dibujos chicos (iluminación, pantalla completa) esperan su shader, como hace Azahar fuera de Switch, para que no aparezcan zonas oscuras. En zonas nuevas, 8,6 s de compilación ya no congelan nada. Queda algún parpadeo ocasional la primera vez que aparece cada efecto. [E42–E44](docs/EXPERIMENTOS.md)
