@@ -50,10 +50,10 @@ index c304607..930a3bc 100644
  
  /* Diagnostic builds only: the functions that have run so far, as (address, calls) pairs in
 diff --git a/recomp.h b/recomp.h
-index 4c1578c..82ad449 100644
+index 36e4a82..1b704bb 100755
 --- a/recomp.h
 +++ b/recomp.h
-@@ -150,6 +150,21 @@ RC_INLINE void rc_hook_return(RCtx *ctx) {
+@@ -162,6 +162,21 @@ RC_INLINE void rc_hook_return(RCtx *ctx) {
      ctx->r[15] = ret;
  }
  
@@ -75,40 +75,40 @@ index 4c1578c..82ad449 100644
  /* ── memory ────────────────────────────────────────────────────────────── */
  #ifdef RC_PAGED
  /* Guest memory through a page table (e.g. Azahar's PageTable::pointers.raw). Pages that
-@@ -160,26 +175,32 @@ void rc_slow_write(RCtx *ctx, u32 a, u32 v, u32 size);
- #define RC_PAGE(a) (ctx->pages[(u32)(a) >> 12])
- #define RC_FAST(a, n) (RC_PAGE(a) && ((u32)(a) & 0xFFF) <= 0x1000u - (n))
- RC_INLINE u32 rd32(RCtx *ctx, u32 a) {
+@@ -181,26 +196,32 @@ RC_COLD void rc_slow_write(RCtx *ctx, u32 a, u32 v, u32 size);
+ #define RC_PAGE(a) RC_PAGE_P(RC_PAGES, a)
+ #define RC_FAST(a, n) RC_FAST_P(RC_PAGES, a, n)
+ RC_INLINE u32 rc_rd32p(RCtx *ctx, u8 **p, u32 a) {
 +    RC_STAT(RC_STAT_MEM);
-     if (RC_FAST(a, 4)) { u32 v; memcpy(&v, RC_PAGE(a) + (a & 0xFFF), 4); return v; }
+     if (RC_FAST_P(p, a, 4)) { u32 v; memcpy(&v, RC_PAGE_P(p, a) + (a & 0xFFF), 4); return v; }
      return rc_slow_read(ctx, a, 4);
  }
- RC_INLINE u32 rd16(RCtx *ctx, u32 a) {
+ RC_INLINE u32 rc_rd16p(RCtx *ctx, u8 **p, u32 a) {
 +    RC_STAT(RC_STAT_MEM);
-     if (RC_FAST(a, 2)) { u16 v; memcpy(&v, RC_PAGE(a) + (a & 0xFFF), 2); return v; }
+     if (RC_FAST_P(p, a, 2)) { u16 v; memcpy(&v, RC_PAGE_P(p, a) + (a & 0xFFF), 2); return v; }
      return rc_slow_read(ctx, a, 2);
  }
- RC_INLINE u32 rd8(RCtx *ctx, u32 a) {
+ RC_INLINE u32 rc_rd8p(RCtx *ctx, u8 **p, u32 a) {
 +    RC_STAT(RC_STAT_MEM);
-     if (RC_PAGE(a)) return RC_PAGE(a)[a & 0xFFF];
+     if (RC_LIKELY(RC_PAGE_P(p, a) != 0)) return RC_PAGE_P(p, a)[a & 0xFFF];
      return rc_slow_read(ctx, a, 1);
  }
- RC_INLINE void wr32(RCtx *ctx, u32 a, u32 v) {
+ RC_INLINE void rc_wr32p(RCtx *ctx, u8 **p, u32 a, u32 v) {
 +    RC_STAT(RC_STAT_MEM);
-     if (RC_FAST(a, 4)) { memcpy(RC_PAGE(a) + (a & 0xFFF), &v, 4); return; }
+     if (RC_FAST_P(p, a, 4)) { memcpy(RC_PAGE_P(p, a) + (a & 0xFFF), &v, 4); return; }
      rc_slow_write(ctx, a, v, 4);
  }
- RC_INLINE void wr16(RCtx *ctx, u32 a, u32 v) {
+ RC_INLINE void rc_wr16p(RCtx *ctx, u8 **p, u32 a, u32 v) {
 +    RC_STAT(RC_STAT_MEM);
-     if (RC_FAST(a, 2)) { u16 h = (u16)v; memcpy(RC_PAGE(a) + (a & 0xFFF), &h, 2); return; }
+     if (RC_FAST_P(p, a, 2)) { u16 h = (u16)v; memcpy(RC_PAGE_P(p, a) + (a & 0xFFF), &h, 2); return; }
      rc_slow_write(ctx, a, v, 2);
  }
- RC_INLINE void wr8(RCtx *ctx, u32 a, u32 v) {
+ RC_INLINE void rc_wr8p(RCtx *ctx, u8 **p, u32 a, u32 v) {
 +    RC_STAT(RC_STAT_MEM);
-     if (RC_PAGE(a)) { RC_PAGE(a)[a & 0xFFF] = (u8)v; return; }
+     if (RC_LIKELY(RC_PAGE_P(p, a) != 0)) { RC_PAGE_P(p, a)[a & 0xFFF] = (u8)v; return; }
      rc_slow_write(ctx, a, v, 1);
  }
-@@ -448,7 +469,10 @@ RC_INLINE void rc_apply_fpscr(u32 fpscr) {
+@@ -476,7 +497,10 @@ RC_INLINE void rc_apply_fpscr(u32 fpscr) {
  RC_INLINE void rc_write_fpscr(RCtx *ctx, u32 v) {
      const u32 old = ctx->fpscr;
      ctx->fpscr = v & RC_FPSCR_WRITABLE;
@@ -120,7 +120,7 @@ index 4c1578c..82ad449 100644
  }
  
  RC_INLINE u32 f2u(float f) { u32 u; memcpy(&u, &f, 4); return u; }
-@@ -512,6 +536,7 @@ RC_INLINE u64 rc_nan_result64(u32 fpscr, u64 a, u64 b) {
+@@ -540,6 +564,7 @@ RC_INLINE u64 rc_nan_result64(u32 fpscr, u64 a, u64 b) {
  
  #define RC_VFP_BIN32(name, expr)                                                       \
      RC_INLINE u32 name(u32 fpscr, u32 a, u32 b) {                                      \
@@ -128,7 +128,7 @@ index 4c1578c..82ad449 100644
          float x = u2f(RC_IN32(fpscr, a)), y = u2f(RC_IN32(fpscr, b));                  \
          float r = (expr); u32 ru = f2u(r);                                             \
          if (__builtin_expect(rc_isnan32(ru), 0)) return rc_nan_result32(fpscr, a, b);  \
-@@ -519,6 +544,7 @@ RC_INLINE u64 rc_nan_result64(u32 fpscr, u64 a, u64 b) {
+@@ -547,6 +572,7 @@ RC_INLINE u64 rc_nan_result64(u32 fpscr, u64 a, u64 b) {
      }
  #define RC_VFP_BIN64(name, expr)                                                       \
      RC_INLINE u64 name(u32 fpscr, u64 a, u64 b) {                                      \
@@ -136,7 +136,7 @@ index 4c1578c..82ad449 100644
          double x = u2d(RC_IN64(fpscr, a)), y = u2d(RC_IN64(fpscr, b));                 \
          double r = (expr); u64 ru = d2u(r);                                            \
          if (__builtin_expect(rc_isnan64(ru), 0)) return rc_nan_result64(fpscr, a, b);  \
-@@ -539,12 +565,14 @@ RC_INLINE u32 vabs32(u32 a) { return a & 0x7FFFFFFFu; }
+@@ -567,12 +593,14 @@ RC_INLINE u32 vabs32(u32 a) { return a & 0x7FFFFFFFu; }
  RC_INLINE u64 vabs64(u64 a) { return a & 0x7FFFFFFFFFFFFFFFull; }
  
  RC_INLINE u32 vsqrt32(u32 fpscr, u32 a) {
@@ -151,7 +151,7 @@ index 4c1578c..82ad449 100644
      a = rc_ftz64(fpscr, a);
      if (rc_isnan64(a)) return (fpscr & RC_FPSCR_DN) ? RC_DEFAULT_NAN64 : (rc_issnan64(a) ? a | 0x0008000000000000ull : a);
      if ((a >> 63) && (a & 0x7FFFFFFFFFFFFFFFull)) return RC_DEFAULT_NAN64;
-@@ -553,6 +581,7 @@ RC_INLINE u64 vsqrt64(u32 fpscr, u64 a) {
+@@ -581,6 +609,7 @@ RC_INLINE u64 vsqrt64(u32 fpscr, u64 a) {
  
  /* compare: returns NZCV nibble (FPSCR[31:28]) */
  RC_INLINE u32 vcmp32(u32 fpscr, u32 a, u32 b) {
@@ -159,7 +159,7 @@ index 4c1578c..82ad449 100644
      a = rc_ftz32(fpscr, a); b = rc_ftz32(fpscr, b);   /* compares see the flushed values either way */
      if (rc_isnan32(a) || rc_isnan32(b)) return 0x3;
      float x = u2f(a), y = u2f(b);
-@@ -560,6 +589,7 @@ RC_INLINE u32 vcmp32(u32 fpscr, u32 a, u32 b) {
+@@ -588,6 +617,7 @@ RC_INLINE u32 vcmp32(u32 fpscr, u32 a, u32 b) {
      return x < y ? 0x8 : 0x2;
  }
  RC_INLINE u32 vcmp64(u32 fpscr, u64 a, u64 b) {
@@ -167,7 +167,7 @@ index 4c1578c..82ad449 100644
      a = rc_ftz64(fpscr, a); b = rc_ftz64(fpscr, b);
      if (rc_isnan64(a) || rc_isnan64(b)) return 0x3;
      double x = u2d(a), y = u2d(b);
-@@ -570,6 +600,7 @@ RC_INLINE u32 vcmp64(u32 fpscr, u64 a, u64 b) {
+@@ -598,6 +628,7 @@ RC_INLINE u32 vcmp64(u32 fpscr, u64 a, u64 b) {
  
  /* conversions */
  RC_INLINE u64 vcvt_f64_f32(u32 fpscr, u32 a) {
@@ -175,7 +175,7 @@ index 4c1578c..82ad449 100644
      a = RC_IN32(fpscr, a);
      if (rc_isnan32(a)) {
          if (fpscr & RC_FPSCR_DN) return RC_DEFAULT_NAN64;
-@@ -580,6 +611,7 @@ RC_INLINE u64 vcvt_f64_f32(u32 fpscr, u32 a) {
+@@ -608,6 +639,7 @@ RC_INLINE u64 vcvt_f64_f32(u32 fpscr, u32 a) {
      return d2u((double)u2f(a));
  }
  RC_INLINE u32 vcvt_f32_f64(u32 fpscr, u64 a) {
@@ -183,7 +183,7 @@ index 4c1578c..82ad449 100644
      a = RC_IN64(fpscr, a);
      if (rc_isnan64(a)) {
          if (fpscr & RC_FPSCR_DN) return RC_DEFAULT_NAN32;
-@@ -591,6 +623,7 @@ RC_INLINE u32 vcvt_f32_f64(u32 fpscr, u64 a) {
+@@ -619,6 +651,7 @@ RC_INLINE u32 vcvt_f32_f64(u32 fpscr, u64 a) {
  }
  /* float -> int, saturating; rz=1 round toward zero, else round to nearest even */
  RC_INLINE u32 rc_f2s(double x, int rz) {
@@ -191,7 +191,7 @@ index 4c1578c..82ad449 100644
      if (x != x) return 0;
      double r = rz ? trunc(x) : nearbyint(x);
      if (r >= 2147483648.0) return 0x7FFFFFFFu;
-@@ -598,6 +631,7 @@ RC_INLINE u32 rc_f2s(double x, int rz) {
+@@ -626,6 +659,7 @@ RC_INLINE u32 rc_f2s(double x, int rz) {
      return (u32)(s32)r;
  }
  RC_INLINE u32 rc_f2u(double x, int rz) {
@@ -199,7 +199,7 @@ index 4c1578c..82ad449 100644
      if (x != x) return 0;
      double r = rz ? trunc(x) : nearbyint(x);
      if (r >= 4294967296.0) return 0xFFFFFFFFu;
-@@ -613,7 +647,7 @@ RC_INLINE double rc_d2d(u32 fpscr, u64 a) { return u2d(RC_IN64(fpscr, a)); }
+@@ -641,7 +675,7 @@ RC_INLINE double rc_d2d(u32 fpscr, u64 a) { return u2d(RC_IN64(fpscr, a)); }
  #define RC_RET_TO(v) do { u32 _rv = (v); RC_FLUSH(); ctx->r[15] = _rv; return; } while (0)
  
  /* Indirect call through a per-site inline cache (one target remembered per call site). */
