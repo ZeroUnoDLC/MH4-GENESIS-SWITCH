@@ -12,12 +12,17 @@
 #   g06_hybrid.sh runtime       re-stage only upstream's recomp runtime with 0004's recomp.h (S2-14)
 #                               and 0008 (ADR-003 M1)
 #   g06_hybrid.sh diag-runtime  that runtime plus patches/0003 (S2-12)
+#   g06_hybrid.sh probe-runtime that runtime plus patches/0009 (S3-02b experiment)
 #   g06_hybrid.sh build         configure and build citra_switch_nro with MH4G_RUNTIME_DIR
 #
 # DIAG=1 builds the S2-12 diagnostic NRO (MH4G_RC_STATS, the runtime of diag-runtime) in its own
 # build directory, so the normal build keeps its objects. It needs the inputs of prepare.
 # PROF=1 builds the S2-15 NRO with Dekopon's zone profiler (ENABLE_ZONE_PROFILER, plus the zones
 # and S2-17's wait report of patches/0005) in another directory; both go to stdout every 10 s.
+# PROBE=N (1 or 2) builds the S3-02b experiment in the normal build directory: N extra page checks
+# per guest memory access, with the runtime of probe-runtime. Its C has other flags, so the next
+# normal build compiles the game's C again. Every stage that rewrites the runtime (runtime,
+# prepare) also recompiles it, because the files get new times.
 # The game's C for S2-14 and later comes from upstream's tools with patches/0004 applied
 # (tools/emit_game.py); 0004's recomp.h also compiles C emitted without it.
 #
@@ -41,6 +46,8 @@ UPSTREAM_RUNTIME=/g04/mh4u/tools/recomp/runtime
 RUNTIME_ROOT=/work/g06-runtime
 RUNTIME=$RUNTIME_ROOT/tools/recomp/runtime
 DIAG_RUNTIME=/work/g06-runtime-diag
+PROBE_RUNTIME=/work/g06-runtime-probe
+PROBE=${PROBE:-0}
 PATCHES=/mh4g/runtime/dekopon/patches
 OUT=/out
 mkdir -p "$OUT"
@@ -141,6 +148,16 @@ diag_runtime() {
     (cd "$DIAG_RUNTIME" && sha256sum ./*) > "$OUT/$NAME-diag-runtime.txt"
 }
 
+probe_runtime() {
+    # The runtime of runtime_sources with S3-02b's extra page checks (all under RC_ACCESS_PROBE).
+    test -f "$RUNTIME/recomp.h"
+    rm -rf "$PROBE_RUNTIME" && mkdir -p "$PROBE_RUNTIME"
+    cp "$RUNTIME"/{recomp.h,rc_dll.c} "$PROBE_RUNTIME/"
+    (cd "$PROBE_RUNTIME" && git apply --check "$PATCHES/0009-recomp-access-probe.patch" &&
+        git apply "$PATCHES/0009-recomp-access-probe.patch")
+    (cd "$PROBE_RUNTIME" && sha256sum ./*) > "$OUT/$NAME-probe-runtime.txt"
+}
+
 build() {
     export SOURCE_DATE_EPOCH
     SOURCE_DATE_EPOCH=$(git -C "$TREE" log -1 --format=%ct)
@@ -156,13 +173,21 @@ build() {
     if [ "$PROF" = 1 ]; then
         dir="$TREE/build/switch-prof" prof=ON
     fi
+    if [ "$PROBE" != 0 ]; then
+        if [ "$DIAG" = 1 ] || [ "$PROF" = 1 ]; then
+            echo "PROBE is a production build: not with DIAG=1 or PROF=1" >&2
+            exit 2
+        fi
+        runtime="$PROBE_RUNTIME"
+        grep -q "RC_ACCESS_PROBE" "$PROBE_RUNTIME/recomp.h"
+    fi
     cmake -S "$TREE" -B "$dir" -G Ninja \
         -DCMAKE_TOOLCHAIN_FILE="$DEVKITPRO/cmake/Switch.cmake" -DCMAKE_BUILD_TYPE=Release \
         -DCMAKE_POLICY_VERSION_MINIMUM=3.5 -DNXVK_ROOT=/work/nxvk -DENABLE_LSFG=OFF \
         -DCMAKE_EXE_LINKER_FLAGS_RELEASE="-Wl,-Map=$dir/citra_switch.map" \
         -DMH4G_RUNTIME_DIR=/mh4g/runtime/dekopon -DMH4G_PORT_SRC="$PORT" \
         -DMH4G_RECOMP_RUNTIME="$runtime" -DMH4G_RECOMP_SRC="$GUEST/src" -DMH4G_RC_STATS="$stats" \
-        -DENABLE_ZONE_PROFILER="$prof"
+        -DMH4G_RC_PROBE="$PROBE" -DENABLE_ZONE_PROFILER="$prof"
     cmake --build "$dir" --target citra_switch_nro --parallel "$JOBS"
     local nro elf
     nro=$(find "$dir" -name '*.nro' -print -quit)
@@ -179,6 +204,7 @@ case "${1:-}" in
     port) port_sources ;;
     runtime) runtime_sources ;;
     diag-runtime) diag_runtime ;;
+    probe-runtime) probe_runtime ;;
     build) build ;;
-    *) echo "usage: $0 prepare|zones|port|runtime|diag-runtime|build" >&2; exit 2 ;;
+    *) echo "usage: $0 prepare|zones|port|runtime|diag-runtime|probe-runtime|build" >&2; exit 2 ;;
 esac

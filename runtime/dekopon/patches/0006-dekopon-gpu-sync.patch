@@ -1,6 +1,6 @@
 --- a/src/video_core/gpu_thread.h
 +++ b/src/video_core/gpu_thread.h
-@@ -182,4 +182,17 @@
+@@ -182,4 +182,28 @@
      std::thread thread;
  };
  
@@ -17,20 +17,33 @@
 +};
 +[[nodiscard]] GpuWrittenStats GetGpuWrittenStats();
 +
++// MH4 Genesis S3-03: when each game frame ended (the top screen's buffer swap), in steady_clock
++// nanoseconds, for the hybrid's frame time report (level 7 of the plan). GPU::SetBufferSwap notes
++// them on the emulation thread, which is also the one that reads them. The ring keeps the last 1024.
++void NoteGameFrame();
++
++struct GameFrames {
++    u64 count;          // frames noted so far
++    u64 end_ns[1024];   // the end of frame i is end_ns[i % 1024]
++};
++[[nodiscard]] const GameFrames& GetGameFrames();
++
  } // namespace VideoCore
 --- a/src/video_core/gpu_thread.cpp
 +++ b/src/video_core/gpu_thread.cpp
-@@ -10,6 +10,9 @@
+@@ -10,6 +10,11 @@
  #include "common/thread.h"
  #include "core/frontend/emu_window.h"
  #include "video_core/gpu_thread.h"
 +
++#include <chrono>
++#include <iterator>
 +#include <mutex>
 +#include <boost/icl/interval_set.hpp>
  
  namespace VideoCore {
  
-@@ -125,6 +128,54 @@
+@@ -125,6 +130,70 @@
      return fence;
  }
  
@@ -80,6 +93,22 @@
 +GpuWrittenStats GetGpuWrittenStats() {
 +    std::scoped_lock lock{g_gpu_written_mutex};
 +    return {g_gpu_written.iterative_size(), static_cast<u64>(boost::icl::length(g_gpu_written))};
++}
++
++// MH4 Genesis S3-03: the end of each game frame, see NoteGameFrame.
++namespace {
++GameFrames g_game_frames{};
++} // Anonymous namespace
++
++void NoteGameFrame() {
++    const auto now = std::chrono::steady_clock::now().time_since_epoch();
++    g_game_frames.end_ns[g_game_frames.count % std::size(g_game_frames.end_ns)] =
++        static_cast<u64>(std::chrono::duration_cast<std::chrono::nanoseconds>(now).count());
++    ++g_game_frames.count;
++}
++
++const GameFrames& GetGameFrames() {
++    return g_game_frames;
 +}
 +
  void GPUThread::WaitIdle() {
@@ -196,6 +225,14 @@
  
          if (ShouldUseAsync()) {
              QueueAsync(MemoryTransferCommand{texture_copy});
+@@ -449,6 +491,7 @@
+     if (screen_id == 0) {
+         MicroProfileFlip();
+         impl->system.perf_stats->EndGameFrame();
++        NoteGameFrame(); // MH4 Genesis S3-03
+         CountGuestFrame();
+     } else {
+         // A bottom-screen-only swap is still something new to present, but it is not a game frame.
 --- a/src/video_core/renderer_vulkan/vk_rasterizer.cpp
 +++ b/src/video_core/renderer_vulkan/vk_rasterizer.cpp
 @@ -52,12 +52,11 @@

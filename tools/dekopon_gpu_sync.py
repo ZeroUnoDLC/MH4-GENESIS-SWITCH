@@ -20,6 +20,9 @@ a time, each verified on the console:
   passes) still wait for their pipeline, as Azahar does off Switch. Dekopon skipped every draw on
   Switch, which left large parts of the screen dark for a moment in new areas (E43). Without async
   shader compilation every draw waits, as before.
+- S3-03: GPU::SetBufferSwap notes the end of each game frame (NoteGameFrame, a ring of steady_clock
+  times), so the hybrid can print frame intervals for level 7 of the plan. One clock read per
+  game frame.
 
 Reads the pinned Dekopon files from git (HEAD of the tree given), applies anchored edits and
 writes a unified diff relative to the tree's root. Every anchor must occur exactly once.
@@ -43,6 +46,17 @@ struct GpuWrittenStats {
     u64 bytes;
 };
 [[nodiscard]] GpuWrittenStats GetGpuWrittenStats();
+
+// MH4 Genesis S3-03: when each game frame ended (the top screen's buffer swap), in steady_clock
+// nanoseconds, for the hybrid's frame time report (level 7 of the plan). GPU::SetBufferSwap notes
+// them on the emulation thread, which is also the one that reads them. The ring keeps the last 1024.
+void NoteGameFrame();
+
+struct GameFrames {
+    u64 count;          // frames noted so far
+    u64 end_ns[1024];   // the end of frame i is end_ns[i % 1024]
+};
+[[nodiscard]] const GameFrames& GetGameFrames();
 
 } // namespace VideoCore
 '''
@@ -96,6 +110,22 @@ GpuWrittenStats GetGpuWrittenStats() {
     return {g_gpu_written.iterative_size(), static_cast<u64>(boost::icl::length(g_gpu_written))};
 }
 
+// MH4 Genesis S3-03: the end of each game frame, see NoteGameFrame.
+namespace {
+GameFrames g_game_frames{};
+} // Anonymous namespace
+
+void NoteGameFrame() {
+    const auto now = std::chrono::steady_clock::now().time_since_epoch();
+    g_game_frames.end_ns[g_game_frames.count % std::size(g_game_frames.end_ns)] =
+        static_cast<u64>(std::chrono::duration_cast<std::chrono::nanoseconds>(now).count());
+    ++g_game_frames.count;
+}
+
+const GameFrames& GetGameFrames() {
+    return g_game_frames;
+}
+
 '''
 
 TRANSFER_SPAN = '''
@@ -133,6 +163,8 @@ EDITS = {
         ('#include "video_core/gpu_thread.h"\n',
          '#include "video_core/gpu_thread.h"\n'
          '\n'
+         '#include <chrono>\n'
+         '#include <iterator>\n'
          '#include <mutex>\n'
          '#include <boost/icl/interval_set.hpp>\n'),
         ("void GPUThread::WaitIdle() {\n",
@@ -171,6 +203,9 @@ EDITS = {
          "        return;\n"
          "    }\n"
          "    SyncGpuThread();\n"),
+        ("        impl->system.perf_stats->EndGameFrame();\n",
+         "        impl->system.perf_stats->EndGameFrame();\n"
+         "        NoteGameFrame(); // MH4 Genesis S3-03\n"),
         ("            memfill[0].control = params.control1;\n",
          "            memfill[0].control = params.control1;\n"
          "            NoteGpuWrite(memfill[0].GetStartAddress(), // MH4 Genesis ADR-002\n"

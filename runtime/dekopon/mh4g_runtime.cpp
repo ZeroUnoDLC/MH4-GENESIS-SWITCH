@@ -22,9 +22,7 @@
 #include "core/hle/kernel/thread.h"
 #include "core/memory.h"
 #include "core/perf_stats.h"
-#ifdef DEKOPON_PROFILING
 #include "video_core/gpu_thread.h"
-#endif
 
 #ifdef MH4G_RC_STATS
 #include <algorithm>
@@ -225,6 +223,9 @@ bool g_set_fastmem = false;
 bool g_saved_fastmem = false;
 std::size_t g_arena_pages = 0;
 unsigned g_arena_check = 0;
+// S3-03: the game frames already printed, and when the last of them ended (VideoCore::GameFrames).
+u64 g_frames_seen = 0;
+u64 g_last_frame_ns = 0;
 // --no-vsync (S2-19): the swapchain behaves as if VSync were off; profiler builds only.
 bool g_no_vsync = false;
 bool g_guest_exited = false;
@@ -291,6 +292,33 @@ void PrintArena(Core::System& system, bool first) {
                 base ? "active" : "NOT active", static_cast<unsigned long long>(base), mirrored,
                 mirrored / 256, g_cpu == Cpu::Recomp && pages ? ", used by the recompiled code" : "");
     std::fflush(stdout);
+}
+
+/// S3-03: one line with the game frames that ended since the previous one, as intervals in units
+/// of 10 us (tools/frame_times.py --log), printed right after each perf line. `lost=N` if more
+/// than the 1024 frames of the ring ended in between.
+void PrintFrameTimes() {
+    const VideoCore::GameFrames& frames = VideoCore::GetGameFrames();
+    constexpr u64 ring = std::size(frames.end_ns);
+    std::string line = "mh4g-ft";
+    u64 first = g_frames_seen;
+    if (frames.count - first > ring) {
+        line += " lost=" + std::to_string(frames.count - first - ring);
+        first = frames.count - ring;
+        g_last_frame_ns = 0;
+    }
+    char number[24];
+    for (u64 i = first; i < frames.count; ++i) {
+        const u64 end = frames.end_ns[i % ring];
+        if (g_last_frame_ns != 0) {
+            std::snprintf(number, sizeof(number), " %llu",
+                          static_cast<unsigned long long>((end - g_last_frame_ns + 5000) / 10000));
+            line += number;
+        }
+        g_last_frame_ns = end;
+    }
+    g_frames_seen = frames.count;
+    std::puts(line.c_str());
 }
 
 } // namespace
@@ -360,11 +388,12 @@ void AfterRunLoop(Core::System& system) {
     constexpr double ms = 1000.0;
     std::printf("perf speed=%.0f%% vblank_fps=%.1f game_fps=%.1f vblank_ms=%.2f svc_ms=%.2f "
                 "ipc_ms=%.2f gpu_ms=%.2f swap_ms=%.2f rest_ms=%.2f cpu_ms=%.2f other_ms=%.2f "
-                "heap_mib=%zu\n",
+                "heap_mib=%zu res=%u\n",
                 r.emulation_speed * 100.0, r.system_fps, r.game_fps, r.time_vblank_interval * ms,
                 r.time_hle_svc * ms, r.time_hle_ipc * ms, r.time_gpu * ms, r.time_swap * ms,
                 r.time_remaining * ms, r.time_cpu * ms, (r.time_remaining - r.time_cpu) * ms,
-                heap.in_use);
+                heap.in_use, Settings::values.resolution_factor.GetValue());
+    PrintFrameTimes();
     std::fflush(stdout);
     // The game maps memory after the first slice: say again how much the arena mirrors when it
     // changes, looking every ~10 s because counting reads the whole 1 MiB map.
@@ -409,6 +438,8 @@ void BeforeLoad(Core::System& system) {
     }
     g_arena_pages = 0;
     g_arena_check = 0;
+    g_frames_seen = VideoCore::GetGameFrames().count;
+    g_last_frame_ns = 0;
     g_restore_async_gpu = true;
     Kernel::SetSVCObserver(ObserveSvc);
     g_have_start = false;

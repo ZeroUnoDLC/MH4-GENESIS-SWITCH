@@ -1,0 +1,47 @@
+diff --git a/recomp.h b/recomp.h
+index 4ee17f0..9b0e961 100755
+--- a/recomp.h
++++ b/recomp.h
+@@ -198,7 +198,23 @@ RC_INLINE RMem rc_mem(const RCtx *ctx) {
+ #define RC_PAGES rc_mem(ctx)
+ #endif
+ #define RC_MIRRORED(m, a) ((m).pages[(u32)(a) >> 12])
+-#define RC_ARENA_HIT(m, a, n) RC_LIKELY(RC_MIRRORED(m, a) && ((u32)(a) & 0xFFF) <= 0x1000u - (n))
++/* MH4 Genesis S3-02b experiment (patches/0009): RC_ACCESS_PROBE more checks of the page's
++ * byte on every access, kept by asm volatile, to measure what the checks cost in the game. */
++#ifndef RC_ACCESS_PROBE
++#define RC_ACCESS_PROBE 1
++#endif
++RC_INLINE u32 rc_probe_byte(const u8 *pages, u32 a) {
++    u32 t;
++    __asm__ volatile("lsr %w0, %w1, #12\n\tldrb %w0, [%2, %w0, uxtw]" : "=&r"(t) : "r"(a), "r"(pages));
++    return t;
++}
++#if RC_ACCESS_PROBE >= 2
++#define RC_PROBE(m, a) (rc_probe_byte((m).pages, (a)) && rc_probe_byte((m).pages, (a)))
++#else
++#define RC_PROBE(m, a) (rc_probe_byte((m).pages, (a)) != 0)
++#endif
++#define RC_ARENA_HIT(m, a, n) RC_LIKELY(RC_MIRRORED(m, a) && RC_PROBE(m, a) && \
++    ((u32)(a) & 0xFFF) <= 0x1000u - (n))
+ static RC_COLD __attribute__((noinline, unused)) u32 rc_arena_miss_read(RCtx *ctx, u32 a, u32 n) {
+     u8 *const p = ctx->pages[a >> 12];
+     if (p && (a & 0xFFF) <= 0x1000u - n) {
+@@ -230,7 +246,7 @@ RC_INLINE u32 rc_rd16p(RCtx *ctx, RMem m, u32 a) {
+     return rc_arena_miss_read(ctx, a, 2);
+ }
+ RC_INLINE u32 rc_rd8p(RCtx *ctx, RMem m, u32 a) {
+-    if (RC_LIKELY(RC_MIRRORED(m, a))) return m.arena[a];
++    if (RC_LIKELY(RC_MIRRORED(m, a) && RC_PROBE(m, a))) return m.arena[a];
+     return rc_arena_miss_read(ctx, a, 1);
+ }
+ RC_INLINE void rc_wr32p(RCtx *ctx, RMem m, u32 a, u32 v) {
+@@ -242,7 +258,7 @@ RC_INLINE void rc_wr16p(RCtx *ctx, RMem m, u32 a, u32 v) {
+     rc_arena_miss_write(ctx, a, v, 2);
+ }
+ RC_INLINE void rc_wr8p(RCtx *ctx, RMem m, u32 a, u32 v) {
+-    if (RC_LIKELY(RC_MIRRORED(m, a))) { m.arena[a] = (u8)v; return; }
++    if (RC_LIKELY(RC_MIRRORED(m, a) && RC_PROBE(m, a))) { m.arena[a] = (u8)v; return; }
+     rc_arena_miss_write(ctx, a, v, 1);
+ }
+ #else

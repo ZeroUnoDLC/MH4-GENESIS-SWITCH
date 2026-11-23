@@ -50,3 +50,11 @@ if(MH4G_RC_STATS)
     target_compile_definitions(mh4g_guest_code PRIVATE RC_CALL_COUNTS)
     target_compile_definitions(mh4g_runtime PRIVATE MH4G_RC_STATS)
 endif()
+
+# S3-02b experiment: this many extra page checks on every guest memory access (the probes of
+# patches/0009-recomp-access-probe.patch, which MH4G_RECOMP_RUNTIME must then contain), to measure
+# what the checks cost. 0 in every other build.
+set(MH4G_RC_PROBE 0 CACHE STRING "Extra page checks per recompiled memory access (S3-02b)")
+if(MH4G_RC_PROBE GREATER 0)
+    target_compile_definitions(mh4g_guest_code PRIVATE RC_ACCESS_PROBE=${MH4G_RC_PROBE})
+endif()
