@@ -11,8 +11,10 @@ namespace MH4G {
 /// Reads the options that follow the program path (argv[1]): `--cpu recomp|jit`, `--trace`,
 /// `--exit` (leave Dekopon once the guest process exits, so nxlink -s ends by itself), `--perf`
 /// (print Azahar's performance statistics once a second), `--sync-gpu` (turn off Dekopon's async
-/// GPU thread, which the hybrid uses by default since ADR-002; `--async-gpu` is still accepted)
-/// and `--no-vsync` (S2-19, profiler builds only: the swapchain behaves as if VSync were off).
+/// GPU thread, which the hybrid uses by default since ADR-002; `--async-gpu` is still accepted),
+/// `--async-shaders` (S2-24: Dekopon's async shader compilation for this run, without changing the
+/// user's settings) and `--no-vsync` (S2-19, profiler builds only: the swapchain behaves as if
+/// VSync were off).
 /// The S2-18 and S2-21 experiments `--flush-no-wait` and `--dup-flush` became patches/0006.
 void ParseArgs(int argc, char* argv[]);
 

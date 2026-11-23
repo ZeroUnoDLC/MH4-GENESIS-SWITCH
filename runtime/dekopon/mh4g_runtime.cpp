@@ -209,6 +209,10 @@ bool g_perf = false;
 bool g_sync_gpu = false;
 bool g_restore_async_gpu = false;
 bool g_saved_async_gpu = false;
+// --async-shaders (S2-24): Dekopon's async shader compilation for this run, restored the same way.
+// The renderer and its pipeline cache copy the setting when they are built, inside System::Load.
+bool g_async_shaders = false;
+bool g_saved_async_shaders = false;
 // --no-vsync (S2-19): the swapchain behaves as if VSync were off; profiler builds only.
 bool g_no_vsync = false;
 bool g_guest_exited = false;
@@ -274,6 +278,8 @@ void ParseArgs(int argc, char* argv[]) {
             g_sync_gpu = false;
         } else if (std::strcmp(argv[i], "--sync-gpu") == 0) {
             g_sync_gpu = true;
+        } else if (std::strcmp(argv[i], "--async-shaders") == 0) {
+            g_async_shaders = true;
         } else if (std::strcmp(argv[i], "--no-vsync") == 0) {
             g_no_vsync = true;
         }
@@ -284,6 +290,9 @@ void AfterRunLoop(Core::System& system) {
     // VideoCore::GPU reads the setting only in its constructor, inside System::Load.
     if (g_restore_async_gpu) {
         Settings::values.async_gpu_emulation = g_saved_async_gpu;
+        if (g_async_shaders) {
+            Settings::values.async_shader_compilation = g_saved_async_shaders;
+        }
         g_restore_async_gpu = false;
     }
     if (!g_perf) {
@@ -324,7 +333,8 @@ bool ExitAfterGuest() {
 }
 
 void BeforeLoad(Core::System& system) {
-    if (g_cpu == Cpu::Default && !g_trace && !g_exit && !g_perf && !g_sync_gpu && !g_no_vsync) {
+    if (g_cpu == Cpu::Default && !g_trace && !g_exit && !g_perf && !g_sync_gpu && !g_no_vsync &&
+        !g_async_shaders) {
         return;
     }
     if (g_no_vsync) {
@@ -339,6 +349,10 @@ void BeforeLoad(Core::System& system) {
     }
     g_saved_async_gpu = Settings::values.async_gpu_emulation.GetValue();
     Settings::values.async_gpu_emulation = !g_sync_gpu;
+    if (g_async_shaders) {
+        g_saved_async_shaders = Settings::values.async_shader_compilation.GetValue();
+        Settings::values.async_shader_compilation = true;
+    }
     g_restore_async_gpu = true;
     Kernel::SetSVCObserver(ObserveSvc);
     g_have_start = false;
