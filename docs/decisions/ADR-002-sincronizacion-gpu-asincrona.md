@@ -1,6 +1,6 @@
 # ADR 002 · Sincronización de la GPU asíncrona en el híbrido
 
-**Estado:** aceptada por el director el 2026-11-22, con el diseño de coherencia C1 reforzado (elegido frente a C2 tras comparar su ganancia y su riesgo).
+**Estado:** aceptada por el director el 2026-11-22, con el diseño de coherencia C1 reforzado (elegido frente a C2 tras comparar su ganancia y su riesgo). **Implementada y verificada** el 2026-11-23 (E37–E41). Las condiciones de revisión siguen vigentes, y la primera pelea contra un monstruo queda como prueba pendiente de escena nueva.
 
 **Contexto.** En la aldea, la escena de referencia ([ficha](../performance/aldea.md)), el híbrido no llega a tiempo real con la configuración por defecto de Dekopon. Las causas, medidas entre E28 y E36, son tres:
 
@@ -65,7 +65,9 @@ Tras verificar el paso 1 (E37), el director decidió el 2026-11-22 escribir junt
 - **E39:** con una caché por hilo de las últimas zonas anotadas, el hilo de GPU cuesta por dibujo lo mismo que en E37, y la aldea va a 28,8 FPS a velocidad completa sin interruptores.
 - **E40:** con `--sync-gpu`, el resultado es el de E36.
 
-Queda el punto 4.
+**Punto 4 (E41).** El NRO de producción, sin perfilador ni interruptores, recorrió video, título, selección de personaje, aldea, menús, guardado y la primera misión durante ~16 minutos. No hubo errores gráficos, cierres ni paradas, y la misión fue a velocidad completa el 96 % del tiempo. Quedan dos fenómenos ajenos a la coherencia:
+- Congelamientos de ~0,5 s fuera de la CPU del juego. La hipótesis es la compilación de pipelines.
+- Bajones de CPU en momentos de mucha lógica.
 
 **Condiciones de revisión.** La decisión se reabre si ocurre alguno de estos casos:
 1. Aparece un error gráfico o de comportamiento atribuible a una lectura con datos viejos.

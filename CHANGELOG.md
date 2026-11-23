@@ -1,5 +1,9 @@
 # Historial
 
+## 2026-11-23 · ADR 002 cerrado: 16 minutos de juego sin errores
+
+El NRO de producción, sin perfilador ni interruptores, recorrió video, título, aldea, menús, guardado y la primera misión sin errores gráficos, cierres ni paradas del modo estricto. La misión fue a velocidad completa el 96 % del tiempo, con picos de 51 FPS. Quedan congelamientos de ~0,5 s que no vienen de la CPU del juego, y bajones de CPU en momentos de mucha lógica. [E41](docs/EXPERIMENTOS.md) · [ADR 002](docs/decisions/ADR-002-sincronizacion-gpu-asincrona.md)
+
 ## 2026-11-22 · ADR 002, pasos 2 y 3: la aldea a velocidad completa sin interruptores
 
 El híbrido usa por defecto la GPU asíncrona de Dekopon, sin tocar la configuración guardada (`--sync-gpu` la apaga). Las lecturas de la CPU sólo esperan al hilo de GPU si tocan memoria que la GPU escribió. Esa memoria la anotan la caché del rasterizador y los comandos de GSP, y en la aldea son 6 zonas y 3 MiB. Sin ningún interruptor, la aldea va a 28,8 FPS a velocidad completa, sin una sola espera de lectura, y el arreglo no cuesta nada medible por dibujo. Con la GPU síncrona, todo sigue como antes. Los experimentos `--flush-no-wait` y `--async-gpu` quedan sustituidos. [E38–E40](docs/EXPERIMENTOS.md) · [ADR 002](docs/decisions/ADR-002-sincronizacion-gpu-asincrona.md)
