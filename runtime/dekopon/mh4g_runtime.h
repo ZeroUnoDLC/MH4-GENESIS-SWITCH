@@ -13,8 +13,9 @@ namespace MH4G {
 /// (print Azahar's performance statistics once a second), `--sync-gpu` (turn off Dekopon's async
 /// GPU thread, which the hybrid uses by default since ADR-002; `--async-gpu` is still accepted),
 /// `--async-shaders` (S2-24: Dekopon's async shader compilation for this run, without changing the
-/// user's settings) and `--no-vsync` (S2-19, profiler builds only: the swapchain behaves as if
-/// VSync were off).
+/// user's settings), `--fastmem` (S3-01: Dekopon's fastmem arena for this run, the same way; the
+/// first AfterRunLoop prints whether the arena exists) and `--no-vsync` (S2-19, profiler builds
+/// only: the swapchain behaves as if VSync were off).
 /// The S2-18 and S2-21 experiments `--flush-no-wait` and `--dup-flush` became patches/0006.
 void ParseArgs(int argc, char* argv[]);
 

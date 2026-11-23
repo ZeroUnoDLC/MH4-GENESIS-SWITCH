@@ -213,6 +213,11 @@ bool g_saved_async_gpu = false;
 // The renderer and its pipeline cache copy the setting when they are built, inside System::Load.
 bool g_async_shaders = false;
 bool g_saved_async_shaders = false;
+// --fastmem (S3-01, ADR-003 stage 0): Dekopon's fastmem arena for this run, restored the same way.
+// Dekopon reads the setting only inside System::Load, when it builds the memory (MemorySystem,
+// aliasable guest RAM) and the arena (EnableFastmem).
+bool g_fastmem = false;
+bool g_saved_fastmem = false;
 // --no-vsync (S2-19): the swapchain behaves as if VSync were off; profiler builds only.
 bool g_no_vsync = false;
 bool g_guest_exited = false;
@@ -280,6 +285,8 @@ void ParseArgs(int argc, char* argv[]) {
             g_sync_gpu = true;
         } else if (std::strcmp(argv[i], "--async-shaders") == 0) {
             g_async_shaders = true;
+        } else if (std::strcmp(argv[i], "--fastmem") == 0) {
+            g_fastmem = true;
         } else if (std::strcmp(argv[i], "--no-vsync") == 0) {
             g_no_vsync = true;
         }
@@ -292,6 +299,16 @@ void AfterRunLoop(Core::System& system) {
         Settings::values.async_gpu_emulation = g_saved_async_gpu;
         if (g_async_shaders) {
             Settings::values.async_shader_compilation = g_saved_async_shaders;
+        }
+        if (g_fastmem) {
+            Settings::values.fastmem = g_saved_fastmem;
+            // Dekopon only logs the arena to the SD card; say on stdout whether it exists.
+            const auto process = system.Kernel().GetCurrentProcess();
+            const std::uintptr_t base =
+                process ? system.Memory().GetFastmemBase(*process->vm_manager.page_table) : 0;
+            std::printf("mh4g: fastmem arena %s, base 0x%llx\n", base ? "active" : "NOT active",
+                        static_cast<unsigned long long>(base));
+            std::fflush(stdout);
         }
         g_restore_async_gpu = false;
     }
@@ -334,7 +351,7 @@ bool ExitAfterGuest() {
 
 void BeforeLoad(Core::System& system) {
     if (g_cpu == Cpu::Default && !g_trace && !g_exit && !g_perf && !g_sync_gpu && !g_no_vsync &&
-        !g_async_shaders) {
+        !g_async_shaders && !g_fastmem) {
         return;
     }
     if (g_no_vsync) {
@@ -352,6 +369,10 @@ void BeforeLoad(Core::System& system) {
     if (g_async_shaders) {
         g_saved_async_shaders = Settings::values.async_shader_compilation.GetValue();
         Settings::values.async_shader_compilation = true;
+    }
+    if (g_fastmem) {
+        g_saved_fastmem = Settings::values.fastmem.GetValue();
+        Settings::values.fastmem = true;
     }
     g_restore_async_gpu = true;
     Kernel::SetSVCObserver(ObserveSvc);
