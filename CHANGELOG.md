@@ -1,5 +1,9 @@
 # Historial
 
+## 2026-11-23 · S2-24: sin tirones por shaders nuevos
+
+Los congelamientos de medio segundo tenían dos causas: la compilación de shaders la primera vez que aparece un efecto (el primer golpe a un monstruo) y la carga de texturas al cambiar de zona. Con la compilación asíncrona de Dekopon (`--async-shaders`), los shaders se compilan sin frenar el juego. Además, ahora los dibujos chicos (iluminación, pantalla completa) esperan su shader, como hace Azahar fuera de Switch, para que no aparezcan zonas oscuras. En zonas nuevas, 8,6 s de compilación ya no congelan nada. Queda algún parpadeo ocasional la primera vez que aparece cada efecto. [E42–E44](docs/EXPERIMENTOS.md)
+
 ## 2026-11-23 · ADR 002 cerrado: 16 minutos de juego sin errores
 
 El NRO de producción, sin perfilador ni interruptores, recorrió video, título, aldea, menús, guardado y la primera misión sin errores gráficos, cierres ni paradas del modo estricto. La misión fue a velocidad completa el 96 % del tiempo, con picos de 51 FPS. Quedan congelamientos de ~0,5 s que no vienen de la CPU del juego, y bajones de CPU en momentos de mucha lógica. [E41](docs/EXPERIMENTOS.md) · [ADR 002](docs/decisions/ADR-002-sincronizacion-gpu-asincrona.md)
