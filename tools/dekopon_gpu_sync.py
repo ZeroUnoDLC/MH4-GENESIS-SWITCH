@@ -16,6 +16,10 @@ a time, each verified on the console:
   async GPU thread busy, GPU::FlushRegion returns at once for a read that does not touch the set:
   the cache's dirty regions are part of it, so there is nothing to wait for or download. The read
   counts as the zone "GPU/Flush skipped".
+- S2-24: with async shader compilation, draws of up to 6 vertices (fullscreen and lighting
+  passes) still wait for their pipeline, as Azahar does off Switch. Dekopon skipped every draw on
+  Switch, which left large parts of the screen dark for a moment in new areas (E43). Without async
+  shader compilation every draw waits, as before.
 
 Reads the pinned Dekopon files from git (HEAD of the tree given), applies anchored edits and
 writes a unified diff relative to the tree's root. Every anchor must occur exactly once.
@@ -187,6 +191,21 @@ EDITS = {
          "        texture_copy.trigger.Assign(1);\n"
          "        NoteGpuWrite(texture_copy.GetPhysicalOutputAddress(), // MH4 Genesis ADR-002\n"
          "                     TransferOutputSpan(texture_copy));\n"),
+    ],
+    "src/video_core/renderer_vulkan/vk_rasterizer.cpp": [
+        ("bool ShouldWaitForPipelineBuild(bool async_shaders, [[maybe_unused]] u32 num_vertices) {\n"
+         "#ifdef __SWITCH__\n"
+         "    return !async_shaders;\n"
+         "#else\n"
+         "    return !async_shaders || num_vertices <= 6;\n"
+         "#endif\n"
+         "}\n",
+         "bool ShouldWaitForPipelineBuild(bool async_shaders, u32 num_vertices) {\n"
+         "    // MH4 Genesis S2-24: with async shaders, draws of up to 6 vertices (fullscreen and\n"
+         "    // lighting passes) still wait for their pipeline, as Azahar does off Switch. Skipping them\n"
+         "    // left large parts of the screen dark for a moment in new areas (E43).\n"
+         "    return !async_shaders || num_vertices <= 6;\n"
+         "}\n"),
     ],
     "src/video_core/renderer_vulkan/renderer_vulkan.cpp": [
         ("    if (!screenRendered) {\n"

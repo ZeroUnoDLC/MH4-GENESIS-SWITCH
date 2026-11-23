@@ -553,7 +553,7 @@
  CITRA_PROFILE_COUNTER_DEFINE(compacted_span, "Draw", "compacted vertices");
  
  using TriangleTopology = Pica::PipelineRegs::TriangleTopology;
-@@ -661,7 +666,10 @@
+@@ -660,7 +665,10 @@
          (write_depth_fb || regs.framebuffer.output_merger.depth_test_enable != 0 ||
           (has_stencil && pipeline_info.state.depth_stencil.stencil_test_enable));
  
@@ -565,7 +565,7 @@
      const Framebuffer* framebuffer = fb_helper.Framebuffer();
      if (!framebuffer->Handle()) {
          return true;
-@@ -683,20 +691,29 @@
+@@ -682,20 +690,29 @@
      }
  
      // Sync and bind the texture surfaces

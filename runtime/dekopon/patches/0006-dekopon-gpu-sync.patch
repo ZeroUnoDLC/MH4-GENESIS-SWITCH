@@ -196,6 +196,25 @@
  
          if (ShouldUseAsync()) {
              QueueAsync(MemoryTransferCommand{texture_copy});
+--- a/src/video_core/renderer_vulkan/vk_rasterizer.cpp
++++ b/src/video_core/renderer_vulkan/vk_rasterizer.cpp
+@@ -52,12 +52,11 @@
+ constexpr vk::BufferUsageFlags BUFFER_USAGE =
+     vk::BufferUsageFlagBits::eVertexBuffer | vk::BufferUsageFlagBits::eIndexBuffer;
+ 
+-bool ShouldWaitForPipelineBuild(bool async_shaders, [[maybe_unused]] u32 num_vertices) {
+-#ifdef __SWITCH__
+-    return !async_shaders;
+-#else
++bool ShouldWaitForPipelineBuild(bool async_shaders, u32 num_vertices) {
++    // MH4 Genesis S2-24: with async shaders, draws of up to 6 vertices (fullscreen and
++    // lighting passes) still wait for their pipeline, as Azahar does off Switch. Skipping them
++    // left large parts of the screen dark for a moment in new areas (E43).
+     return !async_shaders || num_vertices <= 6;
+-#endif
+ }
+ 
+ struct DrawParams {
 --- a/src/video_core/renderer_vulkan/renderer_vulkan.cpp
 +++ b/src/video_core/renderer_vulkan/renderer_vulkan.cpp
 @@ -2270,7 +2270,10 @@
