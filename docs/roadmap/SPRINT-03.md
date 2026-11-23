@@ -1,0 +1,34 @@
+# Sprint 3 · Jugable a tiempo real en 1×
+
+**Estado al 23 de noviembre de 2026.** El sprint 2 cerró con el juego en la consola. La aldea va a ~29–30 FPS a velocidad completa ([ADR 002](../decisions/ADR-002-sincronizacion-gpu-asincrona.md)). Las misiones van a velocidad completa la mayor parte del tiempo, y ya no hay congelamientos por shaders nuevos (S2-24). Hay tres límites conocidos:
+- En los mapas grandes, la CPU del juego deja la velocidad en ~84 % (E44, E45).
+- Al cambiar de zona hay congelamientos por la carga de texturas (E42).
+- La GPU real gasta ~15 ms por cuadro a 1×, y no se sabe cuánto crece con la resolución (E33).
+
+**Objetivo del sprint**, según las puertas del [plan](../PLAN.md):
+- **G09 y nivel 5:** la ruta jugable completa, con guardado recargable.
+- **Nivel 7:** rendimiento a 1× medido con percentiles, por escena.
+- **Tiempo real en el mapa grande:** el frente de CPU del [ADR 003](../decisions/ADR-003-fastmem-codigo-traducido.md).
+- **Preparar 3×:** medir cómo escala la GPU con la resolución. Es la meta del director a largo plazo, y va después del nivel 7, paso a paso.
+
+## Encargo para copiar ahora
+
+> **Director + agente.** S3-01, etapa 0 del [ADR 003](../decisions/ADR-003-fastmem-codigo-traducido.md): una corrida del NRO con `--cpu recomp --perf --async-shaders --fastmem`, en la aldea y el mapa grande de E44 y E45. `--fastmem` activa el *fastmem* de Dekopon sólo para la corrida. Dekopon lo lee únicamente dentro de `System::Load`, al crear la memoria (`MemorySystem`) y la arena (`EnableFastmem`), y el valor del usuario vuelve en el primer `AfterRunLoop`. Criterio: el log muestra la arena creada, el juego corre sin errores ni paradas, y `cpu_ms` sigue igual, porque el código traducido todavía no la usa.
+>
+> **Envío.** `nxlink -a <IP> -s --args "<ruta del .3ds> --cpu recomp --perf --async-shaders [--fastmem]" dekopon-game.nro` ([lanzamiento](../testing/lanzamiento-remoto.md)). El NRO siempre se llama `dekopon-game.nro`, así que pisa al anterior en la SD.
+
+## Cola de ejecución
+
+| Orden / estado | Responsable | Dependencias | Encargo acotado y criterio de aceptación |
+|---|---|---|---|
+| S3-01 · en curso | Agente + director | ADR 003 | **Etapa 0 del ADR 003:** validar la arena *fastmem* de Dekopon con el juego, sin cambiar el código traducido (ver el encargo). Detecta si los SVC de duplicación de memoria están disponibles en modo aplicación y si la memoria alcanza. |
+| S3-02 · espera S3-01 | Agente | S3-01 | **Etapa 1 del ADR 003 (M1):** `UpdateArenaRange` mantiene un mapa de bits de 128 KiB de las páginas espejadas, y los accesos de `recomp.h` leen y escriben directamente en la arena cuando el bit está, con el camino lento de hoy para lo demás. Criterio: el mismo comportamiento en la aldea, una misión y el mapa grande, y menos `cpu_ms` por acceso que en E45. Si no da al menos la mitad de los ~3 ms que faltan en el mapa grande, se decide la etapa 2. |
+| S3-03 · lista | Agente + director | — | **Nivel 7, medición:** `mh4g_runtime` registra el intervalo de cada cuadro del juego, y `tools/frame_times.py` calcula media, p95, p99 e intervalos de más de 50 ms. Escenas: aldea, misión 1 y mapa grande, cinco minutos cada una y tres veces, con las cargas aparte, según la sección 19 del plan. Es la referencia contra la que se miden S3-02 y lo que siga. |
+| S3-04 · lista | Director | — | **G09 y nivel 5 (incluye S2-09):** menú → aldea → equipo → cacería con un monstruo → recompensa → guardado → reinicio, conservando el inventario y el avance. Además, una derrota, un cambio de área y el modo TV. Comprobar el audio. Antes, guardar una copia de la partida y de extdata fuera de la consola para poder comparar. |
+| S3-05 · lista | Agente | — | **NRO jugable:** compilación asíncrona de shaders por defecto (E44), y CPU recompilada y GPU asíncrona también sin argumentos, para lanzarlo desde hbmenu. El rendimiento se guarda en un archivo de la SD. Facilita S3-04 sin la PC. |
+| S3-06 · espera S3-03 | Agente + director | S3-03 | **Camino a 3×:** las marcas de tiempo de Vulkan (S2-20) a 1×, 2× y 3× en la aldea y el mapa grande. Criterio: cuánto del tiempo de GPU crece con los píxeles. Ese dato decide si 3× es posible con NXVK o si hace falta otra palanca, como deko3d o atajos de render. |
+| S3-07 · pendiente | Agente | — | **Cargas de zona:** atribuir los 150–330 ms de `UploadSurface` de E42 (qué texturas, cuánto es decodificar y cuánto subir) antes de proponer sacarlas del hilo de GPU. |
+
+Quedan para después: la VFP nativa (≤ ~1 ms según E45), que se decide con el resultado de S3-02, y la etapa 2 del ADR 003.
+
+Al cerrar cada tarea, actualizar su estado aquí y añadir una línea en [EXPERIMENTOS](../EXPERIMENTOS.md). [Sprint 2](SPRINT-02.md) · [Plan maestro](../PLAN.md)

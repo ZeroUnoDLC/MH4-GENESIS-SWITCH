@@ -1,6 +1,6 @@
 # ADR 003 · *Fastmem* para el código traducido
 
-**Estado:** propuesta del 2026-11-23, pendiente de la decisión del director. Cambia cómo el código traducido ve la memoria del invitado, así que según `AGENTS.md` también requiere al arquitecto.
+**Estado:** aceptada por el director el 2026-11-23, con M1 en tres etapas (la 2, condicional), como primera línea del [sprint 3](../roadmap/SPRINT-03.md). Cambia cómo el código traducido ve la memoria del invitado, que según `AGENTS.md` es una decisión de arquitectura.
 
 **Contexto.** En el mapa grande, la CPU del juego no llega a tiempo real: ~16 ms por VBlank y ~84 % de velocidad (E43, E44). E45 muestra que el aumento frente a la aldea es volumen de código: ×1,83 llamadas y ×1,65 accesos a memoria (750 000 por VBlank), repartidos en cientos de funciones. La VFP crece ×1,29 y las salidas al host poco. Para llegar a tiempo real hacen falta ~3 ms menos de CPU por VBlank.
 
