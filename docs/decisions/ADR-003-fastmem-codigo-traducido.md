@@ -1,6 +1,6 @@
 # ADR 003 · *Fastmem* para el código traducido
 
-**Estado:** aceptada por el director el 2026-11-23, con M1 en tres etapas (la 2, condicional), como primera línea del [sprint 3](../roadmap/SPRINT-03.md). Cambia cómo el código traducido ve la memoria del invitado, que según `AGENTS.md` es una decisión de arquitectura. La etapa 0 se cumplió en E46. La etapa 1 (S3-02) es correcta, pero no acelera el mapa grande (E47), así que **se reabre** por su condición de revisión: falta decidir la etapa 2.
+**Estado:** aceptada por el director el 2026-11-23, con M1 en tres etapas (la 2, condicional), como primera línea del [sprint 3](../roadmap/SPRINT-03.md). Cambia cómo el código traducido ve la memoria del invitado, que según `AGENTS.md` es una decisión de arquitectura. La etapa 0 se cumplió en E46. La etapa 1 (S3-02) es correcta, pero no acelera el mapa grande (E47), así que **se reabre** por su condición de revisión: falta decidir la etapa 2. E48 mide que M2 ahorraría ~3–4,5 ms por cuadro, pero también que el mapa grande dibuja el doble de cuadros por VBlank que la aldea: la etapa 2 espera a S3-02c.
 
 **Contexto.** En el mapa grande, la CPU del juego no llega a tiempo real: ~16 ms por VBlank y ~84 % de velocidad (E43, E44). E45 muestra que el aumento frente a la aldea es volumen de código: ×1,83 llamadas y ×1,65 accesos a memoria (750 000 por VBlank), repartidos en cientos de funciones. La VFP crece ×1,29 y las salidas al host poco. Para llegar a tiempo real hacen falta ~3 ms menos de CPU por VBlank.
 
@@ -57,6 +57,14 @@ Son ~8 instrucciones por acceso (E25), más un fallo de caché cuando la entrada
 
 Así que la hipótesis del contexto era falsa. La carga de la tabla de 8 MiB y su espera no eran el coste, porque el procesador ya las ocultaba fuera de orden. La cifra de ~25–30 ns por acceso de E45 es `cpu_ms` dividido por los accesos, que incluye todo el código; no mide lo que cuesta un acceso. Lo que M1 no cambia son las 7 instrucciones de cada acceso, y eso es lo único que M2 quitaría (quedarían 1 o 2). M1 se mantiene activado por defecto: es correcto, gana un poco en la aldea y es la base que necesita M2 (la arena y su mapa).
 
+**Lo que pesan las instrucciones de cada acceso (S3-02b, E48).** Dos NRO de experimento repiten la comprobación de página de cada acceso (`0009`, +3 y +6 instrucciones), comparados con M1 en la misma sesión y en el mismo punto fijo:
+- **Cada instrucción añadida a cada acceso cuesta ~0,7 ms por cuadro del juego**, en el mapa grande y en la aldea por igual. Cuadra con ~750 000 accesos por cuadro a ~1 ciclo por instrucción.
+- Si quitar ahorra lo que agregar cuesta, **M2 daría ~3–4,5 ms por cuadro**, más de los 2,6 ms que le faltan al punto fijo.
+
+La misma sesión mostró algo que cambia el contexto de este ADR: **por cuadro, el mapa grande cuesta sólo un 8 % más que la aldea.** Lo que se dobla por VBlank es el número de cuadros. A 1×, el juego hace un cuadro por VBlank en el mapa grande y ~0,43 en la aldea. El C traducido cobra un ciclo emulado por instrucción, así que el ARM11 emulado parece más rápido que el real y el cuadro cabe en un VBlank. El "CPU Clock" de Dekopon escala ese cobro. Por eso, **la etapa 2 queda en espera de S3-02c**, que prueba esa palanca sin tocar el código traducido:
+- Si el mapa grande llega a tiempo real así, M2 pasa a ser margen de CPU para las resoluciones altas, y compite con la GPU por prioridad.
+- Si no llega, M2 está justificada con la medición de E48.
+
 **Alternativas.**
 - **M1 (propuesta):** quita del camino rápido la tabla de 8 MiB y conserva una comprobación barata sobre una tabla 64 veces menor. Es el riesgo más bajo:
   - el cambio va en `recomp.h` y en `UpdateArenaRange`, sin tocar el traductor;
@@ -79,6 +87,8 @@ Así que la hipótesis del contexto era falsa. La carga de la tabla de 8 MiB y s
 | E15 | En Horizon, reservar 4 GiB de direcciones es posible; el compromiso de memoria bajo demanda (`svcMapPhysicalMemory`) no lo es. La arena de Dekopon no lo necesita: duplica RAM ya reservada. |
 | E24, E25 | El coste está en la forma del código traducido. Una función ARM de 5 instrucciones ejecuta ~45 AArch64, ~8 de ellas en el acceso por la tabla de páginas. Las salidas al host suman ~1 ms. |
 | E45 | En el mapa grande: ×2,0 de CPU, ×1,65 de accesos (750 000 por VBlank) y ×1,83 de llamadas, repartidos; el coste por acceso pasa de ~25 a ~30 ns. |
+| E47 | M1 da 0,0 % en el mapa grande: la espera de la tabla de páginas no era el coste. |
+| E48 | Cada instrucción añadida a cada acceso cuesta ~0,7 ms por cuadro. Por cuadro, el mapa grande cuesta un 8 % más que la aldea, pero dibuja un cuadro por VBlank. |
 
 **Verificación.**
 - **Etapa 0:** el log muestra la arena creada, y la aldea y el mapa grande corren sin errores ni paradas, con el mismo `cpu_ms` (el código traducido todavía no la usa).

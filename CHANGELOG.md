@@ -1,5 +1,13 @@
 # Historial
 
+## 2026-11-24 · S3-02b: tiempos de cada cuadro en el log de rendimiento
+
+Con `--perf`, cada línea `perf` lleva ahora la resolución interna (`res=`) y va seguida de una línea `mh4g-ft` con la duración de cada cuadro del juego. `tools/frame_times.py --log` calcula con ellas la media, p95, p99 y los intervalos de más de 50 ms, por tramo. La primera medición mostró dos cosas:
+- Cada instrucción que se añade a los accesos a memoria del código traducido cuesta ~0,7 ms por cuadro.
+- En el mapa grande, el juego dibuja un cuadro por cada VBlank, el doble que en la aldea.
+
+[E48](docs/EXPERIMENTOS.md)
+
 ## 2026-11-23 · S3-02: el código traducido accede a la memoria por la arena *fastmem*
 
 Con `--cpu recomp`, el híbrido activa la arena *fastmem* de Dekopon. Las 40 562 funciones traducidas leen y escriben la memoria del invitado en `arena + dirección`, mirando un mapa de un byte por página, sin pasar por la tabla de páginas. Corre sin errores ni paradas. En una comparación quieta contra el NRO anterior, la aldea gasta un 1,6 % menos de CPU por cuadro, y la zona lenta del mapa grande no cambia (15,7 ms por VBlank, 88 % de velocidad). `--no-fastmem` la apaga. [E47](docs/EXPERIMENTOS.md)
