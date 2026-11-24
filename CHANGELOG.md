@@ -1,5 +1,13 @@
 # Historial
 
+## 2026-11-24 · S3-07: de dónde vienen los tirones de carga
+
+Con `--perf`, el híbrido informa cada segundo del trabajo del caché de texturas en el hilo de GPU, de las esperas del juego a la GPU, de los huecos entre imágenes presentadas y de cada llamada al sistema de 4 ms o más. `tools/load_report.py` lo resume. En 15 minutos de aldea y misión, los tirones de más de 100 ms son de dos tipos:
+- El juego abre carpetas de sus datos guardados en la SD: al arrancar, en la zona de StreetPass y al guardar.
+- La decodificación de texturas en los cambios de zona, que la transición del juego tapa.
+
+A 1× casi no se perciben. [E50](docs/EXPERIMENTOS.md)
+
 ## 2026-11-24 · S3-02c: el mapa grande a tiempo real
 
 Con el "CPU Clock" del menú rápido de Dekopon a 35 %, el mapa grande va a velocidad completa a 1×: quieto, caminando y en ~7,5 minutos de peleas, con una media de 104,9 % y sin cambios en el audio ni en las animaciones. Al 100 %, la CPU emulada es más rápida que la de la consola, así que el juego dibujaba un cuadro por VBlank y se quedaba en ~79–89 %. Cada línea `perf` lleva ahora `clk=` con el valor en vigor. Siguen los tirones al cambiar de zona. [E49](docs/EXPERIMENTOS.md)
