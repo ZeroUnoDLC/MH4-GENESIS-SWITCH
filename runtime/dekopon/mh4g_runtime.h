@@ -28,6 +28,10 @@ namespace MH4G {
 /// a frame, each with the heavy filters drawn and skipped. S3-10: `--ab-states LIST` replaces
 /// those four with clk/cap/filters states separated by commas (clk 0: the user's CPU Clock; cap
 /// 0: the game's own; filters 1 drawn, 0 skipped), e.g. `0/0/1,0/29.92/1,100/29.92/1`.
+/// S3-12: a fourth field, gs 1 or 0, keeps or drops the quaternion geometry shader of per-fragment
+/// lighting; `--no-gs` drops it for the whole run; `--cpu-clock N` sets the run's CPU Clock without
+/// touching the user's setting; `--ab-res N` runs --ab only while the internal resolution is N, and
+/// at any other one puts back the run's own settings (--cpu-clock, --fps-cap, filters, gs).
 void ParseArgs(int argc, char* argv[]);
 
 /// Called by the emulation loop after every successful RunLoop. The first call puts the user's

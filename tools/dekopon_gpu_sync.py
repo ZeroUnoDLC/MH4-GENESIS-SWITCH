@@ -28,6 +28,9 @@ a time, each verified on the console:
   CreateSurface; GPU::SyncGpuThread times the emulation thread waiting for the GPU thread; and
   RendererVulkan::SwapBuffers notes each presented VBlank in a ring (NotePresent), so the hybrid sees
   the screen stop. Relaxed atomics, two clock reads per timed call.
+- S3-12: VideoCore::mh4g_no_gs turns off the quaternion fix-up geometry shader of per-fragment
+  lighting at run time (PipelineCache::CalcExtraConfig, ShaderDiskCache): its vertex shaders and
+  pipelines get keys of their own and are not written to the disk cache.
 
 Reads the pinned Dekopon files from git (HEAD of the tree given), applies anchored edits and
 writes a unified diff relative to the tree's root. Every anchor must occur exactly once.
@@ -115,8 +118,16 @@ struct Presents {
 };
 [[nodiscard]] const Presents& GetPresents();
 
+// MH4 Genesis S3-12: no quaternion fix-up geometry shader for per-fragment lighting, which Dekopon
+// adds on GPUs without fragment barycentrics (Maxwell). The hybrid sets it (--no-gs, --ab). Vertex
+// shaders and pipelines made while it is set get keys of their own and stay out of the disk cache,
+// so turning it off again goes back to the shaders with the geometry shader.
+inline std::atomic<bool> mh4g_no_gs{false};
+
 } // namespace VideoCore
 '''
+
+NO_GS = "VideoCore::mh4g_no_gs.load(std::memory_order_relaxed)"
 
 GPU_WRITTEN_IMPL = '''
 // MH4 Genesis ADR-002: the memory the GPU has written, see NoteGpuWrite.
@@ -381,6 +392,38 @@ EDITS = {
          "    // left large parts of the screen dark for a moment in new areas (E43).\n"
          "    return !async_shaders || num_vertices <= 6;\n"
          "}\n"),
+    ],
+    # S3-12: the geometry shader switch.
+    "src/video_core/renderer_vulkan/vk_pipeline_cache.cpp": [
+        ('#include "video_core/shader/generator/spv_fs_shader_gen.h"\n',
+         '#include "video_core/shader/generator/spv_fs_shader_gen.h"\n'
+         '#include "video_core/gpu_thread.h" // MH4 Genesis S3-12\n'),
+        ("    const bool use_geometry_shader = instance.UseGeometryShaders() &&\n"
+         "                                     !config.state.lighting_disable &&\n",
+         "    const bool use_geometry_shader = instance.UseGeometryShaders() &&\n"
+         "                                     !" + NO_GS + " &&\n"
+         "                                     !config.state.lighting_disable &&\n"),
+    ],
+    "src/video_core/renderer_vulkan/vk_shader_disk_cache.cpp": [
+        ('#include "video_core/shader/generator/spv_fs_shader_gen.h"\n',
+         '#include "video_core/shader/generator/spv_fs_shader_gen.h"\n'
+         '#include "video_core/gpu_thread.h" // MH4 Genesis S3-12\n'),
+        ("    const auto config_hash = config.Hash();\n",
+         "    // MH4 Genesis S3-12: without the geometry shader, a vertex shader of its own, under a key\n"
+         "    // of its own, that the disk cache does not keep.\n"
+         "    const bool mh4g_no_gs = " + NO_GS + ";\n"
+         "    const auto config_hash = config.Hash() ^ (mh4g_no_gs ? 0x9E3779B97F4A7C15ull : 0);\n"),
+        ("        AppendVSConfigProgram(vs_cache, config, setup, config_hash, spirv_id);\n",
+         "        if (!mh4g_no_gs) {\n"
+         "            AppendVSConfigProgram(vs_cache, config, setup, config_hash, spirv_id);\n"
+         "        }\n"),
+        ("    const PicaFixedGSConfig gs_config{regs};\n",
+         "    if (" + NO_GS + ") {\n"
+         "        return std::make_pair(u64{0}, nullptr); // MH4 Genesis S3-12: no geometry shader\n"
+         "    }\n"
+         "    const PicaFixedGSConfig gs_config{regs};\n"),
+        ("    if (known_graphic_pipelines.emplace(hash).second) {\n",
+         "    if (!" + NO_GS + " && known_graphic_pipelines.emplace(hash).second) {\n"),
     ],
     "src/video_core/renderer_vulkan/renderer_vulkan.cpp": [
         ('#include "video_core/gpu.h"\n',

@@ -1,6 +1,6 @@
 --- a/src/video_core/gpu_thread.h
 +++ b/src/video_core/gpu_thread.h
-@@ -182,4 +182,80 @@
+@@ -182,4 +182,86 @@
      std::thread thread;
  };
  
@@ -79,6 +79,12 @@
 +    std::array<std::atomic<u64>, 1024> at;  // presentation i happened at at[i % 1024]
 +};
 +[[nodiscard]] const Presents& GetPresents();
++
++// MH4 Genesis S3-12: no quaternion fix-up geometry shader for per-fragment lighting, which Dekopon
++// adds on GPUs without fragment barycentrics (Maxwell). The hybrid sets it (--no-gs, --ab). Vertex
++// shaders and pipelines made while it is set get keys of their own and stay out of the disk cache,
++// so turning it off again goes back to the shaders with the geometry shader.
++inline std::atomic<bool> mh4g_no_gs{false};
 +
  } // namespace VideoCore
 --- a/src/video_core/gpu_thread.cpp
@@ -416,6 +422,76 @@
  }
  
  struct DrawParams {
+--- a/src/video_core/renderer_vulkan/vk_pipeline_cache.cpp
++++ b/src/video_core/renderer_vulkan/vk_pipeline_cache.cpp
+@@ -24,6 +24,7 @@
+ #include "video_core/shader/generator/glsl_fs_shader_gen.h"
+ #include "video_core/shader/generator/glsl_shader_gen.h"
+ #include "video_core/shader/generator/spv_fs_shader_gen.h"
++#include "video_core/gpu_thread.h" // MH4 Genesis S3-12
+ 
+ using namespace Pica::Shader::Generator;
+ using Pica::Shader::FSConfig;
+@@ -595,6 +596,7 @@
+     // and care about proper quaternions. Otherwise just use standard vertex+fragment shaders.
+     // We also don't need the geometry shader if we have the barycentric extension.
+     const bool use_geometry_shader = instance.UseGeometryShaders() &&
++                                     !VideoCore::mh4g_no_gs.load(std::memory_order_relaxed) &&
+                                      !config.state.lighting_disable &&
+                                      !instance.IsFragmentShaderBarycentricSupported();
+ 
+--- a/src/video_core/renderer_vulkan/vk_shader_disk_cache.cpp
++++ b/src/video_core/renderer_vulkan/vk_shader_disk_cache.cpp
+@@ -17,6 +17,7 @@
+ #include "video_core/shader/generator/glsl_shader_gen.h"
+ #include "video_core/shader/generator/shader_gen.h"
+ #include "video_core/shader/generator/spv_fs_shader_gen.h"
++#include "video_core/gpu_thread.h" // MH4 Genesis S3-12
+ 
+ #define MALFORMED_DISK_CACHE                                                                       \
+     do {                                                                                           \
+@@ -95,7 +96,10 @@
+         dst.size = src.size;
+     }
+ 
+-    const auto config_hash = config.Hash();
++    // MH4 Genesis S3-12: without the geometry shader, a vertex shader of its own, under a key
++    // of its own, that the disk cache does not keep.
++    const bool mh4g_no_gs = VideoCore::mh4g_no_gs.load(std::memory_order_relaxed);
++    const auto config_hash = config.Hash() ^ (mh4g_no_gs ? 0x9E3779B97F4A7C15ull : 0);
+ 
+     const auto [iter_config, new_config] = programmable_vertex_map.try_emplace(config_hash);
+     if (new_config) {
+@@ -135,7 +139,9 @@
+             });
+         }
+ 
+-        AppendVSConfigProgram(vs_cache, config, setup, config_hash, spirv_id);
++        if (!mh4g_no_gs) {
++            AppendVSConfigProgram(vs_cache, config, setup, config_hash, spirv_id);
++        }
+ 
+         iter_config->second = &shader;
+     }
+@@ -193,6 +199,9 @@
+ std::optional<std::pair<u64, Shader* const>> ShaderDiskCache::UseFixedGeometryShader(
+     const Pica::RegsInternal& regs) {
+ 
++    if (VideoCore::mh4g_no_gs.load(std::memory_order_relaxed)) {
++        return std::make_pair(u64{0}, nullptr); // MH4 Genesis S3-12: no geometry shader
++    }
+     const PicaFixedGSConfig gs_config{regs};
+     const auto gs_config_hash = gs_config.Hash();
+ 
+@@ -263,7 +272,7 @@
+             *parent.pipeline_layout, parent.current_shaders, &parent.pipeline_workers);
+     }
+ 
+-    if (known_graphic_pipelines.emplace(hash).second) {
++    if (!VideoCore::mh4g_no_gs.load(std::memory_order_relaxed) && known_graphic_pipelines.emplace(hash).second) {
+         LOG_NEW_OBJECT(Render_Vulkan, "New Pipeline {:016X}", hash);
+ 
+         PLConfigEntry entry{
 --- a/src/video_core/renderer_vulkan/renderer_vulkan.cpp
 +++ b/src/video_core/renderer_vulkan/renderer_vulkan.cpp
 @@ -12,6 +12,7 @@
