@@ -386,13 +386,16 @@ void AfterRunLoop(Core::System& system) {
     }
     const Heap heap = ReadHeap();
     constexpr double ms = 1000.0;
+    // clk: Dekopon's "CPU Clock" (S3-02c). Its menu entry applies it to the timers at once, so
+    // the setting is the clock in force, except while Dekopon's experimental movie throttle runs.
     std::printf("perf speed=%.0f%% vblank_fps=%.1f game_fps=%.1f vblank_ms=%.2f svc_ms=%.2f "
                 "ipc_ms=%.2f gpu_ms=%.2f swap_ms=%.2f rest_ms=%.2f cpu_ms=%.2f other_ms=%.2f "
-                "heap_mib=%zu res=%u\n",
+                "heap_mib=%zu res=%u clk=%d\n",
                 r.emulation_speed * 100.0, r.system_fps, r.game_fps, r.time_vblank_interval * ms,
                 r.time_hle_svc * ms, r.time_hle_ipc * ms, r.time_gpu * ms, r.time_swap * ms,
                 r.time_remaining * ms, r.time_cpu * ms, (r.time_remaining - r.time_cpu) * ms,
-                heap.in_use, Settings::values.resolution_factor.GetValue());
+                heap.in_use, Settings::values.resolution_factor.GetValue(),
+                static_cast<int>(Settings::values.cpu_clock_percentage.GetValue()));
     PrintFrameTimes();
     std::fflush(stdout);
     // The game maps memory after the first slice: say again how much the arena mirrors when it
