@@ -272,13 +272,11 @@ struct AbState {
     float cap;
     bool filters;
     bool gs;
-    bool bottom_1x; // S4-01: a fifth field, 1 for the bottom screen at scale 1
 };
-std::vector<AbState> g_ab_states = {{0, 0.0f, true, true, false},
-                                    {100, AB_CAP, true, true, false},
-                                    {0, 0.0f, false, true, false},
-                                    {100, AB_CAP, false, true, false}};
-bool g_bottom_1x = false; // --bottom-1x (S4-01): the bottom screen at scale 1
+std::vector<AbState> g_ab_states = {{0, 0.0f, true, true},
+                                    {100, AB_CAP, true, true},
+                                    {0, 0.0f, false, true},
+                                    {100, AB_CAP, false, true}};
 int g_ab_res = 0;    // --ab-res N (S3-12): --ab only while the internal resolution is N (0: always)
 int g_cpu_clock = 0; // --cpu-clock N (S3-12): the CPU Clock of the run (0: the user's)
 bool g_no_gs = false; // --no-gs (S3-12): without the quaternion geometry shader
@@ -290,24 +288,16 @@ bool ParseAbStates(const char* text) {
         AbState state{};
         int filters = 1;
         int gs = 1;
-        int bottom = 0;
         int used = 0;
-        if (std::sscanf(p, "%d/%f/%d/%d/%d%n", &state.clock, &state.cap, &filters, &gs, &bottom,
-                        &used) != 5) {
-            bottom = 0;
+        if (std::sscanf(p, "%d/%f/%d/%d%n", &state.clock, &state.cap, &filters, &gs, &used) != 4) {
+            gs = 1;
             used = 0;
-            if (std::sscanf(p, "%d/%f/%d/%d%n", &state.clock, &state.cap, &filters, &gs, &used) !=
-                4) {
-                gs = 1;
-                used = 0;
-                if (std::sscanf(p, "%d/%f/%d%n", &state.clock, &state.cap, &filters, &used) != 3) {
-                    return false;
-                }
+            if (std::sscanf(p, "%d/%f/%d%n", &state.clock, &state.cap, &filters, &used) != 3) {
+                return false;
             }
         }
         state.filters = filters != 0;
         state.gs = gs != 0;
-        state.bottom_1x = bottom != 0;
         states.push_back(state);
         p += used;
         if (*p == ',') {
@@ -489,37 +479,31 @@ int BaseClock() {
                            : static_cast<int>(Settings::values.cpu_clock_percentage.GetValue());
 }
 
-void ApplyState(Core::System& system, int clock, float cap, bool filters, bool gs,
-                bool bottom_1x) {
+void ApplyState(Core::System& system, int clock, float cap, bool filters, bool gs) {
     g_ab_clock = clock > 0 ? clock
                            : static_cast<int>(Settings::values.cpu_clock_percentage.GetValue());
     system.CoreTiming().UpdateClockSpeed(static_cast<u32>(g_ab_clock));
     Hooks::SetFrameCap(cap);
     Hooks::SetSkipFilters(!filters);
     VideoCore::mh4g_no_gs.store(!gs, std::memory_order_relaxed);
-    VideoCore::mh4g_bottom_1x.store(bottom_1x, std::memory_order_relaxed);
 }
 
 void ApplyAb(Core::System& system, int state) {
     const AbState& s = g_ab_states[static_cast<std::size_t>(state)];
     g_ab_state = state;
-    ApplyState(system, s.clock, s.cap, s.filters, s.gs, s.bottom_1x);
-    std::printf("mh4g: ab state %d: clk=%d cap=%.2f heavy filters %s, geometry shader %s, "
-                "bottom screen at scale %s\n",
+    ApplyState(system, s.clock, s.cap, s.filters, s.gs);
+    std::printf("mh4g: ab state %d: clk=%d cap=%.2f heavy filters %s, geometry shader %s\n",
                 state, g_ab_clock, static_cast<double>(Hooks::FrameCap()),
-                s.filters ? "drawn" : "skipped", s.gs ? "on" : "off",
-                s.bottom_1x ? "1" : "of the top");
+                s.filters ? "drawn" : "skipped", s.gs ? "on" : "off");
     std::fflush(stdout);
 }
 
 /// Outside --ab (and with --ab-res at another resolution): the run's own settings.
 void ApplyBase(Core::System& system) {
-    ApplyState(system, BaseClock(), g_fps_cap, !g_no_filters, !g_no_gs, g_bottom_1x);
-    std::printf("mh4g: base state: clk=%d cap=%.2f heavy filters %s, geometry shader %s, "
-                "bottom screen at scale %s\n",
+    ApplyState(system, BaseClock(), g_fps_cap, !g_no_filters, !g_no_gs);
+    std::printf("mh4g: base state: clk=%d cap=%.2f heavy filters %s, geometry shader %s\n",
                 g_ab_clock, static_cast<double>(Hooks::FrameCap()),
-                g_no_filters ? "skipped" : "drawn", g_no_gs ? "off" : "on",
-                g_bottom_1x ? "1" : "of the top");
+                g_no_filters ? "skipped" : "drawn", g_no_gs ? "off" : "on");
     std::fflush(stdout);
 }
 
@@ -633,8 +617,6 @@ void ParseArgs(int argc, char* argv[]) {
             g_cpu_clock = std::clamp(std::atoi(argv[++i]), 0, 400);
         } else if (std::strcmp(argv[i], "--no-gs") == 0) {
             g_no_gs = true;
-        } else if (std::strcmp(argv[i], "--bottom-1x") == 0) {
-            g_bottom_1x = true;
         } else if (std::strcmp(argv[i], "--ab-states") == 0 && i + 1 < argc) {
             if (!ParseAbStates(argv[++i])) {
                 std::printf("mh4g: --ab-states '%s' is not clk/cap/filters[,...]; keeping the "
@@ -691,15 +673,14 @@ void AfterRunLoop(Core::System& system) {
     const int clock = g_ab_started ? g_ab_clock : BaseClock();
     std::printf("perf speed=%.0f%% vblank_fps=%.1f game_fps=%.1f vblank_ms=%.2f svc_ms=%.2f "
                 "ipc_ms=%.2f gpu_ms=%.2f swap_ms=%.2f rest_ms=%.2f cpu_ms=%.2f other_ms=%.2f "
-                "heap_mib=%zu res=%u clk=%d cap=%.1f fxd=%u fxs=%u ab=%d gs=%d b1=%d\n",
+                "heap_mib=%zu res=%u clk=%d cap=%.1f fxd=%u fxs=%u ab=%d gs=%d\n",
                 r.emulation_speed * 100.0, r.system_fps, r.game_fps, r.time_vblank_interval * ms,
                 r.time_hle_svc * ms, r.time_hle_ipc * ms, r.time_gpu * ms, r.time_swap * ms,
                 r.time_remaining * ms, r.time_cpu * ms, (r.time_remaining - r.time_cpu) * ms,
                 heap.in_use, Settings::values.resolution_factor.GetValue(), clock,
                 static_cast<double>(Hooks::FrameCap()), fx.drawn, fx.skipped,
                 g_ab_started ? g_ab_state : -1,
-                VideoCore::mh4g_no_gs.load(std::memory_order_relaxed) ? 0 : 1,
-                VideoCore::mh4g_bottom_1x.load(std::memory_order_relaxed) ? 1 : 0);
+                VideoCore::mh4g_no_gs.load(std::memory_order_relaxed) ? 0 : 1);
     PrintFrameTimes();
     PrintLoad();
     std::fflush(stdout);
@@ -793,9 +774,8 @@ void BeforeLoad(Core::System& system) {
     }
     g_hooks_on = false;
     g_ab_started = false;
-    // S3-12, S4-01: before the GPU builds its first shaders and surfaces.
+    // S3-12: before the GPU builds its first shaders.
     VideoCore::mh4g_no_gs.store(g_no_gs, std::memory_order_relaxed);
-    VideoCore::mh4g_bottom_1x.store(g_bottom_1x, std::memory_order_relaxed);
     if (g_want_hooks) {
         for (const std::string& line : Hooks::Install()) {
             std::printf("mh4g: %s\n", line.c_str());

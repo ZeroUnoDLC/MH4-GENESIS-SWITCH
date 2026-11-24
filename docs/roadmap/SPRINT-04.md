@@ -4,7 +4,8 @@
 - **GPU real por cuadro en el punto fijo del mapa grande:** ~20 ms a 1×, ~36 a 2× y ~65 a 3×. La aldea pesa más: ~27, ~44 y ~71 (E51, E52).
 - **La pantalla de arriba** se lleva el ~80 % a 3×. De su tiempo, ~24 ms en la aldea (~14 en el punto fijo) no dependen de la resolución (E52).
 - **El *geometry shader* de cuaterniones** explica un tercio de esa parte fija, pero quitarlo cambia el sombreado del arma, así que queda encendido (E53).
-- **La pantalla de abajo** se dibuja a la misma escala que la de arriba y cuesta ~8–9 ms por cuadro a 3× (E52).
+- **La pantalla de abajo** cuesta ~8–9 ms por cuadro a 3× (E52), pero comparte el destino de dibujo con la de arriba, así que no se puede escalar aparte con un ajuste (E54).
+- **A 2×** (E54): el punto fijo va a 27,2 FPS (le falta un 8 % de GPU) y la aldea a ~21,7 (le falta un 27 %).
 
 **Objetivo del sprint:**
 - **2× a 30 FPS parejos**, a tiempo real, en la aldea y en el mapa grande, sin cambios visibles en la pantalla de arriba. Es el paso intermedio hacia 3×, la meta del director.
@@ -13,11 +14,7 @@
 
 ## Encargo para copiar ahora
 
-> **Director + agente.** S4-01 con el NRO del perfilador de S4-01 y `--cpu recomp --perf --async-shaders --fps-cap 29.92 --cpu-clock 100 --ab 30 --ab-states 100/29.92/1/1/0,100/29.92/1/1/1`. Cada 30 s, la pantalla de abajo alterna entre la escala de la de arriba y la escala 1 (`b1=` en la línea `perf`). El director, quieto y mirando hacia el mismo lado:
-> 1. **Aldea:** 2 min a 2× y 2 min a 3×; vuelve a "Native (1x)".
-> 2. **Punto fijo** del mapa grande: 2 min a 2× y 2 min a 3×; "Native (1x)" antes de salir.
->
-> El director anota si la pantalla de abajo se ve peor cuando está a escala 1, y si la de arriba cambia.
+> **Director.** S4-01 se descartó (E54): las dos pantallas comparten el mismo destino de dibujo. El siguiente encargo lo elige el director; el candidato es S4-02, que es el costo fijo que frena 2× en la aldea.
 >
 > **Director.** Mientras tanto, se juega y se mide con el NRO de S3-12: `--cpu recomp --perf --async-shaders --fps-cap 29.92 --cpu-clock 100`. Esas sesiones dan la tercera pasada de nivel 7 (aldea y una misión) y la lista de G09 (S3-04).
 >
@@ -29,8 +26,8 @@
 
 | Orden / estado | Responsable | Dependencias | Encargo acotado y criterio de aceptación |
 |---|---|---|---|
-| S4-01 · en curso | Agente + director | E52 | **La pantalla de abajo a escala 1.** A 2× y 3×, Dekopon escala todos los destinos de dibujo: `GetFramebufferSurfaces` les da a todos `resolution_scale_factor`. `0006` les da escala 1 a los de la pantalla de abajo, que se reconocen por su tamaño (240×320, y 248×328 en las pasadas con borde), con `VideoCore::mh4g_bottom_1x` (`--bottom-1x`, y un quinto campo en `--ab-states`). Las superficies ya tienen su propia escala, y la copia a la pantalla toma la de su origen. Criterio: en `mh4g-gpu-rt`, la pantalla de abajo vuelve a ~1 ms por cuadro a 2× y 3×; la de arriba no cambia, y la de abajo se ve bien en el tamaño en que Dekopon la muestra. |
-| S4-02 · pendiente | Agente + director | E52, E53 | **El resto del costo fijo de la pantalla de arriba**: ~16 ms en la aldea y ~9 en el punto fijo, sin contar el *geometry shader*. Son ~7,5 pasadas y ~850 dibujos por cuadro. Medir con el perfilador qué parte es cambiar de pasada, qué parte vértices y qué parte estado, antes de proponer un cambio. |
+| S4-01 · descartada (E54) | Agente + director | E52 | **La pantalla de abajo a escala 1.** El interruptor daba escala 1 a los destinos de 240×320 (y 248×328), y no cambió nada: 9,01 contra 8,94 ms a 3×. Como documenta la investigación de upstream (`docs/research/widescreen.md`), la pantalla de abajo se dibuja en las filas 80–400 del mismo *scene target* de 240×400 que la de arriba; el 240×320 de E52 era el área de dibujo. Escalarla aparte exige partir ese destino: redirigir sus dibujos a otra superficie y rearmar la copia a la pantalla. El código se retiró. |
+| S4-02 · pendiente | Agente + director | E52, E53, E54 | **El resto del costo fijo de la pantalla de arriba**: ~16 ms en la aldea y ~9 en el punto fijo, sin contar el *geometry shader*. Es lo que frena 2× en la aldea, que necesita un 27 % menos de GPU (E54). Son ~7,5 pasadas y ~850 dibujos por cuadro. Medir con el perfilador qué parte es cambiar de pasada, qué parte vértices y qué parte estado, antes de proponer un cambio. |
 | S4-03 · pendiente | Agente | S3-12 | **Un *geometry shader* más barato que conserve el sombreado.** Revisar qué genera `GenerateFixedGeometryShader` (qué variables copia, el recorte) y si se puede adelgazar sin perder la corrección de signo de los cuaterniones. Criterio: el sombreado del arma igual que con el actual y menos ms a 3×. |
 | S4-04 · pendiente | Agente + director | S4-01 | **2× a 30 parejos.** Sesión a 2× en la aldea, en el punto fijo y jugando, con el ritmo de E52. Criterio: ≥ 99 % de velocidad, ≥ 95 % de cuadros de 2 VBlanks y p99 ≤ 40 ms, sin cambios visibles en la pantalla de arriba. |
 | S3-03 · falta una pasada | Director | — | **Nivel 7, tercera pasada:** la aldea y una misión, jugando con el NRO vigente. Las dos primeras están en E50 y E53. |

@@ -31,8 +31,6 @@ a time, each verified on the console:
 - S3-12: VideoCore::mh4g_no_gs turns off the quaternion fix-up geometry shader of per-fragment
   lighting at run time (PipelineCache::CalcExtraConfig, ShaderDiskCache): its vertex shaders and
   pipelines get keys of their own and are not written to the disk cache.
-- S4-01: VideoCore::mh4g_bottom_1x gives the bottom screen's framebuffers scale 1 in
-  RasterizerCache::GetFramebufferSurfaces, by their size (240x320, or 248x328 with a border).
 
 Reads the pinned Dekopon files from git (HEAD of the tree given), applies anchored edits and
 writes a unified diff relative to the tree's root. Every anchor must occur exactly once.
@@ -125,12 +123,6 @@ struct Presents {
 // shaders and pipelines made while it is set get keys of their own and stay out of the disk cache,
 // so turning it off again goes back to the shaders with the geometry shader.
 inline std::atomic<bool> mh4g_no_gs{false};
-
-// MH4 Genesis S4-01: the bottom screen's framebuffers (240x320, and 248x328 for the full-screen
-// passes with an 8-pixel border) at scale 1, while the top screen keeps the resolution factor.
-// The hybrid sets it (--bottom-1x, --ab). Surfaces already carry their own scale, so surfaces made
-// while it is set simply have scale 1; the display transfer takes its source's scale.
-inline std::atomic<bool> mh4g_bottom_1x{false};
 
 } // namespace VideoCore
 '''
@@ -292,15 +284,6 @@ EDITS = {
          "    if (region_owner_id) {\n"
          "        dirty_regions.set({invalid_interval, region_owner_id});\n"
          "        VideoCore::NoteGpuWrite(addr, size); // MH4 Genesis ADR-002\n"),
-        # S4-01: the bottom screen at scale 1.
-        ("    color_params.res_scale = resolution_scale_factor;\n",
-         "    // MH4 Genesis S4-01: the bottom screen's framebuffers at scale 1 (VideoCore::mh4g_bottom_1x).\n"
-         "    const bool mh4g_bottom = (config.GetWidth() == 240 && config.GetHeight() == 320) ||\n"
-         "                             (config.GetWidth() == 248 && config.GetHeight() == 328);\n"
-         "    color_params.res_scale =\n"
-         "        mh4g_bottom && VideoCore::mh4g_bottom_1x.load(std::memory_order_relaxed)\n"
-         "            ? 1\n"
-         "            : resolution_scale_factor;\n"),
         # S3-07: the load report.
         ("void RasterizerCache<T>::ValidateSurface(SurfaceId surface_id, PAddr addr, u32 size) {\n",
          "void RasterizerCache<T>::ValidateSurface(SurfaceId surface_id, PAddr addr, u32 size) {\n"

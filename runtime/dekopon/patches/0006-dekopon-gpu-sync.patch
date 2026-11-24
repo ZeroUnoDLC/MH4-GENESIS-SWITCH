@@ -1,6 +1,6 @@
 --- a/src/video_core/gpu_thread.h
 +++ b/src/video_core/gpu_thread.h
-@@ -182,4 +182,92 @@
+@@ -182,4 +182,86 @@
      std::thread thread;
  };
  
@@ -85,12 +85,6 @@
 +// shaders and pipelines made while it is set get keys of their own and stay out of the disk cache,
 +// so turning it off again goes back to the shaders with the geometry shader.
 +inline std::atomic<bool> mh4g_no_gs{false};
-+
-+// MH4 Genesis S4-01: the bottom screen's framebuffers (240x320, and 248x328 for the full-screen
-+// passes with an 8-pixel border) at scale 1, while the top screen keeps the resolution factor.
-+// The hybrid sets it (--bottom-1x, --ab). Surfaces already carry their own scale, so surfaces made
-+// while it is set simply have scale 1; the display transfer takes its source's scale.
-+inline std::atomic<bool> mh4g_bottom_1x{false};
 +
  } // namespace VideoCore
 --- a/src/video_core/gpu_thread.cpp
@@ -225,22 +219,7 @@
  #include "video_core/pica/regs_external.h"
  #include "video_core/pica/regs_internal.h"
  #include "video_core/rasterizer_cache/rasterizer_cache_base.h"
-@@ -732,7 +733,13 @@
- 
-     SurfaceParams color_params;
-     color_params.is_tiled = true;
--    color_params.res_scale = resolution_scale_factor;
-+    // MH4 Genesis S4-01: the bottom screen's framebuffers at scale 1 (VideoCore::mh4g_bottom_1x).
-+    const bool mh4g_bottom = (config.GetWidth() == 240 && config.GetHeight() == 320) ||
-+                             (config.GetWidth() == 248 && config.GetHeight() == 328);
-+    color_params.res_scale =
-+        mh4g_bottom && VideoCore::mh4g_bottom_1x.load(std::memory_order_relaxed)
-+            ? 1
-+            : resolution_scale_factor;
-     color_params.width = config.GetWidth();
-     color_params.height = config.GetHeight();
-     SurfaceParams depth_params = color_params;
-@@ -970,6 +977,7 @@
+@@ -970,6 +971,7 @@
  
  template <class T>
  void RasterizerCache<T>::ValidateSurface(SurfaceId surface_id, PAddr addr, u32 size) {
@@ -248,7 +227,7 @@
      if (size == 0) [[unlikely]] {
          return;
      }
-@@ -1047,12 +1055,14 @@
+@@ -1047,12 +1049,14 @@
  template <class T>
  void RasterizerCache<T>::UploadSurface(Surface& surface, SurfaceInterval interval) {
      MICROPROFILE_SCOPE(RasterizerCache_UploadSurface);
@@ -263,7 +242,7 @@
  
      MemoryRef source_ptr = memory.GetPhysicalRef(load_info.addr);
      if (!source_ptr) [[unlikely]] {
-@@ -1062,6 +1072,7 @@
+@@ -1062,6 +1066,7 @@
      const auto upload_data = source_ptr.GetWriteBytes(load_info.end - load_info.addr);
      DecodeTexture(load_info, load_info.addr, load_info.end, upload_data, staging.mapped,
                    runtime.NeedsConversion(surface));
@@ -271,7 +250,7 @@
  
      const bool should_dump = False(surface.flags & SurfaceFlagBits::Custom) &&
                               False(surface.flags & SurfaceFlagBits::RenderTarget);
-@@ -1078,6 +1089,15 @@
+@@ -1078,6 +1083,15 @@
          .texture_level = surface.LevelOf(load_info.addr),
      };
      surface.Upload(upload, staging);
@@ -287,7 +266,7 @@
  }
  
  template <class T>
-@@ -1151,6 +1171,7 @@
+@@ -1151,6 +1165,7 @@
  
  template <class T>
  void RasterizerCache<T>::DownloadSurface(Surface& surface, SurfaceInterval interval) {
@@ -295,7 +274,7 @@
      MICROPROFILE_SCOPE(RasterizerCache_DownloadSurface);
  
      const SurfaceParams flush_info = surface.FromInterval(interval);
-@@ -1370,6 +1391,7 @@
+@@ -1370,6 +1385,7 @@
  
      if (region_owner_id) {
          dirty_regions.set({invalid_interval, region_owner_id});
@@ -303,7 +282,7 @@
      } else {
          dirty_regions.erase(invalid_interval);
      }
-@@ -1382,6 +1404,7 @@
+@@ -1382,6 +1398,7 @@
  template <class T>
  SurfaceId RasterizerCache<T>::CreateSurface(const SurfaceParams& params,
                                              const SurfaceFlagBits& initial_flags) {
