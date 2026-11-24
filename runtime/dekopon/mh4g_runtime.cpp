@@ -264,6 +264,41 @@ int g_ab_state = 0;
 int g_ab_clock = 100;
 std::chrono::steady_clock::time_point g_ab_since{};
 constexpr float AB_CAP = 59.831f / 2; // two VBlanks of the emulated LCD a frame
+// --ab-states (S3-10): --ab's states instead of the four above, as clk/cap/filters separated by
+// commas: clk 0 is the user's CPU Clock, cap 0 the game's own, filters 1 drawn and 0 skipped.
+struct AbState {
+    int clock;
+    float cap;
+    bool filters;
+};
+std::vector<AbState> g_ab_states = {
+    {0, 0.0f, true}, {100, AB_CAP, true}, {0, 0.0f, false}, {100, AB_CAP, false}};
+
+bool ParseAbStates(const char* text) {
+    std::vector<AbState> states;
+    const char* p = text;
+    while (*p != '\0') {
+        AbState state{};
+        int filters = 1;
+        int used = 0;
+        if (std::sscanf(p, "%d/%f/%d%n", &state.clock, &state.cap, &filters, &used) != 3) {
+            return false;
+        }
+        state.filters = filters != 0;
+        states.push_back(state);
+        p += used;
+        if (*p == ',') {
+            ++p;
+        } else if (*p != '\0') {
+            return false;
+        }
+    }
+    if (states.empty()) {
+        return false;
+    }
+    g_ab_states = std::move(states);
+    return true;
+}
 // --no-vsync (S2-19): the swapchain behaves as if VSync were off; profiler builds only.
 bool g_no_vsync = false;
 bool g_guest_exited = false;
@@ -426,13 +461,15 @@ u64 NowNs() {
 /// S3-06: puts --ab's state in force (see g_ab_seconds), on the emulation thread between RunLoops,
 /// where Dekopon's menu would also change the clock. The user's CPU Clock setting is not touched.
 void ApplyAb(Core::System& system, int state) {
+    const AbState& s = g_ab_states[static_cast<std::size_t>(state)];
     g_ab_state = state;
-    g_ab_clock = (state & 1) ? 100 : static_cast<int>(Settings::values.cpu_clock_percentage.GetValue());
+    g_ab_clock = s.clock > 0 ? s.clock
+                             : static_cast<int>(Settings::values.cpu_clock_percentage.GetValue());
     system.CoreTiming().UpdateClockSpeed(static_cast<u32>(g_ab_clock));
-    Hooks::SetFrameCap((state & 1) ? AB_CAP : 0.0f);
-    Hooks::SetSkipFilters((state & 2) != 0);
+    Hooks::SetFrameCap(s.cap);
+    Hooks::SetSkipFilters(!s.filters);
     std::printf("mh4g: ab state %d: clk=%d cap=%.2f heavy filters %s\n", state, g_ab_clock,
-                static_cast<double>(Hooks::FrameCap()), (state & 2) ? "skipped" : "drawn");
+                static_cast<double>(Hooks::FrameCap()), s.filters ? "drawn" : "skipped");
     std::fflush(stdout);
 }
 
@@ -447,7 +484,7 @@ void StepAb(Core::System& system) {
         ApplyAb(system, 0);
     } else if (now - g_ab_since >= std::chrono::seconds(g_ab_seconds)) {
         g_ab_since = now;
-        ApplyAb(system, (g_ab_state + 1) % 4);
+        ApplyAb(system, (g_ab_state + 1) % static_cast<int>(g_ab_states.size()));
     }
 }
 
@@ -532,6 +569,11 @@ void ParseArgs(int argc, char* argv[]) {
         } else if (std::strcmp(argv[i], "--ab") == 0 && i + 1 < argc) {
             g_ab_seconds = std::max(0, std::atoi(argv[++i]));
             g_want_hooks = g_want_hooks || g_ab_seconds > 0;
+        } else if (std::strcmp(argv[i], "--ab-states") == 0 && i + 1 < argc) {
+            if (!ParseAbStates(argv[++i])) {
+                std::printf("mh4g: --ab-states '%s' is not clk/cap/filters[,...]; keeping the "
+                            "four default states\n", argv[i]);
+            }
         }
     }
 }

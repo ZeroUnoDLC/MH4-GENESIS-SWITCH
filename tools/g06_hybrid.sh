@@ -6,8 +6,8 @@
 # Genesis tree at /mh4g read-only, and logs and artifacts at /out. See docs/EXPERIMENTOS.md (E13).
 #
 #   g06_hybrid.sh prepare       apply runtime/dekopon/patches (once), stage the inputs
-#   g06_hybrid.sh zones         re-apply only patches/0006 and 0005 (ADR-002) and 0007 (ADR-003) to
-#                               the Dekopon tree
+#   g06_hybrid.sh zones         re-apply only patches/0006 and 0005 (ADR-002), 0007 (ADR-003) and
+#                               0010 (Y2R with NEON, S3-10) to the Dekopon tree
 #   g06_hybrid.sh port          re-stage only upstream's port/src with patches/0002
 #   g06_hybrid.sh runtime       re-stage only upstream's recomp runtime with 0004's recomp.h (S2-14)
 #                               and 0008 (ADR-003 M1)
@@ -76,10 +76,12 @@ zones_patch() {
     # over it 0005, the profiler's zones, reports and experiments (tools/dekopon_zones.py), which
     # compile to nothing without ENABLE_ZONE_PROFILER. Apart, so that neither group rewrites the
     # other's files: 0007, ADR-003's map of the pages the fastmem arena mirrors
-    # (tools/dekopon_fastmem.py). On its own (stage `zones`) it leaves the guest's C alone.
+    # (tools/dekopon_fastmem.py), and 0010, the Y2R conversion with NEON (tools/dekopon_y2r.py).
+    # On its own (stage `zones`) it leaves the guest's C alone.
     tree_patches .mh4g-gpu-patches "$PATCHES/0006-dekopon-gpu-sync.patch" \
         "$PATCHES/0005-dekopon-gpu-zones.patch"
     tree_patches .mh4g-fastmem-patches "$PATCHES/0007-dekopon-arena-pages.patch"
+    tree_patches .mh4g-y2r-patches "$PATCHES/0010-dekopon-y2r-neon.patch"
 }
 
 port_sources() {

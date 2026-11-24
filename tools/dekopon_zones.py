@@ -22,6 +22,9 @@ edits only add code under Dekopon's zone profiler (DEKOPON_PROFILING, ENABLE_ZON
   them, the gaps between them and the longest one. A Scheduler::Wait that blocks on the real GPU
   joins the wait report as kind `vk-wait` (VideoCore::WaitScope). S3-06 (E51): on Switch the
   timestamps are read at 614.4 MHz, not at the 1 ns per tick NXVK reports.
+- S3-10: RenderManager brackets each render pass with two more timestamps (GpuPassBegin,
+  GpuPassEnd), and every 10 s an `mh4g-gpu-rt` line gives the GPU time of the render areas that
+  took the most, by size (shadow passes apart), to see where a frame's GPU time goes at 3x.
 - S2-21's --dup-flush experiment became step 1 of patches/0006 (ADR-002) and left this patch.
 
 0005 applies on top of 0006 (tools/dekopon_gpu_sync.py): each file is diffed from its 0006 state.
@@ -281,6 +284,32 @@ struct GpuTimestamps {
 
 GpuTimestamps g_gpu;
 
+// MH4 Genesis S3-10: GPU time of each render pass, by the size of its render area (shadow passes
+// apart). A pass gets two bottom-of-pipe timestamps, at its start and after its end, so it counts
+// from the end of the work before it to the end of its own, and the passes add up without
+// overlapping. It gets its submission's tick at GpuEnd and is read once that tick is done.
+constexpr u32 GpuPassPairs = 1024;
+
+struct GpuPass {
+    u32 pair;
+    u32 key;  // width | height << 15 | shadow << 31
+    u64 tick; // 0 until its submission is known
+};
+
+struct GpuPasses {
+    vk::QueryPool pool{};
+    u32 next_pair = 0;
+    std::array<GpuPass, GpuPassPairs> ring{};
+    u32 head = 0;
+    u32 count = 0;      // passes waiting to be read, in submission order
+    u32 unassigned = 0; // the last ones of them, in the command buffer being recorded
+    bool open = false;  // a pass began and has not ended
+    std::unordered_map<u32, std::pair<double, u64>> totals; // key -> ms, passes
+    u64 skipped = 0;
+};
+
+GpuPasses g_passes;
+
 void GpuInit(const Instance& instance) {
     const auto families = instance.GetPhysicalDevice().getQueueFamilyProperties();
     const u32 family = instance.GetGraphicsQueueFamilyIndex();
@@ -306,6 +335,14 @@ void GpuInit(const Instance& instance) {
         std::printf("mh4g-gpu: no timestamp pool (%s)\n", err.what());
         return;
     }
+    try {
+        g_passes.pool = g_gpu.device.createQueryPool(vk::QueryPoolCreateInfo{
+            .queryType = vk::QueryType::eTimestamp,
+            .queryCount = GpuPassPairs * 2,
+        });
+    } catch (const vk::SystemError& err) {
+        std::printf("mh4g-gpu: no render pass timestamp pool (%s)\n", err.what());
+    }
     std::printf("mh4g-gpu: timestamps on, %u valid bits, %.3f ns per tick\n", bits,
                 g_gpu.ns_per_tick);
     std::fflush(stdout);
@@ -324,6 +361,11 @@ void GpuBegin(vk::CommandBuffer cmdbuf) {
 }
 
 void GpuEnd(vk::CommandBuffer cmdbuf, u64 tick) {
+    // S3-10: the passes recorded into this command buffer go with its tick.
+    for (u32 i = 0; i < g_passes.unassigned; ++i) {
+        g_passes.ring[(g_passes.head + g_passes.count - 1 - i) % GpuPassPairs].tick = tick;
+    }
+    g_passes.unassigned = 0;
     if (g_gpu.open_pair == UINT32_MAX) {
         return;
     }
@@ -364,6 +406,27 @@ void GpuCollect(const MasterSemaphore& semaphore) {
             ++g_gpu.submits;
         }
     }
+    // S3-10: the render passes of the submissions that are done.
+    while (g_passes.count > 0 && g_passes.ring[g_passes.head].tick != 0 &&
+           semaphore.IsFree(g_passes.ring[g_passes.head].tick)) {
+        const GpuPass& pass = g_passes.ring[g_passes.head];
+        std::array<u64, 2> stamps{};
+        const vk::Result result = g_gpu.device.getQueryPoolResults(
+            g_passes.pool, pass.pair * 2, 2, sizeof(stamps), stamps.data(), sizeof(u64),
+            vk::QueryResultFlagBits::e64);
+        // Its submission is done, so a timestamp still missing was never written: drop the pass.
+        const u64 begin = stamps[0] & g_gpu.valid_mask;
+        const u64 end = stamps[1] & g_gpu.valid_mask;
+        if (result != vk::Result::eSuccess) {
+            ++g_passes.skipped;
+        } else if (end >= begin) {
+            auto& total = g_passes.totals[pass.key];
+            total.first += static_cast<double>(end - begin) * g_gpu.ns_per_tick / 1e6;
+            ++total.second;
+        }
+        g_passes.head = (g_passes.head + 1) % GpuPassPairs;
+        --g_passes.count;
+    }
     const auto now = std::chrono::steady_clock::now();
     if (g_gpu.since == std::chrono::steady_clock::time_point{}) {
         g_gpu.since = now;
@@ -376,6 +439,26 @@ void GpuCollect(const MasterSemaphore& semaphore) {
                     seconds, static_cast<unsigned long long>(g_gpu.submits), g_gpu.busy_ms,
                     g_gpu.busy_ms / seconds, g_gpu.gap_ms, g_gpu.longest_ms, written.intervals,
                     static_cast<double>(written.bytes) / 1024.0);
+        // S3-10: the render areas that took the most GPU time, as WxH:ms/passes (s: shadow).
+        std::vector<std::pair<u32, std::pair<double, u64>>> areas(g_passes.totals.begin(),
+                                                                  g_passes.totals.end());
+        std::sort(areas.begin(), areas.end(),
+                  [](const auto& a, const auto& b) { return a.second.first > b.second.first; });
+        double passes_ms = 0.0;
+        for (const auto& area : areas) {
+            passes_ms += area.second.first;
+        }
+        std::printf("mh4g-gpu-rt over %.1f s: passes %.2f ms, skipped %llu;", seconds, passes_ms,
+                    static_cast<unsigned long long>(g_passes.skipped));
+        for (std::size_t i = 0; i < areas.size() && i < 12; ++i) {
+            const u32 key = areas[i].first;
+            std::printf(" %ux%u%s:%.1f/%llu", key & 0x7FFF, (key >> 15) & 0xFFFF,
+                        (key >> 31) ? "s" : "", areas[i].second.first,
+                        static_cast<unsigned long long>(areas[i].second.second));
+        }
+        std::printf("\n");
+        g_passes.totals.clear();
+        g_passes.skipped = 0;
         std::fflush(stdout);
         g_gpu.submits = 0;
         g_gpu.busy_ms = 0.0;
@@ -386,6 +469,33 @@ void GpuCollect(const MasterSemaphore& semaphore) {
 }
 
 } // namespace
+
+// S3-10: see GpuPasses. The worker thread calls both while it records a command buffer.
+void GpuPassBegin(vk::CommandBuffer cmdbuf, u32 width, u32 height, bool shadow) {
+    g_passes.open = false;
+    if (!g_passes.pool || g_passes.count + 1 >= GpuPassPairs) {
+        ++g_passes.skipped;
+        return;
+    }
+    const u32 pair = g_passes.next_pair;
+    g_passes.next_pair = (pair + 1) % GpuPassPairs;
+    cmdbuf.resetQueryPool(g_passes.pool, pair * 2, 2);
+    cmdbuf.writeTimestamp(vk::PipelineStageFlagBits::eBottomOfPipe, g_passes.pool, pair * 2);
+    const u32 key = (width & 0x7FFF) | ((height & 0xFFFF) << 15) | (shadow ? 1u << 31 : 0u);
+    g_passes.ring[(g_passes.head + g_passes.count) % GpuPassPairs] = {pair, key, 0};
+    ++g_passes.count;
+    ++g_passes.unassigned;
+    g_passes.open = true;
+}
+
+void GpuPassEnd(vk::CommandBuffer cmdbuf) {
+    if (!g_passes.open) {
+        return;
+    }
+    const u32 pair = g_passes.ring[(g_passes.head + g_passes.count - 1) % GpuPassPairs].pair;
+    cmdbuf.writeTimestamp(vk::PipelineStageFlagBits::eBottomOfPipe, g_passes.pool, pair * 2 + 1);
+    g_passes.open = false;
+}
 #endif
 '''
 
@@ -400,6 +510,9 @@ EDITS = {
          '#include <cstdint>\n'
          '#include <cstdio>\n'
          '#include <optional>\n'
+         '#include <unordered_map>\n'
+         '#include <utility>\n'
+         '#include <vector>\n'
          '#include "video_core/gpu_thread.h"\n'
          '#endif\n'),
         ('MICROPROFILE_DEFINE(Vulkan_Submit, "Vulkan", "Submit Exectution", MP_RGB(255, 192, 255));\n',
@@ -442,6 +555,35 @@ EDITS = {
          "#ifdef DEKOPON_PROFILING\n"
          "        GpuCollect(*master_semaphore);\n"
          "#endif\n"),
+    ],
+    "src/video_core/renderer_vulkan/vk_scheduler.h": [
+        ("namespace Vulkan {\n",
+         "namespace Vulkan {\n"
+         "\n"
+         "#ifdef DEKOPON_PROFILING\n"
+         "// MH4 Genesis S3-10: GPU time of each render pass, by the size of its render area (shadow\n"
+         "// passes apart), reported every 10 s as mh4g-gpu-rt. The worker thread calls both while it\n"
+         "// records a command buffer (RenderManager's BeginRendering and EndRendering).\n"
+         "void GpuPassBegin(vk::CommandBuffer cmdbuf, u32 width, u32 height, bool shadow);\n"
+         "void GpuPassEnd(vk::CommandBuffer cmdbuf);\n"
+         "#endif\n"),
+    ],
+    "src/video_core/renderer_vulkan/vk_render_manager.cpp": [
+        ("    scheduler.Record([info = new_pass](vk::CommandBuffer cmdbuf) {\n",
+         "    scheduler.Record([info = new_pass, mh4g_shadow = shadow_rendering](vk::CommandBuffer cmdbuf) {\n"),
+        ("        cmdbuf.beginRenderPass(renderpass_begin_info, vk::SubpassContents::eInline);\n",
+         "#ifdef DEKOPON_PROFILING\n"
+         "        GpuPassBegin(cmdbuf, info.render_area.extent.width, info.render_area.extent.height,\n"
+         "                     mh4g_shadow); // MH4 Genesis S3-10\n"
+         "#endif\n"
+         "        cmdbuf.beginRenderPass(renderpass_begin_info, vk::SubpassContents::eInline);\n"),
+        ("        cmdbuf.endRenderPass();\n"
+         "        if (num_barriers == 0) {\n",
+         "        cmdbuf.endRenderPass();\n"
+         "#ifdef DEKOPON_PROFILING\n"
+         "        GpuPassEnd(cmdbuf); // MH4 Genesis S3-10\n"
+         "#endif\n"
+         "        if (num_barriers == 0) {\n"),
     ],
     "src/video_core/gpu_thread.h": [
         ("} // namespace VideoCore\n", WAIT_REASON_DECL),

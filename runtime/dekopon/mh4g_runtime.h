@@ -25,7 +25,9 @@ namespace MH4G {
 /// second of emulated time; 0 or absent, the game's own 60), `--no-filters` skips the heavy
 /// post-processing passes, and `--ab S` cycles every S seconds through four states for an A/B on
 /// the console: the user's CPU Clock and the game's cap, or CPU Clock 100 % and a cap of two VBlanks
-/// a frame, each with the heavy filters drawn and skipped.
+/// a frame, each with the heavy filters drawn and skipped. S3-10: `--ab-states LIST` replaces
+/// those four with clk/cap/filters states separated by commas (clk 0: the user's CPU Clock; cap
+/// 0: the game's own; filters 1 drawn, 0 skipped), e.g. `0/0/1,0/29.92/1,100/29.92/1`.
 void ParseArgs(int argc, char* argv[]);
 
 /// Called by the emulation loop after every successful RunLoop. The first call puts the user's
