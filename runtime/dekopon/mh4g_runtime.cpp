@@ -2,6 +2,8 @@
 
 #include <malloc.h>
 
+#include <array>
+
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
@@ -16,6 +18,7 @@
 #include "core/arm/dynarmic/horizon_fastmem.h"
 #include "core/core.h"
 #include "core/core_timing.h"
+#include "core/hle/kernel/client_session.h"
 #include "core/hle/kernel/kernel.h"
 #include "core/hle/kernel/process.h"
 #include "core/hle/kernel/svc.h"
@@ -226,6 +229,22 @@ unsigned g_arena_check = 0;
 // S3-03: the game frames already printed, and when the last of them ended (VideoCore::GameFrames).
 u64 g_frames_seen = 0;
 u64 g_last_frame_ns = 0;
+// S3-07: the presented VBlanks already printed, and when the last of them was (VideoCore::Presents).
+u64 g_presents_seen = 0;
+u64 g_last_present_ns = 0;
+// S3-07: system calls that kept the host busy for SLOW_SVC_NS or more since the last report, kept
+// on the emulation thread, which also prints them.
+constexpr u64 SLOW_SVC_NS = 4'000'000;
+struct SlowSvc {
+    u32 imm;
+    u32 us;
+    u32 header;   // IPC: the reply's header, with the command id in its top half
+    u32 word2;    // IPC: the reply's third word (the bytes read, for fs File::Read)
+    char name[48]; // IPC: the client session's name (the service, or what Dekopon names a file)
+};
+std::array<SlowSvc, 32> g_slow_svcs{};
+std::size_t g_slow_count = 0;
+std::size_t g_slow_dropped = 0;
 // --no-vsync (S2-19): the swapchain behaves as if VSync were off; profiler builds only.
 bool g_no_vsync = false;
 bool g_guest_exited = false;
@@ -321,7 +340,114 @@ void PrintFrameTimes() {
     std::puts(line.c_str());
 }
 
+/// S3-07: where loads went since the previous report (tools/load_report.py). `mh4g-load` gives
+/// calls/milliseconds of the rasterizer cache's work on the GPU thread (val: surfaces validated,
+/// up: uploads with their KiB, staging wait, decode and longest one, dl: downloads, new: surfaces
+/// created) and of the emulation thread waiting for the GPU thread (sync). `mh4g-pt` gives the
+/// presented VBlanks and the gaps of more than 25 ms between them, in ms. Then one `mh4g-svc` per
+/// slow system call.
+void PrintLoad() {
+    using VideoCore::LoadStat;
+    const auto take = [](LoadStat stat) { return VideoCore::TakeLoadStat(stat); };
+    const auto ms = [](u64 ns) { return static_cast<double>(ns) / 1e6; };
+    const auto ull = [](u64 v) { return static_cast<unsigned long long>(v); };
+    const u64 val = take(LoadStat::Validates), val_ns = take(LoadStat::ValidateNs);
+    const u64 up = take(LoadStat::Uploads), up_ns = take(LoadStat::UploadNs);
+    const u64 up_bytes = take(LoadStat::UploadBytes), staging_ns = take(LoadStat::StagingNs);
+    const u64 decode_ns = take(LoadStat::DecodeNs), up_max_ns = take(LoadStat::UploadMaxNs);
+    const u64 dl = take(LoadStat::Downloads), dl_ns = take(LoadStat::DownloadNs);
+    const u64 created = take(LoadStat::Creates), create_ns = take(LoadStat::CreateNs);
+    const u64 syncs = take(LoadStat::Syncs), sync_ns = take(LoadStat::SyncNs);
+    std::printf("mh4g-load val=%llu/%.1f up=%llu/%.1f kib=%llu stage=%.1f dec=%.1f max=%.1f "
+                "dl=%llu/%.1f new=%llu/%.1f sync=%llu/%.1f\n",
+                ull(val), ms(val_ns), ull(up), ms(up_ns), ull(up_bytes / 1024), ms(staging_ns),
+                ms(decode_ns), ms(up_max_ns), ull(dl), ms(dl_ns), ull(created), ms(create_ns),
+                ull(syncs), ms(sync_ns));
+
+    const VideoCore::Presents& presents = VideoCore::GetPresents();
+    const u64 count = presents.count.load(std::memory_order_acquire);
+    const u64 ring = presents.at.size();
+    std::string line = "mh4g-pt n=" + std::to_string(count - g_presents_seen);
+    u64 first = g_presents_seen;
+    if (count - first > ring) {
+        line += " lost=" + std::to_string(count - first - ring);
+        first = count - ring;
+        g_last_present_ns = 0;
+    }
+    char number[24];
+    for (u64 i = first; i < count; ++i) {
+        const u64 at = presents.at[i % ring].load(std::memory_order_relaxed);
+        if (g_last_present_ns != 0 && at - g_last_present_ns > 25'000'000) {
+            std::snprintf(number, sizeof(number), " %.1f", ms(at - g_last_present_ns));
+            line += number;
+        }
+        g_last_present_ns = at;
+    }
+    g_presents_seen = count;
+    std::puts(line.c_str());
+
+    for (std::size_t i = 0; i < g_slow_count; ++i) {
+        const SlowSvc& slow = g_slow_svcs[i];
+        std::printf("mh4g-svc id=0x%02x ms=%.1f cmd=0x%04x w2=%u name=%s\n", slow.imm,
+                    slow.us / 1000.0, slow.header >> 16, slow.word2, slow.name);
+    }
+    if (g_slow_dropped != 0) {
+        std::printf("mh4g-svc dropped=%zu\n", g_slow_dropped);
+    }
+    g_slow_count = 0;
+    g_slow_dropped = 0;
+}
+
+u64 NowNs() {
+    return static_cast<u64>(std::chrono::duration_cast<std::chrono::nanoseconds>(
+                                std::chrono::steady_clock::now().time_since_epoch())
+                                .count());
+}
+
 } // namespace
+
+SvcProbe BeforeSvc(u32 imm, u32 r0) {
+    if (!g_perf) {
+        return {};
+    }
+    constexpr u32 SVC_SEND_SYNC_REQUEST = 0x32;
+    u32 cmdbuf = 0;
+    if (imm == SVC_SEND_SYNC_REQUEST) {
+        const Kernel::Thread* thread =
+            Core::System::GetInstance().Kernel().GetCurrentThreadManager().GetCurrentThread();
+        cmdbuf = thread ? static_cast<u32>(thread->GetCommandBufferAddress()) : 0;
+    }
+    return {NowNs(), imm, r0, cmdbuf};
+}
+
+void AfterSvc(const SvcProbe& probe) {
+    if (probe.start_ns == 0) {
+        return;
+    }
+    const u64 took = NowNs() - probe.start_ns;
+    if (took < SLOW_SVC_NS) {
+        return;
+    }
+    if (g_slow_count == g_slow_svcs.size()) {
+        ++g_slow_dropped;
+        return;
+    }
+    SlowSvc& slow = g_slow_svcs[g_slow_count++];
+    slow = {probe.imm, static_cast<u32>(took / 1000), 0, 0, "-"};
+    if (probe.cmdbuf == 0) {
+        return;
+    }
+    // The reply is in the caller's command buffer now; the handle still names its session.
+    Core::System& system = Core::System::GetInstance();
+    const auto process = system.Kernel().GetCurrentProcess();
+    const auto session =
+        process ? process->handle_table.Get<Kernel::ClientSession>(probe.handle) : nullptr;
+    if (session) {
+        std::snprintf(slow.name, sizeof(slow.name), "%s", session->GetName().c_str());
+    }
+    slow.header = system.Memory().Read32(probe.cmdbuf);
+    slow.word2 = system.Memory().Read32(probe.cmdbuf + 8);
+}
 
 void ParseArgs(int argc, char* argv[]) {
     for (int i = 2; i < argc; ++i) {
@@ -397,6 +523,7 @@ void AfterRunLoop(Core::System& system) {
                 heap.in_use, Settings::values.resolution_factor.GetValue(),
                 static_cast<int>(Settings::values.cpu_clock_percentage.GetValue()));
     PrintFrameTimes();
+    PrintLoad();
     std::fflush(stdout);
     // The game maps memory after the first slice: say again how much the arena mirrors when it
     // changes, looking every ~10 s because counting reads the whole 1 MiB map.
@@ -443,6 +570,13 @@ void BeforeLoad(Core::System& system) {
     g_arena_check = 0;
     g_frames_seen = VideoCore::GetGameFrames().count;
     g_last_frame_ns = 0;
+    g_presents_seen = VideoCore::GetPresents().count.load(std::memory_order_acquire);
+    g_last_present_ns = 0;
+    g_slow_count = 0;
+    g_slow_dropped = 0;
+    for (std::size_t stat = 0; stat < static_cast<std::size_t>(VideoCore::LoadStat::Count); ++stat) {
+        (void)VideoCore::TakeLoadStat(static_cast<VideoCore::LoadStat>(stat));
+    }
     g_restore_async_gpu = true;
     Kernel::SetSVCObserver(ObserveSvc);
     g_have_start = false;

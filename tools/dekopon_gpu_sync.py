@@ -23,6 +23,11 @@ a time, each verified on the console:
 - S3-03: GPU::SetBufferSwap notes the end of each game frame (NoteGameFrame, a ring of steady_clock
   times), so the hybrid can print frame intervals for level 7 of the plan. One clock read per
   game frame.
+- S3-07: where zone loads spend their time. The rasterizer cache counts and times ValidateSurface,
+  UploadSurface (with its wait for staging space and its DecodeTexture), DownloadSurface and
+  CreateSurface; GPU::SyncGpuThread times the emulation thread waiting for the GPU thread; and
+  RendererVulkan::SwapBuffers notes each presented VBlank in a ring (NotePresent), so the hybrid sees
+  the screen stop. Relaxed atomics, two clock reads per timed call.
 
 Reads the pinned Dekopon files from git (HEAD of the tree given), applies anchored edits and
 writes a unified diff relative to the tree's root. Every anchor must occur exactly once.
@@ -57,6 +62,58 @@ struct GameFrames {
     u64 end_ns[1024];   // the end of frame i is end_ns[i % 1024]
 };
 [[nodiscard]] const GameFrames& GetGameFrames();
+
+// MH4 Genesis S3-07: where zone loads spend their time, for the hybrid's load report. The
+// rasterizer cache adds on the thread that runs it (the GPU thread with the async GPU),
+// GPU::SyncGpuThread on the emulation thread, and the hybrid takes the totals once per report.
+enum class LoadStat : std::size_t {
+    Validates,   // RasterizerCache::ValidateSurface: a texture or target brought up to date
+    ValidateNs,
+    Uploads,     // UploadSurface: guest memory decoded into a staging buffer and copied
+    UploadNs,
+    UploadBytes, //   the guest bytes they read
+    StagingNs,   //   of UploadNs: finding staging space
+    DecodeNs,    //   of UploadNs: DecodeTexture
+    UploadMaxNs, //   the longest single upload
+    Downloads,   // DownloadSurface: what the GPU drew, read back into guest memory
+    DownloadNs,
+    Creates,     // CreateSurface: a new or recycled surface
+    CreateNs,
+    Syncs,       // GPU::SyncGpuThread: the emulation thread waiting for the GPU thread to drain
+    SyncNs,
+    Count,
+};
+[[nodiscard]] u64 LoadNow(); // steady_clock nanoseconds
+void AddLoadStat(LoadStat stat, u64 value);
+void MaxLoadStat(LoadStat stat, u64 value);
+[[nodiscard]] u64 TakeLoadStat(LoadStat stat); // its value, and it starts again from zero
+
+// Counts one call to the stat it names and adds the call's time to the stat after it.
+class LoadTimer {
+public:
+    explicit LoadTimer(LoadStat calls_) : calls{calls_}, start{LoadNow()} {}
+    ~LoadTimer() {
+        AddLoadStat(calls, 1);
+        AddLoadStat(static_cast<LoadStat>(static_cast<std::size_t>(calls) + 1), LoadNow() - start);
+    }
+    LoadTimer(const LoadTimer&) = delete;
+    LoadTimer& operator=(const LoadTimer&) = delete;
+
+private:
+    LoadStat calls;
+    u64 start;
+};
+
+// MH4 Genesis S3-07: when the renderer presented each VBlank (RendererVulkan::SwapBuffers, on the
+// GPU thread with the async GPU), so the hybrid sees the screen stop even when the emulation thread
+// does not. The ring keeps the last 1024.
+void NotePresent();
+
+struct Presents {
+    std::atomic<u64> count;                 // VBlanks presented so far
+    std::array<std::atomic<u64>, 1024> at;  // presentation i happened at at[i % 1024]
+};
+[[nodiscard]] const Presents& GetPresents();
 
 } // namespace VideoCore
 '''
@@ -126,6 +183,43 @@ const GameFrames& GetGameFrames() {
     return g_game_frames;
 }
 
+// MH4 Genesis S3-07: the load report's totals and the presentation ring, see LoadStat.
+namespace {
+std::array<std::atomic<u64>, static_cast<std::size_t>(LoadStat::Count)> g_load_stats{};
+Presents g_presents{};
+} // Anonymous namespace
+
+u64 LoadNow() {
+    return static_cast<u64>(std::chrono::duration_cast<std::chrono::nanoseconds>(
+                                std::chrono::steady_clock::now().time_since_epoch())
+                                .count());
+}
+
+void AddLoadStat(LoadStat stat, u64 value) {
+    g_load_stats[static_cast<std::size_t>(stat)].fetch_add(value, std::memory_order_relaxed);
+}
+
+void MaxLoadStat(LoadStat stat, u64 value) {
+    auto& slot = g_load_stats[static_cast<std::size_t>(stat)];
+    u64 seen = slot.load(std::memory_order_relaxed);
+    while (seen < value && !slot.compare_exchange_weak(seen, value, std::memory_order_relaxed)) {
+    }
+}
+
+u64 TakeLoadStat(LoadStat stat) {
+    return g_load_stats[static_cast<std::size_t>(stat)].exchange(0, std::memory_order_relaxed);
+}
+
+void NotePresent() {
+    const u64 count = g_presents.count.load(std::memory_order_relaxed);
+    g_presents.at[count % g_presents.at.size()].store(LoadNow(), std::memory_order_relaxed);
+    g_presents.count.store(count + 1, std::memory_order_release);
+}
+
+const Presents& GetPresents() {
+    return g_presents;
+}
+
 '''
 
 TRANSFER_SPAN = '''
@@ -179,6 +273,45 @@ EDITS = {
          "    if (region_owner_id) {\n"
          "        dirty_regions.set({invalid_interval, region_owner_id});\n"
          "        VideoCore::NoteGpuWrite(addr, size); // MH4 Genesis ADR-002\n"),
+        # S3-07: the load report.
+        ("void RasterizerCache<T>::ValidateSurface(SurfaceId surface_id, PAddr addr, u32 size) {\n",
+         "void RasterizerCache<T>::ValidateSurface(SurfaceId surface_id, PAddr addr, u32 size) {\n"
+         "    const VideoCore::LoadTimer mh4g_timer{VideoCore::LoadStat::Validates}; // MH4 Genesis S3-07\n"),
+        ("    MICROPROFILE_SCOPE(RasterizerCache_UploadSurface);\n"
+         "\n"
+         "    const SurfaceParams load_info = surface.FromInterval(interval);\n",
+         "    MICROPROFILE_SCOPE(RasterizerCache_UploadSurface);\n"
+         "    const u64 mh4g_start = VideoCore::LoadNow(); // MH4 Genesis S3-07\n"
+         "\n"
+         "    const SurfaceParams load_info = surface.FromInterval(interval);\n"),
+        ("        load_info.width * load_info.height * surface.GetInternalBytesPerPixel(), true);\n",
+         "        load_info.width * load_info.height * surface.GetInternalBytesPerPixel(), true);\n"
+         "    const u64 mh4g_staged = VideoCore::LoadNow(); // MH4 Genesis S3-07\n"),
+        ("    DecodeTexture(load_info, load_info.addr, load_info.end, upload_data, staging.mapped,\n"
+         "                  runtime.NeedsConversion(surface));\n",
+         "    DecodeTexture(load_info, load_info.addr, load_info.end, upload_data, staging.mapped,\n"
+         "                  runtime.NeedsConversion(surface));\n"
+         "    const u64 mh4g_decoded = VideoCore::LoadNow(); // MH4 Genesis S3-07\n"),
+        ("    surface.Upload(upload, staging);\n}\n",
+         "    surface.Upload(upload, staging);\n"
+         "\n"
+         "    // MH4 Genesis S3-07: the load report.\n"
+         "    const u64 mh4g_took = VideoCore::LoadNow() - mh4g_start;\n"
+         "    VideoCore::AddLoadStat(VideoCore::LoadStat::Uploads, 1);\n"
+         "    VideoCore::AddLoadStat(VideoCore::LoadStat::UploadNs, mh4g_took);\n"
+         "    VideoCore::AddLoadStat(VideoCore::LoadStat::UploadBytes, load_info.end - load_info.addr);\n"
+         "    VideoCore::AddLoadStat(VideoCore::LoadStat::StagingNs, mh4g_staged - mh4g_start);\n"
+         "    VideoCore::AddLoadStat(VideoCore::LoadStat::DecodeNs, mh4g_decoded - mh4g_staged);\n"
+         "    VideoCore::MaxLoadStat(VideoCore::LoadStat::UploadMaxNs, mh4g_took);\n"
+         "}\n"),
+        ("void RasterizerCache<T>::DownloadSurface(Surface& surface, SurfaceInterval interval) {\n",
+         "void RasterizerCache<T>::DownloadSurface(Surface& surface, SurfaceInterval interval) {\n"
+         "    const VideoCore::LoadTimer mh4g_timer{VideoCore::LoadStat::Downloads}; // MH4 Genesis S3-07\n"),
+        ("SurfaceId RasterizerCache<T>::CreateSurface(const SurfaceParams& params,\n"
+         "                                            const SurfaceFlagBits& initial_flags) {\n",
+         "SurfaceId RasterizerCache<T>::CreateSurface(const SurfaceParams& params,\n"
+         "                                            const SurfaceFlagBits& initial_flags) {\n"
+         "    const VideoCore::LoadTimer mh4g_timer{VideoCore::LoadStat::Creates}; // MH4 Genesis S3-07\n"),
     ],
     "src/video_core/gpu.cpp": [
         ('#include "video_core/video_core.h"\n\nnamespace VideoCore {\n',
@@ -206,6 +339,13 @@ EDITS = {
         ("        impl->system.perf_stats->EndGameFrame();\n",
          "        impl->system.perf_stats->EndGameFrame();\n"
          "        NoteGameFrame(); // MH4 Genesis S3-03\n"),
+        ("    FlushPendingInvalidate();\n"
+         "    impl->gpu_thread->WaitIdle();\n",
+         "    FlushPendingInvalidate();\n"
+         "    {\n"
+         "        const LoadTimer mh4g_timer{LoadStat::Syncs}; // MH4 Genesis S3-07\n"
+         "        impl->gpu_thread->WaitIdle();\n"
+         "    }\n"),
         ("            memfill[0].control = params.control1;\n",
          "            memfill[0].control = params.control1;\n"
          "            NoteGpuWrite(memfill[0].GetStartAddress(), // MH4 Genesis ADR-002\n"
@@ -243,6 +383,14 @@ EDITS = {
          "}\n"),
     ],
     "src/video_core/renderer_vulkan/renderer_vulkan.cpp": [
+        ('#include "video_core/gpu.h"\n',
+         '#include "video_core/gpu.h"\n'
+         '#include "video_core/gpu_thread.h"\n'),
+        ("void RendererVulkan::SwapBuffers() {\n"
+         "    system.perf_stats->StartSwap();\n",
+         "void RendererVulkan::SwapBuffers() {\n"
+         "    VideoCore::NotePresent(); // MH4 Genesis S3-07\n"
+         "    system.perf_stats->StartSwap();\n"),
         ("    if (!screenRendered) {\n"
          "        scheduler.Finish();\n"
          "    }\n",

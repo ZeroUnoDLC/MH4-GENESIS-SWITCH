@@ -215,9 +215,9 @@
      master_semaphore->Refresh();
 --- a/src/video_core/gpu_thread.h
 +++ b/src/video_core/gpu_thread.h
-@@ -206,4 +206,48 @@
+@@ -258,4 +258,48 @@
  };
- [[nodiscard]] const GameFrames& GetGameFrames();
+ [[nodiscard]] const Presents& GetPresents();
  
 +#ifdef DEKOPON_PROFILING
 +// MH4 Genesis S2-17: what the calling thread is about to wait for, so that a wait on the async
@@ -417,8 +417,8 @@
  
  #include <chrono>
  #include <iterator>
-@@ -194,6 +335,24 @@
-     return g_game_frames;
+@@ -231,6 +372,24 @@
+     return g_presents;
  }
  
 +#ifdef DEKOPON_PROFILING
@@ -442,7 +442,7 @@
  void GPUThread::WaitIdle() {
      WaitForFence(fence_enqueued);
  }
-@@ -202,6 +361,10 @@
+@@ -239,6 +398,10 @@
      if (IsCurrent() || fence_completed.load(std::memory_order_acquire) >= target) {
          return;
      }
@@ -471,7 +471,7 @@
      SyncGpuThread();
      impl->rasterizer->FlushAndInvalidateRegion(addr, size);
  }
-@@ -527,6 +529,7 @@
+@@ -530,6 +532,7 @@
  }
  
  u32 GPU::ReadReg(VAddr addr) {

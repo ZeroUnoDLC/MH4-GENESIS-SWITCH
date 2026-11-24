@@ -4,7 +4,8 @@ stages the copy the patch applies to.
 
 It reproduces the 0002 of G06 to S2-25 byte for byte (S3-02 moved it from a scratch folder to
 tools/). S3-02 adds the fastmem arena of ADR-003 (M1): SetPageTable gives the recompiled code
-Dekopon's arena and its map of mirrored pages (recomp.h of patches/0008).
+Dekopon's arena and its map of mirrored pages (recomp.h of patches/0008). S3-07 times each
+system call for the hybrid's report of slow ones (MH4G::BeforeSvc and AfterSvc).
 
 usage (on a git copy of arm_recomp.h, arm_recomp.cpp, fiber.h, fiber.cpp and fiber_arm64.S):
     python3 port_switch.py <copy> && git -C <copy> diff > 0002-mh4u-port-switch.patch
@@ -78,6 +79,7 @@ def arm_recomp_cpp(s):
              "#endif\n")
     s = host_stats(s)
     s = arena(s)
+    s = slow_svcs(s)
     for old, name in [("void rc_call(RCtx* ctx, u32 target) {", "rc_call"),
                       ("void rc_svc(RCtx* ctx, u32 imm, u32 next_pc) {", "rc_svc"),
                       ("void rc_trap(RCtx* ctx, u32 pc, u32 kind) {", "rc_trap"),
@@ -215,6 +217,24 @@ def arena(s):
                 "    ctx->arena_pages = mirrored ? mirrored : no_arena.data();\n"
                 "#endif\n"
                 "}\n")
+
+
+def slow_svcs(s):
+    """S3-07: the hybrid's report of the system calls that keep the host busy for long (zone
+    loads). On Switch, MH4G::BeforeSvc and AfterSvc (runtime/dekopon/mh4g_runtime.h) time the
+    kernel's CallSVC and keep the slow ones; without --perf they do nothing. The session handle is
+    read before the call, because the result replaces r0."""
+    s = once(s, '#include "core/arm/dynarmic/horizon_fastmem.h"\n',
+             '#include "core/arm/dynarmic/horizon_fastmem.h"\n#include "mh4g_runtime.h"\n')
+    return once(s,
+                "    MH4G_KERNEL_BEGIN();\n    svc_context.CallSVC(imm);\n    MH4G_KERNEL_END();\n",
+                "#ifdef __SWITCH__\n"
+                "    const MH4G::SvcProbe mh4g_svc = MH4G::BeforeSvc(imm, ctx->r[0]); // MH4 Genesis S3-07\n"
+                "#endif\n"
+                "    MH4G_KERNEL_BEGIN();\n    svc_context.CallSVC(imm);\n    MH4G_KERNEL_END();\n"
+                "#ifdef __SWITCH__\n"
+                "    MH4G::AfterSvc(mh4g_svc);\n"
+                "#endif\n")
 
 
 def fiber_cpp(s):

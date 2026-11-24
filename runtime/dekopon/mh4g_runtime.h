@@ -2,6 +2,8 @@
 // (runtime/dekopon/patches/0001-dekopon-mh4g-hooks.patch).
 #pragma once
 
+#include <cstdint>
+
 namespace Core {
 class System;
 }
@@ -29,7 +31,10 @@ void ParseArgs(int argc, char* argv[]);
 /// the MiB malloc has handed out (`heap_mib`). `rest_ms` splits into `cpu_ms`, the guest code in the
 /// CPU cores without its SVCs, and `other_ms`, the rest of the emulation thread: timing events such
 /// as audio, and the scheduler (S2-11). Nothing is printed until Dekopon has closed a 30-VBlank
-/// window.
+/// window. Each perf line is followed by `mh4g-ft` (S3-03: the game frames since the previous
+/// line), `mh4g-load` and `mh4g-pt` (S3-07: the rasterizer cache's uploads, downloads and new
+/// surfaces, the emulation thread's waits for the GPU thread, and the gaps between presented
+/// VBlanks), and one `mh4g-svc` line per slow system call (see BeforeSvc).
 void AfterRunLoop(Core::System& system);
 
 /// Whether the guest called svcExitProcess. Azahar's kernel keeps running afterwards, so the
@@ -45,5 +50,20 @@ bool ExitAfterGuest();
 /// that prints the guest's debug output, plus one line per system call with `--trace`, to stdout
 /// (which nxlink -s forwards to the PC).
 void BeforeLoad(Core::System& system);
+
+/// S3-07: a system call in progress, from BeforeSvc to AfterSvc.
+struct SvcProbe {
+    std::uint64_t start_ns; // 0: not timed (no --perf)
+    std::uint32_t imm;      // the SVC number
+    std::uint32_t handle;   // r0 before the call: the session of svcSendSyncRequest
+    std::uint32_t cmdbuf;   // the calling thread's IPC command buffer, for svcSendSyncRequest
+};
+
+/// S3-07: ARM_Recomp::Svc (patches/0002) calls these around the kernel's CallSVC, on the emulation
+/// thread. With `--perf`, a call that keeps the host busy for 4 ms or more is kept for the next
+/// report (`mh4g-svc`), with the service and command of an IPC request and its reply's third word.
+/// Without `--perf` they do nothing.
+SvcProbe BeforeSvc(std::uint32_t imm, std::uint32_t r0);
+void AfterSvc(const SvcProbe& probe);
 
 } // namespace MH4G
