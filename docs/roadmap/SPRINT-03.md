@@ -1,5 +1,14 @@
 # Sprint 3 · Jugable a tiempo real en 1×
 
+**Cerrado el 24 de noviembre de 2026.** Cumplió su meta central: a 1×, el juego va a tiempo real con 30 cuadros parejos en la aldea y en el mapa grande. El ritmo es la CPU emulada al 100 % con el tope del propio juego en 29,92 FPS (E52, E53). Por el camino:
+- E48 mostró que el mapa grande dibujaba un cuadro por VBlank.
+- E51 corrigió la escala de las marcas de tiempo de la GPU.
+- E52 midió que a 3× buena parte del costo de GPU no depende de la resolución.
+- E53 pesó el *geometry shader*.
+- La revisión de [4u-native](../research/4u-native.md) trajo los hooks del juego.
+
+Lo pendiente pasa al [sprint 4](SPRINT-04.md): la tercera pasada de nivel 7 (S3-03), G09 (S3-04), los modelos invisibles (S3-08), las palancas de carga (S3-07) y el NRO de producción (S3-05), que se arma al final.
+
 **Estado al 24 de noviembre de 2026.** El sprint 2 cerró con el juego en la consola. La aldea va a velocidad completa ([ADR 002](../decisions/ADR-002-sincronizacion-gpu-asincrona.md)), a ~36 FPS de media con el reloj a 35 % (E50). Las misiones van a velocidad completa la mayor parte del tiempo, y ya no hay congelamientos por shaders nuevos (S2-24). **El mapa grande va a tiempo real a 1× desde E49, con el "CPU Clock" de Dekopon a 35 %**: jugando, se mantiene a 105 % y se siente fluido. Al 100 %, el juego dibujaba un cuadro por VBlank y se quedaba en ~79–89 % (E44, E45, E48). Quedan tres puntos abiertos:
 - Los tirones de carga están atribuidos y a 1× casi no se perciben (E50): abrir carpetas de datos en la SD y decodificar texturas en los cambios de zona.
 - Con shaders asíncronos, un modelo puede quedar invisible 1–2 s la primera vez que aparece (E50, S3-08).
@@ -13,9 +22,7 @@
 
 ## Encargo para copiar ahora
 
-> **Director.** S3-09 a S3-12 están hechas (E52, E53). El siguiente encargo lo elige el director. Para jugar y medir se usa el NRO de S3-12 con `--cpu recomp --perf --async-shaders --fps-cap 29.92 --cpu-clock 100`: 30 cuadros parejos a tiempo real, con el *geometry shader*. Cada NRO que se le envía desde la PC trae las últimas mejoras y los instrumentos; el de producción (S3-05) se arma al final. `--ab S` alterna cada S segundos entre el CPU Clock del usuario con el tope del juego y el CPU Clock 100 % con un tope de 29,92 FPS, cada uno con y sin filtros pesados. Las líneas `perf` llevan `clk`, `cap`, `fxd`/`fxs` y `ab`; en el NRO del perfilador, las `mh4g-gpu` dan cada 10 s el tiempo de la GPU real.
->
-> Mientras tanto, se juega a **"CPU Clock" 35 %** (menú rápido de Dekopon → System; el valor se guarda) hasta que el híbrido fije el ritmo (S3-05). Las dos pasadas que le faltan a S3-03 pueden salir de sesiones normales con el NRO de S3-07: la aldea y una misión en el mapa grande, que en esta parte del juego son la misma escena que la "misión 1" del plan.
+> **Sprint cerrado.** El encargo activo está en el [sprint 4](SPRINT-04.md). Para jugar y medir se usa el NRO de S3-12 con `--cpu recomp --perf --async-shaders --fps-cap 29.92 --cpu-clock 100`: 30 cuadros parejos a tiempo real, con el *geometry shader*. Cada NRO que se le envía desde la PC trae las últimas mejoras y los instrumentos; el de producción (S3-05) se arma al final. `--ab S` alterna cada S segundos entre el CPU Clock del usuario con el tope del juego y el CPU Clock 100 % con un tope de 29,92 FPS, cada uno con y sin filtros pesados. Las líneas `perf` llevan `clk`, `cap`, `fxd`/`fxs` y `ab`; en el NRO del perfilador, las `mh4g-gpu` dan cada 10 s el tiempo de la GPU real.
 >
 > Cada línea `perf` va seguida de `mh4g-ft` (cuadros del juego), `mh4g-load` y `mh4g-pt` (texturas, esperas a la GPU y huecos de presentación), y de una `mh4g-svc` por cada SVC lento. `tools/load_report.py` los atribuye, y `tools/frame_times.py --log --perf A B` da los percentiles por escena.
 >
