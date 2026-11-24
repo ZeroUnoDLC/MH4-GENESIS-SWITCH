@@ -1,6 +1,6 @@
 --- a/src/video_core/gpu_thread.h
 +++ b/src/video_core/gpu_thread.h
-@@ -182,4 +182,86 @@
+@@ -182,4 +182,104 @@
      std::thread thread;
  };
  
@@ -85,6 +85,24 @@
 +// shaders and pipelines made while it is set get keys of their own and stay out of the disk cache,
 +// so turning it off again goes back to the shaders with the geometry shader.
 +inline std::atomic<bool> mh4g_no_gs{false};
++
++// MH4 Genesis S4-02: how the vertex shaders translated from the PICA multiply (MulMode): 0 plain
++// (Azahar's accurate multiplication off), 1 the PICA's rule (on: per component, the product, three
++// NaN tests and three selections), 2 zero: the rule written as `min(|a|, |b|) == 0 ? 0 : a * b`,
++// which NIR turns into fmulz and NAK into a single FMUL.DNZ. Zero differs from the rule only in
++// 0 x NaN, which gives 0, and in the sign of a zero product. -1 follows the user's setting. The
++// hybrid sets it (--mul, --ab). As with mh4g_no_gs, a mode other than the setting's gets keys of its
++// own (MulSalt) and stays out of the disk cache, whose entries are always the setting's mode.
++inline std::atomic<int> mh4g_mul{-1};
++
++[[nodiscard]] inline u8 MulMode(bool accurate_mul) {
++    const int mode = mh4g_mul.load(std::memory_order_relaxed);
++    return static_cast<u8>(mode >= 0 && mode <= 2 ? mode : (accurate_mul ? 1 : 0));
++}
++
++[[nodiscard]] inline u64 MulSalt(u8 mode, bool accurate_mul) {
++    return mode == (accurate_mul ? 1 : 0) ? 0 : 0xC2B2AE3D27D4EB4Full * (u64{mode} + 1);
++}
 +
  } // namespace VideoCore
 --- a/src/video_core/gpu_thread.cpp
@@ -442,38 +460,106 @@
  
 --- a/src/video_core/renderer_vulkan/vk_shader_disk_cache.cpp
 +++ b/src/video_core/renderer_vulkan/vk_shader_disk_cache.cpp
-@@ -17,6 +17,7 @@
+@@ -1,6 +1,10 @@
+ // Copyright 2026 Citra Emulator Project / Azahar Emulator Project
+ // Licensed under GPLv2 or any later version
+ // Refer to the license.txt file included.
++
++#include <cstdio>
++#include <string>
++#include <string_view>
+ 
+ #include "common/common_paths.h"
+ #include "common/file_util.h"
+@@ -17,6 +21,7 @@
  #include "video_core/shader/generator/glsl_shader_gen.h"
  #include "video_core/shader/generator/shader_gen.h"
  #include "video_core/shader/generator/spv_fs_shader_gen.h"
-+#include "video_core/gpu_thread.h" // MH4 Genesis S3-12
++#include "video_core/gpu_thread.h" // MH4 Genesis S3-12, S4-02
  
  #define MALFORMED_DISK_CACHE                                                                       \
      do {                                                                                           \
-@@ -95,7 +96,10 @@
+@@ -79,6 +84,34 @@
+     }
+ }
+ 
++namespace {
++// MH4 Genesis S4-02: VideoCore::mh4g_mul's zero mode is the rule's GLSL with another
++// sanitize_mul. The swap is made here, on the generated text, because the decompiler's sources
++// are part of the shader cache version (GenerateSCMRev.cmake): changing them would regenerate
++// every cache. `min(abs(a), abs(b)) == 0.0 ? 0.0 : a * b` is the form nir_opt_algebraic turns
++// into fmulz, which NAK emits as one FMUL.DNZ. Called on the rasterizer's thread only.
++std::string MulZero(std::string glsl) {
++    static constexpr std::string_view rule =
++        "return mix(product, mix(mix(vec4(0.0), product, isnan(rhs)), product, isnan(lhs)), "
++        "isnan(product));";
++    static constexpr std::string_view zero =
++        "return mix(product, vec4(0.0), equal(min(abs(lhs), abs(rhs)), vec4(0.0)));";
++    const std::size_t at = glsl.find(rule);
++    if (at == std::string::npos) {
++        static bool warned = false;
++        if (!warned) {
++            warned = true;
++            std::printf("mh4g: zero multiplication: no sanitize_mul to replace, the shader "
++                        "keeps the rule\n");
++            std::fflush(stdout);
++        }
++        return glsl;
++    }
++    glsl.replace(at, rule.size(), zero);
++    return glsl;
++}
++} // Anonymous namespace
++
+ std::optional<std::pair<u64, Shader* const>> ShaderDiskCache::UseProgrammableVertexShader(
+     const Pica::RegsInternal& regs, Pica::ShaderSetup& setup, const VertexLayout& layout) {
+ 
+@@ -95,7 +128,14 @@
          dst.size = src.size;
      }
  
 -    const auto config_hash = config.Hash();
 +    // MH4 Genesis S3-12: without the geometry shader, a vertex shader of its own, under a key
-+    // of its own, that the disk cache does not keep.
++    // of its own, that the disk cache does not keep. S4-02: the same for a multiplication other
++    // than the user's setting (VideoCore::mh4g_mul).
 +    const bool mh4g_no_gs = VideoCore::mh4g_no_gs.load(std::memory_order_relaxed);
-+    const auto config_hash = config.Hash() ^ (mh4g_no_gs ? 0x9E3779B97F4A7C15ull : 0);
++    const u8 mh4g_mul = VideoCore::MulMode(parent.profile.enable_accurate_mul);
++    const u64 mh4g_mul_salt = VideoCore::MulSalt(mh4g_mul, parent.profile.enable_accurate_mul);
++    const auto config_hash =
++        config.Hash() ^ (mh4g_no_gs ? 0x9E3779B97F4A7C15ull : 0) ^ mh4g_mul_salt;
  
      const auto [iter_config, new_config] = programmable_vertex_map.try_emplace(config_hash);
      if (new_config) {
-@@ -135,7 +139,9 @@
+@@ -103,9 +143,14 @@
+         LOG_NEW_OBJECT(Render_Vulkan, "New VS config {:016X}", config_hash);
+ 
+         ExtraVSConfig extra_config = parent.CalcExtraConfig(config);
+-
+-        auto program =
+-            Common::HashableString(GLSL::GenerateVertexShader(setup, config, extra_config));
++        // MH4 Genesis S4-02: the multiplication this key was made for (zero: see MulZero).
++        extra_config.sanitize_mul = mh4g_mul != 0;
++
++        std::string mh4g_glsl = GLSL::GenerateVertexShader(setup, config, extra_config);
++        if (mh4g_mul == 2 && !mh4g_glsl.empty()) {
++            mh4g_glsl = MulZero(std::move(mh4g_glsl));
++        }
++        auto program = Common::HashableString(std::move(mh4g_glsl));
+ 
+         if (program.empty()) {
+             LOG_ERROR(Render_Vulkan, "Failed to retrieve programmable vertex shader");
+@@ -135,7 +180,9 @@
              });
          }
  
 -        AppendVSConfigProgram(vs_cache, config, setup, config_hash, spirv_id);
-+        if (!mh4g_no_gs) {
++        if (!mh4g_no_gs && mh4g_mul_salt == 0) {
 +            AppendVSConfigProgram(vs_cache, config, setup, config_hash, spirv_id);
 +        }
  
          iter_config->second = &shader;
      }
-@@ -193,6 +199,9 @@
+@@ -193,6 +240,9 @@
  std::optional<std::pair<u64, Shader* const>> ShaderDiskCache::UseFixedGeometryShader(
      const Pica::RegsInternal& regs) {
  
@@ -483,12 +569,17 @@
      const PicaFixedGSConfig gs_config{regs};
      const auto gs_config_hash = gs_config.Hash();
  
-@@ -263,7 +272,7 @@
+@@ -263,7 +313,12 @@
              *parent.pipeline_layout, parent.current_shaders, &parent.pipeline_workers);
      }
  
 -    if (known_graphic_pipelines.emplace(hash).second) {
-+    if (!VideoCore::mh4g_no_gs.load(std::memory_order_relaxed) && known_graphic_pipelines.emplace(hash).second) {
++    // MH4 Genesis S3-12, S4-02: pipelines with vertex shaders the disk cache does not keep.
++    const bool mh4g_keep =
++        !VideoCore::mh4g_no_gs.load(std::memory_order_relaxed) &&
++        VideoCore::MulSalt(VideoCore::MulMode(parent.profile.enable_accurate_mul),
++                           parent.profile.enable_accurate_mul) == 0;
++    if (mh4g_keep && known_graphic_pipelines.emplace(hash).second) {
          LOG_NEW_OBJECT(Render_Vulkan, "New Pipeline {:016X}", hash);
  
          PLConfigEntry entry{

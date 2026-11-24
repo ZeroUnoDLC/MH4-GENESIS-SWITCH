@@ -14,11 +14,12 @@
 
 ## Encargo para copiar ahora
 
-> **Director + agente.** S4-02 con el NRO del perfilador de S4-02 y `--cpu recomp --perf --async-shaders --fps-cap 29.92 --cpu-clock 100`. El director, quieto y mirando hacia el mismo lado:
-> 1. **Aldea:** 1,5 min a 1× y 1,5 min a 3×; vuelve a "Native (1x)".
-> 2. **Punto fijo** del mapa grande: 1,5 min a 1× y 1,5 min a 3×; "Native (1x)" antes de salir.
+> **Director + agente.** S4-02b con el NRO del perfilador de S4-02b y `--cpu recomp --perf --async-shaders --fps-cap 29.92 --cpu-clock 100 --ab 30 --ab-states 100/29.92/1/1/1,100/29.92/1/1/2,100/29.92/1/1/0`. Cada 30 s, la multiplicación de los *shaders* de vértices pasa por la regla actual, la forma `fmulz` y la simple ([informe](../research/s4-02-costo-por-vertice.md)). El director, quieto y mirando hacia el mismo lado:
+> 1. **Aldea:** 4,5 min a 1× y 3 min a 2×; vuelve a "Native (1x)". El primer minuto y medio compila las variantes: algún modelo puede faltar un momento.
+> 2. **Punto fijo** del mapa grande: 4,5 min a 1× y 3 min a 2×; "Native (1x)" antes de salir.
+> 3. **Mirada:** si algo del arma, los monstruos, el agua o la interfaz cambia cada 30 s, anotar qué y dónde.
 >
-> Cada 10 s, el perfilador mide en la GPU una ráfaga de ~1500 dibujos seguidos. Las líneas `mh4g-gpu-draw` dan su tiempo por cantidad de vértices, *geometry shader*, *shader* de fragmento y de vértice, y tamaño del viewport. S4-01 se descartó (E54): las dos pantallas comparten el mismo destino de dibujo.
+> Las líneas `mh4g-gpu` y `mh4g-gpu-draw` dan la GPU de cada estado, y `perf` termina en `ab=` y `mul=`. Cada *shader* que lista el informe de dibujos trae una línea `mh4g-shader` con sus instrucciones, ciclos estáticos, registros, warps por SM y *spills* según NAK.
 >
 > **Director.** Mientras tanto, se juega y se mide con el NRO de S3-12: `--cpu recomp --perf --async-shaders --fps-cap 29.92 --cpu-clock 100`. Esas sesiones dan la tercera pasada de nivel 7 (aldea y una misión) y la lista de G09 (S3-04).
 >

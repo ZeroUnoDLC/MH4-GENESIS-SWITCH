@@ -32,6 +32,9 @@ namespace MH4G {
 /// lighting; `--no-gs` drops it for the whole run; `--cpu-clock N` sets the run's CPU Clock without
 /// touching the user's setting; `--ab-res N` runs --ab only while the internal resolution is N, and
 /// at any other one puts back the run's own settings (--cpu-clock, --fps-cap, filters, gs).
+/// S4-02: `--mul plain|rule|zero` sets how the vertex shaders translated from the PICA multiply
+/// (VideoCore::mh4g_mul; absent, the user's Accurate Multiplication setting), and a fifth
+/// --ab-states field picks it per state: 0 plain, 1 the PICA's rule, 2 zero, -1 the run's own.
 void ParseArgs(int argc, char* argv[]);
 
 /// Called by the emulation loop after every successful RunLoop. The first call puts the user's

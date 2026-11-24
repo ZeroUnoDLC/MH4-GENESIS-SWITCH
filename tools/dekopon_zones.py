@@ -28,6 +28,10 @@ edits only add code under Dekopon's zone profiler (DEKOPON_PROFILING, ENABLE_ZON
 - S4-02: in a burst of ~1500 consecutive draws every 10 s, a timestamp after each draw (and at
   each render pass start) gives each draw's GPU time; `mh4g-gpu-draw` lines total them by vertex
   count, geometry shader, fragment and vertex shader id and viewport size.
+- S4-02: with VK_KHR_pipeline_executable_properties, every graphics pipeline keeps NAK's statistics
+  of its stages, noted by shader id (NoteShaderStats). The draw report also totals the draws by
+  geometry shader id, and each vertex, fragment or geometry shader it lists gets one `mh4g-shader`
+  line per id with its instructions, static cycles, GPRs, warps per SM, spills and fills.
 - S2-21's --dup-flush experiment became step 1 of patches/0006 (ADR-002) and left this patch.
 
 0005 applies on top of 0006 (tools/dekopon_gpu_sync.py): each file is diffed from its 0006 state.
@@ -355,7 +359,7 @@ struct GpuDraws {
     u64 bursts = 0;
     std::array<GpuDrawTotal, 6> by_vertices{}; // 0-15, 16-63, 64-255, 256-1023, 1024-4095, more
     GpuDrawTotal all, gs_on, gs_off, software;
-    std::unordered_map<u64, GpuDrawTotal> by_fs, by_vs;
+    std::unordered_map<u64, GpuDrawTotal> by_fs, by_vs, by_gs;
     std::unordered_map<u32, GpuDrawTotal> by_viewport;
 };
 
@@ -379,8 +383,50 @@ void GpuDrawStamp(vk::CommandBuffer cmdbuf, bool pass_start, const GpuDrawKey& k
     }
 }
 
+// MH4 Genesis S4-02: NAK's statistics of each shader (VK_KHR_pipeline_executable_properties), by
+// stage (0 vertex, 1 fragment, 2 geometry: the order of PipelineInfo's shader ids) and id, from the
+// first pipeline built with it. Pipeline workers note them (NoteShaderStats); the worker thread
+// prints each one once, when the draw report lists its shader.
+struct ShaderStats {
+    u64 instructions = 0;
+    u64 cycles = 0;
+    u64 gprs = 0;
+    u64 warps = 0;
+    u64 spills = 0;
+    u64 fills = 0;
+    u64 code = 0;
+};
+
+std::mutex g_stats_mutex;
+std::array<std::unordered_map<u64, ShaderStats>, 3> g_shader_stats;
+std::array<std::unordered_set<u64>, 3> g_stats_printed; // the worker thread's
+
+void PrintShaderStats(int stage, u64 id) {
+    if (stage < 0 || stage > 2 || id == 0 || g_stats_printed[stage].contains(id)) {
+        return;
+    }
+    ShaderStats s;
+    {
+        std::scoped_lock lock{g_stats_mutex};
+        const auto it = g_shader_stats[stage].find(id);
+        if (it == g_shader_stats[stage].end()) {
+            return; // no pipeline with statistics yet: at the next report
+        }
+        s = it->second;
+    }
+    g_stats_printed[stage].insert(id);
+    static constexpr const char* names[] = {"vs", "fs", "gs"};
+    using ull = unsigned long long;
+    std::printf("mh4g-shader %s %llx: instructions=%llu cycles=%llu gprs=%llu warps=%llu "
+                "spills=%llu fills=%llu code=%llu\n",
+                names[stage], static_cast<ull>(id), static_cast<ull>(s.instructions),
+                static_cast<ull>(s.cycles), static_cast<ull>(s.gprs), static_cast<ull>(s.warps),
+                static_cast<ull>(s.spills), static_cast<ull>(s.fills), static_cast<ull>(s.code));
+}
+
+// stage: the shader stage of the map's keys, whose statistics follow the line (-1: none).
 template <class Map>
-void PrintTopDraws(const char* label, const Map& map, std::size_t count) {
+void PrintTopDraws(const char* label, const Map& map, std::size_t count, int stage) {
     std::vector<std::pair<typename Map::key_type, GpuDrawTotal>> top(map.begin(), map.end());
     std::sort(top.begin(), top.end(),
               [](const auto& a, const auto& b) { return a.second.ms > b.second.ms; });
@@ -391,6 +437,9 @@ void PrintTopDraws(const char* label, const Map& map, std::size_t count) {
                     static_cast<unsigned long long>(top[i].second.vertices));
     }
     std::printf("\n");
+    for (std::size_t i = 0; stage >= 0 && i < top.size() && i < count; ++i) {
+        PrintShaderStats(stage, static_cast<u64>(top[i].first));
+    }
 }
 
 void GpuInit(const Instance& instance) {
@@ -564,6 +613,9 @@ void GpuCollect(const MasterSemaphore& semaphore) {
             }
             g_draws.by_fs[key.fs].Add(ms, v);
             g_draws.by_vs[key.vs].Add(ms, v);
+            if (key.gs_id != 0) {
+                g_draws.by_gs[key.gs_id].Add(ms, v);
+            }
             g_draws.by_viewport[(u32{key.viewport_w} << 16) | key.viewport_h].Add(ms, v);
         }
         g_draws.last_stamp = stamp;
@@ -620,15 +672,17 @@ void GpuCollect(const MasterSemaphore& semaphore) {
             total("nogs", g_draws.gs_off);
             total("sw", g_draws.software);
             std::printf("\n");
-            PrintTopDraws("fs", g_draws.by_fs, 8);
-            PrintTopDraws("vs", g_draws.by_vs, 6);
-            PrintTopDraws("vp", g_draws.by_viewport, 6);
+            PrintTopDraws("fs", g_draws.by_fs, 8, 1);
+            PrintTopDraws("vs", g_draws.by_vs, 6, 0);
+            PrintTopDraws("gsid", g_draws.by_gs, 4, 2);
+            PrintTopDraws("vp", g_draws.by_viewport, 6, -1);
         }
         g_draws.bursts = 0;
         g_draws.by_vertices = {};
         g_draws.all = g_draws.gs_on = g_draws.gs_off = g_draws.software = GpuDrawTotal{};
         g_draws.by_fs.clear();
         g_draws.by_vs.clear();
+        g_draws.by_gs.clear();
         g_draws.by_viewport.clear();
         std::fflush(stdout);
         g_gpu.submits = 0;
@@ -673,6 +727,76 @@ void GpuPassEnd(vk::CommandBuffer cmdbuf) {
 void GpuDrawMark(vk::CommandBuffer cmdbuf, const GpuDrawKey& key) {
     GpuDrawStamp(cmdbuf, false, key);
 }
+
+// S4-02: see ShaderStats. A pipeline worker calls it after building a pipeline.
+void NoteShaderStats(vk::Device device, vk::Pipeline pipeline, const u64* ids) {
+    try {
+        const auto executables =
+            device.getPipelineExecutablePropertiesKHR(vk::PipelineInfoKHR{.pipeline = pipeline});
+        for (u32 i = 0; i < executables.size(); ++i) {
+            const vk::ShaderStageFlags stages = executables[i].stages;
+            const int stage = (stages & vk::ShaderStageFlagBits::eVertex)     ? 0
+                              : (stages & vk::ShaderStageFlagBits::eFragment) ? 1
+                              : (stages & vk::ShaderStageFlagBits::eGeometry) ? 2
+                                                                              : -1;
+            if (stage < 0 || ids[stage] == 0) {
+                continue;
+            }
+            {
+                std::scoped_lock lock{g_stats_mutex};
+                if (g_shader_stats[stage].contains(ids[stage])) {
+                    continue;
+                }
+            }
+            ShaderStats s;
+            const auto statistics = device.getPipelineExecutableStatisticsKHR(
+                vk::PipelineExecutableInfoKHR{.pipeline = pipeline, .executableIndex = i});
+            for (const auto& statistic : statistics) {
+                u64 value = 0;
+                switch (statistic.format) {
+                case vk::PipelineExecutableStatisticFormatKHR::eBool32:
+                    value = statistic.value.b32;
+                    break;
+                case vk::PipelineExecutableStatisticFormatKHR::eInt64:
+                    value = static_cast<u64>(statistic.value.i64);
+                    break;
+                case vk::PipelineExecutableStatisticFormatKHR::eUint64:
+                    value = statistic.value.u64;
+                    break;
+                case vk::PipelineExecutableStatisticFormatKHR::eFloat64:
+                    value = static_cast<u64>(statistic.value.f64);
+                    break;
+                default:
+                    break;
+                }
+                const std::string_view name{statistic.name.data()};
+                if (name == "Instruction count") {
+                    s.instructions = value;
+                } else if (name == "Static cycle count") {
+                    s.cycles = value;
+                } else if (name == "Number of GPRs") {
+                    s.gprs = value;
+                } else if (name == "Max warps/SM") {
+                    s.warps = value;
+                } else if (name == "Spills to memory") {
+                    s.spills = value;
+                } else if (name == "Fills from memory") {
+                    s.fills = value;
+                } else if (name == "Code size") {
+                    s.code = value;
+                }
+            }
+            std::scoped_lock lock{g_stats_mutex};
+            g_shader_stats[stage].emplace(ids[stage], s);
+        }
+    } catch (const vk::SystemError& err) {
+        static std::atomic<bool> warned{false};
+        if (!warned.exchange(true)) {
+            std::printf("mh4g-shader: no statistics (%s)\n", err.what());
+            std::fflush(stdout);
+        }
+    }
+}
 #endif
 '''
 
@@ -686,8 +810,12 @@ EDITS = {
          '#include <chrono>\n'
          '#include <cstdint>\n'
          '#include <cstdio>\n'
+         '#include <atomic>\n'
+         '#include <mutex>\n'
          '#include <optional>\n'
+         '#include <string_view>\n'
          '#include <unordered_map>\n'
+         '#include <unordered_set>\n'
          '#include <utility>\n'
          '#include <vector>\n'
          '#include "video_core/gpu_thread.h"\n'
@@ -750,6 +878,7 @@ EDITS = {
          "struct GpuDrawKey {\n"
          "    u64 vs; // the pipeline's vertex shader id (shader_ids[0])\n"
          "    u64 fs; // fragment shader id (shader_ids[1])\n"
+         "    u64 gs_id; // geometry shader id (shader_ids[2], 0: none)\n"
          "    u32 vertices;\n"
          "    u16 viewport_w;\n"
          "    u16 viewport_h;\n"
@@ -758,6 +887,82 @@ EDITS = {
          "    u8 accelerated; // 0: the software vertex path\n"
          "};\n"
          "void GpuDrawMark(vk::CommandBuffer cmdbuf, const GpuDrawKey& key);\n"
+         "\n"
+         "// MH4 Genesis S4-02: NAK's statistics of each shader for the draw report (mh4g-shader).\n"
+         "// Instance::CreateDevice sets mh4g_shader_stats when VK_KHR_pipeline_executable_properties is\n"
+         "// enabled; GraphicsPipeline::Build then asks every pipeline for its statistics and notes them\n"
+         "// with the pipeline's three shader ids (vertex, fragment, geometry).\n"
+         "inline bool mh4g_shader_stats = false;\n"
+         "void NoteShaderStats(vk::Device device, vk::Pipeline pipeline, const u64* ids);\n"
+         "#endif\n"),
+    ],
+    "src/video_core/renderer_vulkan/vk_instance.cpp": [
+        ('#include "video_core/renderer_vulkan/vk_platform.h"\n',
+         '#include "video_core/renderer_vulkan/vk_platform.h"\n'
+         '#ifdef DEKOPON_PROFILING\n'
+         '#include <cstdio>\n'
+         '#include "video_core/renderer_vulkan/vk_scheduler.h" // MH4 Genesis S4-02\n'
+         '#endif\n'),
+        ("    const bool has_extended_dynamic_state3 =\n"
+         "        add_extension(VK_EXT_EXTENDED_DYNAMIC_STATE_3_EXTENSION_NAME, is_arm || is_qualcomm,\n"
+         '                      "extended dynamic state is broken on Qualcomm and ARM drivers");\n',
+         "    const bool has_extended_dynamic_state3 =\n"
+         "        add_extension(VK_EXT_EXTENDED_DYNAMIC_STATE_3_EXTENSION_NAME, is_arm || is_qualcomm,\n"
+         '                      "extended dynamic state is broken on Qualcomm and ARM drivers");\n'
+         "#ifdef DEKOPON_PROFILING\n"
+         "    // MH4 Genesis S4-02: NAK's statistics of each pipeline stage, for the draw report.\n"
+         "    const bool mh4g_executable_properties =\n"
+         "        add_extension(VK_KHR_PIPELINE_EXECUTABLE_PROPERTIES_EXTENSION_NAME);\n"
+         "#endif\n"),
+        ("    try {\n"
+         "        device = physical_device.createDeviceUnique(device_chain.get());\n",
+         "#ifdef DEKOPON_PROFILING\n"
+         "    // MH4 Genesis S4-02: the feature goes at the head of the chain, outside device_chain.\n"
+         "    vk::PhysicalDevicePipelineExecutablePropertiesFeaturesKHR mh4g_executable_features{};\n"
+         "    if (mh4g_executable_properties &&\n"
+         "        physical_device\n"
+         "            .getFeatures2<vk::PhysicalDeviceFeatures2,\n"
+         "                          vk::PhysicalDevicePipelineExecutablePropertiesFeaturesKHR>()\n"
+         "            .get<vk::PhysicalDevicePipelineExecutablePropertiesFeaturesKHR>()\n"
+         "            .pipelineExecutableInfo) {\n"
+         "        auto& create_info = device_chain.get<vk::DeviceCreateInfo>();\n"
+         "        mh4g_executable_features.pipelineExecutableInfo = VK_TRUE;\n"
+         "        mh4g_executable_features.pNext = const_cast<void*>(create_info.pNext);\n"
+         "        create_info.pNext = &mh4g_executable_features;\n"
+         "        mh4g_shader_stats = true;\n"
+         "    }\n"
+         '    std::printf("mh4g-shader: pipeline statistics %s\\n",\n'
+         '                mh4g_shader_stats ? "on" : "unavailable");\n'
+         "#endif\n"
+         "    try {\n"
+         "        device = physical_device.createDeviceUnique(device_chain.get());\n"),
+    ],
+    "src/video_core/renderer_vulkan/vk_graphics_pipeline.cpp": [
+        ('#include "video_core/renderer_vulkan/vk_shader_util.h"\n',
+         '#include "video_core/renderer_vulkan/vk_shader_util.h"\n'
+         '#ifdef DEKOPON_PROFILING\n'
+         '#include "video_core/renderer_vulkan/vk_scheduler.h" // MH4 Genesis S4-02\n'
+         '#endif\n'),
+        ("    if (fail_on_compile_required) {\n"
+         "        pipeline_info.flags |= vk::PipelineCreateFlagBits::eFailOnPipelineCompileRequiredEXT;\n"
+         "    }\n",
+         "    if (fail_on_compile_required) {\n"
+         "        pipeline_info.flags |= vk::PipelineCreateFlagBits::eFailOnPipelineCompileRequiredEXT;\n"
+         "    }\n"
+         "#ifdef DEKOPON_PROFILING\n"
+         "    if (mh4g_shader_stats) {\n"
+         "        // MH4 Genesis S4-02: NAK's statistics; Mesa's caches do not key on this flag.\n"
+         "        pipeline_info.flags |= vk::PipelineCreateFlagBits::eCaptureStatisticsKHR;\n"
+         "    }\n"
+         "#endif\n"),
+        ("    if (result.result == vk::Result::eSuccess) {\n"
+         "        pipeline = std::move(result.value);\n",
+         "    if (result.result == vk::Result::eSuccess) {\n"
+         "        pipeline = std::move(result.value);\n"
+         "#ifdef DEKOPON_PROFILING\n"
+         "        if (mh4g_shader_stats) {\n"
+         "            NoteShaderStats(instance.GetDevice(), *pipeline, info.state.shader_ids.data());\n"
+         "        }\n"
          "#endif\n"),
     ],
     "src/video_core/renderer_vulkan/vk_render_manager.cpp": [
@@ -869,6 +1074,7 @@ EDITS = {
          "    return GpuDrawKey{\n"
          "        .vs = info.state.shader_ids[0],\n"
          "        .fs = info.state.shader_ids[1],\n"
+         "        .gs_id = info.state.shader_ids[2],\n"
          "        .vertices = vertices,\n"
          "        .viewport_w = static_cast<u16>(vp.right > vp.left ? vp.right - vp.left : vp.left - vp.right),\n"
          "        .viewport_h = static_cast<u16>(vp.bottom > vp.top ? vp.bottom - vp.top : vp.top - vp.bottom),\n"
