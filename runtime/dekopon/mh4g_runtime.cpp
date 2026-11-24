@@ -6,21 +6,31 @@
 #include <array>
 #include <cstdlib>
 
+#include <atomic>
 #include <chrono>
+#include <condition_variable>
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
+#include <deque>
 #include <memory>
+#include <mutex>
+#include <span>
 #include <string>
+#include <thread>
+#include <vector>
 
 #include "arm_recomp.h"
 #include "mh4g_hooks.h"
 #include "common/settings.h"
+#include "common/zstd_compression.h"
+#include "core/3ds.h"
 #include "core/arm/arm_interface.h"
 #include "core/arm/dynarmic/horizon_fastmem.h"
 #include "core/core.h"
 #include "core/core_timing.h"
+#include "core/frontend/framebuffer_layout.h"
 #include "core/hle/kernel/client_session.h"
 #include "core/hle/kernel/kernel.h"
 #include "core/hle/kernel/process.h"
@@ -28,7 +38,9 @@
 #include "core/hle/kernel/thread.h"
 #include "core/memory.h"
 #include "core/perf_stats.h"
+#include "video_core/gpu.h"
 #include "video_core/gpu_thread.h"
+#include "video_core/renderer_base.h"
 
 #ifdef MH4G_RC_STATS
 #include <algorithm>
@@ -49,6 +61,9 @@ extern "C" unsigned mh4g_host_stats(u64* out, unsigned max);
 // what remains of the application's budget after the NRO itself is loaded, E15 and E21).
 extern "C" char* fake_heap_start;
 extern "C" char* fake_heap_end;
+// libnx (switch/kernel/svc.h), for the priority of the capture sender (S4-02).
+extern "C" u32 svcGetThreadPriority(std::int32_t* priority, u32 handle);
+extern "C" u32 svcSetThreadPriority(u32 handle, u32 priority);
 #endif
 
 namespace MH4G {
@@ -283,6 +298,10 @@ int g_ab_res = 0;    // --ab-res N (S3-12): --ab only while the internal resolut
 int g_cpu_clock = 0; // --cpu-clock N (S3-12): the CPU Clock of the run (0: the user's)
 bool g_no_gs = false; // --no-gs (S3-12): without the quaternion geometry shader
 int g_mul = -1; // --mul (S4-02): VideoCore::mh4g_mul for the run (-1: the user's setting)
+// --shots LIST (S4-02): the seconds after each --ab switch at which both screens are captured and
+// sent to the PC on stdout (mh4g-shot), so the states' images can be compared there.
+std::vector<int> g_shot_at;
+std::size_t g_shot_next = 0; // the next of g_shot_at in the current --ab state
 
 /// S4-02: the name of a VideoCore::mh4g_mul mode, as --mul takes it.
 const char* MulName(int mode) {
@@ -522,6 +541,7 @@ int MulNow() {
 void ApplyAb(Core::System& system, int state) {
     const AbState& s = g_ab_states[static_cast<std::size_t>(state)];
     g_ab_state = state;
+    g_shot_next = 0;
     ApplyState(system, s.clock, s.cap, s.filters, s.gs, s.mul);
     std::printf("mh4g: ab state %d: clk=%d cap=%.2f heavy filters %s, geometry shader %s, "
                 "multiplication %s\n",
@@ -561,6 +581,165 @@ void StepAb(Core::System& system) {
         g_ab_since = now;
         ApplyAb(system, (g_ab_state + 1) % static_cast<int>(g_ab_states.size()));
     }
+}
+
+/// S4-02: a capture of both screens at the internal resolution, top above bottom, in the order
+/// RendererVulkan::RenderScreenshot leaves it (BGRA).
+struct Shot {
+    unsigned id;
+    int state; // the --ab state
+    int mul;   // VideoCore::mh4g_mul in force
+    u32 scale; // the internal resolution
+    int at;    // seconds after the --ab switch
+    u32 width;
+    u32 height;
+    u8* pixels; // page-aligned, because the renderer may import it as GPU memory
+};
+
+/// The captures the renderer finished (on the GPU thread) and the sender has yet to print. Never
+/// destroyed, so the sender can keep waiting on it while the process exits.
+struct ShotQueue {
+    std::mutex mutex;
+    std::condition_variable ready;
+    std::deque<Shot> shots;
+};
+
+ShotQueue& Shots() {
+    static ShotQueue* const queue = new ShotQueue;
+    return *queue;
+}
+
+std::atomic<bool> g_shot_busy{false}; // a capture requested whose callback has not run yet
+unsigned g_shot_id = 0;
+constexpr std::size_t SHOT_LINE = 3072;  // base64 characters per mh4g-shotdata line
+constexpr std::size_t SHOTS_WAITING = 4; // captures waiting to be sent before new ones are skipped
+
+/// Prints one capture: `mh4g-shot` with what it shows, its pixels compressed with zstd in base64
+/// `mh4g-shotdata` lines, and `mh4g-shotend` (tools/mh4g_shots.py turns them into PNGs).
+void PrintShot(const Shot& shot) {
+    const std::size_t raw = std::size_t{shot.width} * shot.height * 4;
+    const std::vector<u8> packed =
+        Common::Compression::CompressDataZSTD(std::span<const u8>(shot.pixels, raw), 1);
+    std::free(shot.pixels);
+    if (packed.empty()) {
+        std::printf("mh4g-shot %u: zstd failed\n", shot.id);
+        std::fflush(stdout);
+        return;
+    }
+    static constexpr char DIGITS[] =
+        "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    std::string text;
+    text.reserve((packed.size() + 2) / 3 * 4);
+    for (std::size_t i = 0; i < packed.size(); i += 3) {
+        const std::size_t left = packed.size() - i;
+        const u32 word = (u32{packed[i]} << 16) | (left > 1 ? u32{packed[i + 1]} << 8 : 0) |
+                         (left > 2 ? u32{packed[i + 2]} : 0);
+        text += DIGITS[(word >> 18) & 63];
+        text += DIGITS[(word >> 12) & 63];
+        text += left > 1 ? DIGITS[(word >> 6) & 63] : '=';
+        text += left > 2 ? DIGITS[word & 63] : '=';
+    }
+    std::printf("mh4g-shot %u ab=%d mul=%d res=%u at=%d w=%u h=%u raw=%zu zstd=%zu lines=%zu\n",
+                shot.id, shot.state, shot.mul, shot.scale, shot.at, shot.width, shot.height, raw,
+                packed.size(), (text.size() + SHOT_LINE - 1) / SHOT_LINE);
+    // One call per line: stdout's lock keeps other threads' lines from splitting it.
+    std::string line;
+    for (std::size_t i = 0; i < text.size(); i += SHOT_LINE) {
+        line = "mh4g-shotdata " + std::to_string(shot.id) + ' ';
+        line.append(text, i, SHOT_LINE);
+        line += '\n';
+        std::fwrite(line.data(), 1, line.size(), stdout);
+    }
+    std::printf("mh4g-shotend %u\n", shot.id);
+    std::fflush(stdout);
+}
+
+/// The sender thread: compresses and prints the captures, one below the priority of the thread
+/// that starts it (the emulation thread), so it only runs when the emulation and the GPU wait.
+void SendShots() {
+#ifdef __SWITCH__
+    constexpr u32 CURRENT_THREAD = 0xFFFF8000;
+    std::int32_t priority = 0x2C;
+    svcGetThreadPriority(&priority, CURRENT_THREAD);
+    svcSetThreadPriority(CURRENT_THREAD, static_cast<u32>(std::min(priority + 1, 0x3F)));
+#endif
+    ShotQueue& queue = Shots();
+    for (;;) {
+        Shot shot;
+        {
+            std::unique_lock lock{queue.mutex};
+            queue.ready.wait(lock, [&queue] { return !queue.shots.empty(); });
+            shot = queue.shots.front();
+            queue.shots.pop_front();
+        }
+        PrintShot(shot);
+    }
+}
+
+/// --shots: on the emulation thread, after StepAb. When the current --ab state reaches the next
+/// of g_shot_at, asks the renderer for a capture, which it draws at its next SwapBuffers. A
+/// capture that cannot start then (the previous one in progress, too many waiting) is skipped.
+void StepShots(Core::System& system) {
+    if (g_shot_at.empty() || !g_ab_started || g_shot_next >= g_shot_at.size() ||
+        std::chrono::steady_clock::now() - g_ab_since <
+            std::chrono::seconds(g_shot_at[g_shot_next])) {
+        return;
+    }
+    const int at = g_shot_at[g_shot_next++];
+    VideoCore::RendererBase& renderer = system.GPU().Renderer();
+    std::size_t waiting = 0;
+    {
+        std::scoped_lock lock{Shots().mutex};
+        waiting = Shots().shots.size();
+    }
+    if (g_shot_busy.load(std::memory_order_acquire) || renderer.IsScreenshotPending() ||
+        waiting >= SHOTS_WAITING) {
+        std::printf("mh4g-shot: skipped ab=%d at=%d (%s)\n", g_ab_state, at,
+                    waiting >= SHOTS_WAITING ? "captures waiting to be sent"
+                                             : "the previous capture is in progress");
+        std::fflush(stdout);
+        return;
+    }
+    const u32 scale = std::max(1u, renderer.GetResolutionScaleFactor());
+    const u32 top_w = Core::kScreenTopWidth * scale;
+    const u32 top_h = Core::kScreenTopHeight * scale;
+    const u32 bottom_w = Core::kScreenBottomWidth * scale;
+    const u32 bottom_h = Core::kScreenBottomHeight * scale;
+    Shot shot{++g_shot_id, g_ab_state, MulNow(), scale, at, top_w, top_h + bottom_h, nullptr};
+    constexpr std::size_t PAGE = 0x1000;
+    const std::size_t bytes = (std::size_t{shot.width} * shot.height * 4 + PAGE - 1) & ~(PAGE - 1);
+    shot.pixels = static_cast<u8*>(memalign(PAGE, bytes));
+    if (shot.pixels == nullptr) {
+        std::printf("mh4g-shot: no memory for a %ux%u capture\n", shot.width, shot.height);
+        std::fflush(stdout);
+        return;
+    }
+    static bool sender_started = false;
+    if (!sender_started) {
+        std::thread(SendShots).detach();
+        sender_started = true;
+    }
+    Layout::FramebufferLayout layout{};
+    layout.width = shot.width;
+    layout.height = shot.height;
+    layout.top_screen_enabled = true;
+    layout.bottom_screen_enabled = true;
+    layout.top_screen = {0, 0, top_w, top_h};
+    layout.bottom_screen = {(top_w - bottom_w) / 2, top_h, (top_w + bottom_w) / 2, top_h + bottom_h};
+    layout.render_3d_mode = Settings::StereoRenderOption::Off;
+    g_shot_busy.store(true, std::memory_order_release);
+    renderer.RequestScreenshot(
+        shot.pixels,
+        [shot](bool) {
+            ShotQueue& queue = Shots();
+            {
+                std::scoped_lock lock{queue.mutex};
+                queue.shots.push_back(shot);
+            }
+            queue.ready.notify_one();
+            g_shot_busy.store(false, std::memory_order_release);
+        },
+        layout);
 }
 
 } // namespace
@@ -660,6 +839,22 @@ void ParseArgs(int argc, char* argv[]) {
                 std::printf("mh4g: --mul '%s' is not plain, rule or zero; keeping the setting\n",
                             name);
             }
+        } else if (std::strcmp(argv[i], "--shots") == 0 && i + 1 < argc) {
+            g_shot_at.clear();
+            const char* p = argv[++i];
+            while (*p != '\0') {
+                char* end = nullptr;
+                const long at = std::strtol(p, &end, 10);
+                if (end == p || at < 0 || (*end != ',' && *end != '\0')) {
+                    g_shot_at.clear();
+                    std::printf("mh4g: --shots '%s' is not a list of seconds such as 2,20; "
+                                "no captures\n", argv[i]);
+                    break;
+                }
+                g_shot_at.push_back(static_cast<int>(at));
+                p = *end == ',' ? end + 1 : end;
+            }
+            std::sort(g_shot_at.begin(), g_shot_at.end());
         } else if (std::strcmp(argv[i], "--ab-states") == 0 && i + 1 < argc) {
             if (!ParseAbStates(argv[++i])) {
                 std::printf("mh4g: --ab-states '%s' is not clk/cap/filters[/gs[/mul]][,...]; "
@@ -689,6 +884,7 @@ void AfterRunLoop(Core::System& system) {
         g_restore_async_gpu = false;
     }
     StepAb(system);
+    StepShots(system);
     if (!g_perf) {
         return;
     }
@@ -833,6 +1029,17 @@ void BeforeLoad(Core::System& system) {
         std::printf("mh4g: frame cap %.2f (0: the game's own), heavy filters %s, ab every %d s\n",
                     static_cast<double>(g_fps_cap), g_no_filters ? "skipped" : "drawn",
                     g_ab_seconds);
+    }
+    if (!g_shot_at.empty()) {
+        std::string list;
+        for (const int at : g_shot_at) {
+            list += (list.empty() ? "" : ",") + std::to_string(at);
+        }
+        if (g_ab_seconds > 0) {
+            std::printf("mh4g: captures of both screens %s s after each ab switch\n", list.c_str());
+        } else {
+            std::printf("mh4g: --shots %s needs --ab; no captures\n", list.c_str());
+        }
     }
     system.SetCPUFactory([](Core::System& sys, Memory::MemorySystem& memory, u32 core_id,
                             std::shared_ptr<Core::Timing::Timer> timer)

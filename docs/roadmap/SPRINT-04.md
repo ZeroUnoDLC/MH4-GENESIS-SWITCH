@@ -14,12 +14,11 @@
 
 ## Encargo para copiar ahora
 
-> **Director + agente.** S4-02b con el NRO del perfilador de S4-02b y `--cpu recomp --perf --async-shaders --fps-cap 29.92 --cpu-clock 100 --ab 30 --ab-states 100/29.92/1/1/1,100/29.92/1/1/2,100/29.92/1/1/0`. Cada 30 s, la multiplicación de los *shaders* de vértices pasa por la regla actual, la forma `fmulz` y la simple ([informe](../research/s4-02-costo-por-vertice.md)). El director, quieto y mirando hacia el mismo lado:
-> 1. **Aldea:** 4,5 min a 1× y 3 min a 2×; vuelve a "Native (1x)". El primer minuto y medio compila las variantes: algún modelo puede faltar un momento.
+> **Director + agente.** S4-02b con el NRO del perfilador de S4-02c y `--cpu recomp --perf --async-shaders --fps-cap 29.92 --cpu-clock 100 --ab 30 --ab-states 100/29.92/1/1/1,100/29.92/1/1/2,100/29.92/1/1/0 --shots 2,20`. Cada 30 s, la multiplicación de los *shaders* de vértices pasa por la regla actual, la forma `fmulz` y la simple ([informe](../research/s4-02-costo-por-vertice.md)). A los 2 s y a los 20 s de cada estado, el NRO captura las dos pantallas a la resolución interna y las manda a la PC por la misma salida de nxlink. `tools/mh4g_shots.py` las convierte en PNG y en hojas que ponen los tres modos lado a lado. La captura de los 2 s muestra lo que falta mientras compilan las variantes; la de los 20 s, la imagen asentada de cada modo. Antes de empezar, el reposo automático de la consola en "Nunca". El director, quieto y mirando hacia el mismo lado:
+> 1. **Aldea:** 4,5 min a 1× y 3 min a 2×; vuelve a "Native (1x)".
 > 2. **Punto fijo** del mapa grande: 4,5 min a 1× y 3 min a 2×; "Native (1x)" antes de salir.
-> 3. **Mirada:** si algo del arma, los monstruos, el agua o la interfaz cambia cada 30 s, anotar qué y dónde.
 >
-> Las líneas `mh4g-gpu` y `mh4g-gpu-draw` dan la GPU de cada estado, y `perf` termina en `ab=` y `mul=`. Cada *shader* que lista el informe de dibujos trae una línea `mh4g-shader` con sus instrucciones, ciclos estáticos, registros, warps por SM y *spills* según NAK.
+> Las líneas `mh4g-gpu` y `mh4g-gpu-draw` dan la GPU de cada estado, y `perf` termina en `ab=` y `mul=`. Cada *shader* que lista el informe de dibujos trae una línea `mh4g-shader` con sus instrucciones, ciclos estáticos, registros, warps por SM y *spills* según NAK. Las capturas muestran el juego: el log y los PNG quedan en `artifacts/`, fuera del repositorio.
 >
 > **Director.** Mientras tanto, se juega y se mide con el NRO de S3-12: `--cpu recomp --perf --async-shaders --fps-cap 29.92 --cpu-clock 100`. Esas sesiones dan la tercera pasada de nivel 7 (aldea y una misión) y la lista de G09 (S3-04).
 >

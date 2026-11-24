@@ -35,6 +35,9 @@ namespace MH4G {
 /// S4-02: `--mul plain|rule|zero` sets how the vertex shaders translated from the PICA multiply
 /// (VideoCore::mh4g_mul; absent, the user's Accurate Multiplication setting), and a fifth
 /// --ab-states field picks it per state: 0 plain, 1 the PICA's rule, 2 zero, -1 the run's own.
+/// `--shots LIST` (with --ab) captures both screens at the internal resolution LIST's seconds after
+/// each --ab switch (e.g. 2,20) and prints them on stdout as `mh4g-shot` lines, zstd in base64,
+/// which tools/mh4g_shots.py turns into PNGs and comparisons on the PC.
 void ParseArgs(int argc, char* argv[]);
 
 /// Called by the emulation loop after every successful RunLoop. The first call puts the user's

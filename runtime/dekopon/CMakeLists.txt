@@ -38,7 +38,7 @@ add_library(mh4g_runtime STATIC
 target_include_directories(mh4g_runtime
     PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}"
     PRIVATE "${MH4G_PORT_SRC}" "${MH4G_RECOMP_RUNTIME}")
-target_link_libraries(mh4g_runtime PRIVATE citra_core citra_common)
+target_link_libraries(mh4g_runtime PRIVATE citra_core citra_common video_core)
 # Upstream's backend is built under Dekopon's warning flags; warnings are reported, not fatal.
 target_compile_options(mh4g_runtime PRIVATE -Wno-error)
 
