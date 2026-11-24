@@ -379,9 +379,9 @@
          }
 --- a/src/video_core/gpu_thread.h
 +++ b/src/video_core/gpu_thread.h
-@@ -264,4 +264,48 @@
- // so turning it off again goes back to the shaders with the geometry shader.
- inline std::atomic<bool> mh4g_no_gs{false};
+@@ -270,4 +270,48 @@
+ // while it is set simply have scale 1; the display transfer takes its source's scale.
+ inline std::atomic<bool> mh4g_bottom_1x{false};
  
 +#ifdef DEKOPON_PROFILING
 +// MH4 Genesis S2-17: what the calling thread is about to wait for, so that a wait on the async

@@ -13,7 +13,11 @@
 
 ## Encargo para copiar ahora
 
-> **Agente.** S4-01: dibujar la pantalla de abajo a escala 1 cuando la resolución interna es 2× o 3×. Primero, estudiar cómo Dekopon decide la escala de cada destino de dibujo (`res_scale` del caché de texturas) y cómo distinguir los de la pantalla de abajo. Si cambia la representación de las superficies para otros consumidores, se escala al arquitecto con alternativas (AGENTS.md, punto 6).
+> **Director + agente.** S4-01 con el NRO del perfilador de S4-01 y `--cpu recomp --perf --async-shaders --fps-cap 29.92 --cpu-clock 100 --ab 30 --ab-states 100/29.92/1/1/0,100/29.92/1/1/1`. Cada 30 s, la pantalla de abajo alterna entre la escala de la de arriba y la escala 1 (`b1=` en la línea `perf`). El director, quieto y mirando hacia el mismo lado:
+> 1. **Aldea:** 2 min a 2× y 2 min a 3×; vuelve a "Native (1x)".
+> 2. **Punto fijo** del mapa grande: 2 min a 2× y 2 min a 3×; "Native (1x)" antes de salir.
+>
+> El director anota si la pantalla de abajo se ve peor cuando está a escala 1, y si la de arriba cambia.
 >
 > **Director.** Mientras tanto, se juega y se mide con el NRO de S3-12: `--cpu recomp --perf --async-shaders --fps-cap 29.92 --cpu-clock 100`. Esas sesiones dan la tercera pasada de nivel 7 (aldea y una misión) y la lista de G09 (S3-04).
 >
@@ -25,7 +29,7 @@
 
 | Orden / estado | Responsable | Dependencias | Encargo acotado y criterio de aceptación |
 |---|---|---|---|
-| S4-01 · en curso | Agente | E52 | **La pantalla de abajo a escala 1.** A 2× y 3×, Dekopon escala todos los destinos de dibujo. Dibujar los de la pantalla de abajo a escala 1, con la de arriba a la elegida. Criterio: en `mh4g-gpu-rt`, la pantalla de abajo vuelve a ~1 ms por cuadro a 2× y 3×; la de arriba no cambia, y la de abajo se ve bien en el tamaño en que Dekopon la muestra. |
+| S4-01 · en curso | Agente + director | E52 | **La pantalla de abajo a escala 1.** A 2× y 3×, Dekopon escala todos los destinos de dibujo: `GetFramebufferSurfaces` les da a todos `resolution_scale_factor`. `0006` les da escala 1 a los de la pantalla de abajo, que se reconocen por su tamaño (240×320, y 248×328 en las pasadas con borde), con `VideoCore::mh4g_bottom_1x` (`--bottom-1x`, y un quinto campo en `--ab-states`). Las superficies ya tienen su propia escala, y la copia a la pantalla toma la de su origen. Criterio: en `mh4g-gpu-rt`, la pantalla de abajo vuelve a ~1 ms por cuadro a 2× y 3×; la de arriba no cambia, y la de abajo se ve bien en el tamaño en que Dekopon la muestra. |
 | S4-02 · pendiente | Agente + director | E52, E53 | **El resto del costo fijo de la pantalla de arriba**: ~16 ms en la aldea y ~9 en el punto fijo, sin contar el *geometry shader*. Son ~7,5 pasadas y ~850 dibujos por cuadro. Medir con el perfilador qué parte es cambiar de pasada, qué parte vértices y qué parte estado, antes de proponer un cambio. |
 | S4-03 · pendiente | Agente | S3-12 | **Un *geometry shader* más barato que conserve el sombreado.** Revisar qué genera `GenerateFixedGeometryShader` (qué variables copia, el recorte) y si se puede adelgazar sin perder la corrección de signo de los cuaterniones. Criterio: el sombreado del arma igual que con el actual y menos ms a 3×. |
 | S4-04 · pendiente | Agente + director | S4-01 | **2× a 30 parejos.** Sesión a 2× en la aldea, en el punto fijo y jugando, con el ritmo de E52. Criterio: ≥ 99 % de velocidad, ≥ 95 % de cuadros de 2 VBlanks y p99 ≤ 40 ms, sin cambios visibles en la pantalla de arriba. |

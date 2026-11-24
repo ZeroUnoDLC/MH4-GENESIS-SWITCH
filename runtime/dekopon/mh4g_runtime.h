@@ -32,6 +32,8 @@ namespace MH4G {
 /// lighting; `--no-gs` drops it for the whole run; `--cpu-clock N` sets the run's CPU Clock without
 /// touching the user's setting; `--ab-res N` runs --ab only while the internal resolution is N, and
 /// at any other one puts back the run's own settings (--cpu-clock, --fps-cap, filters, gs).
+/// S4-01: `--bottom-1x` draws the bottom screen's framebuffers at scale 1 whatever the internal
+/// resolution, and a fifth --ab-states field (b1: 1 or 0) switches it per state.
 void ParseArgs(int argc, char* argv[]);
 
 /// Called by the emulation loop after every successful RunLoop. The first call puts the user's
