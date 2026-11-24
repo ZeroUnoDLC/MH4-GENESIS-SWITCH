@@ -1,5 +1,13 @@
 # Historial
 
+## 2026-11-24 · S3-09, S3-10 y S3-11: 30 cuadros parejos, y adónde va la GPU
+
+- **El ritmo definitivo.** La CPU emulada al 100 % con el tope del propio juego en 29,92 FPS da 30 cuadros parejos y tiempo real en la aldea y en el mapa grande. El reloj a 35 % dejaba cuadros disparejos.
+- **Adónde va la GPU.** El perfilador mide la GPU de cada pasada de render. A 3×, la pantalla de arriba se lleva el ~80 %, y buena parte de ese tiempo no depende de la resolución.
+- **y2r con NEON.** La conversión de imágenes que el juego pide usa NEON, y da exactamente los mismos píxeles que antes.
+
+[E52](docs/EXPERIMENTOS.md)
+
 ## 2026-11-24 · S3-06 y S3-09: cuánto cuesta 3× en la GPU, y el tope de FPS del propio juego
 
 - **El tope de FPS del propio juego.** El híbrido usa por primera vez los puntos de enganche que ya trae el código del juego. `--fps-cap` fija ese tope y `--no-filters` salta los filtros pesados de postproceso. En el mapa grande, el tope a 30 con la CPU emulada al 100 % da 30 cuadros parejos a tiempo real, con menos CPU y menos GPU que el reloj a 35 %. En la aldea todavía pierde algo de velocidad.
