@@ -1,5 +1,9 @@
 # Historial
 
+## 2026-11-24 · S3-12: el *geometry shader* de la iluminación, medido
+
+`--no-gs` apaga el *geometry shader* con el que Dekopon corrige los cuaterniones de la iluminación por fragmento. A 3× sube los FPS un 8–12 %, pero el sombreado de superficies curvas, como el arma, cambia a la vista, así que queda encendido por defecto. Jugando ~13 minutos con el ritmo nuevo (CPU al 100 % y tope de 30), el juego va a 30 cuadros parejos, y el peor 1 % de los cuadros de la aldea bajó de 52 a 38 ms. La conversión y2r con NEON sólo acorta el video de introducción. [E53](docs/EXPERIMENTOS.md)
+
 ## 2026-11-24 · S3-09, S3-10 y S3-11: 30 cuadros parejos, y adónde va la GPU
 
 - **El ritmo definitivo.** La CPU emulada al 100 % con el tope del propio juego en 29,92 FPS da 30 cuadros parejos y tiempo real en la aldea y en el mapa grande. El reloj a 35 % dejaba cuadros disparejos.

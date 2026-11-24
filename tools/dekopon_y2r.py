@@ -1,9 +1,9 @@
 #!/usr/bin/env python3
 """Generate runtime/dekopon/patches/0010-dekopon-y2r-neon.patch (S3-10).
 
-The game asks the Y2R hardware for a YUV-to-RGB conversion about once a second, and Dekopon does
-it on the emulation thread inside the IPC request: ~4.4 ms each in E50 (478 of them, mh4g-svc
-y2r:u 0x0026). This patch converts each 8-pixel run with NEON (AArch64) in the four planar
+The game asks the Y2R hardware for YUV-to-RGB conversions while its intro video plays, and Dekopon
+does them on the emulation thread inside the IPC request: ~4.4 ms each in E50 (478 of them over
+~15 s, mh4g-svc y2r:u 0x0026; E53 corrected E50's reading that they came once a second in play). This patch converts each 8-pixel run with NEON (AArch64) in the four planar
 formats (YUV422 and YUV420, 8 and 16 bits; the 16-bit ones arrive as bytes after ReceiveData),
 with the same integer steps as the scalar code, so the output is the same bit for bit. The
 interleaved YUYV422 format keeps the scalar code.
