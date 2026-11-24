@@ -20,7 +20,8 @@ edits only add code under Dekopon's zone profiler (DEKOPON_PROFILING, ENABLE_ZON
 - S2-20: the Vulkan scheduler's worker thread brackets each command buffer with GPU timestamps
   and prints, every 10 s, an `mh4g-gpu` line with the submissions, the milliseconds the GPU ran
   them, the gaps between them and the longest one. A Scheduler::Wait that blocks on the real GPU
-  joins the wait report as kind `vk-wait` (VideoCore::WaitScope).
+  joins the wait report as kind `vk-wait` (VideoCore::WaitScope). S3-06 (E51): on Switch the
+  timestamps are read at 614.4 MHz, not at the 1 ns per tick NXVK reports.
 - S2-21's --dup-flush experiment became step 1 of patches/0006 (ADR-002) and left this patch.
 
 0005 applies on top of 0006 (tools/dekopon_gpu_sync.py): each file is diffed from its 0006 state.
@@ -290,6 +291,11 @@ void GpuInit(const Instance& instance) {
     }
     g_gpu.valid_mask = bits >= 64 ? ~u64(0) : (u64(1) << bits) - 1;
     g_gpu.ns_per_tick = instance.GetPhysicalDevice().getProperties().limits.timestampPeriod;
+#ifdef __SWITCH__
+    // MH4 Genesis S3-06 (E51): NXVK reports 1 ns per tick, but the Tegra X1's GPU timestamps count
+    // at 614.4 MHz: busy time plus gaps covered 6.15 s of every 10 s of wall time, at any load.
+    g_gpu.ns_per_tick = 1e9 / 614'400'000.0;
+#endif
     g_gpu.device = instance.GetDevice();
     try {
         g_gpu.pool = g_gpu.device.createQueryPool(vk::QueryPoolCreateInfo{

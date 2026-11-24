@@ -1,6 +1,6 @@
 --- a/src/video_core/renderer_vulkan/vk_scheduler.cpp
 +++ b/src/video_core/renderer_vulkan/vk_scheduler.cpp
-@@ -9,14 +9,163 @@
+@@ -9,14 +9,168 @@
  #include "common/thread.h"
  #include "video_core/renderer_vulkan/vk_instance.h"
  #include "video_core/renderer_vulkan/vk_scheduler.h"
@@ -70,6 +70,11 @@
 +    }
 +    g_gpu.valid_mask = bits >= 64 ? ~u64(0) : (u64(1) << bits) - 1;
 +    g_gpu.ns_per_tick = instance.GetPhysicalDevice().getProperties().limits.timestampPeriod;
++#ifdef __SWITCH__
++    // MH4 Genesis S3-06 (E51): NXVK reports 1 ns per tick, but the Tegra X1's GPU timestamps count
++    // at 614.4 MHz: busy time plus gaps covered 6.15 s of every 10 s of wall time, at any load.
++    g_gpu.ns_per_tick = 1e9 / 614'400'000.0;
++#endif
 +    g_gpu.device = instance.GetDevice();
 +    try {
 +        g_gpu.pool = g_gpu.device.createQueryPool(vk::QueryPoolCreateInfo{
@@ -164,7 +169,7 @@
  
  namespace {
  
-@@ -51,6 +200,9 @@
+@@ -51,6 +205,9 @@
  Scheduler::Scheduler(const Instance& instance)
      : master_semaphore{MakeMasterSemaphore(instance)},
        command_pool{instance, master_semaphore.get()}, use_worker_thread{true} {
@@ -174,7 +179,7 @@
      AllocateWorkerCommandBuffers();
      if (use_worker_thread) {
          AcquireNewChunk();
-@@ -92,6 +244,14 @@
+@@ -92,6 +249,14 @@
  }
  
  void Scheduler::Wait(u64 tick) {
@@ -189,7 +194,7 @@
      if (tick >= master_semaphore->CurrentTick()) {
          // Make sure we are not waiting for the current tick without signalling
          Flush();
-@@ -177,6 +337,9 @@
+@@ -177,6 +342,9 @@
  
      current_cmdbuf = command_pool.Commit();
      current_cmdbuf.begin(begin_info);
@@ -199,7 +204,7 @@
  }
  
  void Scheduler::SubmitExecution(vk::Semaphore signal_semaphore, vk::Semaphore wait_semaphore) {
-@@ -188,7 +351,13 @@
+@@ -188,7 +356,13 @@
      Record([signal_semaphore, wait_semaphore, signal_value, this](vk::CommandBuffer cmdbuf) {
          MICROPROFILE_SCOPE(Vulkan_Submit);
          std::scoped_lock lock{submit_mutex};

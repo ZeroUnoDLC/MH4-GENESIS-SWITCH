@@ -1,5 +1,12 @@
 # Historial
 
+## 2026-11-24 · S3-06 y S3-09: cuánto cuesta 3× en la GPU, y el tope de FPS del propio juego
+
+- **El tope de FPS del propio juego.** El híbrido usa por primera vez los puntos de enganche que ya trae el código del juego. `--fps-cap` fija ese tope y `--no-filters` salta los filtros pesados de postproceso. En el mapa grande, el tope a 30 con la CPU emulada al 100 % da 30 cuadros parejos a tiempo real, con menos CPU y menos GPU que el reloj a 35 %. En la aldea todavía pierde algo de velocidad.
+- **El costo de la resolución.** Medida bien la GPU (su reloj cuenta a 614,4 MHz), un cuadro del mapa grande cuesta ~20 ms a 1×, ~36 a 2× y ~65 a 3×. 2× a 30 FPS está cerca; 3× necesita la mitad del trabajo de GPU.
+
+[E51](docs/EXPERIMENTOS.md)
+
 ## 2026-11-24 · S3-07: de dónde vienen los tirones de carga
 
 Con `--perf`, el híbrido informa cada segundo del trabajo del caché de texturas en el hilo de GPU, de las esperas del juego a la GPU, de los huecos entre imágenes presentadas y de cada llamada al sistema de 4 ms o más. `tools/load_report.py` lo resume. En 15 minutos de aldea y misión, los tirones de más de 100 ms son de dos tipos:
