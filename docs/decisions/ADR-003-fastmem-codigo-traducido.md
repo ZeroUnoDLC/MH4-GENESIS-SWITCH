@@ -1,6 +1,6 @@
 # ADR 003 · *Fastmem* para el código traducido
 
-**Estado:** aceptada por el director el 2026-11-23, con M1 en tres etapas (la 2, condicional), como primera línea del [sprint 3](../roadmap/SPRINT-03.md). Cambia cómo el código traducido ve la memoria del invitado, que según `AGENTS.md` es una decisión de arquitectura. La etapa 0 se cumplió en E46. La etapa 1 (S3-02) es correcta, pero no acelera el mapa grande (E47), así que **se reabre** por su condición de revisión: falta decidir la etapa 2. E48 mide que M2 ahorraría ~3–4,5 ms por cuadro, pero también que el mapa grande dibuja el doble de cuadros por VBlank que la aldea: la etapa 2 espera a S3-02c.
+**Estado:** aceptada por el director el 2026-11-23, con M1 en tres etapas (la 2, condicional), como primera línea del [sprint 3](../roadmap/SPRINT-03.md). Cambia cómo el código traducido ve la memoria del invitado, que según `AGENTS.md` es una decisión de arquitectura. La etapa 0 se cumplió en E46. La etapa 1 (S3-02) es correcta, pero no acelera el mapa grande (E47), así que **se reabre** por su condición de revisión: falta decidir la etapa 2. E48 mide que M2 ahorraría ~3–4,5 ms por cuadro, pero también que el mapa grande dibuja el doble de cuadros por VBlank que la aldea. En E49, el "CPU Clock" de Dekopon a 35 % lleva el mapa grande a tiempo real sin tocar el código traducido, así que **la etapa 2 queda aplazada**: no hace falta a 1×, y se retoma si 2× o 3× necesitan CPU.
 
 **Contexto.** En el mapa grande, la CPU del juego no llega a tiempo real: ~16 ms por VBlank y ~84 % de velocidad (E43, E44). E45 muestra que el aumento frente a la aldea es volumen de código: ×1,83 llamadas y ×1,65 accesos a memoria (750 000 por VBlank), repartidos en cientos de funciones. La VFP crece ×1,29 y las salidas al host poco. Para llegar a tiempo real hacen falta ~3 ms menos de CPU por VBlank.
 
@@ -65,6 +65,8 @@ La misma sesión mostró algo que cambia el contexto de este ADR: **por cuadro, 
 - Si el mapa grande llega a tiempo real así, M2 pasa a ser margen de CPU para las resoluciones altas, y compite con la GPU por prioridad.
 - Si no llega, M2 está justificada con la medición de E48.
 
+**Resultado de S3-02c (E49).** Con el reloj a 35 %, el mapa grande va a tiempo real a 1×: 105 % quieto, caminando y jugando, con ~4 ms de CPU libres por VBlank, y sin efectos visibles ni audibles según el director. La etapa 2 queda **aplazada**, con dos condiciones de retorno: que 2× o 3× necesiten CPU cuando la GPU deje de ser el límite (S3-06), o que el reloj a 35 % muestre problemas en el juego, por ejemplo con monstruos grandes en S3-04. M1 sigue activado por defecto.
+
 **Alternativas.**
 - **M1 (propuesta):** quita del camino rápido la tabla de 8 MiB y conserva una comprobación barata sobre una tabla 64 veces menor. Es el riesgo más bajo:
   - el cambio va en `recomp.h` y en `UpdateArenaRange`, sin tocar el traductor;
@@ -89,6 +91,7 @@ La misma sesión mostró algo que cambia el contexto de este ADR: **por cuadro, 
 | E45 | En el mapa grande: ×2,0 de CPU, ×1,65 de accesos (750 000 por VBlank) y ×1,83 de llamadas, repartidos; el coste por acceso pasa de ~25 a ~30 ns. |
 | E47 | M1 da 0,0 % en el mapa grande: la espera de la tabla de páginas no era el coste. |
 | E48 | Cada instrucción añadida a cada acceso cuesta ~0,7 ms por cuadro. Por cuadro, el mapa grande cuesta un 8 % más que la aldea, pero dibuja un cuadro por VBlank. |
+| E49 | Con el "CPU Clock" a 35 %, el mapa grande va a tiempo real a 1× jugando, sin cambiar el código traducido. |
 
 **Verificación.**
 - **Etapa 0:** el log muestra la arena creada, y la aldea y el mapa grande corren sin errores ni paradas, con el mismo `cpu_ms` (el código traducido todavía no la usa).

@@ -1,5 +1,9 @@
 # Historial
 
+## 2026-11-24 · S3-02c: el mapa grande a tiempo real
+
+Con el "CPU Clock" del menú rápido de Dekopon a 35 %, el mapa grande va a velocidad completa a 1×: quieto, caminando y en ~7,5 minutos de peleas, con una media de 104,9 % y sin cambios en el audio ni en las animaciones. Al 100 %, la CPU emulada es más rápida que la de la consola, así que el juego dibujaba un cuadro por VBlank y se quedaba en ~79–89 %. Cada línea `perf` lleva ahora `clk=` con el valor en vigor. Siguen los tirones al cambiar de zona. [E49](docs/EXPERIMENTOS.md)
+
 ## 2026-11-24 · S3-02b: tiempos de cada cuadro en el log de rendimiento
 
 Con `--perf`, cada línea `perf` lleva ahora la resolución interna (`res=`) y va seguida de una línea `mh4g-ft` con la duración de cada cuadro del juego. `tools/frame_times.py --log` calcula con ellas la media, p95, p99 y los intervalos de más de 50 ms, por tramo. La primera medición mostró dos cosas:
