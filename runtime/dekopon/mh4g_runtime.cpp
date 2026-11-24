@@ -2,7 +2,9 @@
 
 #include <malloc.h>
 
+#include <algorithm>
 #include <array>
+#include <cstdlib>
 
 #include <chrono>
 #include <cstddef>
@@ -13,6 +15,7 @@
 #include <string>
 
 #include "arm_recomp.h"
+#include "mh4g_hooks.h"
 #include "common/settings.h"
 #include "core/arm/arm_interface.h"
 #include "core/arm/dynarmic/horizon_fastmem.h"
@@ -245,6 +248,22 @@ struct SlowSvc {
 std::array<SlowSvc, 32> g_slow_svcs{};
 std::size_t g_slow_count = 0;
 std::size_t g_slow_dropped = 0;
+// S3-06: hooks on the game's own functions (mh4g_hooks.h), which --fps-cap, --no-filters and --ab
+// ask for; with none of them the hook points stay empty.
+bool g_want_hooks = false;
+bool g_hooks_on = false;
+float g_fps_cap = 0;     // --fps-cap N: the game's frame cap (0: its own)
+bool g_no_filters = false; // --no-filters: skip the heavy post-processing passes
+// --ab S: every S seconds of wall time, the next of four states, for an A/B on the console without
+// touching a menu. Bit 0 is the pacing: 0 keeps the user's CPU Clock and the game's own cap; 1 puts
+// CPU Clock at 100 % and the cap at AB_CAP. Bit 1 skips the heavy filters. clk, cap, fxd/fxs and ab
+// in the perf line say which state each second was in.
+int g_ab_seconds = 0;
+bool g_ab_started = false;
+int g_ab_state = 0;
+int g_ab_clock = 100;
+std::chrono::steady_clock::time_point g_ab_since{};
+constexpr float AB_CAP = 59.831f / 2; // two VBlanks of the emulated LCD a frame
 // --no-vsync (S2-19): the swapchain behaves as if VSync were off; profiler builds only.
 bool g_no_vsync = false;
 bool g_guest_exited = false;
@@ -404,6 +423,34 @@ u64 NowNs() {
                                 .count());
 }
 
+/// S3-06: puts --ab's state in force (see g_ab_seconds), on the emulation thread between RunLoops,
+/// where Dekopon's menu would also change the clock. The user's CPU Clock setting is not touched.
+void ApplyAb(Core::System& system, int state) {
+    g_ab_state = state;
+    g_ab_clock = (state & 1) ? 100 : static_cast<int>(Settings::values.cpu_clock_percentage.GetValue());
+    system.CoreTiming().UpdateClockSpeed(static_cast<u32>(g_ab_clock));
+    Hooks::SetFrameCap((state & 1) ? AB_CAP : 0.0f);
+    Hooks::SetSkipFilters((state & 2) != 0);
+    std::printf("mh4g: ab state %d: clk=%d cap=%.2f heavy filters %s\n", state, g_ab_clock,
+                static_cast<double>(Hooks::FrameCap()), (state & 2) ? "skipped" : "drawn");
+    std::fflush(stdout);
+}
+
+void StepAb(Core::System& system) {
+    if (g_ab_seconds <= 0 || !g_hooks_on) {
+        return;
+    }
+    const auto now = std::chrono::steady_clock::now();
+    if (!g_ab_started) {
+        g_ab_started = true;
+        g_ab_since = now;
+        ApplyAb(system, 0);
+    } else if (now - g_ab_since >= std::chrono::seconds(g_ab_seconds)) {
+        g_ab_since = now;
+        ApplyAb(system, (g_ab_state + 1) % 4);
+    }
+}
+
 } // namespace
 
 SvcProbe BeforeSvc(u32 imm, u32 r0) {
@@ -476,6 +523,15 @@ void ParseArgs(int argc, char* argv[]) {
             g_fastmem = Fastmem::Off;
         } else if (std::strcmp(argv[i], "--no-vsync") == 0) {
             g_no_vsync = true;
+        } else if (std::strcmp(argv[i], "--fps-cap") == 0 && i + 1 < argc) {
+            g_fps_cap = std::max(0.0f, std::strtof(argv[++i], nullptr));
+            g_want_hooks = true;
+        } else if (std::strcmp(argv[i], "--no-filters") == 0) {
+            g_no_filters = true;
+            g_want_hooks = true;
+        } else if (std::strcmp(argv[i], "--ab") == 0 && i + 1 < argc) {
+            g_ab_seconds = std::max(0, std::atoi(argv[++i]));
+            g_want_hooks = g_want_hooks || g_ab_seconds > 0;
         }
     }
 }
@@ -493,6 +549,7 @@ void AfterRunLoop(Core::System& system) {
         }
         g_restore_async_gpu = false;
     }
+    StepAb(system);
     if (!g_perf) {
         return;
     }
@@ -513,15 +570,21 @@ void AfterRunLoop(Core::System& system) {
     const Heap heap = ReadHeap();
     constexpr double ms = 1000.0;
     // clk: Dekopon's "CPU Clock" (S3-02c). Its menu entry applies it to the timers at once, so
-    // the setting is the clock in force, except while Dekopon's experimental movie throttle runs.
+    // the setting is the clock in force, except while Dekopon's experimental movie throttle runs
+    // or --ab sets the timers itself (then clk is --ab's). S3-06: cap is the game's frame cap
+    // (0: its own), fxd/fxs the heavy post-processing passes drawn/skipped, ab the --ab state.
+    const Hooks::FilterCounts fx = Hooks::TakeFilterCounts();
+    const int clock = g_ab_started ? g_ab_clock
+                                   : static_cast<int>(Settings::values.cpu_clock_percentage.GetValue());
     std::printf("perf speed=%.0f%% vblank_fps=%.1f game_fps=%.1f vblank_ms=%.2f svc_ms=%.2f "
                 "ipc_ms=%.2f gpu_ms=%.2f swap_ms=%.2f rest_ms=%.2f cpu_ms=%.2f other_ms=%.2f "
-                "heap_mib=%zu res=%u clk=%d\n",
+                "heap_mib=%zu res=%u clk=%d cap=%.1f fxd=%u fxs=%u ab=%d\n",
                 r.emulation_speed * 100.0, r.system_fps, r.game_fps, r.time_vblank_interval * ms,
                 r.time_hle_svc * ms, r.time_hle_ipc * ms, r.time_gpu * ms, r.time_swap * ms,
                 r.time_remaining * ms, r.time_cpu * ms, (r.time_remaining - r.time_cpu) * ms,
-                heap.in_use, Settings::values.resolution_factor.GetValue(),
-                static_cast<int>(Settings::values.cpu_clock_percentage.GetValue()));
+                heap.in_use, Settings::values.resolution_factor.GetValue(), clock,
+                static_cast<double>(Hooks::FrameCap()), fx.drawn, fx.skipped,
+                g_ab_started ? g_ab_state : -1);
     PrintFrameTimes();
     PrintLoad();
     std::fflush(stdout);
@@ -612,6 +675,19 @@ void BeforeLoad(Core::System& system) {
         std::printf("mh4g: %s; keeping Dynarmic\n", error.c_str());
         std::fflush(stdout);
         return;
+    }
+    g_hooks_on = false;
+    g_ab_started = false;
+    if (g_want_hooks) {
+        for (const std::string& line : Hooks::Install()) {
+            std::printf("mh4g: %s\n", line.c_str());
+        }
+        g_hooks_on = true;
+        Hooks::SetFrameCap(g_fps_cap);
+        Hooks::SetSkipFilters(g_no_filters);
+        std::printf("mh4g: frame cap %.2f (0: the game's own), heavy filters %s, ab every %d s\n",
+                    static_cast<double>(g_fps_cap), g_no_filters ? "skipped" : "drawn",
+                    g_ab_seconds);
     }
     system.SetCPUFactory([](Core::System& sys, Memory::MemorySystem& memory, u32 core_id,
                             std::shared_ptr<Core::Timing::Timer> timer)

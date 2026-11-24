@@ -5,7 +5,8 @@ stages the copy the patch applies to.
 It reproduces the 0002 of G06 to S2-25 byte for byte (S3-02 moved it from a scratch folder to
 tools/). S3-02 adds the fastmem arena of ADR-003 (M1): SetPageTable gives the recompiled code
 Dekopon's arena and its map of mirrored pages (recomp.h of patches/0008). S3-07 times each
-system call for the hybrid's report of slow ones (MH4G::BeforeSvc and AfterSvc).
+system call for the hybrid's report of slow ones (MH4G::BeforeSvc and AfterSvc). S3-06 exports
+mh4g_set_hook, so the hybrid can use the hook points the recompiled code already has.
 
 usage (on a git copy of arm_recomp.h, arm_recomp.cpp, fiber.h, fiber.cpp and fiber_arm64.S):
     python3 port_switch.py <copy> && git -C <copy> diff > 0002-mh4u-port-switch.patch
@@ -103,6 +104,12 @@ def arm_recomp_cpp(s):
         "    }\n"
         "    SetCode(info);\n"
         "    return true;\n"
+        "}\n"
+        "\n"
+        "// MH4 Genesis S3-06: the hybrid's hooks on the game's functions (runtime/dekopon/mh4g_hooks.cpp)\n"
+        "// go through the code library's set_hook. Nonzero if addr is one of its hook points.\n"
+        'extern "C" int mh4g_set_hook(u32 addr, RHookFn hook) {\n'
+        "    return Port::g_code.set_hook ? Port::g_code.set_hook(addr, hook) : 0;\n"
         "}\n"
         "#endif\n")
 

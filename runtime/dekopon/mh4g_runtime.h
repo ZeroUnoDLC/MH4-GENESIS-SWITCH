@@ -21,6 +21,11 @@ namespace MH4G {
 /// AfterRunLoop prints whether the arena exists and how many pages it mirrors) and `--no-vsync`
 /// (S2-19, profiler builds only: the swapchain behaves as if VSync were off).
 /// The S2-18 and S2-21 experiments `--flush-no-wait` and `--dup-flush` became patches/0006.
+/// S3-06, with `--cpu recomp` (mh4g_hooks.h): `--fps-cap N` sets the game's frame cap (frames per
+/// second of emulated time; 0 or absent, the game's own 60), `--no-filters` skips the heavy
+/// post-processing passes, and `--ab S` cycles every S seconds through four states for an A/B on
+/// the console: the user's CPU Clock and the game's cap, or CPU Clock 100 % and a cap of two VBlanks
+/// a frame, each with the heavy filters drawn and skipped.
 void ParseArgs(int argc, char* argv[]);
 
 /// Called by the emulation loop after every successful RunLoop. The first call puts the user's

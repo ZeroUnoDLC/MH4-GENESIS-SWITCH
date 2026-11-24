@@ -31,6 +31,7 @@ add_library(mh4g_runtime STATIC
     "${MH4G_PORT_SRC}/arm_recomp.cpp"
     "${MH4G_PORT_SRC}/fiber.cpp"
     "${MH4G_PORT_SRC}/fiber_arm64.S"
+    mh4g_hooks.cpp
     mh4g_runtime.cpp
     $<TARGET_OBJECTS:mh4g_guest_code>
 )

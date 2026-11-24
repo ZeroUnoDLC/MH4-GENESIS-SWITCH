@@ -1,5 +1,5 @@
 diff --git a/arm_recomp.cpp b/arm_recomp.cpp
-index 3b1f352..39e42b6 100644
+index 3b1f352..e8af599 100644
 --- a/arm_recomp.cpp
 +++ b/arm_recomp.cpp
 @@ -1,6 +1,7 @@
@@ -256,7 +256,7 @@ index 3b1f352..39e42b6 100644
      const bool crosses = (addr & Memory::CITRA_PAGE_MASK) > Memory::CITRA_PAGE_SIZE - size;
      if (size == 1) {
          memory.Write8(addr, static_cast<u8>(value));
-@@ -606,34 +728,51 @@ void ARM_Recomp::LoadContext(const ThreadContext& tc) {
+@@ -606,34 +728,57 @@ void ARM_Recomp::LoadContext(const ThreadContext& tc) {
  
  extern "C" {
  
@@ -313,6 +313,12 @@ index 3b1f352..39e42b6 100644
 +    }
 +    SetCode(info);
 +    return true;
++}
++
++// MH4 Genesis S3-06: the hybrid's hooks on the game's functions (runtime/dekopon/mh4g_hooks.cpp)
++// go through the code library's set_hook. Nonzero if addr is one of its hook points.
++extern "C" int mh4g_set_hook(u32 addr, RHookFn hook) {
++    return Port::g_code.set_hook ? Port::g_code.set_hook(addr, hook) : 0;
 +}
 +#endif
 diff --git a/arm_recomp.h b/arm_recomp.h
