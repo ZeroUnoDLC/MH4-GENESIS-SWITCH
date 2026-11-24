@@ -1,6 +1,6 @@
 --- a/src/video_core/renderer_vulkan/vk_scheduler.cpp
 +++ b/src/video_core/renderer_vulkan/vk_scheduler.cpp
-@@ -9,14 +9,278 @@
+@@ -9,14 +9,452 @@
  #include "common/thread.h"
  #include "video_core/renderer_vulkan/vk_instance.h"
  #include "video_core/renderer_vulkan/vk_scheduler.h"
@@ -89,6 +89,86 @@
 +
 +GpuPasses g_passes;
 +
++// MH4 Genesis S4-02: the GPU time of each draw in a burst of up to GpuDrawBurst consecutive draws
++// every 10 s. One bottom-of-pipe timestamp after each draw, and one at each render pass start in
++// the burst: a draw counts from the stamp before it, so the draws add up without overlapping, and
++// what happens between passes goes to the pass start, which is not counted. A query pool cannot be
++// reset inside a render pass, so the whole pool is reset when a burst starts, at the beginning of
++// a command buffer, and the burst uses its queries in order.
++constexpr u32 GpuDrawQueries = 2048;
++constexpr u32 GpuDrawBurst = 1500;
++constexpr auto GpuDrawEvery = std::chrono::seconds(10);
++
++struct GpuDrawEntry {
++    u64 tick; // 0 until its submission is known
++    bool pass_start;
++    GpuDrawKey key;
++};
++
++struct GpuDrawTotal {
++    double ms = 0.0;
++    u64 draws = 0;
++    u64 vertices = 0;
++    void Add(double add_ms, u32 add_vertices) {
++        ms += add_ms;
++        ++draws;
++        vertices += add_vertices;
++    }
++};
++
++struct GpuDraws {
++    vk::QueryPool pool{};
++    std::array<GpuDrawEntry, GpuDrawQueries> entries{};
++    u32 recorded = 0;   // entries of the current burst; entry i uses query i
++    u32 read = 0;       // of them, read back
++    u32 unassigned = 0; // the last recorded ones, in the command buffer being recorded
++    u32 draws = 0;      // draws in the current burst
++    bool sampling = false;
++    std::chrono::steady_clock::time_point next{};
++    u64 last_stamp = 0;
++    bool have_last = false;
++    // Totals since the last report.
++    u64 bursts = 0;
++    std::array<GpuDrawTotal, 6> by_vertices{}; // 0-15, 16-63, 64-255, 256-1023, 1024-4095, more
++    GpuDrawTotal all, gs_on, gs_off, software;
++    std::unordered_map<u64, GpuDrawTotal> by_fs, by_vs;
++    std::unordered_map<u32, GpuDrawTotal> by_viewport;
++};
++
++GpuDraws g_draws;
++
++void GpuDrawStamp(vk::CommandBuffer cmdbuf, bool pass_start, const GpuDrawKey& key) {
++    if (!g_draws.sampling) {
++        return;
++    }
++    if (g_draws.recorded >= GpuDrawQueries || g_draws.draws >= GpuDrawBurst) {
++        g_draws.sampling = false; // the burst is full
++        return;
++    }
++    const u32 query = g_draws.recorded;
++    cmdbuf.writeTimestamp(vk::PipelineStageFlagBits::eBottomOfPipe, g_draws.pool, query);
++    g_draws.entries[query] = {0, pass_start, key};
++    ++g_draws.recorded;
++    ++g_draws.unassigned;
++    if (!pass_start) {
++        ++g_draws.draws;
++    }
++}
++
++template <class Map>
++void PrintTopDraws(const char* label, const Map& map, std::size_t count) {
++    std::vector<std::pair<typename Map::key_type, GpuDrawTotal>> top(map.begin(), map.end());
++    std::sort(top.begin(), top.end(),
++              [](const auto& a, const auto& b) { return a.second.ms > b.second.ms; });
++    std::printf("mh4g-gpu-draw %s (%zu):", label, top.size());
++    for (std::size_t i = 0; i < top.size() && i < count; ++i) {
++        std::printf(" %llx:%.2f/%llu/%llu", static_cast<unsigned long long>(top[i].first),
++                    top[i].second.ms, static_cast<unsigned long long>(top[i].second.draws),
++                    static_cast<unsigned long long>(top[i].second.vertices));
++    }
++    std::printf("\n");
++}
++
 +void GpuInit(const Instance& instance) {
 +    const auto families = instance.GetPhysicalDevice().getQueueFamilyProperties();
 +    const u32 family = instance.GetGraphicsQueueFamilyIndex();
@@ -122,12 +202,32 @@
 +    } catch (const vk::SystemError& err) {
 +        std::printf("mh4g-gpu: no render pass timestamp pool (%s)\n", err.what());
 +    }
++    try {
++        g_draws.pool = g_gpu.device.createQueryPool(vk::QueryPoolCreateInfo{
++            .queryType = vk::QueryType::eTimestamp,
++            .queryCount = GpuDrawQueries,
++        });
++    } catch (const vk::SystemError& err) {
++        std::printf("mh4g-gpu: no draw timestamp pool (%s)\n", err.what());
++    }
 +    std::printf("mh4g-gpu: timestamps on, %u valid bits, %.3f ns per tick\n", bits,
 +                g_gpu.ns_per_tick);
 +    std::fflush(stdout);
 +}
 +
 +void GpuBegin(vk::CommandBuffer cmdbuf) {
++    // S4-02: a new burst of draw timestamps, once the last one was read and its time has come.
++    if (g_draws.pool && !g_draws.sampling && g_draws.read == g_draws.recorded) {
++        const auto now = std::chrono::steady_clock::now();
++        if (now >= g_draws.next) {
++            cmdbuf.resetQueryPool(g_draws.pool, 0, GpuDrawQueries);
++            g_draws.recorded = g_draws.read = g_draws.unassigned = g_draws.draws = 0;
++            g_draws.have_last = false;
++            g_draws.sampling = true;
++            g_draws.next = now + GpuDrawEvery;
++            ++g_draws.bursts;
++        }
++    }
 +    if (!g_gpu.pool || g_gpu.pending_count + 1 >= GpuQueryPairs) {
 +        g_gpu.open_pair = UINT32_MAX;
 +        return;
@@ -145,6 +245,11 @@
 +        g_passes.ring[(g_passes.head + g_passes.count - 1 - i) % GpuPassPairs].tick = tick;
 +    }
 +    g_passes.unassigned = 0;
++    // S4-02: and so do its draw timestamps.
++    for (u32 i = 0; i < g_draws.unassigned; ++i) {
++        g_draws.entries[g_draws.recorded - 1 - i].tick = tick;
++    }
++    g_draws.unassigned = 0;
 +    if (g_gpu.open_pair == UINT32_MAX) {
 +        return;
 +    }
@@ -206,6 +311,40 @@
 +        g_passes.head = (g_passes.head + 1) % GpuPassPairs;
 +        --g_passes.count;
 +    }
++    // S4-02: the burst's draws whose submissions are done, in order.
++    while (g_draws.read < g_draws.recorded && g_draws.entries[g_draws.read].tick != 0 &&
++           semaphore.IsFree(g_draws.entries[g_draws.read].tick)) {
++        const GpuDrawEntry& entry = g_draws.entries[g_draws.read];
++        u64 stamp = 0;
++        const vk::Result result = g_gpu.device.getQueryPoolResults(
++            g_draws.pool, g_draws.read, 1, sizeof(stamp), &stamp, sizeof(u64),
++            vk::QueryResultFlagBits::e64);
++        ++g_draws.read;
++        if (result != vk::Result::eSuccess) {
++            g_draws.have_last = false;
++            continue;
++        }
++        stamp &= g_gpu.valid_mask;
++        if (!entry.pass_start && g_draws.have_last && stamp >= g_draws.last_stamp) {
++            const double ms =
++                static_cast<double>(stamp - g_draws.last_stamp) * g_gpu.ns_per_tick / 1e6;
++            const GpuDrawKey& key = entry.key;
++            const u32 v = key.vertices;
++            const std::size_t bucket = v < 16 ? 0 : v < 64 ? 1 : v < 256 ? 2 : v < 1024 ? 3
++                                     : v < 4096 ? 4 : 5;
++            g_draws.all.Add(ms, v);
++            g_draws.by_vertices[bucket].Add(ms, v);
++            (key.gs ? g_draws.gs_on : g_draws.gs_off).Add(ms, v);
++            if (!key.accelerated) {
++                g_draws.software.Add(ms, v);
++            }
++            g_draws.by_fs[key.fs].Add(ms, v);
++            g_draws.by_vs[key.vs].Add(ms, v);
++            g_draws.by_viewport[(u32{key.viewport_w} << 16) | key.viewport_h].Add(ms, v);
++        }
++        g_draws.last_stamp = stamp;
++        g_draws.have_last = true;
++    }
 +    const auto now = std::chrono::steady_clock::now();
 +    if (g_gpu.since == std::chrono::steady_clock::time_point{}) {
 +        g_gpu.since = now;
@@ -238,6 +377,35 @@
 +        std::printf("\n");
 +        g_passes.totals.clear();
 +        g_passes.skipped = 0;
++        // S4-02: the draws read since the last report, as ms/draws/vertices.
++        if (g_draws.all.draws > 0) {
++            const auto total = [](const char* name, const GpuDrawTotal& t) {
++                std::printf(" %s:%.2f/%llu/%llu", name, t.ms, static_cast<unsigned long long>(t.draws),
++                            static_cast<unsigned long long>(t.vertices));
++            };
++            std::printf("mh4g-gpu-draw bursts %llu: %.1f us a draw;",
++                        static_cast<unsigned long long>(g_draws.bursts),
++                        g_draws.all.ms * 1000.0 / static_cast<double>(g_draws.all.draws));
++            total("all", g_draws.all);
++            static constexpr const char* bucket_names[] = {"v0-15",     "v16-63",     "v64-255",
++                                                           "v256-1023", "v1024-4095", "v4096+"};
++            for (std::size_t i = 0; i < g_draws.by_vertices.size(); ++i) {
++                total(bucket_names[i], g_draws.by_vertices[i]);
++            }
++            total("gs", g_draws.gs_on);
++            total("nogs", g_draws.gs_off);
++            total("sw", g_draws.software);
++            std::printf("\n");
++            PrintTopDraws("fs", g_draws.by_fs, 8);
++            PrintTopDraws("vs", g_draws.by_vs, 6);
++            PrintTopDraws("vp", g_draws.by_viewport, 6);
++        }
++        g_draws.bursts = 0;
++        g_draws.by_vertices = {};
++        g_draws.all = g_draws.gs_on = g_draws.gs_off = g_draws.software = GpuDrawTotal{};
++        g_draws.by_fs.clear();
++        g_draws.by_vs.clear();
++        g_draws.by_viewport.clear();
 +        std::fflush(stdout);
 +        g_gpu.submits = 0;
 +        g_gpu.busy_ms = 0.0;
@@ -251,6 +419,7 @@
 +
 +// S3-10: see GpuPasses. The worker thread calls both while it records a command buffer.
 +void GpuPassBegin(vk::CommandBuffer cmdbuf, u32 width, u32 height, bool shadow) {
++    GpuDrawStamp(cmdbuf, true, GpuDrawKey{}); // S4-02: where the pass's first draw counts from
 +    g_passes.open = false;
 +    if (!g_passes.pool || g_passes.count + 1 >= GpuPassPairs) {
 +        ++g_passes.skipped;
@@ -275,11 +444,16 @@
 +    cmdbuf.writeTimestamp(vk::PipelineStageFlagBits::eBottomOfPipe, g_passes.pool, pair * 2 + 1);
 +    g_passes.open = false;
 +}
++
++// S4-02: see GpuDraws. The worker thread calls it right after recording a draw.
++void GpuDrawMark(vk::CommandBuffer cmdbuf, const GpuDrawKey& key) {
++    GpuDrawStamp(cmdbuf, false, key);
++}
 +#endif
  
  namespace {
  
-@@ -51,6 +315,9 @@
+@@ -51,6 +489,9 @@
  Scheduler::Scheduler(const Instance& instance)
      : master_semaphore{MakeMasterSemaphore(instance)},
        command_pool{instance, master_semaphore.get()}, use_worker_thread{true} {
@@ -289,7 +463,7 @@
      AllocateWorkerCommandBuffers();
      if (use_worker_thread) {
          AcquireNewChunk();
-@@ -92,6 +359,14 @@
+@@ -92,6 +533,14 @@
  }
  
  void Scheduler::Wait(u64 tick) {
@@ -304,7 +478,7 @@
      if (tick >= master_semaphore->CurrentTick()) {
          // Make sure we are not waiting for the current tick without signalling
          Flush();
-@@ -177,6 +452,9 @@
+@@ -177,6 +626,9 @@
  
      current_cmdbuf = command_pool.Commit();
      current_cmdbuf.begin(begin_info);
@@ -314,7 +488,7 @@
  }
  
  void Scheduler::SubmitExecution(vk::Semaphore signal_semaphore, vk::Semaphore wait_semaphore) {
-@@ -188,7 +466,13 @@
+@@ -188,7 +640,13 @@
      Record([signal_semaphore, wait_semaphore, signal_value, this](vk::CommandBuffer cmdbuf) {
          MICROPROFILE_SCOPE(Vulkan_Submit);
          std::scoped_lock lock{submit_mutex};
@@ -330,7 +504,7 @@
      master_semaphore->Refresh();
 --- a/src/video_core/renderer_vulkan/vk_scheduler.h
 +++ b/src/video_core/renderer_vulkan/vk_scheduler.h
-@@ -14,6 +14,14 @@
+@@ -14,6 +14,29 @@
  #include "video_core/renderer_vulkan/vk_resource_pool.h"
  
  namespace Vulkan {
@@ -341,6 +515,21 @@
 +// records a command buffer (RenderManager's BeginRendering and EndRendering).
 +void GpuPassBegin(vk::CommandBuffer cmdbuf, u32 width, u32 height, bool shadow);
 +void GpuPassEnd(vk::CommandBuffer cmdbuf);
++
++// MH4 Genesis S4-02: what tells a draw apart in the draw report (mh4g-gpu-draw): the GPU time
++// of each draw in a burst of ~1500 consecutive draws every 10 s. The rasterizer fills it on its
++// thread, and the worker thread calls GpuDrawMark right after recording the draw.
++struct GpuDrawKey {
++    u64 vs; // the pipeline's vertex shader id (shader_ids[0])
++    u64 fs; // fragment shader id (shader_ids[1])
++    u32 vertices;
++    u16 viewport_w;
++    u16 viewport_h;
++    u8 gs; // with a geometry shader (shader_ids[2] != 0)
++    u8 indexed;
++    u8 accelerated; // 0: the software vertex path
++};
++void GpuDrawMark(vk::CommandBuffer cmdbuf, const GpuDrawKey& key);
 +#endif
  
  enum class StateFlags {
@@ -717,7 +906,67 @@
  CITRA_PROFILE_COUNTER_DEFINE(compacted_span, "Draw", "compacted vertices");
  
  using TriangleTopology = Pica::PipelineRegs::TriangleTopology;
-@@ -660,7 +665,10 @@
+@@ -459,6 +464,25 @@
+     return pipeline_cache.UseFixedGeometryShader(regs);
+ }
+ 
++#ifdef DEKOPON_PROFILING
++namespace {
++// MH4 Genesis S4-02: what tells a draw apart in the draw report (GpuDrawMark).
++GpuDrawKey MakeDrawKey(const PipelineInfo& info, u32 vertices, bool indexed, bool accelerated) {
++    const auto& vp = info.dynamic_info.viewport;
++    return GpuDrawKey{
++        .vs = info.state.shader_ids[0],
++        .fs = info.state.shader_ids[1],
++        .vertices = vertices,
++        .viewport_w = static_cast<u16>(vp.right > vp.left ? vp.right - vp.left : vp.left - vp.right),
++        .viewport_h = static_cast<u16>(vp.bottom > vp.top ? vp.bottom - vp.top : vp.top - vp.bottom),
++        .gs = static_cast<u8>(info.state.shader_ids[2] != 0),
++        .indexed = static_cast<u8>(indexed),
++        .accelerated = static_cast<u8>(accelerated),
++    };
++}
++} // Anonymous namespace
++#endif
++
+ namespace {
+ constexpr u32 MinCompactionInputSize = 8 * 1024;
+ constexpr u32 MinCompactionRatio = 4;
+@@ -574,6 +598,10 @@
+     if (!pipeline_cache.BindPipeline(pipeline_info, wait_built)) {
+         return true;
+     }
++#ifdef DEKOPON_PROFILING
++    const GpuDrawKey mh4g_key =
++        MakeDrawKey(pipeline_info, regs.pipeline.num_vertices, is_indexed, true); // S4-02
++#endif
+ 
+     const DrawParams params = {
+         .vertex_count = regs.pipeline.num_vertices,
+@@ -584,7 +612,11 @@
+         .is_indexed = is_indexed,
+     };
+ 
+-    scheduler.Record([this, params](vk::CommandBuffer cmdbuf) {
++    scheduler.Record([this, params
++#ifdef DEKOPON_PROFILING
++                      , mh4g_key
++#endif
++    ](vk::CommandBuffer cmdbuf) {
+         std::array<vk::DeviceSize, 16> offsets;
+         std::transform(params.bindings.begin(), params.bindings.end(), offsets.begin(),
+                        [](u32 offset) { return static_cast<vk::DeviceSize>(offset); });
+@@ -594,6 +626,9 @@
+         } else {
+             cmdbuf.draw(params.vertex_count, 1, 0, 0);
+         }
++#ifdef DEKOPON_PROFILING
++        GpuDrawMark(cmdbuf, mh4g_key); // MH4 Genesis S4-02
++#endif
+     });
+ 
+     return true;
+@@ -660,7 +695,10 @@
          (write_depth_fb || regs.framebuffer.output_merger.depth_test_enable != 0 ||
           (has_stencil && pipeline_info.state.depth_stencil.stencil_test_enable));
  
@@ -729,7 +978,7 @@
      const Framebuffer* framebuffer = fb_helper.Framebuffer();
      if (!framebuffer->Handle()) {
          return true;
-@@ -682,20 +690,29 @@
+@@ -682,20 +720,29 @@
      }
  
      // Sync and bind the texture surfaces
@@ -765,6 +1014,27 @@
  
      // Configure viewport and scissor
      const auto viewport = fb_helper.Viewport();
+@@ -725,9 +772,19 @@
+         std::memcpy(buffer, vertex_batch.data(), vertex_size);
+         stream_buffer.Commit(vertex_size);
+ 
+-        scheduler.Record([this, offset = offset, vertex_count](vk::CommandBuffer cmdbuf) {
++#ifdef DEKOPON_PROFILING
++        const GpuDrawKey mh4g_key = MakeDrawKey(pipeline_info, vertex_count, false, false);
++#endif
++        scheduler.Record([this, offset = offset, vertex_count
++#ifdef DEKOPON_PROFILING
++                          , mh4g_key
++#endif
++        ](vk::CommandBuffer cmdbuf) {
+             cmdbuf.bindVertexBuffers(0, stream_buffer.Handle(), offset);
+             cmdbuf.draw(vertex_count, 1, 0, 0);
++#ifdef DEKOPON_PROFILING
++            GpuDrawMark(cmdbuf, mh4g_key); // MH4 Genesis S4-02
++#endif
+         });
+     }
+ 
 --- a/src/common/zone_profiler.cpp
 +++ b/src/common/zone_profiler.cpp
 @@ -7,6 +7,7 @@

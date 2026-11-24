@@ -14,7 +14,11 @@
 
 ## Encargo para copiar ahora
 
-> **Director.** S4-01 se descartó (E54): las dos pantallas comparten el mismo destino de dibujo. El siguiente encargo lo elige el director; el candidato es S4-02, que es el costo fijo que frena 2× en la aldea.
+> **Director + agente.** S4-02 con el NRO del perfilador de S4-02 y `--cpu recomp --perf --async-shaders --fps-cap 29.92 --cpu-clock 100`. El director, quieto y mirando hacia el mismo lado:
+> 1. **Aldea:** 1,5 min a 1× y 1,5 min a 3×; vuelve a "Native (1x)".
+> 2. **Punto fijo** del mapa grande: 1,5 min a 1× y 1,5 min a 3×; "Native (1x)" antes de salir.
+>
+> Cada 10 s, el perfilador mide en la GPU una ráfaga de ~1500 dibujos seguidos. Las líneas `mh4g-gpu-draw` dan su tiempo por cantidad de vértices, *geometry shader*, *shader* de fragmento y de vértice, y tamaño del viewport. S4-01 se descartó (E54): las dos pantallas comparten el mismo destino de dibujo.
 >
 > **Director.** Mientras tanto, se juega y se mide con el NRO de S3-12: `--cpu recomp --perf --async-shaders --fps-cap 29.92 --cpu-clock 100`. Esas sesiones dan la tercera pasada de nivel 7 (aldea y una misión) y la lista de G09 (S3-04).
 >
@@ -27,7 +31,7 @@
 | Orden / estado | Responsable | Dependencias | Encargo acotado y criterio de aceptación |
 |---|---|---|---|
 | S4-01 · descartada (E54) | Agente + director | E52 | **La pantalla de abajo a escala 1.** El interruptor daba escala 1 a los destinos de 240×320 (y 248×328), y no cambió nada: 9,01 contra 8,94 ms a 3×. Como documenta la investigación de upstream (`docs/research/widescreen.md`), la pantalla de abajo se dibuja en las filas 80–400 del mismo *scene target* de 240×400 que la de arriba; el 240×320 de E52 era el área de dibujo. Escalarla aparte exige partir ese destino: redirigir sus dibujos a otra superficie y rearmar la copia a la pantalla. El código se retiró. |
-| S4-02 · pendiente | Agente + director | E52, E53, E54 | **El resto del costo fijo de la pantalla de arriba**: ~16 ms en la aldea y ~9 en el punto fijo, sin contar el *geometry shader*. Es lo que frena 2× en la aldea, que necesita un 27 % menos de GPU (E54). Son ~7,5 pasadas y ~850 dibujos por cuadro. Medir con el perfilador qué parte es cambiar de pasada, qué parte vértices y qué parte estado, antes de proponer un cambio. |
+| S4-02 · en curso | Agente + director | E52, E53, E54 | **El resto del costo fijo de la pantalla de arriba**: ~16 ms en la aldea y ~9 en el punto fijo, sin contar el *geometry shader*. Es lo que frena 2× en la aldea, que necesita un 27 % menos de GPU (E54). Son ~7,5 pasadas y ~850 dibujos por cuadro. Medir con el perfilador qué parte es cambiar de pasada, qué parte vértices y qué parte estado, antes de proponer un cambio. `0005` toma, cada 10 s, una ráfaga de ~1500 dibujos seguidos, con una marca de tiempo después de cada dibujo y al empezar cada pasada. Así cada dibujo cuenta desde la marca anterior, sin solaparse. Lo suma por vértices, *geometry shader*, *shaders* y viewport (`mh4g-gpu-draw`). |
 | S4-03 · pendiente | Agente | S3-12 | **Un *geometry shader* más barato que conserve el sombreado.** Revisar qué genera `GenerateFixedGeometryShader` (qué variables copia, el recorte) y si se puede adelgazar sin perder la corrección de signo de los cuaterniones. Criterio: el sombreado del arma igual que con el actual y menos ms a 3×. |
 | S4-04 · pendiente | Agente + director | S4-01 | **2× a 30 parejos.** Sesión a 2× en la aldea, en el punto fijo y jugando, con el ritmo de E52. Criterio: ≥ 99 % de velocidad, ≥ 95 % de cuadros de 2 VBlanks y p99 ≤ 40 ms, sin cambios visibles en la pantalla de arriba. |
 | S3-03 · falta una pasada | Director | — | **Nivel 7, tercera pasada:** la aldea y una misión, jugando con el NRO vigente. Las dos primeras están en E50 y E53. |
