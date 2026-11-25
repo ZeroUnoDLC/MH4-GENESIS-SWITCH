@@ -28,28 +28,30 @@ a time, each verified on the console:
   CreateSurface; GPU::SyncGpuThread times the emulation thread waiting for the GPU thread; and
   RendererVulkan::SwapBuffers notes each presented VBlank in a ring (NotePresent), so the hybrid sees
   the screen stop. Relaxed atomics, two clock reads per timed call.
-- S3-12: VideoCore::mh4g_no_gs turns off the quaternion fix-up geometry shader of per-fragment
-  lighting at run time (PipelineCache::CalcExtraConfig, ShaderDiskCache): its vertex shaders and
-  pipelines get keys of their own and are not written to the disk cache.
+- S3-12: VideoCore::mh4g_gs 0 turns off the quaternion fix-up geometry shader of per-fragment
+  lighting at run time: its vertex shaders and pipelines get keys of their own and are not written
+  to the disk cache.
 - S4-02: VideoCore::mh4g_mul picks how the vertex shaders translated from the PICA multiply: plain,
   the PICA's rule as Azahar writes it, or zero, the same rule written so that NAK makes each product
   one FMUL.DNZ. A mode other than the setting's gets keys of its own and stays out of the disk
-  cache, as with mh4g_no_gs. Since E56 (35-39 % less GPU per frame at 1x, the same image) the
+  cache, as with mh4g_gs. Since E56 (35-39 % less GPU per frame at 1x, the same image) the
   decompiler writes zero, so Accurate Multiplication means zero. Changing the decompiler changes the
   shader cache version (GenerateSCMRev.cmake): Dekopon regenerates the cached vertex programs from
   their configs once. Azahar's rule, for --mul rule and --ab, is made in ShaderDiskCache from the
   zero GLSL.
-- S4-03: VideoCore::mh4g_vectors drops the quaternion geometry shader without changing the shading.
-  The vertex shaders pass the normal and the tangent the normal quaternion turns the surface's z
-  and x axes into, and the fragment shaders build their frame from them: q and -q are the same
-  rotation, so there is no sign to align within a triangle. E58 showed that the geometry shader
-  stage itself is what costs on Maxwell (a lean one with half the instructions cost the same), and
-  without it the village at 2x went from 33.3 to 29.5 ms of GPU a frame. The mode is read once when
-  a shader is asked for and handed to the thread that generates it (Pica::Shader::
-  mh4g_normal_vectors), so a switch never mixes a key with the other mode's shader, and the disk
-  cache's loading always makes the ordinary shaders. Its shaders and pipelines get keys of their
-  own and stay out of the disk cache. S3-12's mh4g_no_gs is read the same way now, instead of in
-  PipelineCache::CalcExtraConfig, which the disk cache's loading also calls.
+- S4-03: VideoCore::mh4g_gs 2, the vectors, drops the quaternion geometry shader without changing
+  the shading. The vertex shaders pass the normal and the tangent the normal quaternion turns the
+  surface's z and x axes into, and the fragment shaders build their frame from them: q and -q are
+  the same rotation, so there is no sign to align within a triangle. E58 showed that the geometry
+  shader stage itself is what costs on Maxwell (a lean one with half the instructions cost the
+  same). E59 measured the vectors with Dekopon's image and the savings of no geometry shader (the
+  village at 2x from 31.8 to 28.0 ms of GPU a frame), and since then they are the default: the disk
+  cache keeps their shaders, and Dekopon's geometry shader (1) and none (0) get keys of their own
+  and stay out of it. The mode is read once when a shader is asked for and handed to the thread
+  that generates it (Pica::Shader::mh4g_normal_vectors), so a switch never mixes a key with another
+  mode's shader. The disk cache's loading makes the default's shaders when it regenerates them, and
+  skips the pipelines an older cache kept with a geometry shader, whose vertex shader keys now mean
+  the vectors.
 
 Reads the pinned Dekopon files from git (HEAD of the tree given), applies anchored edits and
 writes a unified diff relative to the tree's root. Every anchor must occur exactly once.
@@ -137,19 +139,19 @@ struct Presents {
 };
 [[nodiscard]] const Presents& GetPresents();
 
-// MH4 Genesis S3-12: no quaternion fix-up geometry shader for per-fragment lighting, which Dekopon
-// adds on GPUs without fragment barycentrics (Maxwell). The hybrid sets it (--no-gs, --ab). Vertex
-// shaders and pipelines made while it is set get keys of their own and stay out of the disk cache,
-// so turning it off again goes back to the shaders with the geometry shader.
-inline std::atomic<bool> mh4g_no_gs{false};
-
-// MH4 Genesis S4-03: per-fragment lighting without that geometry shader and with the same shading.
-// The vertex shader passes the normal and the tangent the normal quaternion turns the surface's z
-// and x axes into, and the fragment shader builds its frame from them: q and -q are the same
-// rotation, so there is no sign to align (E58: the geometry shader stage itself, not its code, is
-// what costs). The hybrid sets it (--normal-vectors, --ab). Its shaders and pipelines get keys of
-// their own and stay out of the disk cache, as with mh4g_no_gs.
-inline std::atomic<bool> mh4g_vectors{false};
+// MH4 Genesis S3-12, S4-03: what per-fragment lighting does with the normal quaternion, which the
+// PICA interpolates with its sign aligned within each triangle. On GPUs with fragment barycentrics
+// Dekopon aligns it in the fragment shader and the mode changes nothing.
+//   2 the vectors, the default since E59: the vertex shader passes the normal and the tangent the
+//     quaternion turns the surface's z and x axes into, and the fragment shader builds its frame
+//     from them. q and -q are the same rotation, so there is no sign to align and no geometry
+//     shader (E58: on Maxwell that stage itself costs ~4 ms a frame in the village at 2x).
+//   1 Dekopon's: the quaternion, aligned by a geometry shader.
+//   0 none: the quaternion without aligning it, which changes the shading of some models (E53).
+// The hybrid sets it (--dekopon-gs, --no-gs, --ab). Shaders and pipelines made in a mode other
+// than the default get keys of their own and stay out of the disk cache.
+inline constexpr int GsVectors = 2;
+inline std::atomic<int> mh4g_gs{GsVectors};
 
 // MH4 Genesis S4-02: how the vertex shaders translated from the PICA multiply (MulMode): 0 plain
 // (Accurate Multiplication off), 1 the PICA's rule as Azahar writes it (per component, the product,
@@ -157,7 +159,7 @@ inline std::atomic<bool> mh4g_vectors{false};
 // which NIR turns into fmulz and NAK into a single FMUL.DNZ. Zero differs from Azahar's rule only in
 // 0 x NaN, which gives 0, and in the sign of a zero product. Since E56 the decompiler writes zero,
 // so Accurate Multiplication on means zero. -1 follows the user's setting. The hybrid sets it
-// (--mul, --ab). As with mh4g_no_gs, a mode other than the setting's gets keys of its own (MulSalt)
+// (--mul, --ab). As with mh4g_gs, a mode other than the setting's gets keys of its own (MulSalt)
 // and stays out of the disk cache, whose entries are always the setting's mode.
 inline std::atomic<int> mh4g_mul{-1};
 
@@ -173,8 +175,7 @@ inline std::atomic<int> mh4g_mul{-1};
 } // namespace VideoCore
 '''
 
-NO_GS = "VideoCore::mh4g_no_gs.load(std::memory_order_relaxed)"
-VEC = "VideoCore::mh4g_vectors.load(std::memory_order_relaxed)"
+GS = "VideoCore::mh4g_gs.load(std::memory_order_relaxed)"
 
 GPU_WRITTEN_IMPL = '''
 // MH4 Genesis ADR-002: the memory the GPU has written, see NoteGpuWrite.
@@ -440,13 +441,13 @@ EDITS = {
          "    return !async_shaders || num_vertices <= 6;\n"
          "}\n"),
     ],
-    # S4-03: the trivial vertex shader (vertices the CPU shaded) of VideoCore::mh4g_vectors. The
-    # geometry shader switches are read in ShaderDiskCache, not in CalcExtraConfig, which the disk
-    # cache's loading also calls.
+    # S4-03: the trivial vertex shader (vertices the CPU shaded) of each VideoCore::mh4g_gs mode. The
+    # mode is read in ShaderDiskCache, not in CalcExtraConfig, which the disk cache's loading also
+    # calls.
     "src/video_core/renderer_vulkan/vk_pipeline_cache.h": [
         ("    Shader trivial_vertex_shader;\n",
          "    Shader trivial_vertex_shader;\n"
-         "    Shader mh4g_vectors_trivial_vertex_shader; // MH4 Genesis S4-03\n"),
+         "    Shader mh4g_quaternion_trivial_vertex_shader; // MH4 Genesis S4-03\n"),
     ],
     "src/video_core/renderer_vulkan/vk_pipeline_cache.cpp": [
         ('#include "video_core/shader/generator/spv_fs_shader_gen.h"\n',
@@ -455,10 +456,11 @@ EDITS = {
          '#include "video_core/gpu_thread.h" // MH4 Genesis S4-03\n'),
         ("PipelineCache::PipelineCache(const Instance& instance_, Scheduler& scheduler_,\n",
          "namespace {\n"
-         "// MH4 Genesis S4-03: the trivial vertex shader of VideoCore::mh4g_vectors, for the vertices the\n"
-         "// CPU shaded: it passes the normal and the tangent instead of the quaternion.\n"
-         "std::string Mh4gVectorsTrivialVertexShader(bool use_clip_planes) {\n"
-         "    Pica::Shader::mh4g_normal_vectors = true;\n"
+         "// MH4 Genesis S4-03: the trivial vertex shader of the vectors, VideoCore::mh4g_gs's default, for\n"
+         "// the vertices the CPU shaded: it passes the normal and the tangent instead of the quaternion.\n"
+         "// With fragment barycentrics there are no vectors and it is Dekopon's.\n"
+         "std::string Mh4gTrivialVertexShader(bool use_clip_planes, bool vectors) {\n"
+         "    Pica::Shader::mh4g_normal_vectors = vectors;\n"
          "    std::string code = GLSL::GenerateTrivialVertexShader(use_clip_planes, true);\n"
          "    Pica::Shader::mh4g_normal_vectors = false;\n"
          "    return code;\n"
@@ -467,21 +469,23 @@ EDITS = {
          "\n"
          "PipelineCache::PipelineCache(const Instance& instance_, Scheduler& scheduler_,\n"),
         ("          GLSL::GenerateTrivialVertexShader(instance.IsShaderClipDistanceSupported(), true)} {\n",
-         "          GLSL::GenerateTrivialVertexShader(instance.IsShaderClipDistanceSupported(), true)},\n"
-         "      mh4g_vectors_trivial_vertex_shader{\n"
+         "          Mh4gTrivialVertexShader(instance.IsShaderClipDistanceSupported(),\n"
+         "                                  !instance.IsFragmentShaderBarycentricSupported())},\n"
+         "      mh4g_quaternion_trivial_vertex_shader{\n"
          "          instance, vk::ShaderStageFlagBits::eVertex,\n"
-         "          Mh4gVectorsTrivialVertexShader(instance.IsShaderClipDistanceSupported())} {\n"),
+         "          GLSL::GenerateTrivialVertexShader(instance.IsShaderClipDistanceSupported(), true)} {\n"),
         ("void PipelineCache::UseTrivialVertexShader() {\n"
          "    current_shaders[ProgramType::VS] = &trivial_vertex_shader;\n"
          "    shader_hashes[ProgramType::VS] = 0;\n"
          "}\n",
          "void PipelineCache::UseTrivialVertexShader() {\n"
-         "    // MH4 Genesis S4-03: with VideoCore::mh4g_vectors, the trivial vertex shader that passes\n"
-         "    // the normal and the tangent, under an id of its own (the disk cache keeps no pipeline\n"
-         "    // with it, see GetPipeline).\n"
-         "    if (" + VEC + " && !instance.IsFragmentShaderBarycentricSupported()) {\n"
-         "        current_shaders[ProgramType::VS] = &mh4g_vectors_trivial_vertex_shader;\n"
-         "        shader_hashes[ProgramType::VS] = 0x5645435452565300ull;\n"
+         "    // MH4 Genesis S4-03: in VideoCore::mh4g_gs's modes other than the vectors, the trivial vertex\n"
+         "    // shader that passes the quaternion, under an id of its own (the disk cache keeps no\n"
+         "    // pipeline with it, see GetPipeline).\n"
+         "    if (" + GS + " != VideoCore::GsVectors &&\n"
+         "        !instance.IsFragmentShaderBarycentricSupported()) {\n"
+         "        current_shaders[ProgramType::VS] = &mh4g_quaternion_trivial_vertex_shader;\n"
+         "        shader_hashes[ProgramType::VS] = 0x5155415452565300ull;\n"
          "        return;\n"
          "    }\n"
          "    current_shaders[ProgramType::VS] = &trivial_vertex_shader;\n"
@@ -525,24 +529,51 @@ EDITS = {
          "    glsl.replace(at, zero.size(), rule);\n"
          "    return glsl;\n"
          "}\n"
+         "\n"
+         "// MH4 Genesis S4-03: what a vertex shader of this configuration does with the normal quaternion\n"
+         "// in VideoCore::mh4g_gs's mode `gs`, and the salt of its key: 0 for the vectors, the default,\n"
+         "// which the disk cache keeps. Only per-fragment lighting changes, and nothing changes on GPUs\n"
+         "// with fragment barycentrics.\n"
+         "struct Mh4gVsGs {\n"
+         "    bool vectors; // the normal and the tangent instead of the quaternion\n"
+         "    bool no_gs;   // no geometry shader where Dekopon adds one\n"
+         "    u64 salt;\n"
+         "};\n"
+         "\n"
+         "Mh4gVsGs Mh4gVsGsFor(const PicaVSConfig& config, int gs, bool barycentric) {\n"
+         "    if (config.state.lighting_disable || barycentric) {\n"
+         "        return {false, false, 0};\n"
+         "    }\n"
+         "    if (gs == VideoCore::GsVectors) {\n"
+         "        return {true, true, 0};\n"
+         "    }\n"
+         "    return gs == 0 ? Mh4gVsGs{false, true, 0x9E3779B97F4A7C15ull}\n"
+         "                   : Mh4gVsGs{false, false, 0x44454B4F504F4E47ull};\n"
+         "}\n"
+         "\n"
+         "// The same for a fragment shader: whether it takes the vectors, and the salt of its key. Dekopon's\n"
+         "// geometry shader and none give it the same quaternion.\n"
+         "std::pair<bool, u64> Mh4gFsGsFor(const FSConfig& config, int gs, bool barycentric) {\n"
+         "    if (!config.lighting.enable || barycentric) {\n"
+         "        return {false, 0};\n"
+         "    }\n"
+         "    return gs == VideoCore::GsVectors ? std::pair<bool, u64>{true, 0}\n"
+         "                                      : std::pair<bool, u64>{false, 0x5155415445524E53ull};\n"
+         "}\n"
          "} // Anonymous namespace\n"
          "\n"
          "std::optional<std::pair<u64, Shader* const>> ShaderDiskCache::UseProgrammableVertexShader(\n"),
         ("    const auto config_hash = config.Hash();\n",
-         "    // MH4 Genesis S3-12: without the geometry shader, a vertex shader of its own, under a key\n"
-         "    // of its own, that the disk cache does not keep. S4-02: the same for a multiplication other\n"
-         "    // than the user's setting (VideoCore::mh4g_mul). S4-03: the same for the normal and the\n"
-         "    // tangent instead of the quaternion (VideoCore::mh4g_vectors), which needs no geometry\n"
-         "    // shader either. Both only change the vertex shaders of per-fragment lighting. The modes\n"
-         "    // are read once, here, so the key and the shader always agree.\n"
-         "    const bool mh4g_lit = !config.state.lighting_disable;\n"
-         "    const bool mh4g_vectors = " + VEC + " && mh4g_lit &&\n"
-         "                              !parent.instance.IsFragmentShaderBarycentricSupported();\n"
-         "    const bool mh4g_no_gs = (" + NO_GS + " && mh4g_lit) || mh4g_vectors;\n"
+         "    // MH4 Genesis S3-12, S4-03: a mode of VideoCore::mh4g_gs other than the vectors, and S4-02: a\n"
+         "    // multiplication other than the user's setting (VideoCore::mh4g_mul), give a vertex shader of\n"
+         "    // its own, under a key of its own, that the disk cache does not keep. The modes are read\n"
+         "    // once, here, so the key and the shader always agree.\n"
+         "    const Mh4gVsGs mh4g_gs =\n"
+         "        Mh4gVsGsFor(config, " + GS + ",\n"
+         "                    parent.instance.IsFragmentShaderBarycentricSupported());\n"
          "    const u8 mh4g_mul = VideoCore::MulMode(parent.profile.enable_accurate_mul);\n"
          "    const u64 mh4g_mul_salt = VideoCore::MulSalt(mh4g_mul, parent.profile.enable_accurate_mul);\n"
-         "    const auto config_hash = config.Hash() ^ (mh4g_no_gs ? 0x9E3779B97F4A7C15ull : 0) ^\n"
-         "                             (mh4g_vectors ? 0x564543544F525300ull : 0) ^ mh4g_mul_salt;\n"),
+         "    const auto config_hash = config.Hash() ^ mh4g_gs.salt ^ mh4g_mul_salt;\n"),
         ("        ExtraVSConfig extra_config = parent.CalcExtraConfig(config);\n"
          "\n"
          "        auto program =\n"
@@ -551,11 +582,11 @@ EDITS = {
          "        // MH4 Genesis S4-02: the multiplication this key was made for (rule: see MulRule).\n"
          "        extra_config.sanitize_mul = mh4g_mul != 0;\n"
          "        // MH4 Genesis S3-12, S4-03: the geometry shader and the normal this key was made for.\n"
-         "        if (mh4g_no_gs) {\n"
+         "        if (mh4g_gs.no_gs) {\n"
          "            extra_config.use_geometry_shader = false;\n"
          "        }\n"
          "\n"
-         "        Pica::Shader::mh4g_normal_vectors = mh4g_vectors;\n"
+         "        Pica::Shader::mh4g_normal_vectors = mh4g_gs.vectors;\n"
          "        std::string mh4g_glsl = GLSL::GenerateVertexShader(setup, config, extra_config);\n"
          "        Pica::Shader::mh4g_normal_vectors = false;\n"
          "        if (mh4g_mul == 1 && !mh4g_glsl.empty()) {\n"
@@ -563,25 +594,45 @@ EDITS = {
          "        }\n"
          "        auto program = Common::HashableString(std::move(mh4g_glsl));\n"),
         ("        AppendVSConfigProgram(vs_cache, config, setup, config_hash, spirv_id);\n",
-         "        if (!mh4g_no_gs && mh4g_mul_salt == 0) {\n"
+         "        if (mh4g_gs.salt == 0 && mh4g_mul_salt == 0) {\n"
          "            AppendVSConfigProgram(vs_cache, config, setup, config_hash, spirv_id);\n"
          "        }\n"),
+        ("                ExtraVSConfig extra_config = parent.CalcExtraConfig(entry->vs_config);\n"
+         "\n"
+         "                auto program_glsl = Common::HashableString(\n"
+         "                    GLSL::GenerateVertexShader(*shader_setup, entry->vs_config, extra_config));\n",
+         "                ExtraVSConfig extra_config = parent.CalcExtraConfig(entry->vs_config);\n"
+         "                // MH4 Genesis S4-03: the disk cache keeps the shaders of VideoCore::mh4g_gs's\n"
+         "                // default, the vectors.\n"
+         "                const Mh4gVsGs mh4g_gs =\n"
+         "                    Mh4gVsGsFor(entry->vs_config, VideoCore::GsVectors,\n"
+         "                                parent.instance.IsFragmentShaderBarycentricSupported());\n"
+         "                if (mh4g_gs.no_gs) {\n"
+         "                    extra_config.use_geometry_shader = false;\n"
+         "                }\n"
+         "\n"
+         "                Pica::Shader::mh4g_normal_vectors = mh4g_gs.vectors;\n"
+         "                auto program_glsl = Common::HashableString(\n"
+         "                    GLSL::GenerateVertexShader(*shader_setup, entry->vs_config, extra_config));\n"
+         "                Pica::Shader::mh4g_normal_vectors = false;\n"),
         ("    FSConfig fs_config{regs};\n"
          "    fs_config.Canonicalize(parent.profile);\n"
          "    const auto fs_config_hash = fs_config.Hash();\n",
          "    FSConfig fs_config{regs};\n"
          "    fs_config.Canonicalize(parent.profile);\n"
-         "    // MH4 Genesis S4-03: with VideoCore::mh4g_vectors, per-fragment lighting takes the normal\n"
-         "    // and the tangent instead of the quaternion, under a key of its own that the disk cache\n"
-         "    // does not keep. The mode is read once, here, and handed to the generating thread.\n"
-         "    const bool mh4g_vectors = " + VEC + " && fs_config.lighting.enable &&\n"
-         "                              !parent.profile.has_fragment_shader_barycentric;\n"
-         "    const auto fs_config_hash =\n"
-         "        fs_config.Hash() ^ (mh4g_vectors ? 0x564543544F524653ull : 0);\n"),
+         "    // MH4 Genesis S4-03: in VideoCore::mh4g_gs's default, the vectors, per-fragment lighting takes\n"
+         "    // the normal and the tangent instead of the quaternion; the other modes get a key of their\n"
+         "    // own that the disk cache does not keep. The mode is read once, here, and handed to the\n"
+         "    // generating thread.\n"
+         "    const std::pair<bool, u64> mh4g_fs =\n"
+         "        Mh4gFsGsFor(fs_config, " + GS + ", parent.profile.has_fragment_shader_barycentric);\n"
+         "    const bool mh4g_vectors = mh4g_fs.first;\n"
+         "    const bool mh4g_keep = mh4g_fs.second == 0;\n"
+         "    const auto fs_config_hash = fs_config.Hash() ^ mh4g_fs.second;\n"),
         ("        parent.shader_workers.QueueWork([fs_config, user, this, &shader, fs_config_hash]() {\n"
          "            std::vector<u32> spirv;\n",
          "        parent.shader_workers.QueueWork([fs_config, user, this, &shader, fs_config_hash,\n"
-         "                                         mh4g_vectors]() {\n"
+         "                                         mh4g_vectors, mh4g_keep]() {\n"
          "            std::vector<u32> spirv;\n"
          "            Pica::Shader::mh4g_normal_vectors = mh4g_vectors; // MH4 Genesis S4-03\n"),
         ("            shader.MarkDone();\n"
@@ -590,18 +641,60 @@ EDITS = {
          "            shader.MarkDone();\n"
          "            Pica::Shader::mh4g_normal_vectors = false;\n"
          "\n"
-         "            if (user.IsCacheable() && !mh4g_vectors) {\n"),
+         "            if (user.IsCacheable() && mh4g_keep) {\n"),
+        ("        std::vector<u32> spirv;\n"
+         "        if (parent.profile.vk_use_spirv_generator &&\n"
+         "            !entry->fs_config.UsesSpirvIncompatibleConfig()) {\n",
+         "        // MH4 Genesis S4-03: the disk cache keeps the shaders of VideoCore::mh4g_gs's default, the\n"
+         "        // vectors.\n"
+         "        Pica::Shader::mh4g_normal_vectors =\n"
+         "            Mh4gFsGsFor(entry->fs_config, VideoCore::GsVectors,\n"
+         "                        parent.profile.has_fragment_shader_barycentric)\n"
+         "                .first;\n"
+         "        std::vector<u32> spirv;\n"
+         "        if (parent.profile.vk_use_spirv_generator &&\n"
+         "            !entry->fs_config.UsesSpirvIncompatibleConfig()) {\n"),
+        ("        shader.MarkDone();\n"
+         "\n"
+         "        if (regenerate_file) {\n"
+         "            // Append the config and SPIRV to the new file.\n"
+         "            AppendFSSPIRV(*regenerate_file, spirv, fs_config_hash);\n",
+         "        shader.MarkDone();\n"
+         "        Pica::Shader::mh4g_normal_vectors = false;\n"
+         "\n"
+         "        if (regenerate_file) {\n"
+         "            // Append the config and SPIRV to the new file.\n"
+         "            AppendFSSPIRV(*regenerate_file, spirv, fs_config_hash);\n"),
+        ("    if (regenerate_file) {\n"
+         "        // If we are regenerating, replace the old file with the new one.\n"
+         "        fs_cache.SwitchMode(CacheFile::CacheOpMode::DELETE);\n",
+         "    Pica::Shader::mh4g_normal_vectors = false; // MH4 Genesis S4-03: also after a `continue`\n"
+         "    if (regenerate_file) {\n"
+         "        // If we are regenerating, replace the old file with the new one.\n"
+         "        fs_cache.SwitchMode(CacheFile::CacheOpMode::DELETE);\n"),
+        ("            if (parent.instance.UseGeometryShaders() &&\n"
+         "                !parent.instance.IsFragmentShaderBarycentricSupported() &&\n"
+         "                entry->pl_info.shader_ids[ProgramType::GS]) {\n",
+         "            // MH4 Genesis S4-03: since E59 the cache keeps pipelines without the quaternion\n"
+         "            // geometry shader (the vectors). One with it comes from an older cache, and its\n"
+         "            // vertex shader key now means the vectors, so it is not built.\n"
+         "            if (entry->pl_info.shader_ids[ProgramType::GS] != 0 &&\n"
+         "                !parent.instance.IsFragmentShaderBarycentricSupported()) {\n"
+         "                continue;\n"
+         "            }\n"
+         "            if (parent.instance.UseGeometryShaders() &&\n"
+         "                !parent.instance.IsFragmentShaderBarycentricSupported() &&\n"
+         "                entry->pl_info.shader_ids[ProgramType::GS]) {\n"),
         ("    const PicaFixedGSConfig gs_config{regs};\n",
-         "    // MH4 Genesis S3-12: no geometry shader. S4-03: nor with the normal and the tangent.\n"
-         "    if (" + NO_GS + " ||\n"
-         "        (" + VEC + " && !parent.instance.IsFragmentShaderBarycentricSupported())) {\n"
+         "    // MH4 Genesis S3-12, S4-03: no geometry shader, except in VideoCore::mh4g_gs's Dekopon mode.\n"
+         "    if (" + GS + " != 1 && !parent.instance.IsFragmentShaderBarycentricSupported()) {\n"
          "        return std::make_pair(u64{0}, nullptr);\n"
          "    }\n"
          "    const PicaFixedGSConfig gs_config{regs};\n"),
         ("    if (known_graphic_pipelines.emplace(hash).second) {\n",
          "    // MH4 Genesis S3-12, S4-02, S4-03: pipelines with shaders the disk cache does not keep.\n"
          "    const bool mh4g_keep =\n"
-         "        !" + NO_GS + " && !" + VEC + " &&\n"
+         "        " + GS + " == VideoCore::GsVectors &&\n"
          "        VideoCore::MulSalt(VideoCore::MulMode(parent.profile.enable_accurate_mul),\n"
          "                           parent.profile.enable_accurate_mul) == 0;\n"
          "    if (mh4g_keep && known_graphic_pipelines.emplace(hash).second) {\n"),
@@ -617,18 +710,19 @@ EDITS = {
          '            shader.AddLine("return mix(product, vec4(0.0), equal(min(abs(lhs), abs(rhs)), "\n'
          '                           "vec4(0.0)));");\n'),
     ],
-    # S4-03: the normal and the tangent instead of the quaternion (VideoCore::mh4g_vectors), in the
-    # shaders generated while Pica::Shader::mh4g_normal_vectors is set on the generating thread.
+    # S4-03: the normal and the tangent instead of the quaternion (VideoCore::mh4g_gs's vectors), in
+    # the shaders generated while Pica::Shader::mh4g_normal_vectors is set on the generating thread.
     "src/video_core/shader/generator/profile.h": [
         ("    auto operator<=>(const Profile&) const = default;\n"
          "};\n",
          "    auto operator<=>(const Profile&) const = default;\n"
          "};\n"
          "\n"
-         "// MH4 Genesis S4-03: set by the Vulkan shader cache on the thread that generates a shader for\n"
-         "// VideoCore::mh4g_vectors: the vertex shaders pass the normal and the tangent instead of the\n"
-         "// normal quaternion, and the fragment shaders take them. False everywhere else, including the\n"
-         "// disk cache's loading, so the shaders it regenerates are always the ordinary ones.\n"
+         "// MH4 Genesis S4-03: set by the Vulkan shader cache on the thread that generates a shader of\n"
+         "// per-fragment lighting in VideoCore::mh4g_gs's vectors mode: the vertex shaders pass the normal\n"
+         "// and the tangent instead of the normal quaternion, and the fragment shaders take them. False\n"
+         "// everywhere else, so a shader made without the cache's say (OpenGL, the geometry shaders) is\n"
+         "// Dekopon's.\n"
          "inline thread_local bool mh4g_normal_vectors = false;\n"),
     ],
     "src/video_core/shader/generator/glsl_shader_gen.cpp": [

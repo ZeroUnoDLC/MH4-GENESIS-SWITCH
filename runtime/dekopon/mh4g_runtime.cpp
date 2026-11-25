@@ -278,8 +278,8 @@ constexpr float AB_CAP = 59.831f / 2; // two VBlanks of the emulated LCD a frame
 // --ab-states (S3-10): --ab's states instead of the four above, as clk/cap/filters[/gs[/mul]]
 // separated by commas: clk 0 is the user's CPU Clock, cap 0 the game's own, filters 1 drawn and 0
 // skipped, gs (S3-12) the quaternion geometry shader: 1 Dekopon's, 0 none, 2 none with the normal
-// and the tangent instead of the quaternion (S4-03), -1 the run's own, mul (S4-02) the vertex
-// shaders' multiplication: 0 plain, 1 the PICA's rule, 2 zero, -1 the run's own.
+// and the tangent instead of the quaternion (S4-03, the default since E59), -1 the run's own, mul
+// (S4-02) the vertex shaders' multiplication: 0 plain, 1 the PICA's rule, 2 zero, -1 the run's own.
 struct AbState {
     int clock;
     float cap;
@@ -296,18 +296,16 @@ std::vector<AbState> g_ab_states = {{0, 0.0f, true, -1, -1},
 unsigned g_ab_res = 0;
 int g_cpu_clock = 0; // --cpu-clock N (S3-12): the CPU Clock of the run (0: the user's)
 bool g_no_gs = false; // --no-gs (S3-12): without the quaternion geometry shader
-bool g_vectors = false; // --normal-vectors (S4-03): the normal and the tangent, no geometry shader
+bool g_dekopon_gs = false; // --dekopon-gs (S4-03): Dekopon's quaternion geometry shader
 
-/// S4-03: the geometry shader the run uses outside --ab: 0 none, 1 Dekopon's, 2 vectors.
+/// S4-03: the geometry shader the run uses outside --ab: 0 none, 1 Dekopon's, 2 the vectors.
 int BaseGs() {
-    return g_no_gs ? 0 : g_vectors ? 2 : 1;
+    return g_no_gs ? 0 : g_dekopon_gs ? 1 : VideoCore::GsVectors;
 }
 
-/// S4-03: the geometry shader in force (VideoCore::mh4g_no_gs, VideoCore::mh4g_vectors).
+/// S4-03: the geometry shader in force (VideoCore::mh4g_gs).
 int GsNow() {
-    return VideoCore::mh4g_no_gs.load(std::memory_order_relaxed)     ? 0
-           : VideoCore::mh4g_vectors.load(std::memory_order_relaxed) ? 2
-                                                                     : 1;
+    return VideoCore::mh4g_gs.load(std::memory_order_relaxed);
 }
 
 const char* GsName(int gs) {
@@ -549,8 +547,7 @@ void ApplyState(Core::System& system, int clock, float cap, bool filters, int gs
     Hooks::SetFrameCap(cap);
     Hooks::SetSkipFilters(!filters);
     const int geometry = gs >= 0 ? gs : BaseGs();
-    VideoCore::mh4g_no_gs.store(geometry == 0, std::memory_order_relaxed);
-    VideoCore::mh4g_vectors.store(geometry == 2, std::memory_order_relaxed);
+    VideoCore::mh4g_gs.store(geometry, std::memory_order_relaxed);
     VideoCore::mh4g_mul.store(mul >= 0 ? mul : g_mul, std::memory_order_relaxed);
 }
 
@@ -915,8 +912,8 @@ void ParseArgs(int argc, char* argv[]) {
             }
         } else if (std::strcmp(argv[i], "--cpu-clock") == 0 && i + 1 < argc) {
             g_cpu_clock = std::clamp(std::atoi(argv[++i]), 0, 400);
-        } else if (std::strcmp(argv[i], "--normal-vectors") == 0) {
-            g_vectors = true;
+        } else if (std::strcmp(argv[i], "--dekopon-gs") == 0) {
+            g_dekopon_gs = true;
         } else if (std::strcmp(argv[i], "--no-gs") == 0) {
             g_no_gs = true;
         } else if (std::strcmp(argv[i], "--mul") == 0 && i + 1 < argc) {
@@ -1108,11 +1105,10 @@ void BeforeLoad(Core::System& system) {
     g_hooks_on = false;
     g_ab_started = false;
     // S3-12, S4-02: before the GPU builds its first shaders.
-    VideoCore::mh4g_no_gs.store(BaseGs() == 0, std::memory_order_relaxed);
-    VideoCore::mh4g_vectors.store(BaseGs() == 2, std::memory_order_relaxed);
-    if (BaseGs() == 2) {
-        std::printf("mh4g: normal and tangent vectors instead of the geometry shader for this "
-                    "run\n");
+    VideoCore::mh4g_gs.store(BaseGs(), std::memory_order_relaxed);
+    if (BaseGs() != VideoCore::GsVectors) {
+        std::printf("mh4g: per-fragment lighting with the quaternion %s for this run\n",
+                    BaseGs() == 1 ? "and Dekopon's geometry shader" : "unaligned");
     }
     VideoCore::mh4g_mul.store(g_mul, std::memory_order_relaxed);
     if (g_mul >= 0) {
