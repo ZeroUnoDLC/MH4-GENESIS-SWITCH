@@ -37,7 +37,9 @@ namespace MH4G {
 /// --ab-states field picks it per state: 0 plain, 1 the PICA's rule, 2 zero, -1 the run's own.
 /// `--shots LIST` (with --ab) captures both screens at the internal resolution LIST's seconds after
 /// each --ab switch (e.g. 2,20) and prints them on stdout as `mh4g-shot` lines, zstd in base64,
-/// which tools/mh4g_shots.py turns into PNGs and comparisons on the PC.
+/// which tools/mh4g_shots.py turns into PNGs and comparisons on the PC. `--shots-test render|send`
+/// runs half of it, to tell a broken capture from a broken sender: the capture with its pixels
+/// dropped, or synthetic pixels sent without a capture.
 void ParseArgs(int argc, char* argv[]);
 
 /// Called by the emulation loop after every successful RunLoop. The first call puts the user's

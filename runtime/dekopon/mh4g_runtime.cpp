@@ -1,6 +1,7 @@
 #include "mh4g_runtime.h"
 
 #include <malloc.h>
+#include <unistd.h>
 
 #include <algorithm>
 #include <array>
@@ -8,7 +9,6 @@
 
 #include <atomic>
 #include <chrono>
-#include <condition_variable>
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
@@ -18,7 +18,6 @@
 #include <mutex>
 #include <span>
 #include <string>
-#include <thread>
 #include <vector>
 
 #include "arm_recomp.h"
@@ -61,9 +60,6 @@ extern "C" unsigned mh4g_host_stats(u64* out, unsigned max);
 // what remains of the application's budget after the NRO itself is loaded, E15 and E21).
 extern "C" char* fake_heap_start;
 extern "C" char* fake_heap_end;
-// libnx (switch/kernel/svc.h), for the priority of the capture sender (S4-02).
-extern "C" u32 svcGetThreadPriority(std::int32_t* priority, u32 handle);
-extern "C" u32 svcSetThreadPriority(u32 handle, u32 priority);
 #endif
 
 namespace MH4G {
@@ -302,6 +298,9 @@ int g_mul = -1; // --mul (S4-02): VideoCore::mh4g_mul for the run (-1: the user'
 // sent to the PC on stdout (mh4g-shot), so the states' images can be compared there.
 std::vector<int> g_shot_at;
 std::size_t g_shot_next = 0; // the next of g_shot_at in the current --ab state
+// --shots-test render|send: half of --shots, to find which half breaks: the renderer's capture
+// with its pixels dropped (1), or the sender with synthetic pixels and no capture (2).
+int g_shot_test = 0;
 
 /// S4-02: the name of a VideoCore::mh4g_mul mode, as --mul takes it.
 const char* MulName(int mode) {
@@ -596,27 +595,40 @@ struct Shot {
     u8* pixels; // page-aligned, because the renderer may import it as GPU memory
 };
 
-/// The captures the renderer finished (on the GPU thread) and the sender has yet to print. Never
-/// destroyed, so the sender can keep waiting on it while the process exits.
+/// The captures the renderer finished (on the GPU thread) and the emulation thread has yet to
+/// print.
 struct ShotQueue {
     std::mutex mutex;
-    std::condition_variable ready;
     std::deque<Shot> shots;
 };
 
 ShotQueue& Shots() {
-    static ShotQueue* const queue = new ShotQueue;
-    return *queue;
+    static ShotQueue queue;
+    return queue;
 }
 
 std::atomic<bool> g_shot_busy{false}; // a capture requested whose callback has not run yet
 unsigned g_shot_id = 0;
 constexpr std::size_t SHOT_LINE = 3072;  // base64 characters per mh4g-shotdata line
+constexpr std::size_t SHOT_LINES_PER_STEP = 4; // lines printed per AfterRunLoop (~12 KiB)
 constexpr std::size_t SHOTS_WAITING = 4; // captures waiting to be sent before new ones are skipped
 
-/// Prints one capture: `mh4g-shot` with what it shows, its pixels compressed with zstd in base64
-/// `mh4g-shotdata` lines, and `mh4g-shotend` (tools/mh4g_shots.py turns them into PNGs).
-void PrintShot(const Shot& shot) {
+/// The capture being printed: its zstd frame in base64 and the next character to print. The
+/// emulation thread prints it a few lines per AfterRunLoop, so the socket never holds it up.
+/// No thread of its own: with a std::thread started here (S4-02c) the process went down as soon
+/// as it started, and the crash dump showed NXVK's shader cache writing to an SD the exit had
+/// already unmounted (devoptab_list[3], sdmc, null); the capture alone did not (--shots-test).
+struct Outgoing {
+    unsigned id = 0;
+    std::string text;
+    std::size_t next = 0;
+    bool active = false;
+};
+Outgoing g_outgoing;
+
+/// Compresses a capture with zstd, prints its `mh4g-shot` line and keeps its base64 text for
+/// StepSend. Once per capture, on the emulation thread: a few ms at 1x, a few tens at 2x.
+void EncodeShot(const Shot& shot) {
     const std::size_t raw = std::size_t{shot.width} * shot.height * 4;
     const std::vector<u8> packed =
         Common::Compression::CompressDataZSTD(std::span<const u8>(shot.pixels, raw), 1);
@@ -628,7 +640,8 @@ void PrintShot(const Shot& shot) {
     }
     static constexpr char DIGITS[] =
         "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-    std::string text;
+    std::string& text = g_outgoing.text;
+    text.clear();
     text.reserve((packed.size() + 2) / 3 * 4);
     for (std::size_t i = 0; i < packed.size(); i += 3) {
         const std::size_t left = packed.size() - i;
@@ -639,41 +652,59 @@ void PrintShot(const Shot& shot) {
         text += left > 1 ? DIGITS[(word >> 6) & 63] : '=';
         text += left > 2 ? DIGITS[word & 63] : '=';
     }
+    g_outgoing.id = shot.id;
+    g_outgoing.next = 0;
+    g_outgoing.active = true;
     std::printf("mh4g-shot %u ab=%d mul=%d res=%u at=%d w=%u h=%u raw=%zu zstd=%zu lines=%zu\n",
                 shot.id, shot.state, shot.mul, shot.scale, shot.at, shot.width, shot.height, raw,
                 packed.size(), (text.size() + SHOT_LINE - 1) / SHOT_LINE);
-    // One call per line: stdout's lock keeps other threads' lines from splitting it.
-    std::string line;
-    for (std::size_t i = 0; i < text.size(); i += SHOT_LINE) {
-        line = "mh4g-shotdata " + std::to_string(shot.id) + ' ';
-        line.append(text, i, SHOT_LINE);
-        line += '\n';
-        std::fwrite(line.data(), 1, line.size(), stdout);
-    }
-    std::printf("mh4g-shotend %u\n", shot.id);
     std::fflush(stdout);
 }
 
-/// The sender thread: compresses and prints the captures, one below the priority of the thread
-/// that starts it (the emulation thread), so it only runs when the emulation and the GPU wait.
-void SendShots() {
-#ifdef __SWITCH__
-    constexpr u32 CURRENT_THREAD = 0xFFFF8000;
-    std::int32_t priority = 0x2C;
-    svcGetThreadPriority(&priority, CURRENT_THREAD);
-    svcSetThreadPriority(CURRENT_THREAD, static_cast<u32>(std::min(priority + 1, 0x3F)));
-#endif
-    ShotQueue& queue = Shots();
-    for (;;) {
-        Shot shot;
+/// --shots, on the emulation thread after StepShots: prints SHOT_LINES_PER_STEP `mh4g-shotdata`
+/// lines of the capture in progress and `mh4g-shotend` after its last one, or else takes the
+/// next finished capture from the queue (tools/mh4g_shots.py turns them into PNGs).
+void StepSend() {
+    if (!g_outgoing.active) {
+        Shot shot{};
         {
-            std::unique_lock lock{queue.mutex};
-            queue.ready.wait(lock, [&queue] { return !queue.shots.empty(); });
-            shot = queue.shots.front();
-            queue.shots.pop_front();
+            std::scoped_lock lock{Shots().mutex};
+            if (Shots().shots.empty()) {
+                return;
+            }
+            shot = Shots().shots.front();
+            Shots().shots.pop_front();
         }
-        PrintShot(shot);
+        EncodeShot(shot);
+        return;
     }
+    const std::string& text = g_outgoing.text;
+    std::string line;
+    // One write per line, straight to the descriptor nxlink redirected: other threads' buffered
+    // printfs may leave in several writes, but cannot land inside this line.
+    std::fflush(stdout);
+    for (std::size_t n = 0; n < SHOT_LINES_PER_STEP && g_outgoing.next < text.size(); ++n) {
+        line = "mh4g-shotdata " + std::to_string(g_outgoing.id) + ' ';
+        line.append(text, g_outgoing.next, SHOT_LINE);
+        line += '\n';
+        const char* p = line.data();
+        std::size_t left = line.size();
+        while (left > 0) {
+            const ssize_t sent = ::write(STDOUT_FILENO, p, left);
+            if (sent <= 0) {
+                break;
+            }
+            p += sent;
+            left -= static_cast<std::size_t>(sent);
+        }
+        g_outgoing.next += SHOT_LINE;
+    }
+    if (g_outgoing.next >= text.size()) {
+        std::printf("mh4g-shotend %u\n", g_outgoing.id);
+        g_outgoing.active = false;
+        g_outgoing.text = std::string{};
+    }
+    std::fflush(stdout);
 }
 
 /// --shots: on the emulation thread, after StepAb. When the current --ab state reaches the next
@@ -714,10 +745,24 @@ void StepShots(Core::System& system) {
         std::fflush(stdout);
         return;
     }
-    static bool sender_started = false;
-    if (!sender_started) {
-        std::thread(SendShots).detach();
-        sender_started = true;
+    std::printf("mh4g-shot %u: requested ab=%d at=%d %ux%u%s\n", shot.id, shot.state, at,
+                shot.width, shot.height,
+                g_shot_test == 1 ? " (render only)" : g_shot_test == 2 ? " (send only)" : "");
+    std::fflush(stdout);
+    if (g_shot_test == 2) {
+        // Synthetic pixels in the renderer's BGRA: a gradient with the capture's number in it.
+        for (u32 y = 0; y < shot.height; ++y) {
+            for (u32 x = 0; x < shot.width; ++x) {
+                u8* p = shot.pixels + (std::size_t{y} * shot.width + x) * 4;
+                p[0] = static_cast<u8>(x);
+                p[1] = static_cast<u8>(y);
+                p[2] = static_cast<u8>(shot.id * 40);
+                p[3] = 255;
+            }
+        }
+        std::scoped_lock lock{Shots().mutex};
+        Shots().shots.push_back(shot);
+        return;
     }
     Layout::FramebufferLayout layout{};
     layout.width = shot.width;
@@ -731,12 +776,17 @@ void StepShots(Core::System& system) {
     renderer.RequestScreenshot(
         shot.pixels,
         [shot](bool) {
-            ShotQueue& queue = Shots();
-            {
-                std::scoped_lock lock{queue.mutex};
-                queue.shots.push_back(shot);
+            if (g_shot_test == 1) {
+                std::printf("mh4g-shot %u: rendered, dropped\n", shot.id);
+                std::fflush(stdout);
+                std::free(shot.pixels);
+                g_shot_busy.store(false, std::memory_order_release);
+                return;
             }
-            queue.ready.notify_one();
+            {
+                std::scoped_lock lock{Shots().mutex};
+                Shots().shots.push_back(shot);
+            }
             g_shot_busy.store(false, std::memory_order_release);
         },
         layout);
@@ -855,6 +905,9 @@ void ParseArgs(int argc, char* argv[]) {
                 p = *end == ',' ? end + 1 : end;
             }
             std::sort(g_shot_at.begin(), g_shot_at.end());
+        } else if (std::strcmp(argv[i], "--shots-test") == 0 && i + 1 < argc) {
+            const char* name = argv[++i];
+            g_shot_test = std::strcmp(name, "render") == 0 ? 1 : std::strcmp(name, "send") == 0 ? 2 : 0;
         } else if (std::strcmp(argv[i], "--ab-states") == 0 && i + 1 < argc) {
             if (!ParseAbStates(argv[++i])) {
                 std::printf("mh4g: --ab-states '%s' is not clk/cap/filters[/gs[/mul]][,...]; "
@@ -885,6 +938,7 @@ void AfterRunLoop(Core::System& system) {
     }
     StepAb(system);
     StepShots(system);
+    StepSend();
     if (!g_perf) {
         return;
     }
