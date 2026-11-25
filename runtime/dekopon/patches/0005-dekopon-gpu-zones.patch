@@ -784,8 +784,8 @@
          }
 --- a/src/video_core/gpu_thread.h
 +++ b/src/video_core/gpu_thread.h
-@@ -282,4 +282,48 @@
-     return mode == (accurate_mul ? 1 : 0) ? 0 : 0xC2B2AE3D27D4EB4Full * (u64{mode} + 1);
+@@ -283,4 +283,48 @@
+     return mode == (accurate_mul ? 2 : 0) ? 0 : 0xC2B2AE3D27D4EB4Full * (u64{mode} + 1);
  }
  
 +#ifdef DEKOPON_PROFILING

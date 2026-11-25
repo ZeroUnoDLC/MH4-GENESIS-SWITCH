@@ -32,10 +32,13 @@ a time, each verified on the console:
   lighting at run time (PipelineCache::CalcExtraConfig, ShaderDiskCache): its vertex shaders and
   pipelines get keys of their own and are not written to the disk cache.
 - S4-02: VideoCore::mh4g_mul picks how the vertex shaders translated from the PICA multiply: plain,
-  the PICA's rule (Azahar's accurate multiplication) or zero, the rule written so that NAK makes each
-  product one FMUL.DNZ. A mode other than the user's setting gets keys of its own and stays out of
-  the disk cache, as with mh4g_no_gs. Zero is made in ShaderDiskCache from the rule's GLSL, because
-  the decompiler's sources are part of the shader cache version (GenerateSCMRev.cmake).
+  the PICA's rule as Azahar writes it, or zero, the same rule written so that NAK makes each product
+  one FMUL.DNZ. A mode other than the setting's gets keys of its own and stays out of the disk
+  cache, as with mh4g_no_gs. Since E56 (35-39 % less GPU per frame at 1x, the same image) the
+  decompiler writes zero, so Accurate Multiplication means zero. Changing the decompiler changes the
+  shader cache version (GenerateSCMRev.cmake): Dekopon regenerates the cached vertex programs from
+  their configs once. Azahar's rule, for --mul rule and --ab, is made in ShaderDiskCache from the
+  zero GLSL.
 
 Reads the pinned Dekopon files from git (HEAD of the tree given), applies anchored edits and
 writes a unified diff relative to the tree's root. Every anchor must occur exactly once.
@@ -130,21 +133,22 @@ struct Presents {
 inline std::atomic<bool> mh4g_no_gs{false};
 
 // MH4 Genesis S4-02: how the vertex shaders translated from the PICA multiply (MulMode): 0 plain
-// (Azahar's accurate multiplication off), 1 the PICA's rule (on: per component, the product, three
-// NaN tests and three selections), 2 zero: the rule written as `min(|a|, |b|) == 0 ? 0 : a * b`,
-// which NIR turns into fmulz and NAK into a single FMUL.DNZ. Zero differs from the rule only in
-// 0 x NaN, which gives 0, and in the sign of a zero product. -1 follows the user's setting. The
-// hybrid sets it (--mul, --ab). As with mh4g_no_gs, a mode other than the setting's gets keys of its
-// own (MulSalt) and stays out of the disk cache, whose entries are always the setting's mode.
+// (Accurate Multiplication off), 1 the PICA's rule as Azahar writes it (per component, the product,
+// three NaN tests and three selections), 2 zero: the rule written as `min(|a|, |b|) == 0 ? 0 : a * b`,
+// which NIR turns into fmulz and NAK into a single FMUL.DNZ. Zero differs from Azahar's rule only in
+// 0 x NaN, which gives 0, and in the sign of a zero product. Since E56 the decompiler writes zero,
+// so Accurate Multiplication on means zero. -1 follows the user's setting. The hybrid sets it
+// (--mul, --ab). As with mh4g_no_gs, a mode other than the setting's gets keys of its own (MulSalt)
+// and stays out of the disk cache, whose entries are always the setting's mode.
 inline std::atomic<int> mh4g_mul{-1};
 
 [[nodiscard]] inline u8 MulMode(bool accurate_mul) {
     const int mode = mh4g_mul.load(std::memory_order_relaxed);
-    return static_cast<u8>(mode >= 0 && mode <= 2 ? mode : (accurate_mul ? 1 : 0));
+    return static_cast<u8>(mode >= 0 && mode <= 2 ? mode : (accurate_mul ? 2 : 0));
 }
 
 [[nodiscard]] inline u64 MulSalt(u8 mode, bool accurate_mul) {
-    return mode == (accurate_mul ? 1 : 0) ? 0 : 0xC2B2AE3D27D4EB4Full * (u64{mode} + 1);
+    return mode == (accurate_mul ? 2 : 0) ? 0 : 0xC2B2AE3D27D4EB4Full * (u64{mode} + 1);
 }
 
 } // namespace VideoCore
@@ -439,29 +443,28 @@ EDITS = {
          '#include "video_core/gpu_thread.h" // MH4 Genesis S3-12, S4-02\n'),
         ("std::optional<std::pair<u64, Shader* const>> ShaderDiskCache::UseProgrammableVertexShader(\n",
          "namespace {\n"
-         "// MH4 Genesis S4-02: VideoCore::mh4g_mul's zero mode is the rule's GLSL with another\n"
-         "// sanitize_mul. The swap is made here, on the generated text, because the decompiler's sources\n"
-         "// are part of the shader cache version (GenerateSCMRev.cmake): changing them would regenerate\n"
-         "// every cache. `min(abs(a), abs(b)) == 0.0 ? 0.0 : a * b` is the form nir_opt_algebraic turns\n"
-         "// into fmulz, which NAK emits as one FMUL.DNZ. Called on the rasterizer's thread only.\n"
-         "std::string MulZero(std::string glsl) {\n"
+         "// MH4 Genesis S4-02: VideoCore::mh4g_mul's rule mode is the decompiler's GLSL, which writes\n"
+         "// zero since E56, with Azahar's sanitize_mul put back: the product, three NaN tests and three\n"
+         "// selections, for --mul rule and the hybrid's A/B. It never reaches the disk cache (MulSalt).\n"
+         "// Called on the rasterizer's thread only.\n"
+         "std::string MulRule(std::string glsl) {\n"
+         "    static constexpr std::string_view zero =\n"
+         '        "return mix(product, vec4(0.0), equal(min(abs(lhs), abs(rhs)), vec4(0.0)));";\n'
          "    static constexpr std::string_view rule =\n"
          '        "return mix(product, mix(mix(vec4(0.0), product, isnan(rhs)), product, isnan(lhs)), "\n'
          '        "isnan(product));";\n'
-         "    static constexpr std::string_view zero =\n"
-         '        "return mix(product, vec4(0.0), equal(min(abs(lhs), abs(rhs)), vec4(0.0)));";\n'
-         "    const std::size_t at = glsl.find(rule);\n"
+         "    const std::size_t at = glsl.find(zero);\n"
          "    if (at == std::string::npos) {\n"
          "        static bool warned = false;\n"
          "        if (!warned) {\n"
          "            warned = true;\n"
-         '            std::printf("mh4g: zero multiplication: no sanitize_mul to replace, the shader "\n'
-         '                        "keeps the rule\\n");\n'
+         '            std::printf("mh4g: rule multiplication: no sanitize_mul to replace, the shader "\n'
+         '                        "keeps zero\\n");\n'
          "            std::fflush(stdout);\n"
          "        }\n"
          "        return glsl;\n"
          "    }\n"
-         "    glsl.replace(at, rule.size(), zero);\n"
+         "    glsl.replace(at, zero.size(), rule);\n"
          "    return glsl;\n"
          "}\n"
          "} // Anonymous namespace\n"
@@ -481,12 +484,12 @@ EDITS = {
          "        auto program =\n"
          "            Common::HashableString(GLSL::GenerateVertexShader(setup, config, extra_config));\n",
          "        ExtraVSConfig extra_config = parent.CalcExtraConfig(config);\n"
-         "        // MH4 Genesis S4-02: the multiplication this key was made for (zero: see MulZero).\n"
+         "        // MH4 Genesis S4-02: the multiplication this key was made for (rule: see MulRule).\n"
          "        extra_config.sanitize_mul = mh4g_mul != 0;\n"
          "\n"
          "        std::string mh4g_glsl = GLSL::GenerateVertexShader(setup, config, extra_config);\n"
-         "        if (mh4g_mul == 2 && !mh4g_glsl.empty()) {\n"
-         "            mh4g_glsl = MulZero(std::move(mh4g_glsl));\n"
+         "        if (mh4g_mul == 1 && !mh4g_glsl.empty()) {\n"
+         "            mh4g_glsl = MulRule(std::move(mh4g_glsl));\n"
          "        }\n"
          "        auto program = Common::HashableString(std::move(mh4g_glsl));\n"),
         ("        AppendVSConfigProgram(vs_cache, config, setup, config_hash, spirv_id);\n",
@@ -505,6 +508,17 @@ EDITS = {
          "        VideoCore::MulSalt(VideoCore::MulMode(parent.profile.enable_accurate_mul),\n"
          "                           parent.profile.enable_accurate_mul) == 0;\n"
          "    if (mh4g_keep && known_graphic_pipelines.emplace(hash).second) {\n"),
+    ],
+    "src/video_core/shader/generator/glsl_shader_decompiler.cpp": [
+        ('            shader.AddLine("return mix(product, mix(mix(vec4(0.0), product, isnan(rhs)), product, "\n'
+         '                           "isnan(lhs)), isnan(product));");\n',
+         "            // MH4 Genesis S4-02 (E56): the PICA's rule written as min(|a|, |b|) == 0 ? 0 : a * b,\n"
+         "            // which nir_opt_algebraic turns into fmulz and NAK into one FMUL.DNZ, instead of three\n"
+         "            // NaN tests and three selections per component: 35-39 % less GPU per frame at 1x, the\n"
+         "            // same image. It differs only in 0 x NaN (0) and the sign of a zero product. This file\n"
+         "            // is part of the shader cache version: the cached vertex programs regenerate once.\n"
+         '            shader.AddLine("return mix(product, vec4(0.0), equal(min(abs(lhs), abs(rhs)), "\n'
+         '                           "vec4(0.0)));");\n'),
     ],
     "src/video_core/renderer_vulkan/renderer_vulkan.cpp": [
         ('#include "video_core/gpu.h"\n',

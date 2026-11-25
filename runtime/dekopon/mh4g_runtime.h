@@ -33,8 +33,9 @@ namespace MH4G {
 /// touching the user's setting; `--ab-res N` runs --ab only while the internal resolution is N, and
 /// at any other one puts back the run's own settings (--cpu-clock, --fps-cap, filters, gs).
 /// S4-02: `--mul plain|rule|zero` sets how the vertex shaders translated from the PICA multiply
-/// (VideoCore::mh4g_mul; absent, the user's Accurate Multiplication setting), and a fifth
-/// --ab-states field picks it per state: 0 plain, 1 the PICA's rule, 2 zero, -1 the run's own.
+/// (VideoCore::mh4g_mul; absent, the user's Accurate Multiplication setting, which means zero since
+/// E56), and a fifth --ab-states field picks it per state: 0 plain, 1 the PICA's rule as Azahar
+/// writes it, 2 zero, -1 the run's own.
 /// `--shots LIST` (with --ab) captures both screens at the internal resolution LIST's seconds after
 /// each --ab switch (e.g. 2,20) and prints them on stdout as `mh4g-shot` lines, zstd in base64,
 /// which tools/mh4g_shots.py turns into PNGs and comparisons on the PC. `--shots-test render|send`
