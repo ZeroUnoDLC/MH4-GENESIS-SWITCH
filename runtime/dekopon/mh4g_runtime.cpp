@@ -277,22 +277,42 @@ std::chrono::steady_clock::time_point g_ab_since{};
 constexpr float AB_CAP = 59.831f / 2; // two VBlanks of the emulated LCD a frame
 // --ab-states (S3-10): --ab's states instead of the four above, as clk/cap/filters[/gs[/mul]]
 // separated by commas: clk 0 is the user's CPU Clock, cap 0 the game's own, filters 1 drawn and 0
-// skipped, gs (S3-12) 1 with the quaternion geometry shader (the default) and 0 without it, mul
-// (S4-02) the vertex shaders' multiplication: 0 plain, 1 the PICA's rule, 2 zero, -1 the run's own.
+// skipped, gs (S3-12) the quaternion geometry shader: 1 Dekopon's, 0 none, 2 lean (S4-03), -1 the
+// run's own, mul (S4-02) the vertex shaders' multiplication: 0 plain, 1 the PICA's rule, 2 zero,
+// -1 the run's own.
 struct AbState {
     int clock;
     float cap;
     bool filters;
-    bool gs;
+    int gs;
     int mul;
 };
-std::vector<AbState> g_ab_states = {{0, 0.0f, true, true, -1},
-                                    {100, AB_CAP, true, true, -1},
-                                    {0, 0.0f, false, true, -1},
-                                    {100, AB_CAP, false, true, -1}};
-int g_ab_res = 0;    // --ab-res N (S3-12): --ab only while the internal resolution is N (0: always)
+std::vector<AbState> g_ab_states = {{0, 0.0f, true, -1, -1},
+                                    {100, AB_CAP, true, -1, -1},
+                                    {0, 0.0f, false, -1, -1},
+                                    {100, AB_CAP, false, -1, -1}};
+// --ab-res N[,N...] (S3-12, a list since S4-03): --ab only while the internal resolution is one of
+// them, as a bit per resolution (0: always).
+unsigned g_ab_res = 0;
 int g_cpu_clock = 0; // --cpu-clock N (S3-12): the CPU Clock of the run (0: the user's)
 bool g_no_gs = false; // --no-gs (S3-12): without the quaternion geometry shader
+bool g_lean_gs = false; // --lean-gs (S4-03): the lean quaternion geometry shader
+
+/// S4-03: the geometry shader the run uses outside --ab: 0 none, 1 Dekopon's, 2 lean.
+int BaseGs() {
+    return g_no_gs ? 0 : g_lean_gs ? 2 : 1;
+}
+
+/// S4-03: the geometry shader in force (VideoCore::mh4g_no_gs, VideoCore::mh4g_lean_gs).
+int GsNow() {
+    return VideoCore::mh4g_no_gs.load(std::memory_order_relaxed)     ? 0
+           : VideoCore::mh4g_lean_gs.load(std::memory_order_relaxed) ? 2
+                                                                     : 1;
+}
+
+const char* GsName(int gs) {
+    return gs == 0 ? "off" : gs == 2 ? "lean" : "on";
+}
 int g_mul = -1; // --mul (S4-02): VideoCore::mh4g_mul for the run (-1: the user's setting)
 // --shots LIST (S4-02): the seconds after each --ab switch at which both screens are captured and
 // sent to the PC on stdout (mh4g-shot), so the states' images can be compared there.
@@ -322,7 +342,7 @@ bool ParseAbStates(const char* text) {
     while (*p != '\0') {
         AbState state{};
         int filters = 1;
-        int gs = 1;
+        int gs = -1;
         int mul = -1;
         int used = 0;
         if (std::sscanf(p, "%d/%f/%d/%d/%d%n", &state.clock, &state.cap, &filters, &gs, &mul,
@@ -331,7 +351,7 @@ bool ParseAbStates(const char* text) {
             used = 0;
             if (std::sscanf(p, "%d/%f/%d/%d%n", &state.clock, &state.cap, &filters, &gs, &used) !=
                 4) {
-                gs = 1;
+                gs = -1;
                 used = 0;
                 if (std::sscanf(p, "%d/%f/%d%n", &state.clock, &state.cap, &filters, &used) != 3) {
                     return false;
@@ -339,7 +359,7 @@ bool ParseAbStates(const char* text) {
             }
         }
         state.filters = filters != 0;
-        state.gs = gs != 0;
+        state.gs = gs >= 0 && gs <= 2 ? gs : -1;
         state.mul = mul >= 0 && mul <= 2 ? mul : -1;
         states.push_back(state);
         p += used;
@@ -522,13 +542,15 @@ int BaseClock() {
                            : static_cast<int>(Settings::values.cpu_clock_percentage.GetValue());
 }
 
-void ApplyState(Core::System& system, int clock, float cap, bool filters, bool gs, int mul) {
+void ApplyState(Core::System& system, int clock, float cap, bool filters, int gs, int mul) {
     g_ab_clock = clock > 0 ? clock
                            : static_cast<int>(Settings::values.cpu_clock_percentage.GetValue());
     system.CoreTiming().UpdateClockSpeed(static_cast<u32>(g_ab_clock));
     Hooks::SetFrameCap(cap);
     Hooks::SetSkipFilters(!filters);
-    VideoCore::mh4g_no_gs.store(!gs, std::memory_order_relaxed);
+    const int geometry = gs >= 0 ? gs : BaseGs();
+    VideoCore::mh4g_no_gs.store(geometry == 0, std::memory_order_relaxed);
+    VideoCore::mh4g_lean_gs.store(geometry == 2, std::memory_order_relaxed);
     VideoCore::mh4g_mul.store(mul >= 0 ? mul : g_mul, std::memory_order_relaxed);
 }
 
@@ -545,18 +567,24 @@ void ApplyAb(Core::System& system, int state) {
     std::printf("mh4g: ab state %d: clk=%d cap=%.2f heavy filters %s, geometry shader %s, "
                 "multiplication %s\n",
                 state, g_ab_clock, static_cast<double>(Hooks::FrameCap()),
-                s.filters ? "drawn" : "skipped", s.gs ? "on" : "off", MulName(MulNow()));
+                s.filters ? "drawn" : "skipped", GsName(GsNow()), MulName(MulNow()));
     std::fflush(stdout);
 }
 
 /// Outside --ab (and with --ab-res at another resolution): the run's own settings.
 void ApplyBase(Core::System& system) {
-    ApplyState(system, BaseClock(), g_fps_cap, !g_no_filters, !g_no_gs, -1);
+    ApplyState(system, BaseClock(), g_fps_cap, !g_no_filters, -1, -1);
     std::printf("mh4g: base state: clk=%d cap=%.2f heavy filters %s, geometry shader %s, "
                 "multiplication %s\n",
                 g_ab_clock, static_cast<double>(Hooks::FrameCap()),
-                g_no_filters ? "skipped" : "drawn", g_no_gs ? "off" : "on", MulName(MulNow()));
+                g_no_filters ? "skipped" : "drawn", GsName(GsNow()), MulName(MulNow()));
     std::fflush(stdout);
+}
+
+/// --ab-res: whether --ab runs at this internal resolution.
+bool AbAtResolution() {
+    const unsigned res = Settings::values.resolution_factor.GetValue();
+    return g_ab_res == 0 || (res < 32 && (g_ab_res & (1u << res)) != 0);
 }
 
 void StepAb(Core::System& system) {
@@ -564,8 +592,7 @@ void StepAb(Core::System& system) {
         return;
     }
     const auto now = std::chrono::steady_clock::now();
-    if (g_ab_res > 0 &&
-        static_cast<int>(Settings::values.resolution_factor.GetValue()) != g_ab_res) {
+    if (!AbAtResolution()) {
         if (g_ab_started) {
             g_ab_started = false;
             ApplyBase(system);
@@ -874,9 +901,22 @@ void ParseArgs(int argc, char* argv[]) {
             g_ab_seconds = std::max(0, std::atoi(argv[++i]));
             g_want_hooks = g_want_hooks || g_ab_seconds > 0;
         } else if (std::strcmp(argv[i], "--ab-res") == 0 && i + 1 < argc) {
-            g_ab_res = std::max(0, std::atoi(argv[++i]));
+            g_ab_res = 0;
+            for (const char* p = argv[++i]; *p != '\0';) {
+                char* end = nullptr;
+                const long res = std::strtol(p, &end, 10);
+                if (end == p) {
+                    break;
+                }
+                if (res > 0 && res < 32) {
+                    g_ab_res |= 1u << res;
+                }
+                p = *end == ',' ? end + 1 : end;
+            }
         } else if (std::strcmp(argv[i], "--cpu-clock") == 0 && i + 1 < argc) {
             g_cpu_clock = std::clamp(std::atoi(argv[++i]), 0, 400);
+        } else if (std::strcmp(argv[i], "--lean-gs") == 0) {
+            g_lean_gs = true;
         } else if (std::strcmp(argv[i], "--no-gs") == 0) {
             g_no_gs = true;
         } else if (std::strcmp(argv[i], "--mul") == 0 && i + 1 < argc) {
@@ -973,7 +1013,7 @@ void AfterRunLoop(Core::System& system) {
                 heap.in_use, Settings::values.resolution_factor.GetValue(), clock,
                 static_cast<double>(Hooks::FrameCap()), fx.drawn, fx.skipped,
                 g_ab_started ? g_ab_state : -1,
-                VideoCore::mh4g_no_gs.load(std::memory_order_relaxed) ? 0 : 1, MulNow());
+                GsNow(), MulNow());
     PrintFrameTimes();
     PrintLoad();
     std::fflush(stdout);
@@ -1068,7 +1108,11 @@ void BeforeLoad(Core::System& system) {
     g_hooks_on = false;
     g_ab_started = false;
     // S3-12, S4-02: before the GPU builds its first shaders.
-    VideoCore::mh4g_no_gs.store(g_no_gs, std::memory_order_relaxed);
+    VideoCore::mh4g_no_gs.store(BaseGs() == 0, std::memory_order_relaxed);
+    VideoCore::mh4g_lean_gs.store(BaseGs() == 2, std::memory_order_relaxed);
+    if (BaseGs() == 2) {
+        std::printf("mh4g: lean quaternion geometry shader for this run\n");
+    }
     VideoCore::mh4g_mul.store(g_mul, std::memory_order_relaxed);
     if (g_mul >= 0) {
         std::printf("mh4g: vertex shader multiplication %s for this run\n", MulName(g_mul));

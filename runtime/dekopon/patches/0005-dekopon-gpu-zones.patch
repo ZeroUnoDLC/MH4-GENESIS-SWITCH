@@ -784,7 +784,7 @@
          }
 --- a/src/video_core/gpu_thread.h
 +++ b/src/video_core/gpu_thread.h
-@@ -283,4 +283,48 @@
+@@ -291,4 +291,48 @@
      return mode == (accurate_mul ? 2 : 0) ? 0 : 0xC2B2AE3D27D4EB4Full * (u64{mode} + 1);
  }
  

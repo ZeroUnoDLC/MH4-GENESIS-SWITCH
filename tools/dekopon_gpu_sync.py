@@ -39,6 +39,10 @@ a time, each verified on the console:
   shader cache version (GenerateSCMRev.cmake): Dekopon regenerates the cached vertex programs from
   their configs once. Azahar's rule, for --mul rule and --ab, is made in ShaderDiskCache from the
   zero GLSL.
+- S4-03: VideoCore::mh4g_lean_gs makes the quaternion geometry shader lean: the vertex shader maps
+  the PICA's outputs as it does without a geometry shader, and one small geometry shader copies them
+  and aligns the quaternions' signs within each triangle, as Dekopon's does after mapping every
+  corner. Its shaders and pipelines get keys of their own and stay out of the disk cache.
 
 Reads the pinned Dekopon files from git (HEAD of the tree given), applies anchored edits and
 writes a unified diff relative to the tree's root. Every anchor must occur exactly once.
@@ -132,6 +136,14 @@ struct Presents {
 // so turning it off again goes back to the shaders with the geometry shader.
 inline std::atomic<bool> mh4g_no_gs{false};
 
+// MH4 Genesis S4-03: the same geometry shader made lean. The vertex shader maps the PICA's outputs
+// as it does without a geometry shader (the mh4g_no_gs vertex shader), and the geometry shader only
+// copies them and turns the quaternions of vertices 1 and 2 to vertex 0's side, as Dekopon's does
+// after mapping every corner itself: the same image with the mapping done once per vertex instead
+// of once per triangle corner. The hybrid sets it (--lean-gs, --ab). Its shaders and pipelines get
+// keys of their own and stay out of the disk cache, as with mh4g_no_gs.
+inline std::atomic<bool> mh4g_lean_gs{false};
+
 // MH4 Genesis S4-02: how the vertex shaders translated from the PICA multiply (MulMode): 0 plain
 // (Accurate Multiplication off), 1 the PICA's rule as Azahar writes it (per component, the product,
 // three NaN tests and three selections), 2 zero: the rule written as `min(|a|, |b|) == 0 ? 0 : a * b`,
@@ -155,6 +167,7 @@ inline std::atomic<int> mh4g_mul{-1};
 '''
 
 NO_GS = "VideoCore::mh4g_no_gs.load(std::memory_order_relaxed)"
+LEAN_GS = "VideoCore::mh4g_lean_gs.load(std::memory_order_relaxed)"
 
 GPU_WRITTEN_IMPL = '''
 // MH4 Genesis ADR-002: the memory the GPU has written, see NoteGpuWrite.
@@ -420,15 +433,17 @@ EDITS = {
          "    return !async_shaders || num_vertices <= 6;\n"
          "}\n"),
     ],
-    # S3-12: the geometry shader switch.
+    # S3-12: the geometry shader switch. S4-03: the lean geometry shader takes the vertex shader that
+    # maps the PICA's outputs, the one without a geometry shader.
     "src/video_core/renderer_vulkan/vk_pipeline_cache.cpp": [
         ('#include "video_core/shader/generator/spv_fs_shader_gen.h"\n',
          '#include "video_core/shader/generator/spv_fs_shader_gen.h"\n'
-         '#include "video_core/gpu_thread.h" // MH4 Genesis S3-12\n'),
+         '#include "video_core/gpu_thread.h" // MH4 Genesis S3-12, S4-03\n'),
         ("    const bool use_geometry_shader = instance.UseGeometryShaders() &&\n"
          "                                     !config.state.lighting_disable &&\n",
          "    const bool use_geometry_shader = instance.UseGeometryShaders() &&\n"
          "                                     !" + NO_GS + " &&\n"
+         "                                     !" + LEAN_GS + " &&\n"
          "                                     !config.state.lighting_disable &&\n"),
     ],
     "src/video_core/renderer_vulkan/vk_shader_disk_cache.cpp": [
@@ -440,9 +455,61 @@ EDITS = {
          '#include "common/common_paths.h"\n'),
         ('#include "video_core/shader/generator/spv_fs_shader_gen.h"\n',
          '#include "video_core/shader/generator/spv_fs_shader_gen.h"\n'
-         '#include "video_core/gpu_thread.h" // MH4 Genesis S3-12, S4-02\n'),
+         '#include "video_core/gpu_thread.h" // MH4 Genesis S3-12, S4-02, S4-03\n'),
         ("std::optional<std::pair<u64, Shader* const>> ShaderDiskCache::UseProgrammableVertexShader(\n",
          "namespace {\n"
+         "// MH4 Genesis S4-03: the lean quaternion geometry shader (VideoCore::mh4g_lean_gs). Its vertex\n"
+         "// shader is the one without a geometry shader, which writes the final outputs (EmitVtx in\n"
+         "// GenerateVertexShader), so this one reads them by location, copies them, and turns the\n"
+         "// quaternions of vertices 1 and 2 to vertex 0's side, as EmitPrim in GetGSCommonSource does\n"
+         "// after mapping every corner itself. One shader serves every configuration.\n"
+         "std::string LeanGeometryShader(bool clip) {\n"
+         "    const auto in = [](u32 location, std::string_view type, std::string_view name) {\n"
+         '        return "layout(location = " + std::to_string(location) + ") in " + std::string{type} +\n'
+         '               " in_" + std::string{name} + "[];\\n" + "layout(location = " +\n'
+         '               std::to_string(location) + ") out " + std::string{type} + " " +\n'
+         '               std::string{name} + ";\\n";\n'
+         "    };\n"
+         '    std::string out = "#extension GL_ARB_separate_shader_objects : enable\\n"\n'
+         '                      "layout(triangles) in;\\n"\n'
+         '                      "layout(triangle_strip, max_vertices = 3) out;\\n";\n'
+         '    out += in(ATTRIBUTE_COLOR, "vec4", "primary_color");\n'
+         '    out += in(ATTRIBUTE_TEXCOORD0, "vec2", "texcoord0");\n'
+         '    out += in(ATTRIBUTE_TEXCOORD1, "vec2", "texcoord1");\n'
+         '    out += in(ATTRIBUTE_TEXCOORD2, "vec2", "texcoord2");\n'
+         '    out += in(ATTRIBUTE_TEXCOORD0_W, "float", "texcoord0_w");\n'
+         '    out += in(ATTRIBUTE_NORMQUAT, "vec4", "normquat");\n'
+         '    out += in(ATTRIBUTE_VIEW, "vec3", "view");\n'
+         '    const std::string clip_decl = clip ? "    float gl_ClipDistance[2];\\n" : "";\n'
+         '    out += "in gl_PerVertex {\\n    vec4 gl_Position;\\n" + clip_decl + "} gl_in[];\\n";\n'
+         '    out += "out gl_PerVertex {\\n    vec4 gl_Position;\\n" + clip_decl + "};\\n";\n'
+         '    out += "void Corner(int i, vec4 quat) {\\n"\n'
+         '           "    gl_Position = gl_in[i].gl_Position;\\n";\n'
+         "    if (clip) {\n"
+         '        out += "    gl_ClipDistance[0] = gl_in[i].gl_ClipDistance[0];\\n"\n'
+         '               "    gl_ClipDistance[1] = gl_in[i].gl_ClipDistance[1];\\n";\n'
+         "    }\n"
+         '    out += "    primary_color = in_primary_color[i];\\n"\n'
+         '           "    texcoord0 = in_texcoord0[i];\\n"\n'
+         '           "    texcoord1 = in_texcoord1[i];\\n"\n'
+         '           "    texcoord2 = in_texcoord2[i];\\n"\n'
+         '           "    texcoord0_w = in_texcoord0_w[i];\\n"\n'
+         '           "    normquat = quat;\\n"\n'
+         '           "    view = in_view[i];\\n"\n'
+         '           "    EmitVertex();\\n"\n'
+         '           "}\\n"\n'
+         '           "void main() {\\n"\n'
+         '           "    vec4 q0 = in_normquat[0];\\n"\n'
+         '           "    vec4 q1 = in_normquat[1];\\n"\n'
+         '           "    vec4 q2 = in_normquat[2];\\n"\n'
+         '           "    Corner(0, q0);\\n"\n'
+         '           "    Corner(1, mix(q1, -q1, bvec4(dot(q0, q1) < 0.0)));\\n"\n'
+         '           "    Corner(2, mix(q2, -q2, bvec4(dot(q0, q2) < 0.0)));\\n"\n'
+         '           "    EndPrimitive();\\n"\n'
+         '           "}\\n";\n'
+         "    return out;\n"
+         "}\n"
+         "\n"
          "// MH4 Genesis S4-02: VideoCore::mh4g_mul's rule mode is the decompiler's GLSL, which writes\n"
          "// zero since E56, with Azahar's sanitize_mul put back: the product, three NaN tests and three\n"
          "// selections, for --mul rule and the hybrid's A/B. It never reaches the disk cache (MulSalt).\n"
@@ -473,8 +540,9 @@ EDITS = {
         ("    const auto config_hash = config.Hash();\n",
          "    // MH4 Genesis S3-12: without the geometry shader, a vertex shader of its own, under a key\n"
          "    // of its own, that the disk cache does not keep. S4-02: the same for a multiplication other\n"
-         "    // than the user's setting (VideoCore::mh4g_mul).\n"
-         "    const bool mh4g_no_gs = " + NO_GS + ";\n"
+         "    // than the user's setting (VideoCore::mh4g_mul). S4-03: the lean geometry shader takes that\n"
+         "    // same vertex shader (CalcExtraConfig), so it shares its key.\n"
+         "    const bool mh4g_no_gs = " + NO_GS + " || " + LEAN_GS + ";\n"
          "    const u8 mh4g_mul = VideoCore::MulMode(parent.profile.enable_accurate_mul);\n"
          "    const u64 mh4g_mul_salt = VideoCore::MulSalt(mh4g_mul, parent.profile.enable_accurate_mul);\n"
          "    const auto config_hash =\n"
@@ -500,11 +568,31 @@ EDITS = {
          "    if (" + NO_GS + ") {\n"
          "        return std::make_pair(u64{0}, nullptr); // MH4 Genesis S3-12: no geometry shader\n"
          "    }\n"
+         "    if (" + LEAN_GS + " && parent.instance.UseGeometryShaders() &&\n"
+         "        !parent.instance.IsFragmentShaderBarycentricSupported()) {\n"
+         "        // MH4 Genesis S4-03: the lean geometry shader, one for every configuration, under a key\n"
+         "        // of its own that the disk cache does not keep.\n"
+         "        const bool clip = parent.profile.has_clip_planes;\n"
+         "        const u64 lean_hash = 0x4C45414E5F475300ull | u64{clip};\n"
+         "        auto [it, new_shader] = fixed_geometry_shaders.try_emplace(lean_hash, parent.instance);\n"
+         "        auto& shader = it->second;\n"
+         "        if (new_shader) {\n"
+         "            VideoCore::NotifyShaderCompileBegin();\n"
+         "            parent.shader_workers.QueueWork([this, &shader, clip]() {\n"
+         "                const auto spirv =\n"
+         "                    CompileGLSL(LeanGeometryShader(clip), vk::ShaderStageFlagBits::eGeometry);\n"
+         "                shader.module = CompileSPV(spirv, parent.instance.GetDevice());\n"
+         "                shader.MarkDone();\n"
+         "                VideoCore::NotifyShaderCompileEnd();\n"
+         "            });\n"
+         "        }\n"
+         "        return std::make_pair(lean_hash, &shader);\n"
+         "    }\n"
          "    const PicaFixedGSConfig gs_config{regs};\n"),
         ("    if (known_graphic_pipelines.emplace(hash).second) {\n",
-         "    // MH4 Genesis S3-12, S4-02: pipelines with vertex shaders the disk cache does not keep.\n"
+         "    // MH4 Genesis S3-12, S4-02, S4-03: pipelines with shaders the disk cache does not keep.\n"
          "    const bool mh4g_keep =\n"
-         "        !" + NO_GS + " &&\n"
+         "        !" + NO_GS + " && !" + LEAN_GS + " &&\n"
          "        VideoCore::MulSalt(VideoCore::MulMode(parent.profile.enable_accurate_mul),\n"
          "                           parent.profile.enable_accurate_mul) == 0;\n"
          "    if (mh4g_keep && known_graphic_pipelines.emplace(hash).second) {\n"),
