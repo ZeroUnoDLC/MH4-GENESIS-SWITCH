@@ -400,6 +400,9 @@ struct ShaderStats {
 std::mutex g_stats_mutex;
 std::array<std::unordered_map<u64, ShaderStats>, 3> g_shader_stats;
 std::array<std::unordered_set<u64>, 3> g_stats_printed; // the worker thread's
+// MH4 Genesis S4-06: what each fragment shader does (NoteFragmentFeatures), printed as mh4g-fs after
+// its statistics.
+std::unordered_map<u64, std::string> g_fs_features;
 
 void PrintShaderStats(int stage, u64 id) {
     if (stage < 0 || stage > 2 || id == 0 || g_stats_printed[stage].contains(id)) {
@@ -422,6 +425,19 @@ void PrintShaderStats(int stage, u64 id) {
                 names[stage], static_cast<ull>(id), static_cast<ull>(s.instructions),
                 static_cast<ull>(s.cycles), static_cast<ull>(s.gprs), static_cast<ull>(s.warps),
                 static_cast<ull>(s.spills), static_cast<ull>(s.fills), static_cast<ull>(s.code));
+    if (stage == 1) {
+        std::string features;
+        {
+            std::scoped_lock lock{g_stats_mutex};
+            const auto it = g_fs_features.find(id);
+            if (it != g_fs_features.end()) {
+                features = it->second;
+            }
+        }
+        if (!features.empty()) {
+            std::printf("mh4g-fs %llx: %s\n", static_cast<ull>(id), features.c_str());
+        }
+    }
 }
 
 // stage: the shader stage of the map's keys, whose statistics follow the line (-1: none).
@@ -728,6 +744,12 @@ void GpuDrawMark(vk::CommandBuffer cmdbuf, const GpuDrawKey& key) {
     GpuDrawStamp(cmdbuf, false, key);
 }
 
+// S4-06: see g_fs_features. ShaderDiskCache::UseFragmentShader calls it once per shader.
+void NoteFragmentFeatures(u64 id, std::string features) {
+    std::scoped_lock lock{g_stats_mutex};
+    g_fs_features.try_emplace(id, std::move(features));
+}
+
 // S4-02: see ShaderStats. A pipeline worker calls it after building a pipeline.
 void NoteShaderStats(vk::Device device, vk::Pipeline pipeline, const u64* ids) {
     try {
@@ -813,6 +835,7 @@ EDITS = {
          '#include <atomic>\n'
          '#include <mutex>\n'
          '#include <optional>\n'
+         '#include <string>\n'
          '#include <string_view>\n'
          '#include <unordered_map>\n'
          '#include <unordered_set>\n'
@@ -863,6 +886,10 @@ EDITS = {
     ],
     "src/video_core/renderer_vulkan/vk_scheduler.h": [
         ("namespace Vulkan {\n",
+         "#ifdef DEKOPON_PROFILING\n"
+         "#include <string> // MH4 Genesis S4-06\n"
+         "#endif\n"
+         "\n"
          "namespace Vulkan {\n"
          "\n"
          "#ifdef DEKOPON_PROFILING\n"
@@ -894,6 +921,10 @@ EDITS = {
          "// with the pipeline's three shader ids (vertex, fragment, geometry).\n"
          "inline bool mh4g_shader_stats = false;\n"
          "void NoteShaderStats(vk::Device device, vk::Pipeline pipeline, const u64* ids);\n"
+         "\n"
+         "// MH4 Genesis S4-06: a fragment shader's features in one line (ShaderDiskCache's\n"
+         "// UseFragmentShader, once per shader), printed as mh4g-fs after its statistics.\n"
+         "void NoteFragmentFeatures(u64 id, std::string features);\n"
          "#endif\n"),
     ],
     "src/video_core/renderer_vulkan/vk_instance.cpp": [
@@ -1167,6 +1198,132 @@ EDITS = {
          "        MICROPROFILE_SCOPE(Vulkan_BeginRendering);\n"
          "        renderpass_cache.BeginRendering(framebuffer, draw_rect);\n"
          "    }\n"),
+    ],
+    # S4-06: each fragment shader's features, for the draw report (mh4g-fs). On top of 0006's edits.
+    "src/video_core/renderer_vulkan/vk_shader_disk_cache.cpp": [
+        ('#include "video_core/gpu_thread.h" // MH4 Genesis S3-12, S4-02, S4-03\n',
+         '#include "video_core/gpu_thread.h" // MH4 Genesis S3-12, S4-02, S4-03\n'
+         '#ifdef DEKOPON_PROFILING\n'
+         '#include <unordered_set>\n'
+         '#include "video_core/renderer_vulkan/vk_scheduler.h" // MH4 Genesis S4-06\n'
+         '#endif\n'),
+        ("std::optional<std::pair<u64, Shader* const>> ShaderDiskCache::UseFragmentShader(\n",
+         r'''#ifdef DEKOPON_PROFILING
+namespace {
+// MH4 Genesis S4-06: a fragment shader's features in one line, for the draw report (mh4g-fs):
+// - tev: the TEV stages that do something (not "replace with the previous stage's result"), and
+//   src the sources they read: p primary colour, f and s the lighting's primary and secondary
+//   colours, 0 to 3 the texture units (3 the procedural texture), b the combiner buffer, c the
+//   constant; tex0 unit 0's type (0 2D, 1 cube, 2 shadow 2D, ...);
+// - light: lights, configuration, bump mode, the shadow term, each enabled LUT with its input (0 NH,
+//   1 VH, 2 NV, 3 LN, 4 SP, 5 CP), and how many lights use distance attenuation, a spotlight and
+//   the shadow; vectors when the vertex shader passes the normal and the tangent;
+// - proctex with its noise and filter, fog with its mode, atest the alpha test's function, and
+//   shadowpass a shadow map pass.
+std::string Mh4gDescribeFs(const FSConfig& config, bool vectors) {
+    char text[128];
+    std::string out;
+    u32 active = 0;
+    u32 sources = 0;
+    for (const auto& stage : config.texture.tev_stages) {
+        const u32 color_op = stage.ops_raw & 0xF;
+        const u32 alpha_op = (stage.ops_raw >> 16) & 0xF;
+        const u32 color_source = stage.sources_raw & 0xF;
+        const u32 alpha_source = (stage.sources_raw >> 16) & 0xF;
+        if (color_op == 0 && alpha_op == 0 && color_source == 0xF && alpha_source == 0xF) {
+            continue;
+        }
+        ++active;
+        for (u32 i = 0; i < 3; ++i) {
+            sources |= 1u << ((stage.sources_raw >> (4 * i)) & 0xF);
+            sources |= 1u << ((stage.sources_raw >> (16 + 4 * i)) & 0xF);
+        }
+    }
+    static constexpr std::pair<u32, char> names[] = {{0x0, 'p'}, {0x1, 'f'}, {0x2, 's'},
+                                                     {0x3, '0'}, {0x4, '1'}, {0x5, '2'},
+                                                     {0x6, '3'}, {0xD, 'b'}, {0xE, 'c'}};
+    std::string read;
+    for (const auto& [bit, name] : names) {
+        if (sources & (1u << bit)) {
+            read += name;
+        }
+    }
+    std::snprintf(text, sizeof(text), "tev=%u src=%s tex0=%u", active, read.c_str(),
+                  static_cast<u32>(config.texture.texture0_type.Value()));
+    out += text;
+    const auto& lighting = config.lighting;
+    if (lighting.enable) {
+        std::snprintf(text, sizeof(text), " light=%u cfg=%u bump=%u shadow=%u luts=",
+                      static_cast<u32>(lighting.src_num.Value()),
+                      static_cast<u32>(lighting.config.Value()),
+                      static_cast<u32>(lighting.bump_mode.Value()),
+                      static_cast<u32>(lighting.enable_shadow.Value()));
+        out += text;
+        const std::pair<const char*, const LutConfig*> luts[] = {
+            {"d0", &lighting.lut_d0}, {"d1", &lighting.lut_d1}, {"sp", &lighting.lut_sp},
+            {"fr", &lighting.lut_fr}, {"rr", &lighting.lut_rr}, {"rg", &lighting.lut_rg},
+            {"rb", &lighting.lut_rb}};
+        for (const auto& [name, lut] : luts) {
+            if (lut->enable) {
+                std::snprintf(text, sizeof(text), "%s:%u,", name,
+                              static_cast<u32>(lut->type.Value()));
+                out += text;
+            }
+        }
+        u32 atten = 0;
+        u32 spot = 0;
+        u32 shadowed = 0;
+        for (u32 i = 0; i < lighting.src_num && i < lighting.lights.size(); ++i) {
+            atten += lighting.lights[i].dist_atten_enable;
+            spot += lighting.lights[i].spot_atten_enable;
+            shadowed += lighting.lights[i].shadow_enable;
+        }
+        std::snprintf(text, sizeof(text), " atten=%u spot=%u lshadow=%u vectors=%d", atten, spot,
+                      shadowed, vectors ? 1 : 0);
+        out += text;
+    }
+    if (config.proctex.enable) {
+        std::snprintf(text, sizeof(text), " proctex noise=%u filter=%u",
+                      static_cast<u32>(config.proctex.noise_enable.Value()),
+                      static_cast<u32>(config.proctex.lut_filter.Value()));
+        out += text;
+    }
+    const u32 fog = static_cast<u32>(config.texture.fog_mode.Value());
+    if (fog != 0) {
+        std::snprintf(text, sizeof(text), " fog=%u", fog);
+        out += text;
+    }
+    std::snprintf(text, sizeof(text), " atest=%u",
+                  static_cast<u32>(config.framebuffer.alpha_test_func.Value()));
+    out += text;
+    if (config.framebuffer.shadow_rendering) {
+        out += " shadowpass";
+    }
+    return out;
+}
+} // Anonymous namespace
+#endif
+
+std::optional<std::pair<u64, Shader* const>> ShaderDiskCache::UseFragmentShader(
+'''),
+        ("    const auto [it, new_shader] = fragment_shaders.try_emplace(fs_config_hash, parent.instance);\n"
+         "    auto& shader = it->second;\n"
+         "\n"
+         "    if (new_shader) {\n"
+         '        LOG_NEW_OBJECT(Render_Vulkan, "New FS config {:016X}", fs_config_hash);\n',
+         "    const auto [it, new_shader] = fragment_shaders.try_emplace(fs_config_hash, parent.instance);\n"
+         "    auto& shader = it->second;\n"
+         "#ifdef DEKOPON_PROFILING\n"
+         "    // MH4 Genesis S4-06: each fragment shader's features, once, whether it came from the disk\n"
+         "    // cache or is new (the rasterizer's thread only).\n"
+         "    static std::unordered_set<u64> mh4g_described;\n"
+         "    if (mh4g_described.insert(fs_config_hash).second) {\n"
+         "        NoteFragmentFeatures(fs_config_hash, Mh4gDescribeFs(fs_config, mh4g_vectors));\n"
+         "    }\n"
+         "#endif\n"
+         "\n"
+         "    if (new_shader) {\n"
+         '        LOG_NEW_OBJECT(Render_Vulkan, "New FS config {:016X}", fs_config_hash);\n'),
     ],
     "src/common/zone_profiler.cpp": [
         ("#include <algorithm>\n",
