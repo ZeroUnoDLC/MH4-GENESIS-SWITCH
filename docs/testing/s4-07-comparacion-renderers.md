@@ -24,7 +24,7 @@ Los scripts:
 
 4u-native acepta la copia europea con la actualización 1.1.0, aunque su guía sólo nombra la USA 1.3.0. Su tabla de versiones la marca como soportada (`eur_v110`), y su `checks.h` la describe como el mismo programa que la USA 1.3.0, corrido unos bytes.
 
-## Preparación del director (una vez)
+## Preparación del director (una vez, ~20 min de trabajo más 10–40 min de espera)
 
 **Antes que nada:** la PC del director es una laptop con dos GPU, una Intel UHD integrada y una RTX 5070 Laptop. Windows puede abrir los programas en la Intel, así que los dos tienen que correr en la RTX:
 - **Configuración de Windows › Sistema › Pantalla › Gráficos:** agregar `azahar.exe` y `MH4U.exe` con **Alto rendimiento**.
@@ -54,7 +54,7 @@ Mientras 4u-native arma el código del juego, se puede hacer todo lo demás.
    - **Asynchronous shader compilation:** encendida.
    - Sin **Texture filter** y sin **Post-processing shader**.
    - Lo demás queda como viene, incluida la multiplicación exacta.
-   - Se juega en pantalla completa (**View › Fullscreen**), con las dos pantallas.
+   - Se juega en una **ventana maximizada**, no en pantalla completa: en pantalla completa Azahar oculta la barra de abajo, la que muestra "App: N FPS" (`citra_qt.cpp`, `ShowFullscreen`). Las dos pantallas quedan como vienen.
 5. **Ajustes de 4u-native**, con el código armado. En **F1**:
    - **System › Your game › Import save:** elegir la carpeta `user` de Azahar del paso 3.
    - **Graphics & Audio**, primero lo que queda apagado:
@@ -71,31 +71,45 @@ Mientras 4u-native arma el código del juego, se puede hacer todo lo demás.
      - **Upscale filter** en Smooth, no FSR 1.
    - **3D resolution:** el porcentaje que muestra **[2x]**.
    - **Frame rate limit** 30, **VSync** apagado y **Steady frame rate** apagado.
+   - **F11** para pasar a ventana, y maximizarla, igual que Azahar.
 
-## Medición (~25 min)
+## Medición (~40 min, más los viajes al mapa grande)
 
-Cerrar antes lo que use la GPU, como un navegador con video. Cada captura se hace así:
-1. En el juego, quedate quieto en el lugar.
-2. En una PowerShell abierta en la carpeta del proyecto, corré:
+Cerrar antes lo que use la GPU, como un navegador con video. Dejar abierta una PowerShell en la carpeta del proyecto.
+
+**Cómo es cada captura (1 min 15 s quieto):**
+1. En la PowerShell, corré:
 
    ```
    powershell -ExecutionPolicy Bypass -File tools\s407_capture.ps1 <nombre>
    ```
-3. Aceptá el permiso de administrador.
-4. En los 15 s siguientes, hacé clic en la ventana del juego y no toques nada.
-5. A los ~75 s suenan dos pitidos. La ventana dice cuántos cuadros vio y cuánto trabajó la GPU. Enter la cierra.
+2. Aceptá el permiso de administrador.
+3. Hacé clic en la ventana del juego y **quedate quieto, sin tocar nada, hasta los dos pitidos**: 15 s de espera y 60 s de medición.
+4. **Sólo en Azahar:** a la mitad, mirá el número de **"App: N FPS"** de la barra de abajo y anotalo. Son los cuadros que dibuja el juego.
+5. En la ventana de la captura, Enter la cierra. Dice cuántos cuadros vio y cuánto trabajó la GPU; si dice que no vio ninguno, avisale al agente antes de seguir.
 
-**En Azahar**, durante cada captura, anotá el número de **"App: N FPS"** de la barra de abajo: son los cuadros que dibuja el juego.
+**El guion**, primero entero con Azahar y después entero con 4u-native (nombres con `4un-` en lugar de `azahar-`):
 
-| # | Dónde | Resolución | Nombre en Azahar | Nombre en 4u-native |
-|---|---|---|---|---|
-| 1 | Aldea, recién cargada la partida, sin moverte | 2× | `azahar-aldea-2x` | `4un-aldea-2x` |
-| 2 | El mismo lugar | 3× | `azahar-aldea-3x` | `4un-aldea-3x` |
-| 3 | El mismo lugar | 6× | `azahar-aldea-6x` | `4un-aldea-6x` |
-| 4 | Punto fijo del mapa grande | 2× | `azahar-fijo-2x` | `4un-fijo-2x` |
-| 5 | El mismo lugar | 3× | `azahar-fijo-3x` | `4un-fijo-3x` |
+| Paso | Qué hacés | Cuánto tiempo | Captura |
+|---|---|---|---|
+| 1 | Cargá la partida. Quedás en la aldea, siempre en el mismo lugar. No te muevas. | 30 s quieto, para que se armen los *shaders* | — |
+| 2 | Captura a 2× | 1 min 15 s quieto | `azahar-aldea-2x` |
+| 3 | Cambiá la resolución a 3×, sin moverte | 15 s quieto | — |
+| 4 | Captura a 3× | 1 min 15 s quieto | `azahar-aldea-3x` |
+| 5 | Cambiá a 6×, sin moverte | 15 s quieto | — |
+| 6 | Captura a 6× | 1 min 15 s quieto | `azahar-aldea-6x` |
+| 7 | Volvé a 2× y andá al punto fijo del mapa grande | lo que tarde el viaje | — |
+| 8 | Ya en el punto fijo | 30 s quieto | — |
+| 9 | Captura a 2× | 1 min 15 s quieto | `azahar-fijo-2x` |
+| 10 | Cambiá a 3×, sin moverte | 15 s quieto | — |
+| 11 | Captura a 3× | 1 min 15 s quieto | `azahar-fijo-3x` |
 
-Primero las cinco de Azahar y después las cinco de 4u-native. Al final, se repite la primera de Azahar como `azahar-aldea-2x-b`. Si difiere más de un 10 % de la primera, la laptop cambió de ritmo por temperatura y hay que repetir. La resolución se cambia en el mismo menú, sin moverse. Si 4u-native pide reiniciar, reiniciá y volvé al mismo lugar: la partida te deja donde aparece siempre. La captura a 6× existe porque una GPU de PC mucho más rápida que la X1 podría quedar casi ociosa a 2×, y entonces mandarían los costos fijos. A 6×, el costo por píxel pesa como en la consola.
+**Al final**, una captura de control: abrí Azahar otra vez, cargá la partida en la aldea a 2×, 30 s quieto y la captura `azahar-aldea-2x-b`, 1 min 15 s quieto. Si difiere más de un 10 % de la primera, la laptop cambió de ritmo por temperatura y hay que repetir.
+
+Detalles:
+- **Cambiar la resolución:** en Azahar, **Emulation › Configure › Graphics › Internal resolution**; en 4u-native, **F1 › Graphics & Audio › 3D resolution**.
+- **Si 4u-native pide reiniciar al cambiarla:** reiniciá y volvé al mismo lugar. Antes de la captura, 30 s quieto.
+- **Por qué hay una captura a 6×:** una GPU de PC mucho más rápida que la X1 podría quedar casi ociosa a 2×, y entonces mandarían los costos fijos. A 6×, el costo por píxel pesa como en la consola.
 
 **Al terminar:** pasale al agente los FPS de Azahar de cada captura.
 
