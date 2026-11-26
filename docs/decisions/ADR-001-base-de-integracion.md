@@ -31,4 +31,13 @@
 2. El híbrido no alcanza el objetivo de rendimiento en la primera escena medida, y el perfil atribuye el déficit al coste fijo del núcleo de Azahar (riesgo «Rendimiento» del plan).
 3. La integración exige más de dos planificadores, o cambiar la representación de memoria de Dekopon (riesgo «Acoplamiento Azahar»).
 
+**Revisión del 2026-11-26** (el director preguntó si convenía pasar ya al desarrollo nativo). La decisión se mantiene; ninguna condición se cumple:
+1. `native` no tiene commits desde el 6 de noviembre: ni ventana de memoria acotada ni presentación para Horizon.
+2. Lo que hoy limita 2× y 3× es trabajo propio de la PICA (E62, E63): iluminación por fragmento, postproceso a pantalla completa y partículas. `native` también lo paga, porque su generador de *fragment shaders* es un port del de Azahar. Lo que sí era una decisión de diseño de Azahar, como el GS de cuaterniones, se resolvió dentro del híbrido (E59, E60). La sombra `Shadow2D` leída como imagen de almacenamiento es S4-06.
+3. No hacen falta más planificadores ni otra representación de memoria.
+
+**Lo que se conserva si algún día se migra:** el conocimiento del costo en la X1 y NVK, las optimizaciones de *shaders* (trasladables al generador de `native`), el código recompilado (el mismo recompilador) y las herramientas. Se pierde el pegamento con Dekopon (`runtime/dekopon/`).
+
+**Señal pendiente:** según su CHANGELOG, 4u-native corre la aldea a 2× a 47–56 FPS en un teléfono con una GPU más débil que la X1. No es comparable: la GPU de mosaicos abarata las pasadas a pantalla completa, y su modo de una pantalla no dibuja la de abajo. Aun así, sugiere que su *renderer* tiene menos costo fijo. La tarea S4-07 lo mide en el mismo hardware. Si el *renderer* nativo cuesta claramente menos por cuadro (1,5× o más) en la misma escena y resolución, se reabre la condición 2.
+
 [Evidencia de MH4UltimateDC](../research/mh4ultimatedc.md) · [Evidencia de Dekopon](../research/dekopon-azahar.md) · [Experimentos](../EXPERIMENTOS.md)
