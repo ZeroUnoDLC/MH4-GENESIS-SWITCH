@@ -22,14 +22,15 @@
 
 ## Encargo para copiar ahora
 
-> **Agente.** S4-07, preparar la comparación de *renderers* en la PC del director, sin la consola:
-> - Conseguir Azahar de PC en la versión más cercana a la base de Dekopon (`dfba28f5`).
-> - Conseguir la versión de PC de 4u-native (`cd1b36ed`, v1.0.2). Sólo se ejecuta: de su código no se copia nada (`ADDITIONAL-TERMS`).
-> - Escribir el protocolo en `docs/testing/`. Fija las escenas (la aldea quieta y el punto fijo del mapa grande), las resoluciones internas (2× y 3×), los ajustes iguales en los dos (sombras, efectos, las dos pantallas dibujadas) y la herramienta. La herramienta mide el tiempo de GPU por cuadro igual en los dos programas; por ejemplo, PresentMon.
+> **Director.** S4-07, la comparación de *renderers* en la PC, sin la consola ni el *hotspot*. Se sigue el [protocolo](../testing/s4-07-comparacion-renderers.md):
+> - Azahar 2126.1.1 (la base de Dekopon) y 4u-native 1.0.2, ya descargados y verificados en `artifacts/S4-07-pc/`.
+> - La misma partida en los dos.
+> - Cinco capturas de PresentMon de 1 min en cada uno: la aldea a 2×, 3× y 6×, y el punto fijo a 2× y 3×.
+> - Los archivos del juego, la partida y el código que arma 4u-native quedan en la PC.
 >
-> **Director.** Con el protocolo: la misma partida en los dos programas, 1 min quieto en cada escena y resolución. Los archivos del juego y la partida quedan en su PC.
+> **Agente, en paralelo.** S5-01 paso 1: con el log de E62, qué pasadas forman el postproceso a pantalla completa. Después, el análisis de S4-07 con `tools/s407_gpu.py`.
 >
-> **Criterio:** si el nativo cuesta 1,5× menos o mejor en la misma escena y resolución, se reabre la condición 2 de ADR-001, o se traen sus técnicas al híbrido una por una. Si cuesta parecido, el híbrido queda confirmado. Azahar de PC no trae `zero` ni los vectores, que se hicieron para NAK: se compara la base de cada uno.
+> **Criterio de S4-07:** si el nativo cuesta 1,5× menos o mejor en la misma escena y resolución, se reabre la condición 2 de ADR-001, o se traen sus técnicas al híbrido una por una. Si cuesta parecido, el híbrido queda confirmado. Azahar de PC no trae `zero` ni los vectores, que se hicieron para NAK: se compara la base de cada uno.
 >
 > **Para jugar y medir en la consola** se usa el NRO del perfilador de S4-06d con `--cpu recomp --perf --async-shaders --fps-cap 29.92 --cpu-clock 100`. Esas sesiones dan la tercera pasada de nivel 7 (aldea y una misión) y la lista de G09 (S3-04).
 >
@@ -43,8 +44,8 @@
 
 | Orden / estado | Responsable | Dependencias | Encargo acotado y criterio de aceptación |
 |---|---|---|---|
-| S4-07 · primera | Director + agente | E63, ADR-001 | **Comparar el *renderer* de Dekopon con el nativo en el mismo hardware.** Ver el encargo. Es la prueba que decide si se sigue invirtiendo en el *renderer* de Azahar o se reabre la base. |
-| S5-01 · pendiente | Agente + director | E62, S4-07 | **El postproceso a pantalla completa**, 17–20 % del tiempo de las ráfagas en todas las escenas. A 3×, su *shader* de seis etapas (`dde1984c…`) cuesta 1,9 ms por dibujo. **Paso 1, sin consola:** con el log de E62, saber qué pasadas son. Para cada una: qué lee, a qué destino escribe, de qué tamaño, cuántas hay por cuadro y si son las que `--no-filters` saltea por hook (S3-06). **Paso 2:** un A/B que baje su costo sin cambiar la imagen. Por ejemplo, dibujar a menos escala las pasadas de contenido suave, como un desenfoque. Ojo: la caché de Dekopon escala todas las superficies igual, el mismo obstáculo de S4-01. Criterio: menos GPU por cuadro a 3×, con la diferencia de imagen de `--shots` dentro de la línea de base. |
+| S4-07 · en curso | Director + agente | E63, ADR-001 | **Comparar el *renderer* de Dekopon con el nativo en el mismo hardware** ([protocolo](../testing/s4-07-comparacion-renderers.md)). Es la prueba que decide si se sigue invirtiendo en el *renderer* de Azahar o se reabre la base. 4u-native acepta la copia europea 1.1.0 (`eur_v110` en su tabla de versiones), aunque su guía sólo nombra la USA 1.3.0. |
+| S5-01 · paso 1 en curso | Agente + director | E62, S4-07 | **El postproceso a pantalla completa**, 17–20 % del tiempo de las ráfagas en todas las escenas. A 3×, su *shader* de seis etapas (`dde1984c…`) cuesta 1,9 ms por dibujo. **Paso 1, sin consola:** con el log de E62, saber qué pasadas son. Para cada una: qué lee, a qué destino escribe, de qué tamaño, cuántas hay por cuadro y si son las que `--no-filters` saltea por hook (S3-06). **Paso 2:** un A/B que baje su costo sin cambiar la imagen. Por ejemplo, dibujar a menos escala las pasadas de contenido suave, como un desenfoque. Ojo: la caché de Dekopon escala todas las superficies igual, el mismo obstáculo de S4-01. Criterio: menos GPU por cuadro a 3×, con la diferencia de imagen de `--shots` dentro de la línea de base. |
 | S5-02 · pendiente | Agente + director | E63, E65 | **La aritmética de la iluminación por fragmento**: 5,8 de 27,0 ms en el punto fijo a 2×. Leer el SPIR-V de los *shaders* más caros con sus estadísticas de NAK (`mh4g-shader`). Buscar cuentas que dependen sólo de valores fijos por dibujo y hoy se repiten en cada píxel, para pasarlas a la CPU como *uniforms*. Por ejemplo, el tamaño del mapa de sombra, que hoy se consulta en cada fragmento (E65). El X1 es Maxwell: NAK no tiene registros uniformes para hacerlas una vez por *warp*. Criterio: menos instrucciones y menos GPU por cuadro, con la misma imagen. |
 | S5-03 · pendiente | Agente + director | E62, E63 | **Las partículas con textura procedural**: 10–16 % de las ráfagas en la aldea y en la pelea, 0,6 ms en el punto fijo. Medir primero su peso en la aldea con el corte 16 del A/B de apagado, antes de proponer un cambio. |
 | S4-05 · pendiente | Agente | E58 | **Falla al subir de 1× a 2×** ([troubleshooting](../troubleshooting/cambio-de-resolucion-escala-1.md)). A veces el HUD, el postproceso y la pantalla de abajo siguen dibujándose a escala 1, así que la pantalla de abajo queda negra hasta repetir el cambio. Leer la invalidación de superficies al cambiar la escala en la caché de Dekopon y corregirlo antes del NRO de producción. Criterio: diez subidas seguidas de 1× a 2×, tras un minuto a 1× cada una, sin pasadas `240x400` a 2×. |
