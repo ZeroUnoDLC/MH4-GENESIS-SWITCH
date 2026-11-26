@@ -11,7 +11,7 @@
 - **La base:** la [revisión de ADR-001](../decisions/ADR-001-base-de-integracion.md) mantuvo la ruta híbrida. S4-07 compara los *renderers* en el mismo hardware y es la prueba que puede reabrirla.
 
 **Objetivo del sprint**, paso a paso hacia 3× a 30 parejos, la meta del director:
-- **Decidir la base con datos:** S4-07 dice si el *renderer* nativo cuesta claramente menos que el de Azahar.
+- **Decidir la base con datos:** hecho. S4-07 (E66, E67) no encontró una ventaja estable de 1,5× del *renderer* nativo, y la ruta híbrida queda confirmada ([ADR-001](../decisions/ADR-001-base-de-integracion.md)).
 - **2× a 30 parejos también caminando** por la aldea, con el criterio de S4-04.
 - **3×: un 20 % menos de GPU por cuadro** en la aldea (de ~57 a ~46 ms), sin cambios visibles en la pantalla de arriba. El 42 % que pide 3× a 30 no entra en un sprint.
 - **Lo pendiente de antes:**
@@ -22,12 +22,6 @@
 
 ## Encargo para copiar ahora
 
-> **Director.** S4-07, la comparación de *renderers* en la PC, sin la consola ni el *hotspot*. Se sigue el [protocolo](../testing/s4-07-comparacion-renderers.md):
-> - Azahar 2126.1.1 (la base de Dekopon) y 4u-native 1.0.2, ya descargados y verificados en `artifacts/S4-07-pc/`.
-> - La misma partida en los dos.
-> - Cinco capturas de PresentMon de 1 min en cada uno: la aldea a 2×, 3× y 6×, y el punto fijo a 2× y 3×.
-> - Los archivos del juego, la partida y el código que arma 4u-native quedan en la PC.
->
 > **Director, en la consola.** S5-06, la pantalla de abajo a escala 1 ([diseño](../graphics/s5-06-pantalla-de-abajo-escala-1.md)), con el NRO del perfilador de `artifacts/S5-06-20261126/`. Se lanza con
 > `--cpu recomp --perf --async-shaders --fps-cap 29.92 --cpu-clock 100 --ab 30 --ab-res 2,3 --ab-states 100/29.92/1/-1/-1/0/1,100/29.92/1/-1/-1/0/0 --shots 2,20`.
 > - **El A/B:** a 2× y 3×, cada 30 s se alterna la pantalla de abajo a 1× (primero) y a la resolución. Fuera de 2× y 3× no hay A/B.
@@ -41,9 +35,11 @@
 > | 4 | Volvé a 1×, esperá, y subí a 2×. Fijate si la pantalla de abajo queda negra o el HUD se ve raro (S4-05). | Tres veces: 1 min a 1× y 30 s a 2× |
 > | 5 | "Native (1x)" antes de salir. Apagá el *hotspot*. | — |
 >
-> **Agente.** El análisis de S4-07 con `tools/s407_gpu.py` y el de S5-06: GPU por cuadro por estado, la pasada de abajo en `mh4g-gpu-rt`, `mh4g-b1` (dibujos y cambios de superficie), `mh4g-load` y las capturas.
->
-> **Criterio de S4-07:** si el nativo cuesta 1,5× menos o mejor en la misma escena y resolución, se reabre la condición 2 de ADR-001, o se traen sus técnicas al híbrido una por una. Si cuesta parecido, el híbrido queda confirmado. Azahar de PC no trae `zero` ni los vectores, que se hicieron para NAK: se compara la base de cada uno.
+> **Agente.** El análisis de S5-06:
+> - GPU por cuadro por estado;
+> - la pasada de abajo en `mh4g-gpu-rt`;
+> - `mh4g-b1`, con los dibujos y los cambios de superficie;
+> - `mh4g-load` y las capturas.
 >
 > **Para jugar y medir en la consola** se usa el NRO del perfilador de S4-06d con `--cpu recomp --perf --async-shaders --fps-cap 29.92 --cpu-clock 100`. Esas sesiones dan la tercera pasada de nivel 7 (aldea y una misión) y la lista de G09 (S3-04).
 >
@@ -57,7 +53,7 @@
 
 | Orden / estado | Responsable | Dependencias | Encargo acotado y criterio de aceptación |
 |---|---|---|---|
-| S4-07 · a decidir (E66, E67) | Director + agente | E63, ADR-001 | **Comparar el *renderer* de Dekopon con el nativo en el mismo hardware** ([protocolo](../testing/s4-07-comparacion-renderers.md)). En E66, con un tope de 60 cuadros, la GPU de la laptop quedó ocupada un 20–50 %, y su tiempo ocupado no siguió a los píxeles (en Azahar, 3× por debajo de 2×). En E67, sólo la aldea a 6× y sin tope, Azahar no pasa de 60 cuadros: su CPU emulada ya va al máximo. Al mismo ritmo, Azahar cuesta lo mismo o menos en 4 de 5 escenas, y el mejor caso del nativo (1,44) lo favorece con más reloj: no hay una ventaja estable de 1,5×. Es la prueba que decide si se sigue invirtiendo en el *renderer* de Azahar o se reabre la base. 4u-native acepta la copia europea 1.1.0 (`eur_v110` en su tabla de versiones), aunque su guía sólo nombra la USA 1.3.0. |
+| S4-07 · cerrada (E66, E67): el híbrido queda confirmado | Director + agente | E63, ADR-001 | **Comparar el *renderer* de Dekopon con el nativo en el mismo hardware** ([protocolo](../testing/s4-07-comparacion-renderers.md)). En E66, con un tope de 60 cuadros, la GPU de la laptop quedó ocupada un 20–50 %, y su tiempo ocupado no siguió a los píxeles (en Azahar, 3× por debajo de 2×). En E67, sólo la aldea a 6× y sin tope, Azahar no pasa de 60 cuadros: su CPU emulada ya va al máximo. Al mismo ritmo, Azahar cuesta lo mismo o menos en 4 de 5 escenas, y el mejor caso del nativo (1,44) lo favorece con más reloj: no hay una ventaja estable de 1,5×. Es la prueba que decide si se sigue invirtiendo en el *renderer* de Azahar o se reabre la base. 4u-native acepta la copia europea 1.1.0 (`eur_v110` en su tabla de versiones), aunque su guía sólo nombra la USA 1.3.0. |
 | S5-01 · paso 1 en curso | Agente + director | E62, S4-07 | **El postproceso a pantalla completa**, 17–20 % del tiempo de las ráfagas en todas las escenas. A 3×, su *shader* de seis etapas (`dde1984c…`) cuesta 1,9 ms por dibujo. **Paso 1 (hecho con el log de E62):** son quads de 4 vértices, dibujados por cinco *shaders*:
 - `dde1984c`: 6 etapas sobre una textura; ~3 por cuadro y 0,9 ms cada uno a 2×.
 - `da8c8a63`: sólo color de vértice y constante; ~9 por cuadro y 0,22–0,28 ms.

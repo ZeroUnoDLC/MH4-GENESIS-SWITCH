@@ -40,4 +40,10 @@
 
 **Señal pendiente:** según su CHANGELOG, 4u-native corre la aldea a 2× a 47–56 FPS en un teléfono con una GPU más débil que la X1. No es comparable: la GPU de mosaicos abarata las pasadas a pantalla completa, y su modo de una pantalla no dibuja la de abajo. Aun así, sugiere que su *renderer* tiene menos costo fijo. La tarea S4-07 lo mide en el mismo hardware. Si el *renderer* nativo cuesta claramente menos por cuadro (1,5× o más) en la misma escena y resolución, se reabre la condición 2.
 
+**Resultado de S4-07** (E66 y E67, 26 de noviembre). Se midió en la laptop del director (RTX 5070 Laptop), con la misma escena, resolución y partida. Azahar 2126.1.1 y 4u-native 1.0.2 cuestan parecido:
+- al mismo ritmo de cuadros, Azahar gasta lo mismo o menos GPU por cuadro en 4 de 5 escenas;
+- el mejor caso del nativo (1,44×) lo favorece con más reloj.
+
+No hay una ventaja estable de 1,5×, así que la condición 2 no se cumple y **la ruta híbrida queda confirmada**. El director cerró la prueba así. La medición tiene dos límites: el reloj de la GPU no estaba fijo, y Azahar no llega a cargar la GPU porque su CPU emulada ya va al máximo a velocidad normal. Si hiciera falta más certeza, el paso siguiente es fijar el reloj (`nvidia-smi -lgc`) y repetir la aldea a 6×.
+
 [Evidencia de MH4UltimateDC](../research/mh4ultimatedc.md) · [Evidencia de Dekopon](../research/dekopon-azahar.md) · [Experimentos](../EXPERIMENTOS.md)
