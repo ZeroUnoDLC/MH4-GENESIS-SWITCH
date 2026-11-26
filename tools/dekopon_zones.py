@@ -361,6 +361,8 @@ struct GpuDraws {
     GpuDrawTotal all, gs_on, gs_off, software;
     std::unordered_map<u64, GpuDrawTotal> by_fs, by_vs, by_gs;
     std::unordered_map<u32, GpuDrawTotal> by_viewport;
+    // S5-01 step 2: fragment shader and viewport together, to tell which screen each pass draws.
+    std::unordered_map<u64, std::unordered_map<u32, GpuDrawTotal>> by_fs_vp;
 };
 
 GpuDraws g_draws;
@@ -633,6 +635,7 @@ void GpuCollect(const MasterSemaphore& semaphore) {
                 g_draws.by_gs[key.gs_id].Add(ms, v);
             }
             g_draws.by_viewport[(u32{key.viewport_w} << 16) | key.viewport_h].Add(ms, v);
+            g_draws.by_fs_vp[key.fs][(u32{key.viewport_w} << 16) | key.viewport_h].Add(ms, v);
         }
         g_draws.last_stamp = stamp;
         g_draws.have_last = true;
@@ -692,6 +695,30 @@ void GpuCollect(const MasterSemaphore& semaphore) {
             PrintTopDraws("vs", g_draws.by_vs, 6, 0);
             PrintTopDraws("gsid", g_draws.by_gs, 4, 2);
             PrintTopDraws("vp", g_draws.by_viewport, 6, -1);
+            // S5-01 step 2: the 16 costliest fragment shader and viewport pairs, as
+            // fs@WxH:ms/draws/vertices (the viewport in scaled pixels).
+            struct FsVp {
+                u64 fs;
+                u32 vp;
+                GpuDrawTotal total;
+            };
+            std::vector<FsVp> pairs;
+            for (const auto& [fs, vps] : g_draws.by_fs_vp) {
+                for (const auto& [vp, total] : vps) {
+                    pairs.push_back({fs, vp, total});
+                }
+            }
+            std::sort(pairs.begin(), pairs.end(),
+                      [](const FsVp& a, const FsVp& b) { return a.total.ms > b.total.ms; });
+            std::printf("mh4g-gpu-draw fsvp (%zu):", pairs.size());
+            for (std::size_t i = 0; i < pairs.size() && i < 16; ++i) {
+                std::printf(" %llx@%ux%u:%.2f/%llu/%llu",
+                            static_cast<unsigned long long>(pairs[i].fs), pairs[i].vp >> 16,
+                            pairs[i].vp & 0xFFFF, pairs[i].total.ms,
+                            static_cast<unsigned long long>(pairs[i].total.draws),
+                            static_cast<unsigned long long>(pairs[i].total.vertices));
+            }
+            std::printf("\n");
         }
         g_draws.bursts = 0;
         g_draws.by_vertices = {};
@@ -700,6 +727,7 @@ void GpuCollect(const MasterSemaphore& semaphore) {
         g_draws.by_vs.clear();
         g_draws.by_gs.clear();
         g_draws.by_viewport.clear();
+        g_draws.by_fs_vp.clear();
         std::fflush(stdout);
         g_gpu.submits = 0;
         g_gpu.busy_ms = 0.0;
