@@ -219,6 +219,19 @@ inline std::atomic<u32> mh4g_bottom_last{0xFFFFFFFFu};
 // of scaling the destination up to it, the cache's usual rule. The scale-up turned every new
 // scale-1 surface into a 3x one, so the next exact lookup missed and made another: one per draw.
 inline thread_local bool mh4g_bottom_validate = false;
+// S5-06 (E73): the top screen's pass leaves the bottom screen's scale-1 surfaces fully invalid
+// every frame, and InvalidateRegion dropped them, so the next frame made them again: ~1.2 ms a
+// frame of the GPU thread at 2x. While the mode applies, it keeps them registered instead (their
+// slot indices, as the bottom screen's lookups last returned them), and the next frame's lookup
+// finds them and only validates its viewport.
+inline std::atomic<u32> mh4g_bottom_color{0xFFFFFFFFu};
+inline std::atomic<u32> mh4g_bottom_depth{0xFFFFFFFFu};
+[[nodiscard]] inline bool Mh4gKeepBottom(u32 index) {
+    return mh4g_bottom_1x.load(std::memory_order_relaxed) &&
+           mh4g_bottom_pause.load(std::memory_order_relaxed) == 0 &&
+           (index == mh4g_bottom_color.load(std::memory_order_relaxed) ||
+            index == mh4g_bottom_depth.load(std::memory_order_relaxed));
+}
 inline std::atomic<u32> mh4g_bottom_misses{0};
 inline std::atomic<u32> mh4g_bottom_drops{0};
 void NoteBottomCreate(u32 addr, u32 width, u32 height, u32 stride, u32 res_scale, u32 format,
@@ -433,6 +446,20 @@ EDITS = {
          "        ValidateSurface(depth_id, boost::icl::first(depth_vp_interval),\n"
          "                        boost::icl::length(depth_vp_interval));\n"
          "        VideoCore::mh4g_bottom_validate = false;\n"),
+        # S5-06 (E73): keep the bottom screen's scale-1 surfaces registered when fully invalid.
+        ("        surface.MarkInvalid(interval);\n"
+         "        if (!surface.IsFullyInvalid()) {\n"
+         "            return;\n"
+         "        }\n"
+         "        remove_surfaces.push_back(surface_id);\n",
+         "        surface.MarkInvalid(interval);\n"
+         "        if (!surface.IsFullyInvalid()) {\n"
+         "            return;\n"
+         "        }\n"
+         "        if (VideoCore::Mh4gKeepBottom(surface_id.index)) { // MH4 Genesis S5-06 (E73)\n"
+         "            return;\n"
+         "        }\n"
+         "        remove_surfaces.push_back(surface_id);\n"),
         # S5-06 diagnosis (E71): who removes the bottom screen's scale-1 surface.
         ("    for (const SurfaceId surface_id : remove_surfaces) {\n"
          "        UnregisterSurface(surface_id);\n"
@@ -506,6 +533,9 @@ EDITS = {
          "        const SurfaceId id = GetSurface(exact, ScaleMatch::Exact, false);\n"
          "        VideoCore::mh4g_bottom_lookup = false;\n"
          "        VideoCore::mh4g_bottom_last.store(id.index, std::memory_order_relaxed);\n"
+         "        (exact.type == SurfaceType::Color ? VideoCore::mh4g_bottom_color\n"
+         "                                          : VideoCore::mh4g_bottom_depth)\n"
+         "            .store(id.index, std::memory_order_relaxed);\n"
          "        return id ? std::make_pair(id, slot_surfaces[id].GetScaledSubRect(params))\n"
          "                  : std::make_pair(SurfaceId{}, Common::Rectangle<u32>{});\n"
          "    };\n"
