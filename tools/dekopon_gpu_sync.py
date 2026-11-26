@@ -155,17 +155,10 @@ inline std::atomic<int> mh4g_gs{GsVectors};
 
 // MH4 Genesis S4-06: the parts of per-pixel work the profiler build's fragment shaders leave out,
 // for its ablation A/B (--ab-states' sixth field): 1 the lighting's shadow term, 2 the lighting
-// LUTs, 4 the fog, 8 the whole per-fragment lighting, 16 the procedural texture. The image is wrong
-// on purpose, to see what each part costs; other builds never read it.
+// LUTs, 4 the fog, 8 the whole per-fragment lighting, 16 the procedural texture, 32 only the shadow
+// map's reads (E64). The image is wrong on purpose, to see what each part costs; other builds never
+// read it.
 inline std::atomic<u32> mh4g_fs_knockout{0};
-
-// MH4 Genesis S4-06: how the fragment shaders read the Shadow2D shadow map: 0 Dekopon's, each of the
-// four texels inside its own branch (out of the map: lit); 1 the same result without branches, the
-// four reads at clamped coordinates and the out-of-map ones replaced by lit afterwards, so the GPU
-// can have all four in flight. E63: the shadow is 2.2 ms of 27 per frame at 2x at the fixed point.
-// The hybrid sets it (--ab's seventh field). A mode other than 0 gets keys of its own and stays out
-// of the disk cache.
-inline std::atomic<int> mh4g_shadow{0};
 
 // MH4 Genesis S4-02: how the vertex shaders translated from the PICA multiply (MulMode): 0 plain
 // (Accurate Multiplication off), 1 the PICA's rule as Azahar writes it (per component, the product,
@@ -640,28 +633,20 @@ EDITS = {
          "    // generating thread.\n"
          "    const std::pair<bool, u64> mh4g_fs =\n"
          "        Mh4gFsGsFor(fs_config, " + GS + ", parent.profile.has_fragment_shader_barycentric);\n"
-         "    // MH4 Genesis S4-06: the shadow map read without branches (VideoCore::mh4g_shadow), for the\n"
-         "    // shaders that read it, under a key of its own.\n"
-         "    const bool mh4g_shadow_fast =\n"
-         "        VideoCore::mh4g_shadow.load(std::memory_order_relaxed) == 1 &&\n"
-         "        fs_config.texture.texture0_type.Value() == Pica::TexturingRegs::TextureConfig::Shadow2D;\n"
-         "    const u64 mh4g_fs_salt = mh4g_fs.second ^ (mh4g_shadow_fast ? 0x5348414457424C53ull : 0);\n"
          "    const bool mh4g_vectors = mh4g_fs.first;\n"
-         "    const bool mh4g_keep = mh4g_fs_salt == 0;\n"
-         "    const auto fs_config_hash = fs_config.Hash() ^ mh4g_fs_salt;\n"),
+         "    const bool mh4g_keep = mh4g_fs.second == 0;\n"
+         "    const auto fs_config_hash = fs_config.Hash() ^ mh4g_fs.second;\n"),
         ("        parent.shader_workers.QueueWork([fs_config, user, this, &shader, fs_config_hash]() {\n"
          "            std::vector<u32> spirv;\n",
          "        parent.shader_workers.QueueWork([fs_config, user, this, &shader, fs_config_hash,\n"
-         "                                         mh4g_vectors, mh4g_keep, mh4g_shadow_fast]() {\n"
+         "                                         mh4g_vectors, mh4g_keep]() {\n"
          "            std::vector<u32> spirv;\n"
-         "            Pica::Shader::mh4g_normal_vectors = mh4g_vectors; // MH4 Genesis S4-03\n"
-         "            Pica::Shader::mh4g_shadow_branchless = mh4g_shadow_fast; // MH4 Genesis S4-06\n"),
+         "            Pica::Shader::mh4g_normal_vectors = mh4g_vectors; // MH4 Genesis S4-03\n"),
         ("            shader.MarkDone();\n"
          "\n"
          "            if (user.IsCacheable()) {\n",
          "            shader.MarkDone();\n"
          "            Pica::Shader::mh4g_normal_vectors = false;\n"
-         "            Pica::Shader::mh4g_shadow_branchless = false;\n"
          "\n"
          "            if (user.IsCacheable() && mh4g_keep) {\n"),
         ("        std::vector<u32> spirv;\n"
@@ -714,10 +699,9 @@ EDITS = {
          "    }\n"
          "    const PicaFixedGSConfig gs_config{regs};\n"),
         ("    if (known_graphic_pipelines.emplace(hash).second) {\n",
-         "    // MH4 Genesis S3-12, S4-02, S4-03, S4-06: pipelines with shaders the disk cache does not keep.\n"
+         "    // MH4 Genesis S3-12, S4-02, S4-03: pipelines with shaders the disk cache does not keep.\n"
          "    const bool mh4g_keep =\n"
          "        " + GS + " == VideoCore::GsVectors &&\n"
-         "        VideoCore::mh4g_shadow.load(std::memory_order_relaxed) == 0 &&\n"
          "        VideoCore::MulSalt(VideoCore::MulMode(parent.profile.enable_accurate_mul),\n"
          "                           parent.profile.enable_accurate_mul) == 0;\n"
          "    if (mh4g_keep && known_graphic_pipelines.emplace(hash).second) {\n"),
@@ -746,11 +730,7 @@ EDITS = {
          "// and the tangent instead of the normal quaternion, and the fragment shaders take them. False\n"
          "// everywhere else, so a shader made without the cache's say (OpenGL, the geometry shaders) is\n"
          "// Dekopon's.\n"
-         "inline thread_local bool mh4g_normal_vectors = false;\n"
-         "\n"
-         "// MH4 Genesis S4-06: set by the Vulkan shader cache on the thread that generates a fragment shader\n"
-         "// for VideoCore::mh4g_shadow 1: the Shadow2D map's four texels read without branches.\n"
-         "inline thread_local bool mh4g_shadow_branchless = false;\n"),
+         "inline thread_local bool mh4g_normal_vectors = false;\n"),
     ],
     "src/video_core/shader/generator/glsl_shader_gen.cpp": [
         ('#include "video_core/shader/generator/shader_gen.h"\n',
@@ -878,26 +858,6 @@ static std::string GetVertexInterfaceDeclaration(bool is_output, bool use_clip_p
          "        normal = quaternion_rotate(normalized_normquat, surface_normal);\n"
          "        tangent = quaternion_rotate(normalized_normquat, surface_tangent);\n"
          "    }\n"),
-        ("    const auto sample_shadow2D = [&](Id uv) -> Id {\n"
-         "        const Id true_label{OpLabel()};\n",
-         "    const auto sample_shadow2D = [&](Id uv) -> Id {\n"
-         "        if (Pica::Shader::mh4g_shadow_branchless) {\n"
-         "            // MH4 Genesis S4-06 (VideoCore::mh4g_shadow 1): the same texel and result without a\n"
-         "            // branch. Out of the map the read goes to a clamped coordinate, which is always valid,\n"
-         "            // and its result is replaced by lit (1.0) afterwards, so the four reads can be issued\n"
-         "            // together instead of one per branch.\n"
-         "            const Id uv_lt_zero{OpSLessThan(bvec_ids.Get(2), uv, ConstS32(0, 0))};\n"
-         "            const Id uv_geq_size{OpSGreaterThanEqual(bvec_ids.Get(2), uv, px_size)};\n"
-         "            const Id outside{\n"
-         "                OpAny(bool_id, OpCompositeConstruct(bvec_ids.Get(4), uv_lt_zero, uv_geq_size))};\n"
-         "            const Id last{OpSMax(ivec_ids.Get(2), OpISub(ivec_ids.Get(2), px_size, ConstS32(1, 1)),\n"
-         "                                 ConstS32(0, 0))};\n"
-         "            const Id inside{OpSClamp(ivec_ids.Get(2), uv, ConstS32(0, 0), last)};\n"
-         "            const Id px_texel{OpImageRead(uvec_ids.Get(4), shadow_texture_px, inside)};\n"
-         "            const Id result{CompareShadow(OpCompositeExtract(u32_id, px_texel, 0), z)};\n"
-         "            return OpSelect(f32_id, outside, ConstF32(1.f), result);\n"
-         "        }\n"
-         "        const Id true_label{OpLabel()};\n"),
         ("    if (use_fragment_shader_barycentric) {\n"
          "        interface_ids.push_back(gl_bary_coord_id);\n"
          "    }\n",

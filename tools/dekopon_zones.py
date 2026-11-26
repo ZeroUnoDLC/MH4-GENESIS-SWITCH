@@ -1331,26 +1331,26 @@ std::optional<std::pair<u64, Shader* const>> ShaderDiskCache::UseFragmentShader(
         # S4-06: the ablation A/B (VideoCore::mh4g_fs_knockout): its fragment shaders get keys of
         # their own and stay out of the disk cache, with their pipelines.
         ("    const bool mh4g_vectors = mh4g_fs.first;\n"
-         "    const bool mh4g_keep = mh4g_fs_salt == 0;\n"
-         "    const auto fs_config_hash = fs_config.Hash() ^ mh4g_fs_salt;\n",
+         "    const bool mh4g_keep = mh4g_fs.second == 0;\n"
+         "    const auto fs_config_hash = fs_config.Hash() ^ mh4g_fs.second;\n",
          "    const bool mh4g_vectors = mh4g_fs.first;\n"
          "#ifdef DEKOPON_PROFILING\n"
          "    // MH4 Genesis S4-06: the parts the ablation A/B leaves out (VideoCore::mh4g_fs_knockout),\n"
          "    // read once, here, under a key of their own that the disk cache does not keep.\n"
          "    const u32 mh4g_knockout = VideoCore::mh4g_fs_knockout.load(std::memory_order_relaxed);\n"
-         "    const bool mh4g_keep = mh4g_fs_salt == 0 && mh4g_knockout == 0;\n"
+         "    const bool mh4g_keep = mh4g_fs.second == 0 && mh4g_knockout == 0;\n"
          "    const auto fs_config_hash =\n"
-         "        fs_config.Hash() ^ mh4g_fs_salt ^ (u64{mh4g_knockout} * 0xD6E8FEB86659FD93ull);\n"
+         "        fs_config.Hash() ^ mh4g_fs.second ^ (u64{mh4g_knockout} * 0xD6E8FEB86659FD93ull);\n"
          "#else\n"
-         "    const bool mh4g_keep = mh4g_fs_salt == 0;\n"
-         "    const auto fs_config_hash = fs_config.Hash() ^ mh4g_fs_salt;\n"
+         "    const bool mh4g_keep = mh4g_fs.second == 0;\n"
+         "    const auto fs_config_hash = fs_config.Hash() ^ mh4g_fs.second;\n"
          "#endif\n"),
         ("        parent.shader_workers.QueueWork([fs_config, user, this, &shader, fs_config_hash,\n"
-         "                                         mh4g_vectors, mh4g_keep, mh4g_shadow_fast]() {\n"
+         "                                         mh4g_vectors, mh4g_keep]() {\n"
          "            std::vector<u32> spirv;\n"
          "            Pica::Shader::mh4g_normal_vectors = mh4g_vectors; // MH4 Genesis S4-03\n",
          "        parent.shader_workers.QueueWork([fs_config, user, this, &shader, fs_config_hash,\n"
-         "                                         mh4g_vectors, mh4g_keep, mh4g_shadow_fast\n"
+         "                                         mh4g_vectors, mh4g_keep\n"
          "#ifdef DEKOPON_PROFILING\n"
          "                                         , mh4g_knockout\n"
          "#endif\n"
@@ -1361,11 +1361,9 @@ std::optional<std::pair<u64, Shader* const>> ShaderDiskCache::UseFragmentShader(
          "            Pica::Shader::mh4g_fs_knockout = mh4g_knockout; // MH4 Genesis S4-06\n"
          "#endif\n"),
         ("            Pica::Shader::mh4g_normal_vectors = false;\n"
-         "            Pica::Shader::mh4g_shadow_branchless = false;\n"
          "\n"
          "            if (user.IsCacheable() && mh4g_keep) {\n",
          "            Pica::Shader::mh4g_normal_vectors = false;\n"
-         "            Pica::Shader::mh4g_shadow_branchless = false;\n"
          "#ifdef DEKOPON_PROFILING\n"
          "            Pica::Shader::mh4g_fs_knockout = 0;\n"
          "#endif\n"
@@ -1395,7 +1393,8 @@ std::optional<std::pair<u64, Shader* const>> ShaderDiskCache::UseFragmentShader(
         ("// MH4 Genesis S4-03: whether this fragment shader takes the normal and the tangent already\n",
          "// MH4 Genesis S4-06: whether the profiler's ablation A/B leaves this part out of the fragment\n"
          "// shader (Pica::Shader::mh4g_fs_knockout: 1 the lighting's shadow, 2 its LUTs, 4 the fog, 8 the\n"
-         "// whole lighting, 16 the procedural texture). Never in other builds.\n"
+         "// whole lighting, 16 the procedural texture, 32 only the shadow map's reads). Never in other\n"
+         "// builds.\n"
          "static bool Mh4gKnockedOut([[maybe_unused]] u32 part) {\n"
          "#ifdef DEKOPON_PROFILING\n"
          "    return (Pica::Shader::mh4g_fs_knockout & part) != 0;\n"
@@ -1428,6 +1427,17 @@ std::optional<std::pair<u64, Shader* const>> ShaderDiskCache::UseFragmentShader(
          "    if (Mh4gKnockedOut(16)) {\n"
          "        return ConstF32(1.f, 1.f, 1.f, 1.f); // MH4 Genesis S4-06\n"
          "    }\n"),
+        # S4-06 (E64): the shadow map's four reads alone, with the rest of the shadow's work kept: a
+        # constant texel (a mid depth and stencil) instead of each read, so the comparison with the
+        # fragment's depth still runs.
+        ("        const Id px_texel{OpImageRead(uvec_ids.Get(4), shadow_texture_px, uv)};\n"
+         "        const Id px_texel_x{OpCompositeExtract(u32_id, px_texel, 0)};\n",
+         "        // MH4 Genesis S4-06: knock-out 32 leaves the read out and keeps the comparison.\n"
+         "        const Id px_texel_x{\n"
+         "            Mh4gKnockedOut(32)\n"
+         "                ? ConstU32(0x00800080u)\n"
+         "                : OpCompositeExtract(u32_id,\n"
+         "                                     OpImageRead(uvec_ids.Get(4), shadow_texture_px, uv), 0)};\n"),
     ],
     "src/common/zone_profiler.cpp": [
         ("#include <algorithm>\n",

@@ -1,6 +1,6 @@
 --- a/src/video_core/gpu_thread.h
 +++ b/src/video_core/gpu_thread.h
-@@ -182,4 +182,127 @@
+@@ -182,4 +182,120 @@
      std::thread thread;
  };
  
@@ -96,17 +96,10 @@
 +
 +// MH4 Genesis S4-06: the parts of per-pixel work the profiler build's fragment shaders leave out,
 +// for its ablation A/B (--ab-states' sixth field): 1 the lighting's shadow term, 2 the lighting
-+// LUTs, 4 the fog, 8 the whole per-fragment lighting, 16 the procedural texture. The image is wrong
-+// on purpose, to see what each part costs; other builds never read it.
++// LUTs, 4 the fog, 8 the whole per-fragment lighting, 16 the procedural texture, 32 only the shadow
++// map's reads (E64). The image is wrong on purpose, to see what each part costs; other builds never
++// read it.
 +inline std::atomic<u32> mh4g_fs_knockout{0};
-+
-+// MH4 Genesis S4-06: how the fragment shaders read the Shadow2D shadow map: 0 Dekopon's, each of the
-+// four texels inside its own branch (out of the map: lit); 1 the same result without branches, the
-+// four reads at clamped coordinates and the out-of-map ones replaced by lit afterwards, so the GPU
-+// can have all four in flight. E63: the shadow is 2.2 ms of 27 per frame at 2x at the fixed point.
-+// The hybrid sets it (--ab's seventh field). A mode other than 0 gets keys of its own and stays out
-+// of the disk cache.
-+inline std::atomic<int> mh4g_shadow{0};
 +
 +// MH4 Genesis S4-02: how the vertex shaders translated from the PICA multiply (MulMode): 0 plain
 +// (Accurate Multiplication off), 1 the PICA's rule as Azahar writes it (per component, the product,
@@ -670,7 +663,7 @@
  
          iter_config->second = &shader;
      }
-@@ -154,7 +240,21 @@
+@@ -154,7 +240,15 @@
  
      FSConfig fs_config{regs};
      fs_config.Canonicalize(parent.profile);
@@ -681,45 +674,37 @@
 +    // generating thread.
 +    const std::pair<bool, u64> mh4g_fs =
 +        Mh4gFsGsFor(fs_config, VideoCore::mh4g_gs.load(std::memory_order_relaxed), parent.profile.has_fragment_shader_barycentric);
-+    // MH4 Genesis S4-06: the shadow map read without branches (VideoCore::mh4g_shadow), for the
-+    // shaders that read it, under a key of its own.
-+    const bool mh4g_shadow_fast =
-+        VideoCore::mh4g_shadow.load(std::memory_order_relaxed) == 1 &&
-+        fs_config.texture.texture0_type.Value() == Pica::TexturingRegs::TextureConfig::Shadow2D;
-+    const u64 mh4g_fs_salt = mh4g_fs.second ^ (mh4g_shadow_fast ? 0x5348414457424C53ull : 0);
 +    const bool mh4g_vectors = mh4g_fs.first;
-+    const bool mh4g_keep = mh4g_fs_salt == 0;
-+    const auto fs_config_hash = fs_config.Hash() ^ mh4g_fs_salt;
++    const bool mh4g_keep = mh4g_fs.second == 0;
++    const auto fs_config_hash = fs_config.Hash() ^ mh4g_fs.second;
      const auto [it, new_shader] = fragment_shaders.try_emplace(fs_config_hash, parent.instance);
      auto& shader = it->second;
  
-@@ -162,8 +262,11 @@
+@@ -162,8 +256,10 @@
          LOG_NEW_OBJECT(Render_Vulkan, "New FS config {:016X}", fs_config_hash);
  
          VideoCore::NotifyShaderCompileBegin();
 -        parent.shader_workers.QueueWork([fs_config, user, this, &shader, fs_config_hash]() {
 +        parent.shader_workers.QueueWork([fs_config, user, this, &shader, fs_config_hash,
-+                                         mh4g_vectors, mh4g_keep, mh4g_shadow_fast]() {
++                                         mh4g_vectors, mh4g_keep]() {
              std::vector<u32> spirv;
 +            Pica::Shader::mh4g_normal_vectors = mh4g_vectors; // MH4 Genesis S4-03
-+            Pica::Shader::mh4g_shadow_branchless = mh4g_shadow_fast; // MH4 Genesis S4-06
              const bool use_spirv = parent.profile.vk_use_spirv_generator;
              if (use_spirv && !fs_config.UsesSpirvIncompatibleConfig()) {
                  spirv = SPIRV::GenerateFragmentShader(fs_config, parent.profile);
-@@ -175,8 +278,10 @@
+@@ -175,8 +271,9 @@
                  shader.module = CompileSPV(spirv, parent.instance.GetDevice());
              }
              shader.MarkDone();
 -
 -            if (user.IsCacheable()) {
 +            Pica::Shader::mh4g_normal_vectors = false;
-+            Pica::Shader::mh4g_shadow_branchless = false;
 +
 +            if (user.IsCacheable() && mh4g_keep) {
                  // Only cache to disk if the user config is cacheable
                  AppendFSSPIRV(fs_cache, spirv, fs_config_hash);
                  FSConfigEntry entry{.version = FSConfigEntry::EXPECTED_VERSION,
-@@ -193,6 +298,10 @@
+@@ -193,6 +290,10 @@
  std::optional<std::pair<u64, Shader* const>> ShaderDiskCache::UseFixedGeometryShader(
      const Pica::RegsInternal& regs) {
  
@@ -730,22 +715,21 @@
      const PicaFixedGSConfig gs_config{regs};
      const auto gs_config_hash = gs_config.Hash();
  
-@@ -263,7 +372,13 @@
+@@ -263,7 +364,12 @@
              *parent.pipeline_layout, parent.current_shaders, &parent.pipeline_workers);
      }
  
 -    if (known_graphic_pipelines.emplace(hash).second) {
-+    // MH4 Genesis S3-12, S4-02, S4-03, S4-06: pipelines with shaders the disk cache does not keep.
++    // MH4 Genesis S3-12, S4-02, S4-03: pipelines with shaders the disk cache does not keep.
 +    const bool mh4g_keep =
 +        VideoCore::mh4g_gs.load(std::memory_order_relaxed) == VideoCore::GsVectors &&
-+        VideoCore::mh4g_shadow.load(std::memory_order_relaxed) == 0 &&
 +        VideoCore::MulSalt(VideoCore::MulMode(parent.profile.enable_accurate_mul),
 +                           parent.profile.enable_accurate_mul) == 0;
 +    if (mh4g_keep && known_graphic_pipelines.emplace(hash).second) {
          LOG_NEW_OBJECT(Render_Vulkan, "New Pipeline {:016X}", hash);
  
          PLConfigEntry entry{
-@@ -881,9 +996,19 @@
+@@ -881,9 +987,19 @@
                  }
  
                  ExtraVSConfig extra_config = parent.CalcExtraConfig(entry->vs_config);
@@ -766,7 +750,7 @@
                  if (program_glsl.empty()) {
                      LOG_ERROR(Render_Vulkan, "Failed to retrieve programmable vertex shader");
                      programmable_vertex_map.erase(iter_config);
-@@ -1112,6 +1237,12 @@
+@@ -1112,6 +1228,12 @@
          const auto [it, new_shader] = fragment_shaders.try_emplace(fs_config_hash, parent.instance);
          auto& shader = it->second;
  
@@ -779,7 +763,7 @@
          std::vector<u32> spirv;
          if (parent.profile.vk_use_spirv_generator &&
              !entry->fs_config.UsesSpirvIncompatibleConfig()) {
-@@ -1136,6 +1267,7 @@
+@@ -1136,6 +1258,7 @@
              shader.module = CompileSPV(spirv, parent.instance.GetDevice());
          }
          shader.MarkDone();
@@ -787,7 +771,7 @@
  
          if (regenerate_file) {
              // Append the config and SPIRV to the new file.
-@@ -1146,6 +1278,7 @@
+@@ -1146,6 +1269,7 @@
          LOG_DEBUG(Render_Vulkan, "    linked with new SPIRV.");
      }
  
@@ -795,7 +779,7 @@
      if (regenerate_file) {
          // If we are regenerating, replace the old file with the new one.
          fs_cache.SwitchMode(CacheFile::CacheOpMode::DELETE);
-@@ -1490,6 +1623,13 @@
+@@ -1490,6 +1614,13 @@
              }
              shaders[ProgramType::FS] = &it_fs->second;
  
@@ -829,7 +813,7 @@
          }
 --- a/src/video_core/shader/generator/profile.h
 +++ b/src/video_core/shader/generator/profile.h
-@@ -50,4 +50,15 @@
+@@ -50,4 +50,11 @@
      auto operator<=>(const Profile&) const = default;
  };
  
@@ -839,10 +823,6 @@
 +// everywhere else, so a shader made without the cache's say (OpenGL, the geometry shaders) is
 +// Dekopon's.
 +inline thread_local bool mh4g_normal_vectors = false;
-+
-+// MH4 Genesis S4-06: set by the Vulkan shader cache on the thread that generates a fragment shader
-+// for VideoCore::mh4g_shadow 1: the Shadow2D map's four texels read without branches.
-+inline thread_local bool mh4g_shadow_branchless = false;
 +
  } // namespace Pica::Shader
 --- a/src/video_core/shader/generator/glsl_shader_gen.cpp
@@ -1024,30 +1004,7 @@
  
      Id shadow{ConstF32(1.f, 1.f, 1.f, 1.f)};
      if (lighting.enable_shadow) {
-@@ -783,6 +814,22 @@
-     const Id i{OpConvertFToS(ivec_ids.Get(2), coord_floor)};
- 
-     const auto sample_shadow2D = [&](Id uv) -> Id {
-+        if (Pica::Shader::mh4g_shadow_branchless) {
-+            // MH4 Genesis S4-06 (VideoCore::mh4g_shadow 1): the same texel and result without a
-+            // branch. Out of the map the read goes to a clamped coordinate, which is always valid,
-+            // and its result is replaced by lit (1.0) afterwards, so the four reads can be issued
-+            // together instead of one per branch.
-+            const Id uv_lt_zero{OpSLessThan(bvec_ids.Get(2), uv, ConstS32(0, 0))};
-+            const Id uv_geq_size{OpSGreaterThanEqual(bvec_ids.Get(2), uv, px_size)};
-+            const Id outside{
-+                OpAny(bool_id, OpCompositeConstruct(bvec_ids.Get(4), uv_lt_zero, uv_geq_size))};
-+            const Id last{OpSMax(ivec_ids.Get(2), OpISub(ivec_ids.Get(2), px_size, ConstS32(1, 1)),
-+                                 ConstS32(0, 0))};
-+            const Id inside{OpSClamp(ivec_ids.Get(2), uv, ConstS32(0, 0), last)};
-+            const Id px_texel{OpImageRead(uvec_ids.Get(4), shadow_texture_px, inside)};
-+            const Id result{CompareShadow(OpCompositeExtract(u32_id, px_texel, 0), z)};
-+            return OpSelect(f32_id, outside, ConstF32(1.f), result);
-+        }
-         const Id true_label{OpLabel()};
-         const Id false_label{OpLabel()};
-         const Id end_label{OpLabel()};
-@@ -1520,6 +1567,9 @@
+@@ -1520,6 +1551,9 @@
      if (use_fragment_shader_barycentric) {
          interface_ids.push_back(gl_bary_coord_id);
      }
@@ -1057,7 +1014,7 @@
  
      AddEntryPoint(spv::ExecutionModel::Fragment, main_func, "main", interface_ids);
      AddExecutionMode(main_func, spv::ExecutionMode::OriginUpperLeft);
-@@ -1580,6 +1630,9 @@
+@@ -1580,6 +1614,9 @@
          normquat_id = DefineInput(vec_ids.Get(4), 6);
      }
      view_id = DefineInput(vec_ids.Get(3), 7);

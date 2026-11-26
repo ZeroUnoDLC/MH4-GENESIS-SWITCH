@@ -14,20 +14,18 @@
 
 ## Encargo para copiar ahora
 
-> **Director + agente.** S4-06c, la sombra sin ramas: el NRO del perfilador de S4-06c con
-> `--cpu recomp --perf --async-shaders --fps-cap 29.92 --cpu-clock 100 --ab 30 --ab-res 2,3 --ab-states 100/29.92/1/-1/-1/0/0,100/29.92/1/-1/-1/0/1 --shots 2,20`.
-> - **El A/B:** a 2× y 3×, cada 30 s, la sombra `Shadow2D` se lee como en Dekopon (cada texel en su rama) y sin ramas, con capturas a los 2 s y a los 20 s de cada estado. Las dos formas deben dar la misma imagen.
+> **Director + agente.** S4-06d, las lecturas de la sombra solas, sólo en el perfilador: el NRO del perfilador de S4-06d con
+> `--cpu recomp --perf --async-shaders --fps-cap 29.92 --cpu-clock 100 --ab 30 --ab-res 2 --ab-states 100/29.92/1/-1/-1/0,100/29.92/1/-1/-1/1,100/29.92/1/-1/-1/32`.
+> - **El A/B:** a 2×, cada 30 s, tres estados: la base, sin el término de sombra (1) y sin las 4 lecturas del mapa (32), que conserva el resto de la cuenta. En 1 y 32 la sombra se ve mal a propósito.
 > - **Arranque:** cambiaron archivos de la versión de la caché, así que el primer arranque regenera los *shaders* y tarda más.
-> - **Antes de empezar:** el *hotspot* encendido, el reposo automático en "Nunca" y la pantalla sin apagar. Al terminar, apagar el *hotspot*: interfiere con WireGuard.
+> - **Antes de empezar:** el *hotspot* encendido, con la Switch conectada antes de abrir el netloader; el reposo automático en "Nunca" y la pantalla sin apagar. Al terminar, apagar el *hotspot*.
 >
 > El director:
-> 1. **Aldea:** 1 min a 1×. Después, quieto y mirando hacia el mismo lado: 4 min a 2× y 2 min a 3×.
-> 2. **Punto fijo** del mapa grande: quieto, 4 min a 2× y 2 min a 3×.
+> 1. **Punto fijo** del mapa grande: 1 min a 1×; después, quieto a 2×, 4,5 min (tres ciclos).
+> 2. **Aldea:** quieto a 2×, 4,5 min.
 > 3. "Native (1x)" antes de salir.
 >
-> Al subir de resolución, si falta la pantalla de abajo, bajar a 1× y volver a subir (S4-05).
->
-> **Criterio:** la misma imagen (capturas dentro de la línea de base) y menos ms de GPU por cuadro. Si gana, la lectura sin ramas pasa a ser la de por defecto, como `zero` en S4-02c.
+> **Criterio:** si las lecturas solas explican casi todo el ahorro del término de sombra (2,2 ms en E63), leer el mapa como textura con `gather`. Si explican poco, el costo está en la cuenta y no hace falta cambiar el *layout*.
 >
 > **Director.** Mientras tanto, se juega y se mide con el NRO de S3-12: `--cpu recomp --perf --async-shaders --fps-cap 29.92 --cpu-clock 100`. Esas sesiones dan la tercera pasada de nivel 7 (aldea y una misión) y la lista de G09 (S3-04).
 >
