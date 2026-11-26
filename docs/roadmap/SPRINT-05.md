@@ -57,7 +57,7 @@
 
 | Orden / estado | Responsable | Dependencias | Encargo acotado y criterio de aceptación |
 |---|---|---|---|
-| S4-07 · en curso | Director + agente | E63, ADR-001 | **Comparar el *renderer* de Dekopon con el nativo en el mismo hardware** ([protocolo](../testing/s4-07-comparacion-renderers.md)). Es la prueba que decide si se sigue invirtiendo en el *renderer* de Azahar o se reabre la base. 4u-native acepta la copia europea 1.1.0 (`eur_v110` en su tabla de versiones), aunque su guía sólo nombra la USA 1.3.0. |
+| S4-07 · primera corrida no concluyente (E66) | Director + agente | E63, ADR-001 | **Comparar el *renderer* de Dekopon con el nativo en el mismo hardware** ([protocolo](../testing/s4-07-comparacion-renderers.md)). En E66, con un tope de 60 cuadros, la GPU de la laptop quedó ocupada un 20–50 %, y su tiempo ocupado no siguió a los píxeles (en Azahar, 3× por debajo de 2×). Falta medirla al límite o con el reloj fijo. Es la prueba que decide si se sigue invirtiendo en el *renderer* de Azahar o se reabre la base. 4u-native acepta la copia europea 1.1.0 (`eur_v110` en su tabla de versiones), aunque su guía sólo nombra la USA 1.3.0. |
 | S5-01 · paso 1 en curso | Agente + director | E62, S4-07 | **El postproceso a pantalla completa**, 17–20 % del tiempo de las ráfagas en todas las escenas. A 3×, su *shader* de seis etapas (`dde1984c…`) cuesta 1,9 ms por dibujo. **Paso 1 (hecho con el log de E62):** son quads de 4 vértices, dibujados por cinco *shaders*:
 - `dde1984c`: 6 etapas sobre una textura; ~3 por cuadro y 0,9 ms cada uno a 2×.
 - `da8c8a63`: sólo color de vértice y constante; ~9 por cuadro y 0,22–0,28 ms.
