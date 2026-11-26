@@ -512,8 +512,10 @@ void PrintLoad() {
     // the design expects at about two a game frame.
     const u64 bottom_draws = take(LoadStat::BottomDraws);
     const u64 bottom_switches = take(LoadStat::BottomSwitches);
-    if (bottom_draws != 0 || bottom_switches != 0) {
-        std::printf("mh4g-b1 draws=%llu switches=%llu\n", ull(bottom_draws), ull(bottom_switches));
+    const u64 bottom_creates = take(LoadStat::BottomCreates);
+    if (bottom_draws != 0 || bottom_switches != 0 || bottom_creates != 0) {
+        std::printf("mh4g-b1 draws=%llu switches=%llu creates=%llu\n", ull(bottom_draws),
+                    ull(bottom_switches), ull(bottom_creates));
     }
 
     const VideoCore::Presents& presents = VideoCore::GetPresents();
@@ -582,6 +584,12 @@ void ApplyState(Core::System& system, int clock, float cap, bool filters, int gs
 /// S5-06: whether the bottom screen is drawn at scale 1 above 1x now.
 bool BottomNow() {
     return VideoCore::mh4g_bottom_1x.load(std::memory_order_relaxed);
+}
+
+/// S5-06: b1= in the perf line: 0 off, 1 on, 2 asked for but off since the brake tripped
+/// (VideoCore::mh4g_bottom_tripped).
+int BottomField() {
+    return !BottomNow() ? 0 : VideoCore::mh4g_bottom_tripped.load(std::memory_order_relaxed) ? 2 : 1;
 }
 
 /// S4-02: the multiplication the vertex shaders use now (VideoCore::MulMode).
@@ -1048,7 +1056,7 @@ void AfterRunLoop(Core::System& system) {
                 static_cast<double>(Hooks::FrameCap()), fx.drawn, fx.skipped,
                 g_ab_started ? g_ab_state : -1,
                 GsNow(), MulNow(), VideoCore::mh4g_fs_knockout.load(std::memory_order_relaxed),
-                BottomNow() ? 1 : 0);
+                BottomField());
     PrintFrameTimes();
     PrintLoad();
     std::fflush(stdout);

@@ -32,6 +32,15 @@ S4-01 (`50e9edb`, E54) daba escala 1 en `RasterizerCache::GetFramebufferSurfaces
 
 **Consecuencia:** con el cambio mínimo, la pantalla de abajo se dibuja a 1× y después se reescala a 3× para la copia a la pantalla. Lo que se ve es lo mismo, porque el contenido ya tenía resolución 1× y se muestra a 0,67×. El ahorro de dibujo se mantiene. Cada cuadro suma dos *blits* de 240×320: de 3× a 1× al empezar la pasada de abajo, salvo que haya un *fill*, y de 1× a 3× antes de la copia. Se estiman en décimas de ms, y la prueba los mide.
 
+## Primera prueba en la consola (E68)
+
+La regla se activó, pero al subir a 2× la caché creó ~300 superficies de más en un segundo, y Dekopon cayó en un `UNREACHABLE` de `Vulkan::Handle::Create`: `vmaCreateImage` no pudo crear la imagen. El punto 1 de arriba tenía un supuesto equivocado. El respaldo de `GetSurfaceSubRect` no crea la superficie con los parámetros del destino, sino con los de la superficie que encuentra `FindMatch<SubRect>` con la escala ignorada, que prefiere la de mayor intervalo. Además, `InvalidateRegion` descarta toda superficie que queda entera inválida.
+
+La corrección cambia tres cosas:
+- **Superficie a medida:** los dibujos de la pantalla de abajo piden una superficie del tamaño exacto del destino (`GetSurface` con `ScaleMatch::Exact`), para el color y para la profundidad.
+- **Diagnóstico:** se imprimen las primeras 24 superficies que crean esas búsquedas.
+- **Freno:** si se crean más de 250 superficies de cualquier tipo entre dos informes, el modo se apaga hasta el final de la sesión.
+
 ## Alternativas
 
 | | Qué cambia | A favor | En contra |

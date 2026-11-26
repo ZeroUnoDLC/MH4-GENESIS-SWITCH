@@ -114,6 +114,7 @@ enum class LoadStat : std::size_t {
     SyncNs,
     BottomDraws,    // S5-06: draws GetFramebufferSurfaces gave scale 1 as the bottom screen's
     BottomSwitches, // S5-06: changes between those and the other draws, each a change of surface
+    BottomCreates,  // S5-06: surfaces CreateSurface made for those draws' lookups
     Count,
 };
 [[nodiscard]] u64 LoadNow(); // steady_clock nanoseconds
@@ -193,6 +194,16 @@ inline std::atomic<int> mh4g_mul{-1};
 // at 3x they cost ~8 ms a frame (E62). RasterizerCache::GetFramebufferSurfaces tells its draws by
 // their viewport. The hybrid sets it (--bottom-1x, --ab). It changes no shader, so no cache key.
 inline std::atomic<bool> mh4g_bottom_1x{false};
+
+// S5-06's brake and diagnosis. In the first console run the cache made ~300 more surfaces than a
+// plain 1x to 2x switch within a second, and the GPU ran out of memory. While the mode is on,
+// CreateSurface calls NoteBottomCreate: it prints the first 24 surfaces the bottom screen's lookups
+// make (mh4g_bottom_lookup), and if more than 250 surfaces of any kind are made between two load
+// reports it turns the mode off for the rest of the run (mh4g_bottom_tripped) and says so once.
+inline std::atomic<bool> mh4g_bottom_tripped{false};
+inline thread_local bool mh4g_bottom_lookup = false;
+void NoteBottomCreate(u32 addr, u32 width, u32 height, u32 stride, u32 res_scale, u32 format,
+                      u32 type);
 
 } // namespace VideoCore
 '''
@@ -291,6 +302,29 @@ u64 TakeLoadStat(LoadStat stat) {
     return g_load_stats[static_cast<std::size_t>(stat)].exchange(0, std::memory_order_relaxed);
 }
 
+// MH4 Genesis S5-06: see mh4g_bottom_tripped. Creates counts every CreateSurface since the last
+// load report, so it is the window the brake looks at.
+void NoteBottomCreate(u32 addr, u32 width, u32 height, u32 stride, u32 res_scale, u32 format,
+                      u32 type) {
+    static std::atomic<u32> printed{0};
+    if (mh4g_bottom_lookup) {
+        AddLoadStat(LoadStat::BottomCreates, 1);
+        if (printed.fetch_add(1, std::memory_order_relaxed) < 24) {
+            std::printf("mh4g-b1 create addr=%08x %ux%u stride=%u scale=%u format=%u type=%u\\n",
+                        addr, width, height, stride, res_scale, format, type);
+            std::fflush(stdout);
+        }
+    }
+    const u64 made =
+        g_load_stats[static_cast<std::size_t>(LoadStat::Creates)].load(std::memory_order_relaxed);
+    if (made > 250 && !mh4g_bottom_tripped.exchange(true, std::memory_order_relaxed)) {
+        std::printf("mh4g: S5-06 off for the rest of the run: %llu surfaces made since the last "
+                    "report\\n",
+                    static_cast<unsigned long long>(made));
+        std::fflush(stdout);
+    }
+}
+
 void NotePresent() {
     const u64 count = g_presents.count.load(std::memory_order_relaxed);
     g_presents.at[count % g_presents.at.size()].store(LoadNow(), std::memory_order_relaxed);
@@ -339,6 +373,7 @@ EDITS = {
          '#include "video_core/gpu_thread.h"\n'
          '\n'
          '#include <chrono>\n'
+         '#include <cstdio>\n'
          '#include <iterator>\n'
          '#include <mutex>\n'
          '#include <boost/icl/interval_set.hpp>\n'),
@@ -366,7 +401,23 @@ EDITS = {
          "    const bool mh4g_bottom =\n"
          "        resolution_scale_factor > 1 &&\n"
          "        VideoCore::mh4g_bottom_1x.load(std::memory_order_relaxed) &&\n"
+         "        !VideoCore::mh4g_bottom_tripped.load(std::memory_order_relaxed) &&\n"
          "        ((mh4g_vp_w == 240 && mh4g_vp_h == 320) || (mh4g_vp_w == 248 && mh4g_vp_h == 328));\n"
+         "    // A surface the size of the target itself, found again by an exact match. Not\n"
+         "    // GetSurfaceSubRect, whose fallback copies the params of the largest surface that holds\n"
+         "    // the target at another scale: the first console run made ~300 surfaces in a second.\n"
+         "    const auto mh4g_bottom_surface = [this](const SurfaceParams& params) {\n"
+         "        SurfaceParams exact = params;\n"
+         "        exact.width = Common::AlignUp(params.width, 8);\n"
+         "        exact.height = Common::AlignUp(params.height, 8);\n"
+         "        exact.stride = exact.width;\n"
+         "        exact.UpdateParams();\n"
+         "        VideoCore::mh4g_bottom_lookup = true;\n"
+         "        const SurfaceId id = GetSurface(exact, ScaleMatch::Exact, false);\n"
+         "        VideoCore::mh4g_bottom_lookup = false;\n"
+         "        return id ? std::make_pair(id, slot_surfaces[id].GetScaledSubRect(params))\n"
+         "                  : std::make_pair(SurfaceId{}, Common::Rectangle<u32>{});\n"
+         "    };\n"
          "    static bool mh4g_was_bottom = false;\n"
          "    if (mh4g_bottom) {\n"
          "        VideoCore::AddLoadStat(VideoCore::LoadStat::BottomDraws, 1);\n"
@@ -376,6 +427,14 @@ EDITS = {
          "        mh4g_was_bottom = mh4g_bottom;\n"
          "    }\n"
          "    color_params.res_scale = mh4g_bottom ? 1u : resolution_scale_factor;\n"),
+        ("        std::tie(color_id, color_rect) = GetSurfaceSubRect(color_params, ScaleMatch::Exact, false);\n",
+         "        std::tie(color_id, color_rect) =\n"
+         "            mh4g_bottom ? mh4g_bottom_surface(color_params) // MH4 Genesis S5-06\n"
+         "                        : GetSurfaceSubRect(color_params, ScaleMatch::Exact, false);\n"),
+        ("        std::tie(depth_id, depth_rect) = GetSurfaceSubRect(depth_params, ScaleMatch::Exact, false);\n",
+         "        std::tie(depth_id, depth_rect) =\n"
+         "            mh4g_bottom ? mh4g_bottom_surface(depth_params) // MH4 Genesis S5-06\n"
+         "                        : GetSurfaceSubRect(depth_params, ScaleMatch::Exact, false);\n"),
         # S3-07: the load report.
         ("void RasterizerCache<T>::ValidateSurface(SurfaceId surface_id, PAddr addr, u32 size) {\n",
          "void RasterizerCache<T>::ValidateSurface(SurfaceId surface_id, PAddr addr, u32 size) {\n"
@@ -414,7 +473,12 @@ EDITS = {
          "                                            const SurfaceFlagBits& initial_flags) {\n",
          "SurfaceId RasterizerCache<T>::CreateSurface(const SurfaceParams& params,\n"
          "                                            const SurfaceFlagBits& initial_flags) {\n"
-         "    const VideoCore::LoadTimer mh4g_timer{VideoCore::LoadStat::Creates}; // MH4 Genesis S3-07\n"),
+         "    const VideoCore::LoadTimer mh4g_timer{VideoCore::LoadStat::Creates}; // MH4 Genesis S3-07\n"
+         "    if (VideoCore::mh4g_bottom_1x.load(std::memory_order_relaxed)) { // MH4 Genesis S5-06\n"
+         "        VideoCore::NoteBottomCreate(params.addr, params.width, params.height, params.stride,\n"
+         "                                    params.res_scale, static_cast<u32>(params.pixel_format),\n"
+         "                                    static_cast<u32>(params.type));\n"
+         "    }\n"),
     ],
     "src/video_core/gpu.cpp": [
         ('#include "video_core/video_core.h"\n\nnamespace VideoCore {\n',
