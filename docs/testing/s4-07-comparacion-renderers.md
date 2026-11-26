@@ -26,6 +26,12 @@ Los scripts:
 
 ## Preparación del director (una vez)
 
+**Antes que nada:** la PC del director es una laptop con dos GPU, una Intel UHD integrada y una RTX 5070 Laptop. Windows puede abrir los programas en la Intel, así que los dos tienen que correr en la RTX:
+- **Configuración de Windows › Sistema › Pantalla › Gráficos:** agregar `azahar.exe` y `MH4U.exe` con **Alto rendimiento**.
+- **En Azahar:** **Graphics › Physical device**, la RTX.
+- **En 4u-native:** **F1 › GPU**, la RTX.
+- **Energía:** el cargador enchufado y el modo de energía de Windows en el de máximo rendimiento.
+
 Mientras 4u-native arma el código del juego, se puede hacer todo lo demás.
 
 1. **Juego para 4u-native.**
@@ -89,7 +95,7 @@ Cerrar antes lo que use la GPU, como un navegador con video. Cada captura se hac
 | 4 | Punto fijo del mapa grande | 2× | `azahar-fijo-2x` | `4un-fijo-2x` |
 | 5 | El mismo lugar | 3× | `azahar-fijo-3x` | `4un-fijo-3x` |
 
-Primero las cinco de Azahar y después las cinco de 4u-native. La resolución se cambia en el mismo menú, sin moverse. Si 4u-native pide reiniciar, reiniciá y volvé al mismo lugar: la partida te deja donde aparece siempre. La captura a 6× existe porque una GPU de PC mucho más rápida que la X1 podría quedar casi ociosa a 2×, y entonces mandarían los costos fijos. A 6×, el costo por píxel pesa como en la consola.
+Primero las cinco de Azahar y después las cinco de 4u-native. Al final, se repite la primera de Azahar como `azahar-aldea-2x-b`. Si difiere más de un 10 % de la primera, la laptop cambió de ritmo por temperatura y hay que repetir. La resolución se cambia en el mismo menú, sin moverse. Si 4u-native pide reiniciar, reiniciá y volvé al mismo lugar: la partida te deja donde aparece siempre. La captura a 6× existe porque una GPU de PC mucho más rápida que la X1 podría quedar casi ociosa a 2×, y entonces mandarían los costos fijos. A 6×, el costo por píxel pesa como en la consola.
 
 **Al terminar:** pasale al agente los FPS de Azahar de cada captura.
 
@@ -110,5 +116,6 @@ El script empareja las capturas de la misma escena y resolución e imprime la pr
 - **La GPU de la PC no es la X1.** Lo que vale es la proporción entre los dos programas, no los milisegundos.
 - **Azahar de PC es la base sin lo nuestro.** Multiplica con la regla de Azahar, no con `zero`. En las GPU que tienen baricéntricas evita el *geometry shader* a su manera, sin los vectores de E59. En la X1 el híbrido usa `zero` y vectores, así que una proporción cercana a 1,5 se mira con ese descuento.
 - **4u-native presenta con OpenGL sobre Vulkan.** `MsGPUBusy` cuenta las dos APIs, porque mide por proceso.
-- **NVIDIA e Intel:** las notas de 4u-native 1.0.2 dicen que todavía no se probó en esas GPU. Si falla, se guarda su log (**F1 › System**) y se para.
+- **NVIDIA:** las notas de 4u-native 1.0.2 dicen que todavía no se probó en esas GPU. Si falla en la RTX, se guarda su log (**F1 › System**) y se para.
+- **Laptop con dos GPU:** si la pantalla está conectada a la Intel, cada cuadro se copia de la RTX a la Intel para mostrarse. Esa copia la pagan los dos programas por igual. Las GPU de laptop además cambian de reloj con la temperatura, y por eso se repite la primera captura al final.
 - **Privacidad:** las copias del juego y de la partida, el código generado y los CSV quedan en `artifacts/`, que no se versiona.
