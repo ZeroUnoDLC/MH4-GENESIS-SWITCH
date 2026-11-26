@@ -47,8 +47,10 @@ namespace MH4G {
 /// 1x (VideoCore::mh4g_bottom_1x): with the "Large top" layout the handheld shows it at 0.67x. A
 /// seventh --ab-states field, b1, picks it per state: 1 on, 0 off, -1 the run's own. The perf line
 /// says b1= (2: asked for, but off since its brake tripped), and `mh4g-b1` counts its draws, its
-/// changes of surface and the surfaces its lookups made since the previous report. The brake turns
-/// it off for the rest of the run if more than 250 surfaces are made between two reports.
+/// changes of surface and the surfaces its lookups made since the previous report. It applies only
+/// to the main pass (viewport 240x320) in the game's 240-wide scene target, so the title menu's
+/// 256x512 target and the bordered passes are left out, and a brake turns it off for the rest of
+/// the run if its lookups make more than 150 surfaces between two reports.
 /// `--shots LIST` (with --ab) captures both screens at the internal resolution LIST's seconds after
 /// each --ab switch (e.g. 2,20) and prints them on stdout as `mh4g-shot` lines, zstd in base64,
 /// which tools/mh4g_shots.py turns into PNGs and comparisons on the PC. `--shots-test render|send`

@@ -54,11 +54,14 @@ a time, each verified on the console:
   the vectors.
 - S5-06: VideoCore::mh4g_bottom_1x draws the bottom screen at scale 1 above 1x
   (docs/graphics/s5-06-pantalla-de-abajo-escala-1.md). The game draws it into the top screen's
-  240x400 target, rows 80-400, so RasterizerCache::GetFramebufferSurfaces tells it by its viewport,
-  240x320 (248x328 for its passes with a border), not by the target's size, which is what S4-01 got
-  wrong. The cache then keeps a second surface at scale 1 for the same memory, and the display
-  transfer blits it up to the top screen's scale. LoadStat counts its draws and its switches of
-  scale for the load report.
+  240x400 target, rows 80-400, so RasterizerCache::GetFramebufferSurfaces tells its main pass by
+  its 240x320 viewport in a 240-wide target, not by the target's size, which is what S4-01 got
+  wrong. Its draws ask for a surface the target's exact size at scale 1 (GetSurface), never
+  GetSurfaceSubRect's fallback, which copies the params of a larger surface (E68); the display
+  transfer blits it up to the top screen's scale. The title menu (a 256x512 target) and the
+  bordered passes (248x328) are left out, because they alternate with other draws on the same
+  memory and each switch makes the surface again (E69). LoadStat counts its draws, its switches
+  and its surfaces for the load report, and a brake turns it off if it makes too many.
 
 Reads the pinned Dekopon files from git (HEAD of the tree given), applies anchored edits and
 writes a unified diff relative to the tree's root. Every anchor must occur exactly once.
@@ -198,8 +201,9 @@ inline std::atomic<bool> mh4g_bottom_1x{false};
 // S5-06's brake and diagnosis. In the first console run the cache made ~300 more surfaces than a
 // plain 1x to 2x switch within a second, and the GPU ran out of memory. While the mode is on,
 // CreateSurface calls NoteBottomCreate: it prints the first 24 surfaces the bottom screen's lookups
-// make (mh4g_bottom_lookup), and if more than 250 surfaces of any kind are made between two load
-// reports it turns the mode off for the rest of the run (mh4g_bottom_tripped) and says so once.
+// make (mh4g_bottom_lookup), and if those lookups make more than 150 between two load reports it
+// turns the mode off for the rest of the run (mh4g_bottom_tripped) and says so once. Other
+// surfaces do not count: loading the game alone makes hundreds a second.
 inline std::atomic<bool> mh4g_bottom_tripped{false};
 inline thread_local bool mh4g_bottom_lookup = false;
 void NoteBottomCreate(u32 addr, u32 width, u32 height, u32 stride, u32 res_scale, u32 format,
@@ -302,24 +306,25 @@ u64 TakeLoadStat(LoadStat stat) {
     return g_load_stats[static_cast<std::size_t>(stat)].exchange(0, std::memory_order_relaxed);
 }
 
-// MH4 Genesis S5-06: see mh4g_bottom_tripped. Creates counts every CreateSurface since the last
-// load report, so it is the window the brake looks at.
+// MH4 Genesis S5-06: see mh4g_bottom_tripped. BottomCreates counts the bottom screen's lookups'
+// surfaces since the last load report, so it is the window the brake looks at.
 void NoteBottomCreate(u32 addr, u32 width, u32 height, u32 stride, u32 res_scale, u32 format,
                       u32 type) {
     static std::atomic<u32> printed{0};
-    if (mh4g_bottom_lookup) {
-        AddLoadStat(LoadStat::BottomCreates, 1);
-        if (printed.fetch_add(1, std::memory_order_relaxed) < 24) {
-            std::printf("mh4g-b1 create addr=%08x %ux%u stride=%u scale=%u format=%u type=%u\\n",
-                        addr, width, height, stride, res_scale, format, type);
-            std::fflush(stdout);
-        }
+    if (!mh4g_bottom_lookup) {
+        return;
     }
-    const u64 made =
-        g_load_stats[static_cast<std::size_t>(LoadStat::Creates)].load(std::memory_order_relaxed);
-    if (made > 250 && !mh4g_bottom_tripped.exchange(true, std::memory_order_relaxed)) {
-        std::printf("mh4g: S5-06 off for the rest of the run: %llu surfaces made since the last "
-                    "report\\n",
+    AddLoadStat(LoadStat::BottomCreates, 1);
+    if (printed.fetch_add(1, std::memory_order_relaxed) < 24) {
+        std::printf("mh4g-b1 create addr=%08x %ux%u stride=%u scale=%u format=%u type=%u\\n", addr,
+                    width, height, stride, res_scale, format, type);
+        std::fflush(stdout);
+    }
+    const u64 made = g_load_stats[static_cast<std::size_t>(LoadStat::BottomCreates)].load(
+        std::memory_order_relaxed);
+    if (made > 150 && !mh4g_bottom_tripped.exchange(true, std::memory_order_relaxed)) {
+        std::printf("mh4g: S5-06 off for the rest of the run: the bottom screen made %llu surfaces "
+                    "since the last report\\n",
                     static_cast<unsigned long long>(made));
         std::fflush(stdout);
     }
@@ -398,11 +403,17 @@ EDITS = {
          "    // FramebufferHelper scales the viewport and the scissor by that surface's scale.\n"
          "    const u32 mh4g_vp_w = static_cast<u32>(viewport_rect.GetWidth());\n"
          "    const u32 mh4g_vp_h = static_cast<u32>(viewport_rect.GetHeight());\n"
+         "    // Only the main pass (viewport 240x320) in the game's 240-wide scene target: the title\n"
+         "    // menu draws into a 256x512 target and alternates the bottom screen's draws with others\n"
+         "    // on the same memory, so each switch would drop the scale-1 surface and make it again\n"
+         "    // (the second console run: 249 surfaces in a second). The bordered passes (248x328) are\n"
+         "    // left out too: ~0.3 ms at 2x, on memory the top screen's bordered passes also use.\n"
          "    const bool mh4g_bottom =\n"
          "        resolution_scale_factor > 1 &&\n"
          "        VideoCore::mh4g_bottom_1x.load(std::memory_order_relaxed) &&\n"
          "        !VideoCore::mh4g_bottom_tripped.load(std::memory_order_relaxed) &&\n"
-         "        ((mh4g_vp_w == 240 && mh4g_vp_h == 320) || (mh4g_vp_w == 248 && mh4g_vp_h == 328));\n"
+         "        mh4g_vp_w == 240 && mh4g_vp_h == 320 && framebuffer_width == 240 &&\n"
+         "        framebuffer_height >= 320;\n"
          "    // A surface the size of the target itself, found again by an exact match. Not\n"
          "    // GetSurfaceSubRect, whose fallback copies the params of the largest surface that holds\n"
          "    // the target at another scale: the first console run made ~300 surfaces in a second.\n"

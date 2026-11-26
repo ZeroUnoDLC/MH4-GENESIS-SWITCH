@@ -41,6 +41,12 @@ La corrección cambia tres cosas:
 - **Diagnóstico:** se imprimen las primeras 24 superficies que crean esas búsquedas.
 - **Freno:** si se crean más de 250 superficies de cualquier tipo entre dos informes, el modo se apaga hasta el final de la sesión.
 
+## Segunda prueba (E69)
+
+La superficie a medida funciona: las búsquedas crean superficies del tamaño del destino. Pero en el menú del juego, que dibuja en un destino de 256×512, los dibujos de la pantalla de abajo se alternan con otros sobre la misma memoria. Cada alternancia descarta la superficie a escala 1 y la vuelve a crear: 249 en un segundo, hasta que saltó el freno.
+
+La regla queda limitada a la pasada principal (viewport 240×320) en el destino de 240 de ancho de las escenas del juego. También quedan afuera las pasadas con borde (248×328): valen ~0,3 ms a 2× y comparten memoria con las de arriba. El freno cuenta sólo las superficies de la pantalla de abajo. En la aldea, E68 mostró los dibujos de abajo seguidos, así que se espera a lo sumo una o dos superficies recreadas por cuadro: la de arriba invalida entera a la de escala 1.
+
 ## Alternativas
 
 | | Qué cambia | A favor | En contra |
