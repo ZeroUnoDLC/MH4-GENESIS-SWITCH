@@ -1,6 +1,6 @@
 # Trabajo en MH4 Genesis
 
-1. Lee la fila activa en el [sprint vigente](docs/roadmap/SPRINT-04.md) y el último [experimento](docs/EXPERIMENTOS.md). Abre únicamente la sección técnica vinculada a tu tarea. Usa el plan completo para decisiones que afecten a más de un módulo.
+1. Lee la fila activa en el [sprint vigente](docs/roadmap/SPRINT-05.md) y el último [experimento](docs/EXPERIMENTOS.md). Abre únicamente la sección técnica vinculada a tu tarea. Usa el plan completo para decisiones que afecten a más de un módulo.
 2. Toma una tarea desbloqueada, declara el identificador y trabaja en una rama corta. Los encargos son independientes de la marca del modelo. Usa por defecto el modelo económico que tenga acceso al código y al compilador.
 3. Fija revisión, configuración y entrada. Conserva los cambios de otros agentes. Ejecuta la prueba de aceptación y anota si se ejecutó en PC, en una compilación cruzada o en hardware. Un test omitido queda pendiente.
 4. Entrega una nota de cinco líneas con tarea y estado, cambio, comando, resultado y siguiente dependencia. Si un fallo persiste, incluye primer error reproducible, versión y la hipótesis ya descartada. El revisor repite la prueba que distingue el cambio de la referencia.

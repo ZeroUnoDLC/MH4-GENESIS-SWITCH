@@ -2,10 +2,17 @@
 
 Proyecto de port progresivo de Monster Hunter 4 Ultimate a Nintendo Switch 1. El objetivo inicial es ejecutar una cacería a 30 FPS estables, a resolución interna original y frecuencias normales. La revisión inicial de las fuentes se realizó el 19 de noviembre de 2026. El relevo para ejecución se preparó el 20 de noviembre.
 
-**Empieza por el [sprint 4](docs/roadmap/SPRINT-04.md).** La ruta es **híbrida** ([ADR 001](docs/decisions/ADR-001-base-de-integracion.md)): Dekopon conserva su sistema y sólo cambia la CPU por el código del juego traducido por MH4UltimateDC. Este es el estado al 24 de noviembre de 2026:
+**Empieza por el [sprint 5](docs/roadmap/SPRINT-05.md).** La ruta es **híbrida** ([ADR 001](docs/decisions/ADR-001-base-de-integracion.md), revisada el 26 de noviembre): Dekopon conserva su sistema y sólo cambia la CPU por el código del juego traducido por MH4UltimateDC. Este es el estado al 26 de noviembre de 2026:
 - **El juego corre en la Switch:** arranque, aldea, menús, guardado y misiones. Lo hace con las 40 562 funciones traducidas y sin paradas del modo estricto (G08, E22; E41).
+- **A 2×, 30 cuadros parejos** en la aldea quieta, en el punto fijo del mapa grande y peleando con un monstruo grande (E60, E61). Lo logran la multiplicación `fmulz` en los *shaders* de vértices (E56, E57) y la iluminación por fragmento sin *geometry shader* (E59). Caminando por la aldea, algunas vistas todavía se pasan.
+- **Hacia 3×:** un cuadro de la aldea cuesta 57 ms de GPU, y 30 parejos piden 33. El costo es por píxel: geometría iluminada, postproceso y partículas (E62–E65). El sprint 5 compara los *renderers* y ataca ese costo.
+
+<details><summary>Estado al 24 de noviembre</summary>
+
 - **A 1×, tiempo real con 30 cuadros parejos** en la aldea y en el mapa grande. Lo logran la CPU emulada al 100 % y el tope de FPS del propio juego en 29,92, a través de sus puntos de enganche (E52, E53; [4u-native](docs/research/4u-native.md)). Jugando, el p99 es de 38 ms.
-- **Hacia 3×:** a 3×, un cuadro del mapa grande cuesta ~65 ms de GPU, y buena parte no depende de la resolución (E51–E53). El sprint 4 apunta a 2× a 30 FPS parejos.
+- **Hacia 3×:** a 3×, un cuadro del mapa grande cuesta ~65 ms de GPU, y buena parte no depende de la resolución (E51–E53).
+
+</details>
 
 <details><summary>Estado al 23 de noviembre</summary>
 
@@ -19,7 +26,7 @@ El NRO se lanza desde el PC con [nxlink](docs/testing/lanzamiento-remoto.md). Lo
 | Para qué | Documento |
 |---|---|
 | Decidir arquitectura, prioridades, riesgos y criterios de éxito | [Plan maestro en 20 secciones](docs/PLAN.md) |
-| Asignar trabajo con el mínimo contexto | [Sprint y encargos copiables](docs/roadmap/SPRINT-04.md) |
+| Asignar trabajo con el mínimo contexto | [Sprint y encargos copiables](docs/roadmap/SPRINT-05.md) |
 | Revisar decisiones de arquitectura | [ADR 001](docs/decisions/ADR-001-base-de-integracion.md), [ADR 002](docs/decisions/ADR-002-sincronizacion-gpu-asincrona.md) y [ADR 003](docs/decisions/ADR-003-fastmem-codigo-traducido.md) |
 | Comparar rendimiento | [La aldea, escena de referencia](docs/performance/aldea.md) |
 | Ver lo probado y lo pendiente | [Registro de experimentos](docs/EXPERIMENTOS.md) |
