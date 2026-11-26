@@ -1331,26 +1331,26 @@ std::optional<std::pair<u64, Shader* const>> ShaderDiskCache::UseFragmentShader(
         # S4-06: the ablation A/B (VideoCore::mh4g_fs_knockout): its fragment shaders get keys of
         # their own and stay out of the disk cache, with their pipelines.
         ("    const bool mh4g_vectors = mh4g_fs.first;\n"
-         "    const bool mh4g_keep = mh4g_fs.second == 0;\n"
-         "    const auto fs_config_hash = fs_config.Hash() ^ mh4g_fs.second;\n",
+         "    const bool mh4g_keep = mh4g_fs_salt == 0;\n"
+         "    const auto fs_config_hash = fs_config.Hash() ^ mh4g_fs_salt;\n",
          "    const bool mh4g_vectors = mh4g_fs.first;\n"
          "#ifdef DEKOPON_PROFILING\n"
          "    // MH4 Genesis S4-06: the parts the ablation A/B leaves out (VideoCore::mh4g_fs_knockout),\n"
          "    // read once, here, under a key of their own that the disk cache does not keep.\n"
          "    const u32 mh4g_knockout = VideoCore::mh4g_fs_knockout.load(std::memory_order_relaxed);\n"
-         "    const bool mh4g_keep = mh4g_fs.second == 0 && mh4g_knockout == 0;\n"
+         "    const bool mh4g_keep = mh4g_fs_salt == 0 && mh4g_knockout == 0;\n"
          "    const auto fs_config_hash =\n"
-         "        fs_config.Hash() ^ mh4g_fs.second ^ (u64{mh4g_knockout} * 0xD6E8FEB86659FD93ull);\n"
+         "        fs_config.Hash() ^ mh4g_fs_salt ^ (u64{mh4g_knockout} * 0xD6E8FEB86659FD93ull);\n"
          "#else\n"
-         "    const bool mh4g_keep = mh4g_fs.second == 0;\n"
-         "    const auto fs_config_hash = fs_config.Hash() ^ mh4g_fs.second;\n"
+         "    const bool mh4g_keep = mh4g_fs_salt == 0;\n"
+         "    const auto fs_config_hash = fs_config.Hash() ^ mh4g_fs_salt;\n"
          "#endif\n"),
         ("        parent.shader_workers.QueueWork([fs_config, user, this, &shader, fs_config_hash,\n"
-         "                                         mh4g_vectors, mh4g_keep]() {\n"
+         "                                         mh4g_vectors, mh4g_keep, mh4g_shadow_fast]() {\n"
          "            std::vector<u32> spirv;\n"
          "            Pica::Shader::mh4g_normal_vectors = mh4g_vectors; // MH4 Genesis S4-03\n",
          "        parent.shader_workers.QueueWork([fs_config, user, this, &shader, fs_config_hash,\n"
-         "                                         mh4g_vectors, mh4g_keep\n"
+         "                                         mh4g_vectors, mh4g_keep, mh4g_shadow_fast\n"
          "#ifdef DEKOPON_PROFILING\n"
          "                                         , mh4g_knockout\n"
          "#endif\n"
@@ -1361,9 +1361,11 @@ std::optional<std::pair<u64, Shader* const>> ShaderDiskCache::UseFragmentShader(
          "            Pica::Shader::mh4g_fs_knockout = mh4g_knockout; // MH4 Genesis S4-06\n"
          "#endif\n"),
         ("            Pica::Shader::mh4g_normal_vectors = false;\n"
+         "            Pica::Shader::mh4g_shadow_branchless = false;\n"
          "\n"
          "            if (user.IsCacheable() && mh4g_keep) {\n",
          "            Pica::Shader::mh4g_normal_vectors = false;\n"
+         "            Pica::Shader::mh4g_shadow_branchless = false;\n"
          "#ifdef DEKOPON_PROFILING\n"
          "            Pica::Shader::mh4g_fs_knockout = 0;\n"
          "#endif\n"

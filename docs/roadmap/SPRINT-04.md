@@ -14,21 +14,20 @@
 
 ## Encargo para copiar ahora
 
-> **Director + agente.** S4-06b, A/B de apagado por partes, sólo en el perfilador: el NRO del perfilador de S4-06b con
-> `--cpu recomp --perf --async-shaders --fps-cap 29.92 --cpu-clock 100 --ab 30 --ab-res 2 --ab-states 100/29.92/1/-1/-1/0,100/29.92/1/-1/-1/1,100/29.92/1/-1/-1/2,100/29.92/1/-1/-1/4,100/29.92/1/-1/-1/8,100/29.92/1/-1/-1/16`.
-> - **El A/B:** a 2×, cada 30 s, los *fragment shaders* apagan una parte. 0 es la base, 1 la sombra de la iluminación, 2 sus LUT, 4 la niebla, 8 toda la iluminación por fragmento y 16 la textura procedural.
-> - **La imagen se ve mal a propósito** en los estados 1–16: es para medir, no para jugar.
-> - **Arranque:** cambió un archivo de la versión de la caché, así que el primer arranque regenera los *shaders* y tarda más.
-> - **Antes de empezar:** reposo automático en "Nunca", y no apagar la pantalla.
+> **Director + agente.** S4-06c, la sombra sin ramas: el NRO del perfilador de S4-06c con
+> `--cpu recomp --perf --async-shaders --fps-cap 29.92 --cpu-clock 100 --ab 30 --ab-res 2,3 --ab-states 100/29.92/1/-1/-1/0/0,100/29.92/1/-1/-1/0/1 --shots 2,20`.
+> - **El A/B:** a 2× y 3×, cada 30 s, la sombra `Shadow2D` se lee como en Dekopon (cada texel en su rama) y sin ramas, con capturas a los 2 s y a los 20 s de cada estado. Las dos formas deben dar la misma imagen.
+> - **Arranque:** cambiaron archivos de la versión de la caché, así que el primer arranque regenera los *shaders* y tarda más.
+> - **Antes de empezar:** el *hotspot* encendido, el reposo automático en "Nunca" y la pantalla sin apagar. Al terminar, apagar el *hotspot*: interfiere con WireGuard.
 >
 > El director:
-> 1. **Aldea:** 1 min a 1×. Después, quieto a 2× y mirando hacia el mismo lado: 6 min (dos ciclos).
-> 2. **Punto fijo** del mapa grande: quieto a 2×, 6 min.
+> 1. **Aldea:** 1 min a 1×. Después, quieto y mirando hacia el mismo lado: 4 min a 2× y 2 min a 3×.
+> 2. **Punto fijo** del mapa grande: quieto, 4 min a 2× y 2 min a 3×.
 > 3. "Native (1x)" antes de salir.
 >
-> Al subir de 1× a 2×, si falta la pantalla de abajo, bajar a 1× y volver a subir (S4-05).
+> Al subir de resolución, si falta la pantalla de abajo, bajar a 1× y volver a subir (S4-05).
 >
-> **Criterio:** los ms de GPU por cuadro que ahorra cada parte, para optimizar primero la más cara sin cambiar la imagen.
+> **Criterio:** la misma imagen (capturas dentro de la línea de base) y menos ms de GPU por cuadro. Si gana, la lectura sin ramas pasa a ser la de por defecto, como `zero` en S4-02c.
 >
 > **Director.** Mientras tanto, se juega y se mide con el NRO de S3-12: `--cpu recomp --perf --async-shaders --fps-cap 29.92 --cpu-clock 100`. Esas sesiones dan la tercera pasada de nivel 7 (aldea y una misión) y la lista de G09 (S3-04).
 >

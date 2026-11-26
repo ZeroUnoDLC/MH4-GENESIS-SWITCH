@@ -816,7 +816,7 @@
          }
 --- a/src/video_core/gpu_thread.h
 +++ b/src/video_core/gpu_thread.h
-@@ -297,4 +297,48 @@
+@@ -305,4 +305,48 @@
      return mode == (accurate_mul ? 2 : 0) ? 0 : 0xC2B2AE3D27D4EB4Full * (u64{mode} + 1);
  }
  
@@ -1400,20 +1400,20 @@
  std::optional<std::pair<u64, Shader* const>> ShaderDiskCache::UseFragmentShader(
      const Pica::RegsInternal& regs, const Pica::Shader::UserConfig& user) {
  
-@@ -247,19 +347,47 @@
-     const std::pair<bool, u64> mh4g_fs =
-         Mh4gFsGsFor(fs_config, VideoCore::mh4g_gs.load(std::memory_order_relaxed), parent.profile.has_fragment_shader_barycentric);
+@@ -253,19 +353,47 @@
+         fs_config.texture.texture0_type.Value() == Pica::TexturingRegs::TextureConfig::Shadow2D;
+     const u64 mh4g_fs_salt = mh4g_fs.second ^ (mh4g_shadow_fast ? 0x5348414457424C53ull : 0);
      const bool mh4g_vectors = mh4g_fs.first;
 +#ifdef DEKOPON_PROFILING
 +    // MH4 Genesis S4-06: the parts the ablation A/B leaves out (VideoCore::mh4g_fs_knockout),
 +    // read once, here, under a key of their own that the disk cache does not keep.
 +    const u32 mh4g_knockout = VideoCore::mh4g_fs_knockout.load(std::memory_order_relaxed);
-+    const bool mh4g_keep = mh4g_fs.second == 0 && mh4g_knockout == 0;
++    const bool mh4g_keep = mh4g_fs_salt == 0 && mh4g_knockout == 0;
 +    const auto fs_config_hash =
-+        fs_config.Hash() ^ mh4g_fs.second ^ (u64{mh4g_knockout} * 0xD6E8FEB86659FD93ull);
++        fs_config.Hash() ^ mh4g_fs_salt ^ (u64{mh4g_knockout} * 0xD6E8FEB86659FD93ull);
 +#else
-     const bool mh4g_keep = mh4g_fs.second == 0;
-     const auto fs_config_hash = fs_config.Hash() ^ mh4g_fs.second;
+     const bool mh4g_keep = mh4g_fs_salt == 0;
+     const auto fs_config_hash = fs_config.Hash() ^ mh4g_fs_salt;
 +#endif
      const auto [it, new_shader] = fragment_shaders.try_emplace(fs_config_hash, parent.instance);
      auto& shader = it->second;
@@ -1435,8 +1435,8 @@
  
          VideoCore::NotifyShaderCompileBegin();
          parent.shader_workers.QueueWork([fs_config, user, this, &shader, fs_config_hash,
--                                         mh4g_vectors, mh4g_keep]() {
-+                                         mh4g_vectors, mh4g_keep
+-                                         mh4g_vectors, mh4g_keep, mh4g_shadow_fast]() {
++                                         mh4g_vectors, mh4g_keep, mh4g_shadow_fast
 +#ifdef DEKOPON_PROFILING
 +                                         , mh4g_knockout
 +#endif
@@ -1446,21 +1446,21 @@
 +#ifdef DEKOPON_PROFILING
 +            Pica::Shader::mh4g_fs_knockout = mh4g_knockout; // MH4 Genesis S4-06
 +#endif
+             Pica::Shader::mh4g_shadow_branchless = mh4g_shadow_fast; // MH4 Genesis S4-06
              const bool use_spirv = parent.profile.vk_use_spirv_generator;
              if (use_spirv && !fs_config.UsesSpirvIncompatibleConfig()) {
-                 spirv = SPIRV::GenerateFragmentShader(fs_config, parent.profile);
-@@ -272,6 +400,9 @@
-             }
+@@ -280,6 +408,9 @@
              shader.MarkDone();
              Pica::Shader::mh4g_normal_vectors = false;
+             Pica::Shader::mh4g_shadow_branchless = false;
 +#ifdef DEKOPON_PROFILING
 +            Pica::Shader::mh4g_fs_knockout = 0;
 +#endif
  
              if (user.IsCacheable() && mh4g_keep) {
                  // Only cache to disk if the user config is cacheable
-@@ -369,7 +500,12 @@
-         VideoCore::mh4g_gs.load(std::memory_order_relaxed) == VideoCore::GsVectors &&
+@@ -378,7 +509,12 @@
+         VideoCore::mh4g_shadow.load(std::memory_order_relaxed) == 0 &&
          VideoCore::MulSalt(VideoCore::MulMode(parent.profile.enable_accurate_mul),
                             parent.profile.enable_accurate_mul) == 0;
 +#ifdef DEKOPON_PROFILING
@@ -1474,7 +1474,7 @@
          PLConfigEntry entry{
 --- a/src/video_core/shader/generator/profile.h
 +++ b/src/video_core/shader/generator/profile.h
-@@ -57,4 +57,10 @@
+@@ -57,6 +57,12 @@
  // Dekopon's.
  inline thread_local bool mh4g_normal_vectors = false;
  
@@ -1484,7 +1484,9 @@
 +inline thread_local u32 mh4g_fs_knockout = 0;
 +#endif
 +
- } // namespace Pica::Shader
+ // MH4 Genesis S4-06: set by the Vulkan shader cache on the thread that generates a fragment shader
+ // for VideoCore::mh4g_shadow 1: the Shadow2D map's four texels read without branches.
+ inline thread_local bool mh4g_shadow_branchless = false;
 --- a/src/video_core/shader/generator/spv_fs_shader_gen.cpp
 +++ b/src/video_core/shader/generator/spv_fs_shader_gen.cpp
 @@ -16,6 +16,17 @@
@@ -1533,7 +1535,7 @@
          shadow = OpFunctionCall(vec_ids.Get(4), sample_tex_unit_func[lighting.shadow_selector]);
          if (lighting.shadow_invert) {
              shadow = OpFSub(vec_ids.Get(4), ConstF32(1.f, 1.f, 1.f, 1.f), shadow);
-@@ -1075,6 +1089,9 @@
+@@ -1091,6 +1105,9 @@
  }
  
  Id FragmentModule::ProcTexSampler() {
@@ -1543,7 +1545,7 @@
      // Define noise tables at the beginning of the function
      if (config.proctex.noise_enable) {
          noise1d_table =
-@@ -1306,6 +1323,9 @@
+@@ -1322,6 +1339,9 @@
  }
  
  Id FragmentModule::LookupLightingLUT(Id lut_index, Id index, Id delta) {

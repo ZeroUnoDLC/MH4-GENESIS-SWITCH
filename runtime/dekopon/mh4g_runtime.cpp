@@ -281,7 +281,8 @@ constexpr float AB_CAP = 59.831f / 2; // two VBlanks of the emulated LCD a frame
 // and the tangent instead of the quaternion (S4-03, the default since E59), -1 the run's own, mul
 // (S4-02) the vertex shaders' multiplication: 0 plain, 1 the PICA's rule, 2 zero, -1 the run's own.
 // ko (S4-06, profiler builds): the parts the fragment shaders leave out for the ablation A/B, as
-// VideoCore::mh4g_fs_knockout's bits (0 none).
+// VideoCore::mh4g_fs_knockout's bits (0 none); sh (S4-06) how the fragment shaders read the Shadow2D
+// map: 0 Dekopon's branches, 1 without branches, -1 the run's own (VideoCore::mh4g_shadow).
 struct AbState {
     int clock;
     float cap;
@@ -289,6 +290,7 @@ struct AbState {
     int gs;
     int mul;
     unsigned knockout;
+    int shadow = -1;
 };
 std::vector<AbState> g_ab_states = {{0, 0.0f, true, -1, -1},
                                     {100, AB_CAP, true, -1, -1},
@@ -346,10 +348,15 @@ bool ParseAbStates(const char* text) {
         int gs = -1;
         int mul = -1;
         unsigned knockout = 0;
+        int shadow = -1;
         int used = 0;
-        if (std::sscanf(p, "%d/%f/%d/%d/%d/%u%n", &state.clock, &state.cap, &filters, &gs, &mul,
-                        &knockout, &used) == 6) {
-            // all six fields
+        if (std::sscanf(p, "%d/%f/%d/%d/%d/%u/%d%n", &state.clock, &state.cap, &filters, &gs, &mul,
+                        &knockout, &shadow, &used) == 7) {
+            // all seven fields
+        } else if (shadow = -1, used = 0,
+                   std::sscanf(p, "%d/%f/%d/%d/%d/%u%n", &state.clock, &state.cap, &filters, &gs,
+                               &mul, &knockout, &used) == 6) {
+            // six fields
         } else if (std::sscanf(p, "%d/%f/%d/%d/%d%n", &state.clock, &state.cap, &filters, &gs,
                                &mul, &used) != 5) {
             knockout = 0;
@@ -368,6 +375,7 @@ bool ParseAbStates(const char* text) {
         state.gs = gs >= 0 && gs <= 2 ? gs : -1;
         state.mul = mul >= 0 && mul <= 2 ? mul : -1;
         state.knockout = knockout;
+        state.shadow = shadow >= 0 && shadow <= 1 ? shadow : -1;
         states.push_back(state);
         p += used;
         if (*p == ',') {
@@ -550,7 +558,7 @@ int BaseClock() {
 }
 
 void ApplyState(Core::System& system, int clock, float cap, bool filters, int gs, int mul,
-                unsigned knockout) {
+                unsigned knockout, int shadow) {
     g_ab_clock = clock > 0 ? clock
                            : static_cast<int>(Settings::values.cpu_clock_percentage.GetValue());
     system.CoreTiming().UpdateClockSpeed(static_cast<u32>(g_ab_clock));
@@ -560,6 +568,7 @@ void ApplyState(Core::System& system, int clock, float cap, bool filters, int gs
     VideoCore::mh4g_gs.store(geometry, std::memory_order_relaxed);
     VideoCore::mh4g_mul.store(mul >= 0 ? mul : g_mul, std::memory_order_relaxed);
     VideoCore::mh4g_fs_knockout.store(knockout, std::memory_order_relaxed);
+    VideoCore::mh4g_shadow.store(shadow >= 0 ? shadow : 0, std::memory_order_relaxed);
 }
 
 /// S4-02: the multiplication the vertex shaders use now (VideoCore::MulMode).
@@ -571,18 +580,20 @@ void ApplyAb(Core::System& system, int state) {
     const AbState& s = g_ab_states[static_cast<std::size_t>(state)];
     g_ab_state = state;
     g_shot_next = 0;
-    ApplyState(system, s.clock, s.cap, s.filters, s.gs, s.mul, s.knockout);
+    ApplyState(system, s.clock, s.cap, s.filters, s.gs, s.mul, s.knockout, s.shadow);
     std::printf("mh4g: ab state %d: clk=%d cap=%.2f heavy filters %s, geometry shader %s, "
-                "multiplication %s, knockout %u\n",
+                "multiplication %s, knockout %u, shadow %s\n",
                 state, g_ab_clock, static_cast<double>(Hooks::FrameCap()),
                 s.filters ? "drawn" : "skipped", GsName(GsNow()), MulName(MulNow()),
-                s.knockout);
+                s.knockout,
+                VideoCore::mh4g_shadow.load(std::memory_order_relaxed) == 1 ? "branchless"
+                                                                             : "dekopon");
     std::fflush(stdout);
 }
 
 /// Outside --ab (and with --ab-res at another resolution): the run's own settings.
 void ApplyBase(Core::System& system) {
-    ApplyState(system, BaseClock(), g_fps_cap, !g_no_filters, -1, -1, 0);
+    ApplyState(system, BaseClock(), g_fps_cap, !g_no_filters, -1, -1, 0, -1);
     std::printf("mh4g: base state: clk=%d cap=%.2f heavy filters %s, geometry shader %s, "
                 "multiplication %s\n",
                 g_ab_clock, static_cast<double>(Hooks::FrameCap()),
@@ -959,7 +970,7 @@ void ParseArgs(int argc, char* argv[]) {
             g_shot_test = std::strcmp(name, "render") == 0 ? 1 : std::strcmp(name, "send") == 0 ? 2 : 0;
         } else if (std::strcmp(argv[i], "--ab-states") == 0 && i + 1 < argc) {
             if (!ParseAbStates(argv[++i])) {
-                std::printf("mh4g: --ab-states '%s' is not clk/cap/filters[/gs[/mul[/ko]]][,...];"
+                std::printf("mh4g: --ab-states '%s' is not clk/cap/filters[/gs[/mul[/ko[/sh]]]][,...];"
                             "keeping the four default states\n", argv[i]);
             }
         }
@@ -1015,14 +1026,16 @@ void AfterRunLoop(Core::System& system) {
     const int clock = g_ab_started ? g_ab_clock : BaseClock();
     std::printf("perf speed=%.0f%% vblank_fps=%.1f game_fps=%.1f vblank_ms=%.2f svc_ms=%.2f "
                 "ipc_ms=%.2f gpu_ms=%.2f swap_ms=%.2f rest_ms=%.2f cpu_ms=%.2f other_ms=%.2f "
-                "heap_mib=%zu res=%u clk=%d cap=%.1f fxd=%u fxs=%u ab=%d gs=%d mul=%d ko=%u\n",
+                "heap_mib=%zu res=%u clk=%d cap=%.1f fxd=%u fxs=%u ab=%d gs=%d mul=%d ko=%u "
+                "sh=%d\n",
                 r.emulation_speed * 100.0, r.system_fps, r.game_fps, r.time_vblank_interval * ms,
                 r.time_hle_svc * ms, r.time_hle_ipc * ms, r.time_gpu * ms, r.time_swap * ms,
                 r.time_remaining * ms, r.time_cpu * ms, (r.time_remaining - r.time_cpu) * ms,
                 heap.in_use, Settings::values.resolution_factor.GetValue(), clock,
                 static_cast<double>(Hooks::FrameCap()), fx.drawn, fx.skipped,
                 g_ab_started ? g_ab_state : -1,
-                GsNow(), MulNow(), VideoCore::mh4g_fs_knockout.load(std::memory_order_relaxed));
+                GsNow(), MulNow(), VideoCore::mh4g_fs_knockout.load(std::memory_order_relaxed),
+                VideoCore::mh4g_shadow.load(std::memory_order_relaxed));
     PrintFrameTimes();
     PrintLoad();
     std::fflush(stdout);
