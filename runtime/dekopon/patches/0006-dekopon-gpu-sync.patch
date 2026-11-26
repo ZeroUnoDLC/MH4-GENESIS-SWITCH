@@ -1,6 +1,6 @@
 --- a/src/video_core/gpu_thread.h
 +++ b/src/video_core/gpu_thread.h
-@@ -182,4 +182,140 @@
+@@ -182,4 +182,143 @@
      std::thread thread;
  };
  
@@ -133,9 +133,12 @@
 +// plain 1x to 2x switch within a second, and the GPU ran out of memory. While the mode is on,
 +// CreateSurface calls NoteBottomCreate: it prints the first 24 surfaces the bottom screen's lookups
 +// make (mh4g_bottom_lookup), and if those lookups make more than 150 between two load reports it
-+// turns the mode off for the rest of the run (mh4g_bottom_tripped) and says so once. Other
-+// surfaces do not count: loading the game alone makes hundreds a second.
-+inline std::atomic<bool> mh4g_bottom_tripped{false};
++// pauses the mode for 15 reports (mh4g_bottom_pause, which the hybrid counts down at each report)
++// and says so. Other surfaces do not count: loading the game alone makes hundreds a second. The
++// title menu trips it (E69: it alternates the bottom screen's draws with others on the same
++// 256x512 target, so each switch drops the scale-1 surface and makes it again); a pause instead of
++// an end lets the mode come back in the village.
++inline std::atomic<u32> mh4g_bottom_pause{0};
 +inline thread_local bool mh4g_bottom_lookup = false;
 +void NoteBottomCreate(u32 addr, u32 width, u32 height, u32 stride, u32 res_scale, u32 format,
 +                      u32 type);
@@ -253,7 +256,7 @@
 +    return g_load_stats[static_cast<std::size_t>(stat)].exchange(0, std::memory_order_relaxed);
 +}
 +
-+// MH4 Genesis S5-06: see mh4g_bottom_tripped. BottomCreates counts the bottom screen's lookups'
++// MH4 Genesis S5-06: see mh4g_bottom_pause. BottomCreates counts the bottom screen's lookups'
 +// surfaces since the last load report, so it is the window the brake looks at.
 +void NoteBottomCreate(u32 addr, u32 width, u32 height, u32 stride, u32 res_scale, u32 format,
 +                      u32 type) {
@@ -269,8 +272,8 @@
 +    }
 +    const u64 made = g_load_stats[static_cast<std::size_t>(LoadStat::BottomCreates)].load(
 +        std::memory_order_relaxed);
-+    if (made > 150 && !mh4g_bottom_tripped.exchange(true, std::memory_order_relaxed)) {
-+        std::printf("mh4g: S5-06 off for the rest of the run: the bottom screen made %llu surfaces "
++    if (made > 150 && mh4g_bottom_pause.exchange(15, std::memory_order_relaxed) == 0) {
++        std::printf("mh4g: S5-06 paused for 15 reports: the bottom screen made %llu surfaces "
 +                    "since the last report\n",
 +                    static_cast<unsigned long long>(made));
 +        std::fflush(stdout);
@@ -298,7 +301,7 @@
  #include "video_core/pica/regs_external.h"
  #include "video_core/pica/regs_internal.h"
  #include "video_core/rasterizer_cache/rasterizer_cache_base.h"
-@@ -732,7 +733,48 @@
+@@ -732,7 +733,45 @@
  
      SurfaceParams color_params;
      color_params.is_tiled = true;
@@ -310,17 +313,14 @@
 +    // FramebufferHelper scales the viewport and the scissor by that surface's scale.
 +    const u32 mh4g_vp_w = static_cast<u32>(viewport_rect.GetWidth());
 +    const u32 mh4g_vp_h = static_cast<u32>(viewport_rect.GetHeight());
-+    // Only the main pass (viewport 240x320) in the game's 240-wide scene target: the title
-+    // menu draws into a 256x512 target and alternates the bottom screen's draws with others
-+    // on the same memory, so each switch would drop the scale-1 surface and make it again
-+    // (the second console run: 249 surfaces in a second). The bordered passes (248x328) are
-+    // left out too: ~0.3 ms at 2x, on memory the top screen's bordered passes also use.
++    // Only the main pass (viewport 240x320). The bordered passes (248x328) are left out:
++    // ~0.3 ms at 2x, on memory the top screen's bordered passes also use. While the brake
++    // pauses it (mh4g_bottom_pause), every draw keeps the resolution factor.
 +    const bool mh4g_bottom =
 +        resolution_scale_factor > 1 &&
 +        VideoCore::mh4g_bottom_1x.load(std::memory_order_relaxed) &&
-+        !VideoCore::mh4g_bottom_tripped.load(std::memory_order_relaxed) &&
-+        mh4g_vp_w == 240 && mh4g_vp_h == 320 && framebuffer_width == 240 &&
-+        framebuffer_height >= 320;
++        VideoCore::mh4g_bottom_pause.load(std::memory_order_relaxed) == 0 &&
++        mh4g_vp_w == 240 && mh4g_vp_h == 320;
 +    // A surface the size of the target itself, found again by an exact match. Not
 +    // GetSurfaceSubRect, whose fallback copies the params of the largest surface that holds
 +    // the target at another scale: the first console run made ~300 surfaces in a second.
@@ -348,7 +348,7 @@
      color_params.width = config.GetWidth();
      color_params.height = config.GetHeight();
      SurfaceParams depth_params = color_params;
-@@ -752,13 +794,17 @@
+@@ -752,13 +791,17 @@
      SurfaceId color_id{};
      u32 color_level{};
      if (using_color_fb)
@@ -368,7 +368,7 @@
  
      Common::Rectangle<u32> fb_rect{};
      if (color_id && depth_id) {
-@@ -970,6 +1016,7 @@
+@@ -970,6 +1013,7 @@
  
  template <class T>
  void RasterizerCache<T>::ValidateSurface(SurfaceId surface_id, PAddr addr, u32 size) {
@@ -376,7 +376,7 @@
      if (size == 0) [[unlikely]] {
          return;
      }
-@@ -1047,12 +1094,14 @@
+@@ -1047,12 +1091,14 @@
  template <class T>
  void RasterizerCache<T>::UploadSurface(Surface& surface, SurfaceInterval interval) {
      MICROPROFILE_SCOPE(RasterizerCache_UploadSurface);
@@ -391,7 +391,7 @@
  
      MemoryRef source_ptr = memory.GetPhysicalRef(load_info.addr);
      if (!source_ptr) [[unlikely]] {
-@@ -1062,6 +1111,7 @@
+@@ -1062,6 +1108,7 @@
      const auto upload_data = source_ptr.GetWriteBytes(load_info.end - load_info.addr);
      DecodeTexture(load_info, load_info.addr, load_info.end, upload_data, staging.mapped,
                    runtime.NeedsConversion(surface));
@@ -399,7 +399,7 @@
  
      const bool should_dump = False(surface.flags & SurfaceFlagBits::Custom) &&
                               False(surface.flags & SurfaceFlagBits::RenderTarget);
-@@ -1078,6 +1128,15 @@
+@@ -1078,6 +1125,15 @@
          .texture_level = surface.LevelOf(load_info.addr),
      };
      surface.Upload(upload, staging);
@@ -415,7 +415,7 @@
  }
  
  template <class T>
-@@ -1151,6 +1210,7 @@
+@@ -1151,6 +1207,7 @@
  
  template <class T>
  void RasterizerCache<T>::DownloadSurface(Surface& surface, SurfaceInterval interval) {
@@ -423,7 +423,7 @@
      MICROPROFILE_SCOPE(RasterizerCache_DownloadSurface);
  
      const SurfaceParams flush_info = surface.FromInterval(interval);
-@@ -1370,6 +1430,7 @@
+@@ -1370,6 +1427,7 @@
  
      if (region_owner_id) {
          dirty_regions.set({invalid_interval, region_owner_id});
@@ -431,7 +431,7 @@
      } else {
          dirty_regions.erase(invalid_interval);
      }
-@@ -1382,6 +1443,12 @@
+@@ -1382,6 +1440,12 @@
  template <class T>
  SurfaceId RasterizerCache<T>::CreateSurface(const SurfaceParams& params,
                                              const SurfaceFlagBits& initial_flags) {

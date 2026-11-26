@@ -816,7 +816,7 @@
          }
 --- a/src/video_core/gpu_thread.h
 +++ b/src/video_core/gpu_thread.h
-@@ -318,4 +318,48 @@
+@@ -321,4 +321,48 @@
  void NoteBottomCreate(u32 addr, u32 width, u32 height, u32 stride, u32 res_scale, u32 format,
                        u32 type);
  

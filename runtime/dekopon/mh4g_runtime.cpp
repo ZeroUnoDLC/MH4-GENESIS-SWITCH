@@ -517,6 +517,11 @@ void PrintLoad() {
         std::printf("mh4g-b1 draws=%llu switches=%llu creates=%llu\n", ull(bottom_draws),
                     ull(bottom_switches), ull(bottom_creates));
     }
+    // The brake's pause counts down one report at a time; at zero the mode applies again.
+    u32 pause = VideoCore::mh4g_bottom_pause.load(std::memory_order_relaxed);
+    while (pause != 0 && !VideoCore::mh4g_bottom_pause.compare_exchange_weak(
+                             pause, pause - 1, std::memory_order_relaxed)) {
+    }
 
     const VideoCore::Presents& presents = VideoCore::GetPresents();
     const u64 count = presents.count.load(std::memory_order_acquire);
@@ -586,10 +591,10 @@ bool BottomNow() {
     return VideoCore::mh4g_bottom_1x.load(std::memory_order_relaxed);
 }
 
-/// S5-06: b1= in the perf line: 0 off, 1 on, 2 asked for but off since the brake tripped
-/// (VideoCore::mh4g_bottom_tripped).
+/// S5-06: b1= in the perf line: 0 off, 1 on, 2 asked for but paused by the brake
+/// (VideoCore::mh4g_bottom_pause).
 int BottomField() {
-    return !BottomNow() ? 0 : VideoCore::mh4g_bottom_tripped.load(std::memory_order_relaxed) ? 2 : 1;
+    return !BottomNow() ? 0 : VideoCore::mh4g_bottom_pause.load(std::memory_order_relaxed) != 0 ? 2 : 1;
 }
 
 /// S4-02: the multiplication the vertex shaders use now (VideoCore::MulMode).

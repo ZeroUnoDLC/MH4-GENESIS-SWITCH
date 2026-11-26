@@ -22,12 +22,12 @@
 
 ## Encargo para copiar ahora
 
-> **Director, en la consola.** S5-06, la pantalla de abajo a escala 1 ([diseño](../graphics/s5-06-pantalla-de-abajo-escala-1.md)), con el NRO del perfilador de `artifacts/S5-06c-20261126/`, con las correcciones de E68 y E69:
+> **Director, en la consola.** S5-06, la pantalla de abajo a escala 1 ([diseño](../graphics/s5-06-pantalla-de-abajo-escala-1.md)), con el NRO del perfilador de `artifacts/S5-06d-20261126/`, con las correcciones de E68 a E70:
 > - una superficie del tamaño exacto del destino;
-> - la regla sólo en las escenas del juego (el menú queda afuera);
-> - un freno que apaga el modo si la pantalla de abajo crea más de 150 superficies entre dos informes (`b1=2`).
+> - la regla sólo para la pasada principal (viewport 240×320);
+> - un freno que pausa el modo 15 informes (`b1=2`) si la pantalla de abajo crea más de 150 superficies en uno, como en el menú.
 >
-> **Arrancar a 1×** (con "Native (1x)" guardado), para que el A/B empiece recién en la aldea. Se lanza con
+> Se lanza con
 > `--cpu recomp --perf --async-shaders --fps-cap 29.92 --cpu-clock 100 --ab 30 --ab-res 2,3 --ab-states 100/29.92/1/-1/-1/0/1,100/29.92/1/-1/-1/0/0 --shots 2,20`.
 > - **El A/B:** a 2× y 3×, cada 30 s se alterna la pantalla de abajo a 1× (primero) y a la resolución. Fuera de 2× y 3× no hay A/B.
 > - **Arranque normal:** no cambia ningún archivo de la caché de *shaders*.
