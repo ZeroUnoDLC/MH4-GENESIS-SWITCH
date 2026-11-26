@@ -51,6 +51,17 @@ La regla queda limitada a la pasada principal (viewport 240×320). Las pasadas c
 
 Exigir además un destino de 240 de ancho dejó afuera también la aldea, y la regla no se activó nunca. El destino de la escena es, con toda probabilidad, el mismo de 256×512 que el del menú; "240×400" era el área de dibujo. La regla vuelve a ser sólo el viewport. Para que el menú no la apague toda la sesión, el freno ahora la pausa 15 informes en lugar de apagarla. El freno cuenta sólo las superficies de la pantalla de abajo. En la aldea, E68 mostró los dibujos de abajo seguidos, así que se espera a lo sumo una o dos superficies recreadas por cuadro: la de arriba invalida entera a la de escala 1.
 
+## Cuarta y quinta prueba (E71, E72): la causa
+
+El punto 3 de arriba estaba mal. `ValidateSurface` no copia "con un *blit* que reescala": `CopySurface` (`rasterizer_cache.h:460-464`) **sube la escala del destino** a la de la fuente (`ScaleUp`), porque en la caché de Azahar las superficies sólo crecen. El efecto en cadena:
+1. La superficie de la pantalla de abajo nacía a escala 1 y pasaba a 3× al validarse desde la de arriba.
+2. El dibujo salía a 3×.
+3. La búsqueda siguiente a escala 1 fallaba y creaba otra, que también subía a 3×.
+
+El resultado fue una superficie por dibujo (E71) y la memoria agotada de E68. Lo mostró el diagnóstico de E72: las superficies de las búsquedas anteriores seguían registradas, con `scale=3`.
+
+**Corrección:** mientras se validan las superficies de la pantalla de abajo (`mh4g_bottom_validate`), `CopySurface` y `ValidateByReinterpretation` no suben la escala, y la copia va por `BlitTextures`, que achica el contenido.
+
 ## Alternativas
 
 | | Qué cambia | A favor | En contra |

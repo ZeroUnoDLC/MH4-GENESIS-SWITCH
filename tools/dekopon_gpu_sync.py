@@ -214,6 +214,11 @@ inline thread_local bool mh4g_bottom_lookup = false;
 // GetFramebufferSurfaces prints what the region holds on the first misses, and InvalidateRegion
 // prints who removes that surface. Bounded by the two counters.
 inline std::atomic<u32> mh4g_bottom_last{0xFFFFFFFFu};
+// S5-06 (E72): while GetFramebufferSurfaces validates the bottom screen's scale-1 surfaces,
+// CopySurface and ValidateByReinterpretation blit the top screen's content down to scale 1 instead
+// of scaling the destination up to it, the cache's usual rule. The scale-up turned every new
+// scale-1 surface into a 3x one, so the next exact lookup missed and made another: one per draw.
+inline thread_local bool mh4g_bottom_validate = false;
 inline std::atomic<u32> mh4g_bottom_misses{0};
 inline std::atomic<u32> mh4g_bottom_drops{0};
 void NoteBottomCreate(u32 addr, u32 width, u32 height, u32 stride, u32 res_scale, u32 format,
@@ -401,6 +406,33 @@ EDITS = {
          '#include "video_core/gpu_thread.h"\n'
          '\n'
          '#include <cstdio>\n'),
+        # S5-06 (E72): validate the bottom screen's scale-1 surfaces without scaling them up.
+        ("    if (src_scale > dst_scale) {\n"
+         "        dst_surface.ScaleUp(src_scale);\n"
+         "    }\n",
+         "    // MH4 Genesis S5-06 (E72): the bottom screen's scale-1 surfaces take a blit down instead.\n"
+         "    if (src_scale > dst_scale && !VideoCore::mh4g_bottom_validate) {\n"
+         "        dst_surface.ScaleUp(src_scale);\n"
+         "    }\n"),
+        ("        if (res_scale > surface.res_scale) {\n"
+         "            surface.ScaleUp(res_scale);\n"
+         "        }\n",
+         "        // MH4 Genesis S5-06 (E72): not the bottom screen's scale-1 surfaces.\n"
+         "        if (res_scale > surface.res_scale && !VideoCore::mh4g_bottom_validate) {\n"
+         "            surface.ScaleUp(res_scale);\n"
+         "        }\n"),
+        ("        ValidateSurface(color_id, boost::icl::first(color_vp_interval),\n"
+         "                        boost::icl::length(color_vp_interval));\n",
+         "        VideoCore::mh4g_bottom_validate = mh4g_bottom; // MH4 Genesis S5-06 (E72)\n"
+         "        ValidateSurface(color_id, boost::icl::first(color_vp_interval),\n"
+         "                        boost::icl::length(color_vp_interval));\n"
+         "        VideoCore::mh4g_bottom_validate = false;\n"),
+        ("        ValidateSurface(depth_id, boost::icl::first(depth_vp_interval),\n"
+         "                        boost::icl::length(depth_vp_interval));\n",
+         "        VideoCore::mh4g_bottom_validate = mh4g_bottom; // MH4 Genesis S5-06 (E72)\n"
+         "        ValidateSurface(depth_id, boost::icl::first(depth_vp_interval),\n"
+         "                        boost::icl::length(depth_vp_interval));\n"
+         "        VideoCore::mh4g_bottom_validate = false;\n"),
         # S5-06 diagnosis (E71): who removes the bottom screen's scale-1 surface.
         ("    for (const SurfaceId surface_id : remove_surfaces) {\n"
          "        UnregisterSurface(surface_id);\n"

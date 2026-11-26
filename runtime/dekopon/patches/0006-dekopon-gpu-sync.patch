@@ -1,6 +1,6 @@
 --- a/src/video_core/gpu_thread.h
 +++ b/src/video_core/gpu_thread.h
-@@ -182,4 +182,150 @@
+@@ -182,4 +182,155 @@
      std::thread thread;
  };
  
@@ -145,6 +145,11 @@
 +// GetFramebufferSurfaces prints what the region holds on the first misses, and InvalidateRegion
 +// prints who removes that surface. Bounded by the two counters.
 +inline std::atomic<u32> mh4g_bottom_last{0xFFFFFFFFu};
++// S5-06 (E72): while GetFramebufferSurfaces validates the bottom screen's scale-1 surfaces,
++// CopySurface and ValidateByReinterpretation blit the top screen's content down to scale 1 instead
++// of scaling the destination up to it, the cache's usual rule. The scale-up turned every new
++// scale-1 surface into a 3x one, so the next exact lookup missed and made another: one per draw.
++inline thread_local bool mh4g_bottom_validate = false;
 +inline std::atomic<u32> mh4g_bottom_misses{0};
 +inline std::atomic<u32> mh4g_bottom_drops{0};
 +void NoteBottomCreate(u32 addr, u32 width, u32 height, u32 stride, u32 res_scale, u32 format,
@@ -310,7 +315,17 @@
  #include "video_core/pica/regs_external.h"
  #include "video_core/pica/regs_internal.h"
  #include "video_core/rasterizer_cache/rasterizer_cache_base.h"
-@@ -732,7 +735,63 @@
+@@ -459,7 +462,8 @@
+ 
+     const u32 src_scale = src_surface.res_scale;
+     const u32 dst_scale = dst_surface.res_scale;
+-    if (src_scale > dst_scale) {
++    // MH4 Genesis S5-06 (E72): the bottom screen's scale-1 surfaces take a blit down instead.
++    if (src_scale > dst_scale && !VideoCore::mh4g_bottom_validate) {
+         dst_surface.ScaleUp(src_scale);
+     }
+ 
+@@ -732,7 +736,63 @@
  
      SurfaceParams color_params;
      color_params.is_tiled = true;
@@ -375,7 +390,7 @@
      color_params.width = config.GetWidth();
      color_params.height = config.GetHeight();
      SurfaceParams depth_params = color_params;
-@@ -752,13 +811,17 @@
+@@ -752,13 +812,17 @@
      SurfaceId color_id{};
      u32 color_level{};
      if (using_color_fb)
@@ -395,7 +410,26 @@
  
      Common::Rectangle<u32> fb_rect{};
      if (color_id && depth_id) {
-@@ -970,6 +1033,7 @@
+@@ -782,14 +846,18 @@
+     if (color_id) {
+         color_level = color_surface->LevelOf(color_params.addr);
+         color_surface->flags |= SurfaceFlagBits::RenderTarget;
++        VideoCore::mh4g_bottom_validate = mh4g_bottom; // MH4 Genesis S5-06 (E72)
+         ValidateSurface(color_id, boost::icl::first(color_vp_interval),
+                         boost::icl::length(color_vp_interval));
++        VideoCore::mh4g_bottom_validate = false;
+     }
+     if (depth_id) {
+         depth_level = depth_surface->LevelOf(depth_params.addr);
+         depth_surface->flags |= SurfaceFlagBits::RenderTarget;
++        VideoCore::mh4g_bottom_validate = mh4g_bottom; // MH4 Genesis S5-06 (E72)
+         ValidateSurface(depth_id, boost::icl::first(depth_vp_interval),
+                         boost::icl::length(depth_vp_interval));
++        VideoCore::mh4g_bottom_validate = false;
+     }
+ 
+     const FramebufferParams fb_params = {
+@@ -970,6 +1038,7 @@
  
  template <class T>
  void RasterizerCache<T>::ValidateSurface(SurfaceId surface_id, PAddr addr, u32 size) {
@@ -403,7 +437,7 @@
      if (size == 0) [[unlikely]] {
          return;
      }
-@@ -1047,12 +1111,14 @@
+@@ -1047,12 +1116,14 @@
  template <class T>
  void RasterizerCache<T>::UploadSurface(Surface& surface, SurfaceInterval interval) {
      MICROPROFILE_SCOPE(RasterizerCache_UploadSurface);
@@ -418,7 +452,7 @@
  
      MemoryRef source_ptr = memory.GetPhysicalRef(load_info.addr);
      if (!source_ptr) [[unlikely]] {
-@@ -1062,6 +1128,7 @@
+@@ -1062,6 +1133,7 @@
      const auto upload_data = source_ptr.GetWriteBytes(load_info.end - load_info.addr);
      DecodeTexture(load_info, load_info.addr, load_info.end, upload_data, staging.mapped,
                    runtime.NeedsConversion(surface));
@@ -426,7 +460,7 @@
  
      const bool should_dump = False(surface.flags & SurfaceFlagBits::Custom) &&
                               False(surface.flags & SurfaceFlagBits::RenderTarget);
-@@ -1078,6 +1145,15 @@
+@@ -1078,6 +1150,15 @@
          .texture_level = surface.LevelOf(load_info.addr),
      };
      surface.Upload(upload, staging);
@@ -442,7 +476,7 @@
  }
  
  template <class T>
-@@ -1151,6 +1227,7 @@
+@@ -1151,6 +1232,7 @@
  
  template <class T>
  void RasterizerCache<T>::DownloadSurface(Surface& surface, SurfaceInterval interval) {
@@ -450,7 +484,17 @@
      MICROPROFILE_SCOPE(RasterizerCache_DownloadSurface);
  
      const SurfaceParams flush_info = surface.FromInterval(interval);
-@@ -1370,11 +1447,26 @@
+@@ -1223,7 +1305,8 @@
+             return false;
+         }
+         const u32 res_scale = src_surface.res_scale;
+-        if (res_scale > surface.res_scale) {
++        // MH4 Genesis S5-06 (E72): not the bottom screen's scale-1 surfaces.
++        if (res_scale > surface.res_scale && !VideoCore::mh4g_bottom_validate) {
+             surface.ScaleUp(res_scale);
+         }
+         const PAddr addr = boost::icl::lower(interval);
+@@ -1370,11 +1453,26 @@
  
      if (region_owner_id) {
          dirty_regions.set({invalid_interval, region_owner_id});
@@ -477,7 +521,7 @@
          UnregisterSurface(surface_id);
      }
  }
-@@ -1382,6 +1474,12 @@
+@@ -1382,6 +1480,12 @@
  template <class T>
  SurfaceId RasterizerCache<T>::CreateSurface(const SurfaceParams& params,
                                              const SurfaceFlagBits& initial_flags) {
