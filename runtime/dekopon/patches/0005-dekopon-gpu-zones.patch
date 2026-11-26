@@ -1182,11 +1182,12 @@
  CITRA_PROFILE_COUNTER_DEFINE(compacted_span, "Draw", "compacted vertices");
  
  using TriangleTopology = Pica::PipelineRegs::TriangleTopology;
-@@ -459,6 +464,26 @@
+@@ -459,6 +464,27 @@
      return pipeline_cache.UseFixedGeometryShader(regs);
  }
  
 +#ifdef DEKOPON_PROFILING
++#include <cstdio>
 +namespace {
 +// MH4 Genesis S4-02: what tells a draw apart in the draw report (GpuDrawMark).
 +GpuDrawKey MakeDrawKey(const PipelineInfo& info, u32 vertices, bool indexed, bool accelerated) {
@@ -1209,18 +1210,40 @@
  namespace {
  constexpr u32 MinCompactionInputSize = 8 * 1024;
  constexpr u32 MinCompactionRatio = 4;
-@@ -574,6 +599,10 @@
+@@ -574,6 +600,32 @@
      if (!pipeline_cache.BindPipeline(pipeline_info, wait_built)) {
          return true;
      }
 +#ifdef DEKOPON_PROFILING
 +    const GpuDrawKey mh4g_key =
 +        MakeDrawKey(pipeline_info, regs.pipeline.num_vertices, is_indexed, true); // S4-02
++    {
++        // MH4 Genesis S5-01: the PICA depth mapping in use, printed when it changes (the first
++        // 24 times): whether Vulkan's viewport depth range could do what the fragment shaders'
++        // depth write does (scale and offset within [0, 1], no W-buffer).
++        static u64 mh4g_last_depthmap = ~u64{0};
++        static u32 mh4g_depthmap_prints = 0;
++        const u32 mh4g_range = regs.rasterizer.viewport_depth_range.Value();
++        const u32 mh4g_near = regs.rasterizer.viewport_depth_near_plane.Value();
++        const u32 mh4g_wbuf = regs.rasterizer.depthmap_enable.Value() ==
++                                      Pica::RasterizerRegs::DepthBuffering::WBuffering
++                                  ? 1u
++                                  : 0u;
++        const u64 mh4g_map = (u64{mh4g_range} << 32) | (u64{mh4g_near} << 1) | mh4g_wbuf;
++        if (mh4g_map != mh4g_last_depthmap && mh4g_depthmap_prints < 24) {
++            ++mh4g_depthmap_prints;
++            mh4g_last_depthmap = mh4g_map;
++            std::printf("mh4g-depthmap scale=%.6f offset=%.6f wbuffer=%u\n",
++                        Pica::f24::FromRaw(mh4g_range).ToFloat32(),
++                        Pica::f24::FromRaw(mh4g_near).ToFloat32(), mh4g_wbuf);
++            std::fflush(stdout);
++        }
++    }
 +#endif
  
      const DrawParams params = {
          .vertex_count = regs.pipeline.num_vertices,
-@@ -584,7 +613,11 @@
+@@ -584,7 +636,11 @@
          .is_indexed = is_indexed,
      };
  
@@ -1233,7 +1256,7 @@
          std::array<vk::DeviceSize, 16> offsets;
          std::transform(params.bindings.begin(), params.bindings.end(), offsets.begin(),
                         [](u32 offset) { return static_cast<vk::DeviceSize>(offset); });
-@@ -594,6 +627,9 @@
+@@ -594,6 +650,9 @@
          } else {
              cmdbuf.draw(params.vertex_count, 1, 0, 0);
          }
@@ -1243,7 +1266,7 @@
      });
  
      return true;
-@@ -660,7 +696,10 @@
+@@ -660,7 +719,10 @@
          (write_depth_fb || regs.framebuffer.output_merger.depth_test_enable != 0 ||
           (has_stencil && pipeline_info.state.depth_stencil.stencil_test_enable));
  
@@ -1255,7 +1278,7 @@
      const Framebuffer* framebuffer = fb_helper.Framebuffer();
      if (!framebuffer->Handle()) {
          return true;
-@@ -682,20 +721,29 @@
+@@ -682,20 +744,29 @@
      }
  
      // Sync and bind the texture surfaces
@@ -1291,7 +1314,7 @@
  
      // Configure viewport and scissor
      const auto viewport = fb_helper.Viewport();
-@@ -725,9 +773,19 @@
+@@ -725,9 +796,19 @@
          std::memcpy(buffer, vertex_batch.data(), vertex_size);
          stream_buffer.Commit(vertex_size);
  
@@ -1522,8 +1545,8 @@
 +
 +// MH4 Genesis S4-06: whether the profiler's ablation A/B leaves this part out of the fragment
 +// shader (Pica::Shader::mh4g_fs_knockout: 1 the lighting's shadow, 2 its LUTs, 4 the fog, 8 the
-+// whole lighting, 16 the procedural texture, 32 only the shadow map's reads). Never in other
-+// builds.
++// whole lighting, 16 the procedural texture, 32 only the shadow map's reads, 64 the depth write,
++// which turns early depth testing off: S5-01). Never in other builds.
 +static bool Mh4gKnockedOut([[maybe_unused]] u32 part) {
 +#ifdef DEKOPON_PROFILING
 +    return (Pica::Shader::mh4g_fs_knockout & part) != 0;
@@ -1534,7 +1557,18 @@
  
  // MH4 Genesis S4-03: whether this fragment shader takes the normal and the tangent already
  // rotated (Pica::Shader::mh4g_normal_vectors, see Mh4gNormalVectors in glsl_shader_gen.cpp).
-@@ -168,6 +180,9 @@
+@@ -127,7 +139,9 @@
+             OpLoad(f32_id, OpAccessChain(input_pointer_id, gl_frag_coord_id, ConstU32(3u)))};
+         depth = OpFDiv(f32_id, depth, gl_frag_coord_w);
+     }
+-    OpStore(gl_frag_depth_id, depth);
++    if (!Mh4gKnockedOut(64)) { // MH4 Genesis S5-01
++        OpStore(gl_frag_depth_id, depth);
++    }
+ }
+ 
+ void FragmentModule::WriteScissor() {
+@@ -168,6 +182,9 @@
  }
  
  void FragmentModule::WriteFog() {
@@ -1544,7 +1578,7 @@
      // Get index into fog LUT
      Id fog_index{};
      if (config.texture.fog_flip) {
-@@ -213,7 +228,7 @@
+@@ -213,7 +230,7 @@
  }
  
  void FragmentModule::WriteLighting() {
@@ -1553,7 +1587,7 @@
          return;
      }
  
-@@ -357,7 +372,7 @@
+@@ -357,7 +374,7 @@
      }
  
      Id shadow{ConstF32(1.f, 1.f, 1.f, 1.f)};
@@ -1562,7 +1596,7 @@
          shadow = OpFunctionCall(vec_ids.Get(4), sample_tex_unit_func[lighting.shadow_selector]);
          if (lighting.shadow_invert) {
              shadow = OpFSub(vec_ids.Get(4), ConstF32(1.f, 1.f, 1.f, 1.f), shadow);
-@@ -826,8 +841,12 @@
+@@ -826,8 +843,12 @@
          AddLabel(true_label);
          OpBranch(end_label);
          AddLabel(false_label);
@@ -1577,7 +1611,7 @@
          const Id result{CompareShadow(px_texel_x, z)};
          OpBranch(end_label);
          AddLabel(end_label);
-@@ -1075,6 +1094,9 @@
+@@ -1075,6 +1096,9 @@
  }
  
  Id FragmentModule::ProcTexSampler() {
@@ -1587,7 +1621,7 @@
      // Define noise tables at the beginning of the function
      if (config.proctex.noise_enable) {
          noise1d_table =
-@@ -1306,6 +1328,9 @@
+@@ -1306,6 +1330,9 @@
  }
  
  Id FragmentModule::LookupLightingLUT(Id lut_index, Id index, Id delta) {
@@ -1597,6 +1631,17 @@
      // Only load the texture buffer lut once
      if (!Sirit::ValidId(texture_buffer_lut_lf)) {
          texture_buffer_lut_lf = OpLoad(image_buffer_id, texture_buffer_lut_lf_id);
+@@ -1557,7 +1584,9 @@
+ 
+     AddEntryPoint(spv::ExecutionModel::Fragment, main_func, "main", interface_ids);
+     AddExecutionMode(main_func, spv::ExecutionMode::OriginUpperLeft);
+-    AddExecutionMode(main_func, spv::ExecutionMode::DepthReplacing);
++    if (!Mh4gKnockedOut(64)) { // MH4 Genesis S5-01
++        AddExecutionMode(main_func, spv::ExecutionMode::DepthReplacing);
++    }
+ }
+ 
+ void FragmentModule::DefineUniformStructs() {
 --- a/src/common/zone_profiler.cpp
 +++ b/src/common/zone_profiler.cpp
 @@ -7,6 +7,7 @@

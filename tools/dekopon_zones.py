@@ -1126,6 +1126,7 @@ EDITS = {
         # S4-02: the draw report's key and marks.
         ("namespace {\nconstexpr u32 MinCompactionInputSize = 8 * 1024;\n",
          "#ifdef DEKOPON_PROFILING\n"
+         "#include <cstdio>\n"
          "namespace {\n"
          "// MH4 Genesis S4-02: what tells a draw apart in the draw report (GpuDrawMark).\n"
          "GpuDrawKey MakeDrawKey(const PipelineInfo& info, u32 vertices, bool indexed, bool accelerated) {\n"
@@ -1157,6 +1158,28 @@ EDITS = {
          "#ifdef DEKOPON_PROFILING\n"
          "    const GpuDrawKey mh4g_key =\n"
          "        MakeDrawKey(pipeline_info, regs.pipeline.num_vertices, is_indexed, true); // S4-02\n"
+         "    {\n"
+         "        // MH4 Genesis S5-01: the PICA depth mapping in use, printed when it changes (the first\n"
+         "        // 24 times): whether Vulkan's viewport depth range could do what the fragment shaders'\n"
+         "        // depth write does (scale and offset within [0, 1], no W-buffer).\n"
+         "        static u64 mh4g_last_depthmap = ~u64{0};\n"
+         "        static u32 mh4g_depthmap_prints = 0;\n"
+         "        const u32 mh4g_range = regs.rasterizer.viewport_depth_range.Value();\n"
+         "        const u32 mh4g_near = regs.rasterizer.viewport_depth_near_plane.Value();\n"
+         "        const u32 mh4g_wbuf = regs.rasterizer.depthmap_enable.Value() ==\n"
+         "                                      Pica::RasterizerRegs::DepthBuffering::WBuffering\n"
+         "                                  ? 1u\n"
+         "                                  : 0u;\n"
+         "        const u64 mh4g_map = (u64{mh4g_range} << 32) | (u64{mh4g_near} << 1) | mh4g_wbuf;\n"
+         "        if (mh4g_map != mh4g_last_depthmap && mh4g_depthmap_prints < 24) {\n"
+         "            ++mh4g_depthmap_prints;\n"
+         "            mh4g_last_depthmap = mh4g_map;\n"
+         "            std::printf(\"mh4g-depthmap scale=%.6f offset=%.6f wbuffer=%u\\n\",\n"
+         "                        Pica::f24::FromRaw(mh4g_range).ToFloat32(),\n"
+         "                        Pica::f24::FromRaw(mh4g_near).ToFloat32(), mh4g_wbuf);\n"
+         "            std::fflush(stdout);\n"
+         "        }\n"
+         "    }\n"
          "#endif\n"
          "\n"
          "    const DrawParams params = {\n"),
@@ -1421,8 +1444,8 @@ std::optional<std::pair<u64, Shader* const>> ShaderDiskCache::UseFragmentShader(
         ("// MH4 Genesis S4-03: whether this fragment shader takes the normal and the tangent already\n",
          "// MH4 Genesis S4-06: whether the profiler's ablation A/B leaves this part out of the fragment\n"
          "// shader (Pica::Shader::mh4g_fs_knockout: 1 the lighting's shadow, 2 its LUTs, 4 the fog, 8 the\n"
-         "// whole lighting, 16 the procedural texture, 32 only the shadow map's reads). Never in other\n"
-         "// builds.\n"
+         "// whole lighting, 16 the procedural texture, 32 only the shadow map's reads, 64 the depth write,\n"
+         "// which turns early depth testing off: S5-01). Never in other builds.\n"
          "static bool Mh4gKnockedOut([[maybe_unused]] u32 part) {\n"
          "#ifdef DEKOPON_PROFILING\n"
          "    return (Pica::Shader::mh4g_fs_knockout & part) != 0;\n"
@@ -1436,6 +1459,18 @@ std::optional<std::pair<u64, Shader* const>> ShaderDiskCache::UseFragmentShader(
          "void FragmentModule::WriteFog() {\n"
          "    if (Mh4gKnockedOut(4)) {\n"
          "        return; // MH4 Genesis S4-06\n"
+         "    }\n"),
+        # S5-01: knock-out 64 keeps the depth (the fog reads it) but does not write gl_FragDepth, nor
+        # declare DepthReplacing, so the GPU can test depth before the shader runs (early-Z). The
+        # depth test then uses the rasterized z, not the PICA's scale and offset: wrong on purpose.
+        ("    OpStore(gl_frag_depth_id, depth);\n}\n",
+         "    if (!Mh4gKnockedOut(64)) { // MH4 Genesis S5-01\n"
+         "        OpStore(gl_frag_depth_id, depth);\n"
+         "    }\n"
+         "}\n"),
+        ("    AddExecutionMode(main_func, spv::ExecutionMode::DepthReplacing);\n",
+         "    if (!Mh4gKnockedOut(64)) { // MH4 Genesis S5-01\n"
+         "        AddExecutionMode(main_func, spv::ExecutionMode::DepthReplacing);\n"
          "    }\n"),
         ("void FragmentModule::WriteLighting() {\n"
          "    if (!config.lighting.enable) {\n",

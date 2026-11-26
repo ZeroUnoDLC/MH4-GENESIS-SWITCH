@@ -41,7 +41,8 @@ namespace MH4G {
 /// writes it, 2 zero, -1 the run's own.
 /// S4-06: a sixth --ab-states field, ko, leaves parts of the fragment shaders out in profiler builds
 /// (VideoCore::mh4g_fs_knockout: 1 the lighting's shadow, 2 its LUTs, 4 the fog, 8 the whole
-/// lighting, 16 the procedural texture, 32 only the shadow map's reads), to measure what each costs.
+/// lighting, 16 the procedural texture, 32 only the shadow map's reads, 64 the depth write, which
+/// turns early depth testing off: S5-01), to measure what each costs.
 /// The image is wrong on purpose.
 /// S5-06: by default the bottom screen is drawn at scale 1 from 3x (VideoCore::mh4g_bottom_1x and
 /// mh4g_bottom_min_scale): with the "Large top" layout the handheld shows it at 0.67x. E74 measured
