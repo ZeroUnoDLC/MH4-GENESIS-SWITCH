@@ -14,16 +14,21 @@
 
 ## Encargo para copiar ahora
 
-> **Director + agente.** S4-06, primera medición: el NRO del perfilador de S4-06 (`d81a5952…`) y `--cpu recomp --perf --async-shaders --fps-cap 29.92 --cpu-clock 100`, sin A/B. El informe de dibujos ahora describe cada *fragment shader* (`mh4g-fs`: etapas TEV, luces, LUT, sombra, niebla, textura procedural). Como cambió un archivo de la versión de la caché, el primer arranque regenera los *shaders* y tarda más. Reposo automático en "Nunca", y no apagar la pantalla. El director:
-> 1. **Aldea a 2×:** 1 min quieto y 3 min caminando, pasando por las vistas pesadas de E61 (el tramo final del paseo, antes de salir).
-> 2. **Aldea a 3×:** 2 min quieto, desde la misma vista.
-> 3. **Punto fijo** del mapa grande a 2×: 2 min quieto.
-> 4. **Una pelea** con un monstruo grande a 2×: 3 min.
-> 5. "Native (1x)" antes de salir.
+> **Director + agente.** S4-06b, A/B de apagado por partes, sólo en el perfilador: el NRO del perfilador de S4-06b con
+> `--cpu recomp --perf --async-shaders --fps-cap 29.92 --cpu-clock 100 --ab 30 --ab-res 2 --ab-states 100/29.92/1/-1/-1/0,100/29.92/1/-1/-1/1,100/29.92/1/-1/-1/2,100/29.92/1/-1/-1/4,100/29.92/1/-1/-1/8,100/29.92/1/-1/-1/16`.
+> - **El A/B:** a 2×, cada 30 s, los *fragment shaders* apagan una parte. 0 es la base, 1 la sombra de la iluminación, 2 sus LUT, 4 la niebla, 8 toda la iluminación por fragmento y 16 la textura procedural.
+> - **La imagen se ve mal a propósito** en los estados 1–16: es para medir, no para jugar.
+> - **Arranque:** cambió un archivo de la versión de la caché, así que el primer arranque regenera los *shaders* y tarda más.
+> - **Antes de empezar:** reposo automático en "Nunca", y no apagar la pantalla.
+>
+> El director:
+> 1. **Aldea:** 1 min a 1×. Después, quieto a 2× y mirando hacia el mismo lado: 6 min (dos ciclos).
+> 2. **Punto fijo** del mapa grande: quieto a 2×, 6 min.
+> 3. "Native (1x)" antes de salir.
 >
 > Al subir de 1× a 2×, si falta la pantalla de abajo, bajar a 1× y volver a subir (S4-05).
 >
-> **Criterio:** describir los *fragment shaders* que más GPU se llevan (`dec8dbba…`, `cdb312e1…`, `f2b8b019…` y los que aparezcan) y ordenar los candidatos de S4-06 por costo medido.
+> **Criterio:** los ms de GPU por cuadro que ahorra cada parte, para optimizar primero la más cara sin cambiar la imagen.
 >
 > **Director.** Mientras tanto, se juega y se mide con el NRO de S3-12: `--cpu recomp --perf --async-shaders --fps-cap 29.92 --cpu-clock 100`. Esas sesiones dan la tercera pasada de nivel 7 (aldea y una misión) y la lista de G09 (S3-04).
 >

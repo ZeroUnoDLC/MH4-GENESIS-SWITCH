@@ -153,6 +153,12 @@ struct Presents {
 inline constexpr int GsVectors = 2;
 inline std::atomic<int> mh4g_gs{GsVectors};
 
+// MH4 Genesis S4-06: the parts of per-pixel work the profiler build's fragment shaders leave out,
+// for its ablation A/B (--ab-states' sixth field): 1 the lighting's shadow term, 2 the lighting
+// LUTs, 4 the fog, 8 the whole per-fragment lighting, 16 the procedural texture. The image is wrong
+// on purpose, to see what each part costs; other builds never read it.
+inline std::atomic<u32> mh4g_fs_knockout{0};
+
 // MH4 Genesis S4-02: how the vertex shaders translated from the PICA multiply (MulMode): 0 plain
 // (Accurate Multiplication off), 1 the PICA's rule as Azahar writes it (per component, the product,
 // three NaN tests and three selections), 2 zero: the rule written as `min(|a|, |b|) == 0 ? 0 : a * b`,

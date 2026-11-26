@@ -1318,12 +1318,114 @@ std::optional<std::pair<u64, Shader* const>> ShaderDiskCache::UseFragmentShader(
          "    // cache or is new (the rasterizer's thread only).\n"
          "    static std::unordered_set<u64> mh4g_described;\n"
          "    if (mh4g_described.insert(fs_config_hash).second) {\n"
-         "        NoteFragmentFeatures(fs_config_hash, Mh4gDescribeFs(fs_config, mh4g_vectors));\n"
+         "        std::string mh4g_text = Mh4gDescribeFs(fs_config, mh4g_vectors);\n"
+         "        if (mh4g_knockout != 0) {\n"
+         '            mh4g_text += " ko=" + std::to_string(mh4g_knockout);\n'
+         "        }\n"
+         "        NoteFragmentFeatures(fs_config_hash, std::move(mh4g_text));\n"
          "    }\n"
          "#endif\n"
          "\n"
          "    if (new_shader) {\n"
          '        LOG_NEW_OBJECT(Render_Vulkan, "New FS config {:016X}", fs_config_hash);\n'),
+        # S4-06: the ablation A/B (VideoCore::mh4g_fs_knockout): its fragment shaders get keys of
+        # their own and stay out of the disk cache, with their pipelines.
+        ("    const bool mh4g_vectors = mh4g_fs.first;\n"
+         "    const bool mh4g_keep = mh4g_fs.second == 0;\n"
+         "    const auto fs_config_hash = fs_config.Hash() ^ mh4g_fs.second;\n",
+         "    const bool mh4g_vectors = mh4g_fs.first;\n"
+         "#ifdef DEKOPON_PROFILING\n"
+         "    // MH4 Genesis S4-06: the parts the ablation A/B leaves out (VideoCore::mh4g_fs_knockout),\n"
+         "    // read once, here, under a key of their own that the disk cache does not keep.\n"
+         "    const u32 mh4g_knockout = VideoCore::mh4g_fs_knockout.load(std::memory_order_relaxed);\n"
+         "    const bool mh4g_keep = mh4g_fs.second == 0 && mh4g_knockout == 0;\n"
+         "    const auto fs_config_hash =\n"
+         "        fs_config.Hash() ^ mh4g_fs.second ^ (u64{mh4g_knockout} * 0xD6E8FEB86659FD93ull);\n"
+         "#else\n"
+         "    const bool mh4g_keep = mh4g_fs.second == 0;\n"
+         "    const auto fs_config_hash = fs_config.Hash() ^ mh4g_fs.second;\n"
+         "#endif\n"),
+        ("        parent.shader_workers.QueueWork([fs_config, user, this, &shader, fs_config_hash,\n"
+         "                                         mh4g_vectors, mh4g_keep]() {\n"
+         "            std::vector<u32> spirv;\n"
+         "            Pica::Shader::mh4g_normal_vectors = mh4g_vectors; // MH4 Genesis S4-03\n",
+         "        parent.shader_workers.QueueWork([fs_config, user, this, &shader, fs_config_hash,\n"
+         "                                         mh4g_vectors, mh4g_keep\n"
+         "#ifdef DEKOPON_PROFILING\n"
+         "                                         , mh4g_knockout\n"
+         "#endif\n"
+         "        ]() {\n"
+         "            std::vector<u32> spirv;\n"
+         "            Pica::Shader::mh4g_normal_vectors = mh4g_vectors; // MH4 Genesis S4-03\n"
+         "#ifdef DEKOPON_PROFILING\n"
+         "            Pica::Shader::mh4g_fs_knockout = mh4g_knockout; // MH4 Genesis S4-06\n"
+         "#endif\n"),
+        ("            Pica::Shader::mh4g_normal_vectors = false;\n"
+         "\n"
+         "            if (user.IsCacheable() && mh4g_keep) {\n",
+         "            Pica::Shader::mh4g_normal_vectors = false;\n"
+         "#ifdef DEKOPON_PROFILING\n"
+         "            Pica::Shader::mh4g_fs_knockout = 0;\n"
+         "#endif\n"
+         "\n"
+         "            if (user.IsCacheable() && mh4g_keep) {\n"),
+        ("    if (mh4g_keep && known_graphic_pipelines.emplace(hash).second) {\n",
+         "#ifdef DEKOPON_PROFILING\n"
+         "    if (mh4g_keep && VideoCore::mh4g_fs_knockout.load(std::memory_order_relaxed) == 0 &&\n"
+         "        known_graphic_pipelines.emplace(hash).second) {\n"
+         "#else\n"
+         "    if (mh4g_keep && known_graphic_pipelines.emplace(hash).second) {\n"
+         "#endif\n"),
+    ],
+    # S4-06: the ablation A/B's knock-outs in the SPIR-V fragment generator (the one the console
+    # uses), read from the generating thread.
+    "src/video_core/shader/generator/profile.h": [
+        ("inline thread_local bool mh4g_normal_vectors = false;\n",
+         "inline thread_local bool mh4g_normal_vectors = false;\n"
+         "\n"
+         "#ifdef DEKOPON_PROFILING\n"
+         "// MH4 Genesis S4-06: the parts the fragment shader being generated on this thread leaves out, for\n"
+         "// the profiler's ablation A/B (VideoCore::mh4g_fs_knockout's bits). 0 everywhere else.\n"
+         "inline thread_local u32 mh4g_fs_knockout = 0;\n"
+         "#endif\n"),
+    ],
+    "src/video_core/shader/generator/spv_fs_shader_gen.cpp": [
+        ("// MH4 Genesis S4-03: whether this fragment shader takes the normal and the tangent already\n",
+         "// MH4 Genesis S4-06: whether the profiler's ablation A/B leaves this part out of the fragment\n"
+         "// shader (Pica::Shader::mh4g_fs_knockout: 1 the lighting's shadow, 2 its LUTs, 4 the fog, 8 the\n"
+         "// whole lighting, 16 the procedural texture). Never in other builds.\n"
+         "static bool Mh4gKnockedOut([[maybe_unused]] u32 part) {\n"
+         "#ifdef DEKOPON_PROFILING\n"
+         "    return (Pica::Shader::mh4g_fs_knockout & part) != 0;\n"
+         "#else\n"
+         "    return false;\n"
+         "#endif\n"
+         "}\n"
+         "\n"
+         "// MH4 Genesis S4-03: whether this fragment shader takes the normal and the tangent already\n"),
+        ("void FragmentModule::WriteFog() {\n",
+         "void FragmentModule::WriteFog() {\n"
+         "    if (Mh4gKnockedOut(4)) {\n"
+         "        return; // MH4 Genesis S4-06\n"
+         "    }\n"),
+        ("void FragmentModule::WriteLighting() {\n"
+         "    if (!config.lighting.enable) {\n",
+         "void FragmentModule::WriteLighting() {\n"
+         "    if (!config.lighting.enable || Mh4gKnockedOut(8)) { // MH4 Genesis S4-06: 8\n"),
+        ("    Id shadow{ConstF32(1.f, 1.f, 1.f, 1.f)};\n"
+         "    if (lighting.enable_shadow) {\n",
+         "    Id shadow{ConstF32(1.f, 1.f, 1.f, 1.f)};\n"
+         "    if (lighting.enable_shadow && !Mh4gKnockedOut(1)) { // MH4 Genesis S4-06: 1\n"),
+        ("Id FragmentModule::LookupLightingLUT(Id lut_index, Id index, Id delta) {\n",
+         "Id FragmentModule::LookupLightingLUT(Id lut_index, Id index, Id delta) {\n"
+         "    if (Mh4gKnockedOut(2)) {\n"
+         "        return ConstF32(1.f); // MH4 Genesis S4-06\n"
+         "    }\n"),
+        ("Id FragmentModule::ProcTexSampler() {\n",
+         "Id FragmentModule::ProcTexSampler() {\n"
+         "    if (Mh4gKnockedOut(16)) {\n"
+         "        return ConstF32(1.f, 1.f, 1.f, 1.f); // MH4 Genesis S4-06\n"
+         "    }\n"),
     ],
     "src/common/zone_profiler.cpp": [
         ("#include <algorithm>\n",

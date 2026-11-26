@@ -39,6 +39,9 @@ namespace MH4G {
 /// (VideoCore::mh4g_mul; absent, the user's Accurate Multiplication setting, which means zero since
 /// E56), and a fifth --ab-states field picks it per state: 0 plain, 1 the PICA's rule as Azahar
 /// writes it, 2 zero, -1 the run's own.
+/// S4-06: a sixth --ab-states field, ko, leaves parts of the fragment shaders out in profiler builds
+/// (VideoCore::mh4g_fs_knockout: 1 the lighting's shadow, 2 its LUTs, 4 the fog, 8 the whole
+/// lighting, 16 the procedural texture), to measure what each costs. The image is wrong on purpose.
 /// `--shots LIST` (with --ab) captures both screens at the internal resolution LIST's seconds after
 /// each --ab switch (e.g. 2,20) and prints them on stdout as `mh4g-shot` lines, zstd in base64,
 /// which tools/mh4g_shots.py turns into PNGs and comparisons on the PC. `--shots-test render|send`
