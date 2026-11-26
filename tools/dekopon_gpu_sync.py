@@ -52,6 +52,13 @@ a time, each verified on the console:
   mode's shader. The disk cache's loading makes the default's shaders when it regenerates them, and
   skips the pipelines an older cache kept with a geometry shader, whose vertex shader keys now mean
   the vectors.
+- S5-06: VideoCore::mh4g_bottom_1x draws the bottom screen at scale 1 above 1x
+  (docs/graphics/s5-06-pantalla-de-abajo-escala-1.md). The game draws it into the top screen's
+  240x400 target, rows 80-400, so RasterizerCache::GetFramebufferSurfaces tells it by its viewport,
+  240x320 (248x328 for its passes with a border), not by the target's size, which is what S4-01 got
+  wrong. The cache then keeps a second surface at scale 1 for the same memory, and the display
+  transfer blits it up to the top screen's scale. LoadStat counts its draws and its switches of
+  scale for the load report.
 
 Reads the pinned Dekopon files from git (HEAD of the tree given), applies anchored edits and
 writes a unified diff relative to the tree's root. Every anchor must occur exactly once.
@@ -105,6 +112,8 @@ enum class LoadStat : std::size_t {
     CreateNs,
     Syncs,       // GPU::SyncGpuThread: the emulation thread waiting for the GPU thread to drain
     SyncNs,
+    BottomDraws,    // S5-06: draws GetFramebufferSurfaces gave scale 1 as the bottom screen's
+    BottomSwitches, // S5-06: changes between those and the other draws, each a change of surface
     Count,
 };
 [[nodiscard]] u64 LoadNow(); // steady_clock nanoseconds
@@ -178,6 +187,12 @@ inline std::atomic<int> mh4g_mul{-1};
 [[nodiscard]] inline u64 MulSalt(u8 mode, bool accurate_mul) {
     return mode == (accurate_mul ? 2 : 0) ? 0 : 0xC2B2AE3D27D4EB4Full * (u64{mode} + 1);
 }
+
+// MH4 Genesis S5-06: the bottom screen at scale 1 while the internal resolution is above 1x. With
+// the "Large top" layout the handheld shows it at 0.67x, so its pixels above 1x are never seen, and
+// at 3x they cost ~8 ms a frame (E62). RasterizerCache::GetFramebufferSurfaces tells its draws by
+// their viewport. The hybrid sets it (--bottom-1x, --ab). It changes no shader, so no cache key.
+inline std::atomic<bool> mh4g_bottom_1x{false};
 
 } // namespace VideoCore
 '''
@@ -339,6 +354,28 @@ EDITS = {
          "    if (region_owner_id) {\n"
          "        dirty_regions.set({invalid_interval, region_owner_id});\n"
          "        VideoCore::NoteGpuWrite(addr, size); // MH4 Genesis ADR-002\n"),
+        # S5-06: the bottom screen at scale 1, told by its viewport.
+        ("    color_params.res_scale = resolution_scale_factor;\n",
+         "    // MH4 Genesis S5-06: the bottom screen at scale 1 (VideoCore::mh4g_bottom_1x). The game\n"
+         "    // draws it into the top screen's 240x400 target, rows 80-400, so its viewport tells it\n"
+         "    // apart: 240x320, or 248x328 for its passes with a border. Asked for scale 1, the cache\n"
+         "    // keeps a second surface at scale 1 for the same memory (GetSurfaceSubRect), and\n"
+         "    // FramebufferHelper scales the viewport and the scissor by that surface's scale.\n"
+         "    const u32 mh4g_vp_w = static_cast<u32>(viewport_rect.GetWidth());\n"
+         "    const u32 mh4g_vp_h = static_cast<u32>(viewport_rect.GetHeight());\n"
+         "    const bool mh4g_bottom =\n"
+         "        resolution_scale_factor > 1 &&\n"
+         "        VideoCore::mh4g_bottom_1x.load(std::memory_order_relaxed) &&\n"
+         "        ((mh4g_vp_w == 240 && mh4g_vp_h == 320) || (mh4g_vp_w == 248 && mh4g_vp_h == 328));\n"
+         "    static bool mh4g_was_bottom = false;\n"
+         "    if (mh4g_bottom) {\n"
+         "        VideoCore::AddLoadStat(VideoCore::LoadStat::BottomDraws, 1);\n"
+         "    }\n"
+         "    if (mh4g_bottom != mh4g_was_bottom) {\n"
+         "        VideoCore::AddLoadStat(VideoCore::LoadStat::BottomSwitches, 1);\n"
+         "        mh4g_was_bottom = mh4g_bottom;\n"
+         "    }\n"
+         "    color_params.res_scale = mh4g_bottom ? 1u : resolution_scale_factor;\n"),
         # S3-07: the load report.
         ("void RasterizerCache<T>::ValidateSurface(SurfaceId surface_id, PAddr addr, u32 size) {\n",
          "void RasterizerCache<T>::ValidateSurface(SurfaceId surface_id, PAddr addr, u32 size) {\n"

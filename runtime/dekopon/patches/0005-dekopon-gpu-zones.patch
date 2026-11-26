@@ -816,9 +816,9 @@
          }
 --- a/src/video_core/gpu_thread.h
 +++ b/src/video_core/gpu_thread.h
-@@ -298,4 +298,48 @@
-     return mode == (accurate_mul ? 2 : 0) ? 0 : 0xC2B2AE3D27D4EB4Full * (u64{mode} + 1);
- }
+@@ -306,4 +306,48 @@
+ // their viewport. The hybrid sets it (--bottom-1x, --ab). It changes no shader, so no cache key.
+ inline std::atomic<bool> mh4g_bottom_1x{false};
  
 +#ifdef DEKOPON_PROFILING
 +// MH4 Genesis S2-17: what the calling thread is about to wait for, so that a wait on the async
