@@ -1,6 +1,6 @@
 --- a/src/video_core/gpu_thread.h
 +++ b/src/video_core/gpu_thread.h
-@@ -182,4 +182,143 @@
+@@ -182,4 +182,150 @@
      std::thread thread;
  };
  
@@ -140,6 +140,13 @@
 +// an end lets the mode come back in the village.
 +inline std::atomic<u32> mh4g_bottom_pause{0};
 +inline thread_local bool mh4g_bottom_lookup = false;
++// S5-06 diagnosis (E71: every bottom draw made a new surface, as if the exact lookup never found
++// the previous one). mh4g_bottom_last is the slot index of the last surface those lookups returned;
++// GetFramebufferSurfaces prints what the region holds on the first misses, and InvalidateRegion
++// prints who removes that surface. Bounded by the two counters.
++inline std::atomic<u32> mh4g_bottom_last{0xFFFFFFFFu};
++inline std::atomic<u32> mh4g_bottom_misses{0};
++inline std::atomic<u32> mh4g_bottom_drops{0};
 +void NoteBottomCreate(u32 addr, u32 width, u32 height, u32 stride, u32 res_scale, u32 format,
 +                      u32 type);
 +
@@ -293,15 +300,17 @@
  void GPUThread::WaitIdle() {
 --- a/src/video_core/rasterizer_cache/rasterizer_cache.h
 +++ b/src/video_core/rasterizer_cache/rasterizer_cache.h
-@@ -14,6 +14,7 @@
+@@ -14,6 +14,9 @@
  #include "common/settings.h"
  #include "core/memory.h"
  #include "video_core/custom_textures/custom_tex_manager.h"
 +#include "video_core/gpu_thread.h"
++
++#include <cstdio>
  #include "video_core/pica/regs_external.h"
  #include "video_core/pica/regs_internal.h"
  #include "video_core/rasterizer_cache/rasterizer_cache_base.h"
-@@ -732,7 +733,45 @@
+@@ -732,7 +735,63 @@
  
      SurfaceParams color_params;
      color_params.is_tiled = true;
@@ -330,9 +339,27 @@
 +        exact.height = Common::AlignUp(params.height, 8);
 +        exact.stride = exact.width;
 +        exact.UpdateParams();
++        // S5-06 diagnosis (E71): on the first misses, what the region holds.
++        if (!FindMatch<MatchFlags::Exact>(exact, ScaleMatch::Exact) &&
++            VideoCore::mh4g_bottom_misses.fetch_add(1, std::memory_order_relaxed) < 6) {
++            std::printf("mh4g-b1 miss addr=%08x %ux%u scale=%u format=%u last=%u\n",
++                        exact.addr, exact.width, exact.height, exact.res_scale,
++                        static_cast<u32>(exact.pixel_format),
++                        VideoCore::mh4g_bottom_last.load(std::memory_order_relaxed));
++            ForEachSurfaceInRegion(exact.addr, exact.size, [&](SurfaceId sid, Surface& s) {
++                std::printf("mh4g-b1   has id=%u addr=%08x %ux%u stride=%u scale=%u "
++                            "format=%u type=%u levels=%u fully_invalid=%d reg=%d\n",
++                            sid.index, s.addr, s.width, s.height, s.stride, s.res_scale,
++                            static_cast<u32>(s.pixel_format), static_cast<u32>(s.type),
++                            s.levels, s.IsFullyInvalid() ? 1 : 0,
++                            True(s.flags & SurfaceFlagBits::Registered) ? 1 : 0);
++            });
++            std::fflush(stdout);
++        }
 +        VideoCore::mh4g_bottom_lookup = true;
 +        const SurfaceId id = GetSurface(exact, ScaleMatch::Exact, false);
 +        VideoCore::mh4g_bottom_lookup = false;
++        VideoCore::mh4g_bottom_last.store(id.index, std::memory_order_relaxed);
 +        return id ? std::make_pair(id, slot_surfaces[id].GetScaledSubRect(params))
 +                  : std::make_pair(SurfaceId{}, Common::Rectangle<u32>{});
 +    };
@@ -348,7 +375,7 @@
      color_params.width = config.GetWidth();
      color_params.height = config.GetHeight();
      SurfaceParams depth_params = color_params;
-@@ -752,13 +791,17 @@
+@@ -752,13 +811,17 @@
      SurfaceId color_id{};
      u32 color_level{};
      if (using_color_fb)
@@ -368,7 +395,7 @@
  
      Common::Rectangle<u32> fb_rect{};
      if (color_id && depth_id) {
-@@ -970,6 +1013,7 @@
+@@ -970,6 +1033,7 @@
  
  template <class T>
  void RasterizerCache<T>::ValidateSurface(SurfaceId surface_id, PAddr addr, u32 size) {
@@ -376,7 +403,7 @@
      if (size == 0) [[unlikely]] {
          return;
      }
-@@ -1047,12 +1091,14 @@
+@@ -1047,12 +1111,14 @@
  template <class T>
  void RasterizerCache<T>::UploadSurface(Surface& surface, SurfaceInterval interval) {
      MICROPROFILE_SCOPE(RasterizerCache_UploadSurface);
@@ -391,7 +418,7 @@
  
      MemoryRef source_ptr = memory.GetPhysicalRef(load_info.addr);
      if (!source_ptr) [[unlikely]] {
-@@ -1062,6 +1108,7 @@
+@@ -1062,6 +1128,7 @@
      const auto upload_data = source_ptr.GetWriteBytes(load_info.end - load_info.addr);
      DecodeTexture(load_info, load_info.addr, load_info.end, upload_data, staging.mapped,
                    runtime.NeedsConversion(surface));
@@ -399,7 +426,7 @@
  
      const bool should_dump = False(surface.flags & SurfaceFlagBits::Custom) &&
                               False(surface.flags & SurfaceFlagBits::RenderTarget);
-@@ -1078,6 +1125,15 @@
+@@ -1078,6 +1145,15 @@
          .texture_level = surface.LevelOf(load_info.addr),
      };
      surface.Upload(upload, staging);
@@ -415,7 +442,7 @@
  }
  
  template <class T>
-@@ -1151,6 +1207,7 @@
+@@ -1151,6 +1227,7 @@
  
  template <class T>
  void RasterizerCache<T>::DownloadSurface(Surface& surface, SurfaceInterval interval) {
@@ -423,7 +450,7 @@
      MICROPROFILE_SCOPE(RasterizerCache_DownloadSurface);
  
      const SurfaceParams flush_info = surface.FromInterval(interval);
-@@ -1370,6 +1427,7 @@
+@@ -1370,11 +1447,26 @@
  
      if (region_owner_id) {
          dirty_regions.set({invalid_interval, region_owner_id});
@@ -431,7 +458,26 @@
      } else {
          dirty_regions.erase(invalid_interval);
      }
-@@ -1382,6 +1440,12 @@
+ 
+     for (const SurfaceId surface_id : remove_surfaces) {
++        // MH4 Genesis S5-06 diagnosis (E71): who removes the bottom screen's surface.
++        if (surface_id.index == VideoCore::mh4g_bottom_last.load(std::memory_order_relaxed) &&
++            VideoCore::mh4g_bottom_drops.fetch_add(1, std::memory_order_relaxed) < 12) {
++            const Surface* owner = region_owner_id ? &slot_surfaces[region_owner_id] : nullptr;
++            std::printf("mh4g-b1 drop id=%u addr=%08x size=%u owner=%d owner_type=%d "
++                        "owner_scale=%d owner=%ux%u@%08x\n",
++                        surface_id.index, addr, size,
++                        owner ? static_cast<int>(region_owner_id.index) : -1,
++                        owner ? static_cast<int>(owner->type) : -1,
++                        owner ? static_cast<int>(owner->res_scale) : -1,
++                        owner ? owner->width : 0u, owner ? owner->height : 0u,
++                        owner ? owner->addr : 0u);
++            std::fflush(stdout);
++        }
+         UnregisterSurface(surface_id);
+     }
+ }
+@@ -1382,6 +1474,12 @@
  template <class T>
  SurfaceId RasterizerCache<T>::CreateSurface(const SurfaceParams& params,
                                              const SurfaceFlagBits& initial_flags) {

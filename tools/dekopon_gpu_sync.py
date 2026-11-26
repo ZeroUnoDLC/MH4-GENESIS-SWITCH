@@ -209,6 +209,13 @@ inline std::atomic<bool> mh4g_bottom_1x{false};
 // an end lets the mode come back in the village.
 inline std::atomic<u32> mh4g_bottom_pause{0};
 inline thread_local bool mh4g_bottom_lookup = false;
+// S5-06 diagnosis (E71: every bottom draw made a new surface, as if the exact lookup never found
+// the previous one). mh4g_bottom_last is the slot index of the last surface those lookups returned;
+// GetFramebufferSurfaces prints what the region holds on the first misses, and InvalidateRegion
+// prints who removes that surface. Bounded by the two counters.
+inline std::atomic<u32> mh4g_bottom_last{0xFFFFFFFFu};
+inline std::atomic<u32> mh4g_bottom_misses{0};
+inline std::atomic<u32> mh4g_bottom_drops{0};
 void NoteBottomCreate(u32 addr, u32 width, u32 height, u32 stride, u32 res_scale, u32 format,
                       u32 type);
 
@@ -391,7 +398,30 @@ EDITS = {
     "src/video_core/rasterizer_cache/rasterizer_cache.h": [
         ('#include "video_core/custom_textures/custom_tex_manager.h"\n',
          '#include "video_core/custom_textures/custom_tex_manager.h"\n'
-         '#include "video_core/gpu_thread.h"\n'),
+         '#include "video_core/gpu_thread.h"\n'
+         '\n'
+         '#include <cstdio>\n'),
+        # S5-06 diagnosis (E71): who removes the bottom screen's scale-1 surface.
+        ("    for (const SurfaceId surface_id : remove_surfaces) {\n"
+         "        UnregisterSurface(surface_id);\n"
+         "    }\n",
+         "    for (const SurfaceId surface_id : remove_surfaces) {\n"
+         "        // MH4 Genesis S5-06 diagnosis (E71): who removes the bottom screen's surface.\n"
+         "        if (surface_id.index == VideoCore::mh4g_bottom_last.load(std::memory_order_relaxed) &&\n"
+         "            VideoCore::mh4g_bottom_drops.fetch_add(1, std::memory_order_relaxed) < 12) {\n"
+         "            const Surface* owner = region_owner_id ? &slot_surfaces[region_owner_id] : nullptr;\n"
+         "            std::printf(\"mh4g-b1 drop id=%u addr=%08x size=%u owner=%d owner_type=%d \"\n"
+         "                        \"owner_scale=%d owner=%ux%u@%08x\\n\",\n"
+         "                        surface_id.index, addr, size,\n"
+         "                        owner ? static_cast<int>(region_owner_id.index) : -1,\n"
+         "                        owner ? static_cast<int>(owner->type) : -1,\n"
+         "                        owner ? static_cast<int>(owner->res_scale) : -1,\n"
+         "                        owner ? owner->width : 0u, owner ? owner->height : 0u,\n"
+         "                        owner ? owner->addr : 0u);\n"
+         "            std::fflush(stdout);\n"
+         "        }\n"
+         "        UnregisterSurface(surface_id);\n"
+         "    }\n"),
         ("    if (region_owner_id) {\n"
          "        dirty_regions.set({invalid_interval, region_owner_id});\n",
          "    if (region_owner_id) {\n"
@@ -423,9 +453,27 @@ EDITS = {
          "        exact.height = Common::AlignUp(params.height, 8);\n"
          "        exact.stride = exact.width;\n"
          "        exact.UpdateParams();\n"
+         "        // S5-06 diagnosis (E71): on the first misses, what the region holds.\n"
+         "        if (!FindMatch<MatchFlags::Exact>(exact, ScaleMatch::Exact) &&\n"
+         "            VideoCore::mh4g_bottom_misses.fetch_add(1, std::memory_order_relaxed) < 6) {\n"
+         "            std::printf(\"mh4g-b1 miss addr=%08x %ux%u scale=%u format=%u last=%u\\n\",\n"
+         "                        exact.addr, exact.width, exact.height, exact.res_scale,\n"
+         "                        static_cast<u32>(exact.pixel_format),\n"
+         "                        VideoCore::mh4g_bottom_last.load(std::memory_order_relaxed));\n"
+         "            ForEachSurfaceInRegion(exact.addr, exact.size, [&](SurfaceId sid, Surface& s) {\n"
+         "                std::printf(\"mh4g-b1   has id=%u addr=%08x %ux%u stride=%u scale=%u \"\n"
+         "                            \"format=%u type=%u levels=%u fully_invalid=%d reg=%d\\n\",\n"
+         "                            sid.index, s.addr, s.width, s.height, s.stride, s.res_scale,\n"
+         "                            static_cast<u32>(s.pixel_format), static_cast<u32>(s.type),\n"
+         "                            s.levels, s.IsFullyInvalid() ? 1 : 0,\n"
+         "                            True(s.flags & SurfaceFlagBits::Registered) ? 1 : 0);\n"
+         "            });\n"
+         "            std::fflush(stdout);\n"
+         "        }\n"
          "        VideoCore::mh4g_bottom_lookup = true;\n"
          "        const SurfaceId id = GetSurface(exact, ScaleMatch::Exact, false);\n"
          "        VideoCore::mh4g_bottom_lookup = false;\n"
+         "        VideoCore::mh4g_bottom_last.store(id.index, std::memory_order_relaxed);\n"
          "        return id ? std::make_pair(id, slot_surfaces[id].GetScaledSubRect(params))\n"
          "                  : std::make_pair(SurfaceId{}, Common::Rectangle<u32>{});\n"
          "    };\n"
