@@ -1,6 +1,6 @@
 --- a/src/video_core/gpu_thread.h
 +++ b/src/video_core/gpu_thread.h
-@@ -182,4 +182,174 @@
+@@ -182,4 +182,176 @@
      std::thread thread;
  };
  
@@ -49,6 +49,8 @@
 +    BottomDraws,    // S5-06: draws GetFramebufferSurfaces gave scale 1 as the bottom screen's
 +    BottomSwitches, // S5-06: changes between those and the other draws, each a change of surface
 +    BottomCreates,  // S5-06: surfaces CreateSurface made for those draws' lookups
++    FeedbackCopies, // S5-01: Surface::CopyImageView, a draw sampling its own target (full copy)
++    FeedbackPixels, //   the scaled pixels those copies moved
 +    Count,
 +};
 +[[nodiscard]] u64 LoadNow(); // steady_clock nanoseconds
@@ -571,6 +573,27 @@
      const SurfaceId surface_id = [&] {
          const u64 resource_free_tick = runtime.GetResourceFreeTick();
          // Try to find a matching texture in the deletion queue
+--- a/src/video_core/renderer_vulkan/vk_texture_runtime.cpp
++++ b/src/video_core/renderer_vulkan/vk_texture_runtime.cpp
+@@ -11,6 +11,7 @@
+ #include <boost/container/static_vector.hpp>
+ #include <vulkan/vulkan.hpp>
+ #include "video_core/custom_textures/custom_tex_manager.h"
++#include "video_core/gpu_thread.h"
+ #include "video_core/rasterizer_cache/pixel_format.h"
+ #include "video_core/rasterizer_cache/surface_params.h"
+ #include "video_core/renderer_vulkan/vk_blit_helper.h"
+@@ -1204,6 +1205,10 @@
+ }
+ 
+ vk::ImageView Surface::CopyImageView() noexcept {
++    // MH4 Genesis S5-01: a draw that samples its own target copies the whole image first.
++    VideoCore::AddLoadStat(VideoCore::LoadStat::FeedbackCopies, 1);
++    VideoCore::AddLoadStat(VideoCore::LoadStat::FeedbackPixels,
++                           u64{GetScaledWidth()} * GetScaledHeight() * levels);
+     auto& copy_handle = handles[Type::Copy];
+     vk::ImageLayout copy_layout = vk::ImageLayout::eGeneral;
+     if (!copy_handle) {
 --- a/src/video_core/gpu.cpp
 +++ b/src/video_core/gpu.cpp
 @@ -33,10 +33,37 @@

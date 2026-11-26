@@ -66,6 +66,8 @@ a time, each verified on the console:
   validated (E72), and InvalidateRegion keeps them registered between frames (E73). The mode
   applies from VideoCore::mh4g_bottom_min_scale, 3 by default: at 3x it gains ~17 points of speed,
   at 2x it costs ~5% in the still village, where the GPU thread is the limit (E74).
+- S5-01: LoadStat counts Surface::CopyImageView, the whole-image copy a draw that samples its own
+  target makes before it (a feedback loop), for the load report (mh4g-fb).
 
 Reads the pinned Dekopon files from git (HEAD of the tree given), applies anchored edits and
 writes a unified diff relative to the tree's root. Every anchor must occur exactly once.
@@ -122,6 +124,8 @@ enum class LoadStat : std::size_t {
     BottomDraws,    // S5-06: draws GetFramebufferSurfaces gave scale 1 as the bottom screen's
     BottomSwitches, // S5-06: changes between those and the other draws, each a change of surface
     BottomCreates,  // S5-06: surfaces CreateSurface made for those draws' lookups
+    FeedbackCopies, // S5-01: Surface::CopyImageView, a draw sampling its own target (full copy)
+    FeedbackPixels, //   the scaled pixels those copies moved
     Count,
 };
 [[nodiscard]] u64 LoadNow(); // steady_clock nanoseconds
@@ -617,6 +621,20 @@ EDITS = {
          "                                    params.res_scale, static_cast<u32>(params.pixel_format),\n"
          "                                    static_cast<u32>(params.type));\n"
          "    }\n"),
+    ],
+    "src/video_core/renderer_vulkan/vk_texture_runtime.cpp": [
+        # S5-01: count the copies a draw that samples its own target makes (feedback loop).
+        ('#include "video_core/custom_textures/custom_tex_manager.h"\n',
+         '#include "video_core/custom_textures/custom_tex_manager.h"\n'
+         '#include "video_core/gpu_thread.h"\n'),
+        ("vk::ImageView Surface::CopyImageView() noexcept {\n"
+         "    auto& copy_handle = handles[Type::Copy];\n",
+         "vk::ImageView Surface::CopyImageView() noexcept {\n"
+         "    // MH4 Genesis S5-01: a draw that samples its own target copies the whole image first.\n"
+         "    VideoCore::AddLoadStat(VideoCore::LoadStat::FeedbackCopies, 1);\n"
+         "    VideoCore::AddLoadStat(VideoCore::LoadStat::FeedbackPixels,\n"
+         "                           u64{GetScaledWidth()} * GetScaledHeight() * levels);\n"
+         "    auto& copy_handle = handles[Type::Copy];\n"),
     ],
     "src/video_core/gpu.cpp": [
         ('#include "video_core/video_core.h"\n\nnamespace VideoCore {\n',

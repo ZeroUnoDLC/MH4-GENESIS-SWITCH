@@ -520,6 +520,14 @@ void PrintLoad() {
         std::printf("mh4g-b1 draws=%llu switches=%llu creates=%llu\n", ull(bottom_draws),
                     ull(bottom_switches), ull(bottom_creates));
     }
+    // S5-01: the copies draws that sample their own target make (Surface::CopyImageView), which
+    // end the render pass and copy the whole image first.
+    const u64 fb_copies = take(LoadStat::FeedbackCopies);
+    const u64 fb_pixels = take(LoadStat::FeedbackPixels);
+    if (fb_copies != 0) {
+        std::printf("mh4g-fb copies=%llu mpix=%.1f\n", ull(fb_copies),
+                    static_cast<double>(fb_pixels) / 1e6);
+    }
     // The brake's pause counts down one report at a time; at zero the mode applies again.
     u32 pause = VideoCore::mh4g_bottom_pause.load(std::memory_order_relaxed);
     while (pause != 0 && !VideoCore::mh4g_bottom_pause.compare_exchange_weak(
