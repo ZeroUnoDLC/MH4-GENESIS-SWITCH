@@ -302,7 +302,10 @@ unsigned g_ab_res = 0;
 int g_cpu_clock = 0; // --cpu-clock N (S3-12): the CPU Clock of the run (0: the user's)
 bool g_no_gs = false; // --no-gs (S3-12): without the quaternion geometry shader
 bool g_dekopon_gs = false; // --dekopon-gs (S4-03): Dekopon's quaternion geometry shader
-bool g_bottom_1x = false;  // --bottom-1x (S5-06): the bottom screen at scale 1 above 1x
+// S5-06: the bottom screen at scale 1, on by default from 3x (E74); --no-bottom-1x turns it off,
+// --bottom-1x-from N applies it from Nx, and --bottom-1x from 2x.
+bool g_bottom_1x = true;
+u32 g_bottom_min = 3;
 
 /// S4-03: the geometry shader the run uses outside --ab: 0 none, 1 Dekopon's, 2 the vectors.
 int BaseGs() {
@@ -966,6 +969,12 @@ void ParseArgs(int argc, char* argv[]) {
             g_no_gs = true;
         } else if (std::strcmp(argv[i], "--bottom-1x") == 0) {
             g_bottom_1x = true;
+            g_bottom_min = 2;
+        } else if (std::strcmp(argv[i], "--bottom-1x-from") == 0 && i + 1 < argc) {
+            g_bottom_1x = true;
+            g_bottom_min = static_cast<u32>(std::clamp(std::atoi(argv[++i]), 2, 10));
+        } else if (std::strcmp(argv[i], "--no-bottom-1x") == 0) {
+            g_bottom_1x = false;
         } else if (std::strcmp(argv[i], "--mul") == 0 && i + 1 < argc) {
             const char* name = argv[++i];
             g_mul = std::strcmp(name, "plain") == 0  ? 0
@@ -1165,10 +1174,13 @@ void BeforeLoad(Core::System& system) {
     if (g_mul >= 0) {
         std::printf("mh4g: vertex shader multiplication %s for this run\n", MulName(g_mul));
     }
-    // S5-06: the bottom screen at scale 1 above 1x.
+    // S5-06: the bottom screen at scale 1, from 3x unless the run says otherwise.
     VideoCore::mh4g_bottom_1x.store(g_bottom_1x, std::memory_order_relaxed);
+    VideoCore::mh4g_bottom_min_scale.store(g_bottom_min, std::memory_order_relaxed);
     if (g_bottom_1x) {
-        std::printf("mh4g: the bottom screen at scale 1 above 1x for this run\n");
+        std::printf("mh4g: the bottom screen at scale 1 from %ux for this run\n", g_bottom_min);
+    } else {
+        std::printf("mh4g: the bottom screen at the internal resolution for this run\n");
     }
     if (g_want_hooks) {
         for (const std::string& line : Hooks::Install()) {

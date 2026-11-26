@@ -1,6 +1,6 @@
 # S5-06 · La pantalla de abajo a escala 1
 
-**Estado:** diseño del 26 de noviembre de 2026, sobre Dekopon `dfba28f5`. Falta implementarlo y validarlo en la consola.
+**Estado:** diseñado e implementado el 26 de noviembre de 2026, sobre Dekopon `dfba28f5`. Validado en la consola en E73 y E74, y encendido por defecto desde 3× por decisión del director (ver el final).
 
 ## Para qué
 
@@ -90,3 +90,16 @@ NRO del perfilador con el modo como interruptor (`--bottom-1x`) y como campo de 
 - **la caché se mantiene estable:** sin superficies nuevas por cuadro, y con unos dos cambios de escala por cuadro.
 
 Si pasa, se propone al director dejarlo por defecto a 2× y más, como `zero` y los vectores. Después se evalúa A3.
+
+## Resultado y decisión (E73, E74)
+
+La pantalla de abajo se dibuja de verdad a escala 1, y la superficie se conserva entre cuadros (`Mh4gKeepBottom`). En la aldea quieta:
+
+| | GPU por cuadro | Velocidad | FPS |
+|---|---|---|---|
+| 3×, normal → abajo a 1× | 57,2 → 48,9 ms (E73) | 55 → 72 % (E74) | 16,5 → 19,5 |
+| 2×, normal → abajo a 1× | 29,5 → 26,3 ms (E73) | 101 → 96 % (E74) | 30,3 → 28,7 |
+
+La pantalla de arriba no cambia: su diferencia entre estados queda dentro de la línea de base. A 3× manda la GPU, y el modo gana mucho. A 2×, en la aldea quieta, manda el hilo de la GPU, y las dos copias por cuadro (de 2× a 1× al validar y de 1× a 2× para la transferencia a la pantalla) le cuestan ~5 % de velocidad.
+
+**Decisión del director:** encendido por defecto desde 3× (`VideoCore::mh4g_bottom_min_scale`). Las opciones son `--no-bottom-1x`, `--bottom-1x-from N` y `--bottom-1x` (desde 2×). Para que también rinda a 2× falta saltear la copia de 2× a 1×, si se confirma que la pantalla de abajo se redibuja entera en cada cuadro.

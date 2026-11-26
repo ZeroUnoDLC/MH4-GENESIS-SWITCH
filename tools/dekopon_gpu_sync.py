@@ -62,6 +62,10 @@ a time, each verified on the console:
   scale. The bordered passes (248x328) are left out. LoadStat counts its draws, its switches and
   its surfaces for the load report, and a brake pauses it when it makes too many, as in the title
   menu, where each switch between its draws and others drops the surface and makes it again (E69).
+  CopySurface and ValidateByReinterpretation do not scale those surfaces up while they are
+  validated (E72), and InvalidateRegion keeps them registered between frames (E73). The mode
+  applies from VideoCore::mh4g_bottom_min_scale, 3 by default: at 3x it gains ~17 points of speed,
+  at 2x it costs ~5% in the still village, where the GPU thread is the limit (E74).
 
 Reads the pinned Dekopon files from git (HEAD of the tree given), applies anchored edits and
 writes a unified diff relative to the tree's root. Every anchor must occur exactly once.
@@ -197,6 +201,12 @@ inline std::atomic<int> mh4g_mul{-1};
 // at 3x they cost ~8 ms a frame (E62). RasterizerCache::GetFramebufferSurfaces tells its draws by
 // their viewport. The hybrid sets it (--bottom-1x, --ab). It changes no shader, so no cache key.
 inline std::atomic<bool> mh4g_bottom_1x{false};
+
+// S5-06 (E74): the lowest internal resolution the mode applies at. At 2x the still village is
+// limited by the GPU thread, which the mode's two copies a frame load (~5% slower), while at 3x the
+// GPU is the limit and the mode gains ~17 points of speed, so the hybrid applies it from 3x by
+// default (--bottom-1x-from N changes it).
+inline std::atomic<u32> mh4g_bottom_min_scale{3};
 
 // S5-06's brake and diagnosis. In the first console run the cache made ~300 more surfaces than a
 // plain 1x to 2x switch within a second, and the GPU ran out of memory. While the mode is on,
@@ -499,10 +509,17 @@ EDITS = {
          "    // ~0.3 ms at 2x, on memory the top screen's bordered passes also use. While the brake\n"
          "    // pauses it (mh4g_bottom_pause), every draw keeps the resolution factor.\n"
          "    const bool mh4g_bottom =\n"
-         "        resolution_scale_factor > 1 &&\n"
+         "        resolution_scale_factor >=\n"
+         "            std::max(2u, VideoCore::mh4g_bottom_min_scale.load(std::memory_order_relaxed)) &&\n"
          "        VideoCore::mh4g_bottom_1x.load(std::memory_order_relaxed) &&\n"
          "        VideoCore::mh4g_bottom_pause.load(std::memory_order_relaxed) == 0 &&\n"
          "        mh4g_vp_w == 240 && mh4g_vp_h == 320;\n"
+         "    if (!mh4g_bottom && mh4g_vp_w == 240 && mh4g_vp_h == 320) {\n"
+         "        // Not applying (another resolution, off or paused): forget the kept surfaces' slots,\n"
+         "        // which the cache may hand to other surfaces once they are gone (Mh4gKeepBottom).\n"
+         "        VideoCore::mh4g_bottom_color.store(0xFFFFFFFFu, std::memory_order_relaxed);\n"
+         "        VideoCore::mh4g_bottom_depth.store(0xFFFFFFFFu, std::memory_order_relaxed);\n"
+         "    }\n"
          "    // A surface the size of the target itself, found again by an exact match. Not\n"
          "    // GetSurfaceSubRect, whose fallback copies the params of the largest surface that holds\n"
          "    // the target at another scale: the first console run made ~300 surfaces in a second.\n"

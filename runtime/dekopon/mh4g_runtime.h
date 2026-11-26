@@ -43,9 +43,12 @@ namespace MH4G {
 /// (VideoCore::mh4g_fs_knockout: 1 the lighting's shadow, 2 its LUTs, 4 the fog, 8 the whole
 /// lighting, 16 the procedural texture, 32 only the shadow map's reads), to measure what each costs.
 /// The image is wrong on purpose.
-/// S5-06: `--bottom-1x` draws the bottom screen at scale 1 while the internal resolution is above
-/// 1x (VideoCore::mh4g_bottom_1x): with the "Large top" layout the handheld shows it at 0.67x. A
-/// seventh --ab-states field, b1, picks it per state: 1 on, 0 off, -1 the run's own. The perf line
+/// S5-06: by default the bottom screen is drawn at scale 1 from 3x (VideoCore::mh4g_bottom_1x and
+/// mh4g_bottom_min_scale): with the "Large top" layout the handheld shows it at 0.67x. E74 measured
+/// ~17 points of speed gained at 3x and ~5% lost at 2x in the still village, where the GPU thread,
+/// not the GPU, is the limit. `--no-bottom-1x` turns it off, `--bottom-1x-from N` applies it from
+/// Nx, and `--bottom-1x` from 2x. A seventh --ab-states field, b1, picks it per state: 1 on (from
+/// the run's lowest scale), 0 off, -1 the run's own. The perf line
 /// says b1= (2: asked for, but off since its brake tripped), and `mh4g-b1` counts its draws, its
 /// changes of surface and the surfaces its lookups made since the previous report. It applies only
 /// to the main pass (viewport 240x320), not to the bordered passes, and a brake pauses it for 15
