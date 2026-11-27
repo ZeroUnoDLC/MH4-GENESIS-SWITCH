@@ -1538,7 +1538,7 @@
  } // namespace Pica::Shader
 --- a/src/video_core/shader/generator/spv_fs_shader_gen.cpp
 +++ b/src/video_core/shader/generator/spv_fs_shader_gen.cpp
-@@ -16,6 +16,22 @@
+@@ -16,6 +16,21 @@
  using TextureType = TexturingRegs::TextureConfig::TextureType;
  
  constexpr u32 SPIRV_VERSION_1_3 = 0x00010300;
@@ -1549,8 +1549,7 @@
 +// which keeps early depth testing off: S5-01). 128, the copy of a target a draw samples, was
 +// measured in E80 and is now 0006's feedback loop layout. S5-02 (E83): 256 a fixed shadow map
 +// size instead of querying it in every fragment, 512 no byte rounding of each TEV stage's
-+// output (the final colour's stays); E84: 1024 the byte rounding with OpRound, as Dekopon
-+// did before 0006's. Never in other builds.
++// output (the final colour's stays). Never in other builds.
 +static bool Mh4gKnockedOut([[maybe_unused]] u32 part) {
 +#ifdef DEKOPON_PROFILING
 +    return (Pica::Shader::mh4g_fs_knockout & part) != 0;
@@ -1561,7 +1560,7 @@
  
  // MH4 Genesis S4-03: whether this fragment shader takes the normal and the tangent already
  // rotated (Pica::Shader::mh4g_normal_vectors, see Mh4gNormalVectors in glsl_shader_gen.cpp).
-@@ -127,7 +143,9 @@
+@@ -127,7 +142,9 @@
              OpLoad(f32_id, OpAccessChain(input_pointer_id, gl_frag_coord_id, ConstU32(3u)))};
          depth = OpFDiv(f32_id, depth, gl_frag_coord_w);
      }
@@ -1572,7 +1571,7 @@
  }
  
  void FragmentModule::WriteScissor() {
-@@ -168,6 +186,9 @@
+@@ -168,6 +185,9 @@
  }
  
  void FragmentModule::WriteFog() {
@@ -1582,7 +1581,7 @@
      // Get index into fog LUT
      Id fog_index{};
      if (config.texture.fog_flip) {
-@@ -213,7 +234,7 @@
+@@ -213,7 +233,7 @@
  }
  
  void FragmentModule::WriteLighting() {
@@ -1591,7 +1590,7 @@
          return;
      }
  
-@@ -357,7 +378,7 @@
+@@ -357,7 +377,7 @@
      }
  
      Id shadow{ConstF32(1.f, 1.f, 1.f, 1.f)};
@@ -1600,7 +1599,7 @@
          shadow = OpFunctionCall(vec_ids.Get(4), sample_tex_unit_func[lighting.shadow_selector]);
          if (lighting.shadow_invert) {
              shadow = OpFSub(vec_ids.Get(4), ConstF32(1.f, 1.f, 1.f, 1.f), shadow);
-@@ -687,7 +708,9 @@
+@@ -687,7 +707,9 @@
          color_results_3 = AppendColorModifier(stage.color_modifier3, stage.color_source3, index);
  
          // Round the output of each TEV stage to maintain the PICA's 8 bits of precision
@@ -1611,7 +1610,7 @@
          Id alpha_output{};
  
          if (stage.color_op == TevStageConfig::Operation::Dot3_RGBA) {
-@@ -701,7 +724,8 @@
+@@ -701,7 +723,8 @@
              alpha_results_3 =
                  AppendAlphaModifier(stage.alpha_modifier3, stage.alpha_source3, index);
  
@@ -1621,7 +1620,7 @@
          }
  
          color_output = OpVectorTimesScalar(
-@@ -806,7 +830,9 @@
+@@ -806,7 +829,9 @@
                            OpISub(i32_id, OpConvertFToS(i32_id, abs_min_w), shadow_texture_bias))};
      const Id z{OpBitcast(u32_id, z_i32)};
      const Id shadow_texture_px{OpLoad(image_r32_id, shadow_texture_px_id)};
@@ -1632,7 +1631,7 @@
      const Id coord{OpFma(vec_ids.Get(2), OpConvertSToF(vec_ids.Get(2), px_size), texcoord0,
                           ConstF32(-0.5f, -0.5f))};
      const Id coord_floor{OpFloor(vec_ids.Get(2), coord)};
-@@ -826,8 +852,12 @@
+@@ -826,8 +851,12 @@
          AddLabel(true_label);
          OpBranch(end_label);
          AddLabel(false_label);
@@ -1647,7 +1646,7 @@
          const Id result{CompareShadow(px_texel_x, z)};
          OpBranch(end_label);
          AddLabel(end_label);
-@@ -1075,6 +1105,9 @@
+@@ -1075,6 +1104,9 @@
  }
  
  Id FragmentModule::ProcTexSampler() {
@@ -1657,28 +1656,7 @@
      // Define noise tables at the beginning of the function
      if (config.proctex.noise_enable) {
          noise1d_table =
-@@ -1190,10 +1223,16 @@
-                                : ConstF32(12582912.f)};
-     const Id scaled{size > 1 ? OpVectorTimesScalar(type, variable_id, ConstF32(255.f))
-                              : OpFMul(type, variable_id, ConstF32(255.f))};
--    const Id up{OpFAdd(type, scaled, magic)};
--    Decorate(up, spv::Decoration::NoContraction);
--    const Id rounded{OpFSub(type, up, magic)};
--    Decorate(rounded, spv::Decoration::NoContraction);
-+    // MH4 Genesis S5-02: knock-out 1024 rounds with OpRound, as before (E84).
-+    Id rounded{};
-+    if (Mh4gKnockedOut(1024)) {
-+        rounded = OpRound(type, scaled);
-+    } else {
-+        const Id up{OpFAdd(type, scaled, magic)};
-+        Decorate(up, spv::Decoration::NoContraction);
-+        rounded = OpFSub(type, up, magic);
-+        Decorate(rounded, spv::Decoration::NoContraction);
-+    }
-     return size > 1 ? OpVectorTimesScalar(type, rounded, ConstF32(1.f / 255.f))
-                     : OpFMul(type, rounded, ConstF32(1.f / 255.f));
- }
-@@ -1317,6 +1356,9 @@
+@@ -1306,6 +1338,9 @@
  }
  
  Id FragmentModule::LookupLightingLUT(Id lut_index, Id index, Id delta) {
@@ -1688,7 +1666,7 @@
      // Only load the texture buffer lut once
      if (!Sirit::ValidId(texture_buffer_lut_lf)) {
          texture_buffer_lut_lf = OpLoad(image_buffer_id, texture_buffer_lut_lf_id);
-@@ -1568,7 +1610,9 @@
+@@ -1557,7 +1592,9 @@
  
      AddEntryPoint(spv::ExecutionModel::Fragment, main_func, "main", interface_ids);
      AddExecutionMode(main_func, spv::ExecutionMode::OriginUpperLeft);

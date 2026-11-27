@@ -1448,8 +1448,7 @@ std::optional<std::pair<u64, Shader* const>> ShaderDiskCache::UseFragmentShader(
          "// which keeps early depth testing off: S5-01). 128, the copy of a target a draw samples, was\n"
          "// measured in E80 and is now 0006's feedback loop layout. S5-02 (E83): 256 a fixed shadow map\n"
          "// size instead of querying it in every fragment, 512 no byte rounding of each TEV stage's\n"
-         "// output (the final colour's stays); E84: 1024 the byte rounding with OpRound, as Dekopon\n"
-         "// did before 0006's. Never in other builds.\n"
+         "// output (the final colour's stays). Never in other builds.\n"
          "static bool Mh4gKnockedOut([[maybe_unused]] u32 part) {\n"
          "#ifdef DEKOPON_PROFILING\n"
          "    return (Pica::Shader::mh4g_fs_knockout & part) != 0;\n"
@@ -1520,22 +1519,6 @@ std::optional<std::pair<u64, Shader* const>> ShaderDiskCache::UseFragmentShader(
         ("            alpha_output = Byteround(AppendAlphaCombiner(stage.alpha_op));\n",
          "            const Id mh4g_alpha{AppendAlphaCombiner(stage.alpha_op)};\n"
          "            alpha_output = Mh4gKnockedOut(512) ? mh4g_alpha : Byteround(mh4g_alpha);\n"),
-        # S5-02 (E84): knock-out 1024 rounds with OpRound, as Dekopon did before 0006's Byteround,
-        # to A/B the two in one run. On top of 0006's text.
-        ("    const Id up{OpFAdd(type, scaled, magic)};\n"
-         "    Decorate(up, spv::Decoration::NoContraction);\n"
-         "    const Id rounded{OpFSub(type, up, magic)};\n"
-         "    Decorate(rounded, spv::Decoration::NoContraction);\n",
-         "    // MH4 Genesis S5-02: knock-out 1024 rounds with OpRound, as before (E84).\n"
-         "    Id rounded{};\n"
-         "    if (Mh4gKnockedOut(1024)) {\n"
-         "        rounded = OpRound(type, scaled);\n"
-         "    } else {\n"
-         "        const Id up{OpFAdd(type, scaled, magic)};\n"
-         "        Decorate(up, spv::Decoration::NoContraction);\n"
-         "        rounded = OpFSub(type, up, magic);\n"
-         "        Decorate(rounded, spv::Decoration::NoContraction);\n"
-         "    }\n"),
     ],
     "src/common/zone_profiler.cpp": [
         ("#include <algorithm>\n",
