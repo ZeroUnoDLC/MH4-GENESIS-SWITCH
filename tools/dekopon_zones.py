@@ -1446,7 +1446,10 @@ std::optional<std::pair<u64, Shader* const>> ShaderDiskCache::UseFragmentShader(
          "// shader (Pica::Shader::mh4g_fs_knockout: 1 the lighting's shadow, 2 its LUTs, 4 the fog, 8 the\n"
          "// whole lighting, 16 the procedural texture, 32 only the shadow map's reads, 64 the depth write,\n"
          "// which keeps early depth testing off: S5-01). 128, the copy of a target a draw samples, was\n"
-         "// measured in E80 and is now 0006's feedback loop layout. Never in other builds.\n"
+         "// measured in E80 and is now 0006's feedback loop layout. S5-02 (E83): 256 a fixed shadow map\n"
+         "// size instead of querying it in every fragment, 512 no byte rounding of each TEV stage's\n"
+         "// output (the final colour's stays); E84: 1024 the byte rounding with OpRound, as Dekopon\n"
+         "// did before 0006's. Never in other builds.\n"
          "static bool Mh4gKnockedOut([[maybe_unused]] u32 part) {\n"
          "#ifdef DEKOPON_PROFILING\n"
          "    return (Pica::Shader::mh4g_fs_knockout & part) != 0;\n"
@@ -1502,6 +1505,37 @@ std::optional<std::pair<u64, Shader* const>> ShaderDiskCache::UseFragmentShader(
          "                ? ConstU32(0x00800080u)\n"
          "                : OpCompositeExtract(u32_id,\n"
          "                                     OpImageRead(uvec_ids.Get(4), shadow_texture_px, uv), 0)};\n"),
+        # S5-02 (E83): knock-out 256, a fixed size instead of OpImageQuerySize in every fragment: the
+        # ceiling of passing the shadow map's size as a uniform. The shadow lands wrong on purpose.
+        ("    const Id px_size{OpImageQuerySize(ivec_ids.Get(2), shadow_texture_px)};\n",
+         "    // MH4 Genesis S5-02: knock-out 256 takes a fixed size instead of querying it (E83).\n"
+         "    const Id px_size{Mh4gKnockedOut(256) ? ConstS32(1024, 1024)\n"
+         "                                         : OpImageQuerySize(ivec_ids.Get(2), shadow_texture_px)};\n"),
+        # S5-02 (E83): knock-out 512, no byte rounding of each TEV stage's output (the final colour's
+        # stays): the ceiling of skipping the redundant ones, as 4u-native does.
+        ("        Id color_output{Byteround(AppendColorCombiner(stage.color_op), 3)};\n",
+         "        // MH4 Genesis S5-02: knock-out 512 leaves this rounding out (E83).\n"
+         "        const Id mh4g_color{AppendColorCombiner(stage.color_op)};\n"
+         "        Id color_output{Mh4gKnockedOut(512) ? mh4g_color : Byteround(mh4g_color, 3)};\n"),
+        ("            alpha_output = Byteround(AppendAlphaCombiner(stage.alpha_op));\n",
+         "            const Id mh4g_alpha{AppendAlphaCombiner(stage.alpha_op)};\n"
+         "            alpha_output = Mh4gKnockedOut(512) ? mh4g_alpha : Byteround(mh4g_alpha);\n"),
+        # S5-02 (E84): knock-out 1024 rounds with OpRound, as Dekopon did before 0006's Byteround,
+        # to A/B the two in one run. On top of 0006's text.
+        ("    const Id up{OpFAdd(type, scaled, magic)};\n"
+         "    Decorate(up, spv::Decoration::NoContraction);\n"
+         "    const Id rounded{OpFSub(type, up, magic)};\n"
+         "    Decorate(rounded, spv::Decoration::NoContraction);\n",
+         "    // MH4 Genesis S5-02: knock-out 1024 rounds with OpRound, as before (E84).\n"
+         "    Id rounded{};\n"
+         "    if (Mh4gKnockedOut(1024)) {\n"
+         "        rounded = OpRound(type, scaled);\n"
+         "    } else {\n"
+         "        const Id up{OpFAdd(type, scaled, magic)};\n"
+         "        Decorate(up, spv::Decoration::NoContraction);\n"
+         "        rounded = OpFSub(type, up, magic);\n"
+         "        Decorate(rounded, spv::Decoration::NoContraction);\n"
+         "    }\n"),
     ],
     "src/common/zone_profiler.cpp": [
         ("#include <algorithm>\n",

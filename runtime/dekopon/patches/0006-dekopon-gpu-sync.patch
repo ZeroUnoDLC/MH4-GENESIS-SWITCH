@@ -1535,7 +1535,43 @@
  
      Id shadow{ConstF32(1.f, 1.f, 1.f, 1.f)};
      if (lighting.enable_shadow) {
-@@ -1520,6 +1551,9 @@
+@@ -1145,15 +1176,26 @@
+ }
+ 
+ Id FragmentModule::Byteround(Id variable_id, u32 size) {
+-    if (size > 1) {
+-        const Id scaled_vec_id{
+-            OpVectorTimesScalar(vec_ids.Get(size), variable_id, ConstF32(255.f))};
+-        const Id rounded_id{OpRound(vec_ids.Get(size), scaled_vec_id)};
+-        return OpVectorTimesScalar(vec_ids.Get(size), rounded_id, ConstF32(1.f / 255.f));
+-    } else {
+-        const Id rounded_id{OpRound(f32_id, OpFMul(f32_id, variable_id, ConstF32(255.f)))};
+-        return OpFMul(f32_id, rounded_id, ConstF32(1.f / 255.f));
+-    }
++    // MH4 Genesis S5-02 (E83): round(v * 255) / 255 without OpRound. Mesa makes OpRound an
++    // fround_even, which NAK emits below SM70 as F2F in the conversion unit, a quarter of the
++    // FMA rate on Maxwell: with ~30 a fragment (every TEV stage's output, the primary and the
++    // final colour) they cost ~6 ms a frame at 3x in the field (E83, knock-out 512). Adding and
++    // subtracting 1.5 * 2^23 rounds to the nearest whole number with ties to even, as
++    // fround_even does, exactly while |v * 255| < 2^22. NoContraction on both steps keeps NIR
++    // from folding them away or fusing the product into the addition.
++    const Id type{size > 1 ? vec_ids.Get(size) : f32_id};
++    const Id magic{size == 4   ? ConstF32(12582912.f, 12582912.f, 12582912.f, 12582912.f)
++                   : size == 3 ? ConstF32(12582912.f, 12582912.f, 12582912.f)
++                   : size == 2 ? ConstF32(12582912.f, 12582912.f)
++                               : ConstF32(12582912.f)};
++    const Id scaled{size > 1 ? OpVectorTimesScalar(type, variable_id, ConstF32(255.f))
++                             : OpFMul(type, variable_id, ConstF32(255.f))};
++    const Id up{OpFAdd(type, scaled, magic)};
++    Decorate(up, spv::Decoration::NoContraction);
++    const Id rounded{OpFSub(type, up, magic)};
++    Decorate(rounded, spv::Decoration::NoContraction);
++    return size > 1 ? OpVectorTimesScalar(type, rounded, ConstF32(1.f / 255.f))
++                    : OpFMul(type, rounded, ConstF32(1.f / 255.f));
+ }
+ 
+ Id FragmentModule::ProcTexLookupLUT(Id offset, Id coord) {
+@@ -1520,6 +1562,9 @@
      if (use_fragment_shader_barycentric) {
          interface_ids.push_back(gl_bary_coord_id);
      }
@@ -1545,7 +1581,7 @@
  
      AddEntryPoint(spv::ExecutionModel::Fragment, main_func, "main", interface_ids);
      AddExecutionMode(main_func, spv::ExecutionMode::OriginUpperLeft);
-@@ -1580,6 +1614,9 @@
+@@ -1580,6 +1625,9 @@
          normquat_id = DefineInput(vec_ids.Get(4), 6);
      }
      view_id = DefineInput(vec_ids.Get(3), 7);

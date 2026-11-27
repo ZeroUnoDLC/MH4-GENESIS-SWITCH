@@ -79,6 +79,11 @@ a time, each verified on the console:
   extension's proposal calls feedback loops in GENERAL against the specification.
   VideoCore::mh4g_feedback_loop turns it off, and a target with mipmaps still takes the copy.
   LoadStat counts those draws (mh4g-fb loops=).
+- S5-02 (E83, E84): the SPIR-V fragment shaders round to the PICA's 8 bits (Byteround) by adding
+  and subtracting 1.5 * 2^23, marked NoContraction, instead of OpRound. Mesa makes OpRound an
+  fround_even, which NAK emits on Maxwell as an F2F in the conversion unit (a quarter of the FMA
+  rate); the TEV rounds every stage's output, ~30 of them a fragment, ~6 ms a frame at 3x in the
+  field (E83). The result is the same bit for bit (ties to even) while |v * 255| < 2^22.
 
 Reads the pinned Dekopon files from git (HEAD of the tree given), applies anchored edits and
 writes a unified diff relative to the tree's root. Every anchor must occur exactly once.
@@ -1337,6 +1342,41 @@ static std::string GetVertexInterfaceDeclaration(bool is_output, bool use_clip_p
          "    if (Mh4gVectors(config, use_fragment_shader_barycentric)) {\n"
          "        mh4g_tangent_id = DefineInput(vec_ids.Get(2), 8); // MH4 Genesis S4-03\n"
          "    }\n"),
+        # S5-02 (E83): round to a whole number without OpRound, which NAK makes a quarter-rate F2F on
+        # Maxwell. The same result bit for bit: fround_even, ties to even, for |v * 255| < 2^22.
+        ("Id FragmentModule::Byteround(Id variable_id, u32 size) {\n"
+         "    if (size > 1) {\n"
+         "        const Id scaled_vec_id{\n"
+         "            OpVectorTimesScalar(vec_ids.Get(size), variable_id, ConstF32(255.f))};\n"
+         "        const Id rounded_id{OpRound(vec_ids.Get(size), scaled_vec_id)};\n"
+         "        return OpVectorTimesScalar(vec_ids.Get(size), rounded_id, ConstF32(1.f / 255.f));\n"
+         "    } else {\n"
+         "        const Id rounded_id{OpRound(f32_id, OpFMul(f32_id, variable_id, ConstF32(255.f)))};\n"
+         "        return OpFMul(f32_id, rounded_id, ConstF32(1.f / 255.f));\n"
+         "    }\n"
+         "}\n",
+         "Id FragmentModule::Byteround(Id variable_id, u32 size) {\n"
+         "    // MH4 Genesis S5-02 (E83): round(v * 255) / 255 without OpRound. Mesa makes OpRound an\n"
+         "    // fround_even, which NAK emits below SM70 as F2F in the conversion unit, a quarter of the\n"
+         "    // FMA rate on Maxwell: with ~30 a fragment (every TEV stage's output, the primary and the\n"
+         "    // final colour) they cost ~6 ms a frame at 3x in the field (E83, knock-out 512). Adding and\n"
+         "    // subtracting 1.5 * 2^23 rounds to the nearest whole number with ties to even, as\n"
+         "    // fround_even does, exactly while |v * 255| < 2^22. NoContraction on both steps keeps NIR\n"
+         "    // from folding them away or fusing the product into the addition.\n"
+         "    const Id type{size > 1 ? vec_ids.Get(size) : f32_id};\n"
+         "    const Id magic{size == 4   ? ConstF32(12582912.f, 12582912.f, 12582912.f, 12582912.f)\n"
+         "                   : size == 3 ? ConstF32(12582912.f, 12582912.f, 12582912.f)\n"
+         "                   : size == 2 ? ConstF32(12582912.f, 12582912.f)\n"
+         "                               : ConstF32(12582912.f)};\n"
+         "    const Id scaled{size > 1 ? OpVectorTimesScalar(type, variable_id, ConstF32(255.f))\n"
+         "                             : OpFMul(type, variable_id, ConstF32(255.f))};\n"
+         "    const Id up{OpFAdd(type, scaled, magic)};\n"
+         "    Decorate(up, spv::Decoration::NoContraction);\n"
+         "    const Id rounded{OpFSub(type, up, magic)};\n"
+         "    Decorate(rounded, spv::Decoration::NoContraction);\n"
+         "    return size > 1 ? OpVectorTimesScalar(type, rounded, ConstF32(1.f / 255.f))\n"
+         "                    : OpFMul(type, rounded, ConstF32(1.f / 255.f));\n"
+         "}\n"),
     ],
     "src/video_core/renderer_vulkan/renderer_vulkan.cpp": [
         ('#include "video_core/gpu.h"\n',
