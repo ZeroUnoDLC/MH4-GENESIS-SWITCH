@@ -1249,6 +1249,21 @@ EDITS = {
          "        MICROPROFILE_SCOPE(Vulkan_BeginRendering);\n"
          "        renderpass_cache.BeginRendering(framebuffer, draw_rect);\n"
          "    }\n"),
+        # S5-01 (E80): knock-out 128 samples a draw's own target instead of Surface::CopyImageView's
+        # copy, so the copy, its barriers and the end of the rendering pass before it are skipped.
+        # The image may be wrong: it measures what the feedback copies of E77 cost.
+        ("        const vk::ImageView texture_view =\n"
+         "            is_feedback_loop ? surface.CopyImageView() : surface.ImageView();\n",
+         "#ifdef DEKOPON_PROFILING\n"
+         "        // MH4 Genesis S5-01: knock-out 128, the target itself instead of a copy (E80).\n"
+         "        const bool mh4g_copy =\n"
+         "            is_feedback_loop &&\n"
+         "            (VideoCore::mh4g_fs_knockout.load(std::memory_order_relaxed) & 128u) == 0;\n"
+         "#else\n"
+         "        const bool mh4g_copy = is_feedback_loop;\n"
+         "#endif\n"
+         "        const vk::ImageView texture_view =\n"
+         "            mh4g_copy ? surface.CopyImageView() : surface.ImageView();\n"),
     ],
     # S4-06: each fragment shader's features, for the draw report (mh4g-fs). On top of 0006's edits.
     "src/video_core/renderer_vulkan/vk_shader_disk_cache.cpp": [
@@ -1445,7 +1460,8 @@ std::optional<std::pair<u64, Shader* const>> ShaderDiskCache::UseFragmentShader(
          "// MH4 Genesis S4-06: whether the profiler's ablation A/B leaves this part out of the fragment\n"
          "// shader (Pica::Shader::mh4g_fs_knockout: 1 the lighting's shadow, 2 its LUTs, 4 the fog, 8 the\n"
          "// whole lighting, 16 the procedural texture, 32 only the shadow map's reads, 64 the depth write,\n"
-         "// which turns early depth testing off: S5-01). Never in other builds.\n"
+         "// which keeps early depth testing off: S5-01). 128 is not the shader's: vk_rasterizer.cpp\n"
+         "// skips the copy of a target a draw samples (E80). Never in other builds.\n"
          "static bool Mh4gKnockedOut([[maybe_unused]] u32 part) {\n"
          "#ifdef DEKOPON_PROFILING\n"
          "    return (Pica::Shader::mh4g_fs_knockout & part) != 0;\n"

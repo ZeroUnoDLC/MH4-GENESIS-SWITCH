@@ -1335,6 +1335,24 @@
          });
      }
  
+@@ -798,8 +879,16 @@
+         Sampler& sampler = res_cache.GetSampler(texture.config);
+         const vk::ImageView color_view = framebuffer->ImageView(SurfaceType::Color);
+         const bool is_feedback_loop = color_view == surface.FramebufferView();
++#ifdef DEKOPON_PROFILING
++        // MH4 Genesis S5-01: knock-out 128, the target itself instead of a copy (E80).
++        const bool mh4g_copy =
++            is_feedback_loop &&
++            (VideoCore::mh4g_fs_knockout.load(std::memory_order_relaxed) & 128u) == 0;
++#else
++        const bool mh4g_copy = is_feedback_loop;
++#endif
+         const vk::ImageView texture_view =
+-            is_feedback_loop ? surface.CopyImageView() : surface.ImageView();
++            mh4g_copy ? surface.CopyImageView() : surface.ImageView();
+         update_queue.AddImageSampler(texture_set, texture_index, 0, texture_view, sampler.Handle());
+     }
+ }
 --- a/src/video_core/renderer_vulkan/vk_shader_disk_cache.cpp
 +++ b/src/video_core/renderer_vulkan/vk_shader_disk_cache.cpp
 @@ -22,6 +22,10 @@
@@ -1538,7 +1556,7 @@
  } // namespace Pica::Shader
 --- a/src/video_core/shader/generator/spv_fs_shader_gen.cpp
 +++ b/src/video_core/shader/generator/spv_fs_shader_gen.cpp
-@@ -16,6 +16,18 @@
+@@ -16,6 +16,19 @@
  using TextureType = TexturingRegs::TextureConfig::TextureType;
  
  constexpr u32 SPIRV_VERSION_1_3 = 0x00010300;
@@ -1546,7 +1564,8 @@
 +// MH4 Genesis S4-06: whether the profiler's ablation A/B leaves this part out of the fragment
 +// shader (Pica::Shader::mh4g_fs_knockout: 1 the lighting's shadow, 2 its LUTs, 4 the fog, 8 the
 +// whole lighting, 16 the procedural texture, 32 only the shadow map's reads, 64 the depth write,
-+// which turns early depth testing off: S5-01). Never in other builds.
++// which keeps early depth testing off: S5-01). 128 is not the shader's: vk_rasterizer.cpp
++// skips the copy of a target a draw samples (E80). Never in other builds.
 +static bool Mh4gKnockedOut([[maybe_unused]] u32 part) {
 +#ifdef DEKOPON_PROFILING
 +    return (Pica::Shader::mh4g_fs_knockout & part) != 0;
@@ -1557,7 +1576,7 @@
  
  // MH4 Genesis S4-03: whether this fragment shader takes the normal and the tangent already
  // rotated (Pica::Shader::mh4g_normal_vectors, see Mh4gNormalVectors in glsl_shader_gen.cpp).
-@@ -127,7 +139,9 @@
+@@ -127,7 +140,9 @@
              OpLoad(f32_id, OpAccessChain(input_pointer_id, gl_frag_coord_id, ConstU32(3u)))};
          depth = OpFDiv(f32_id, depth, gl_frag_coord_w);
      }
@@ -1568,7 +1587,7 @@
  }
  
  void FragmentModule::WriteScissor() {
-@@ -168,6 +182,9 @@
+@@ -168,6 +183,9 @@
  }
  
  void FragmentModule::WriteFog() {
@@ -1578,7 +1597,7 @@
      // Get index into fog LUT
      Id fog_index{};
      if (config.texture.fog_flip) {
-@@ -213,7 +230,7 @@
+@@ -213,7 +231,7 @@
  }
  
  void FragmentModule::WriteLighting() {
@@ -1587,7 +1606,7 @@
          return;
      }
  
-@@ -357,7 +374,7 @@
+@@ -357,7 +375,7 @@
      }
  
      Id shadow{ConstF32(1.f, 1.f, 1.f, 1.f)};
@@ -1596,7 +1615,7 @@
          shadow = OpFunctionCall(vec_ids.Get(4), sample_tex_unit_func[lighting.shadow_selector]);
          if (lighting.shadow_invert) {
              shadow = OpFSub(vec_ids.Get(4), ConstF32(1.f, 1.f, 1.f, 1.f), shadow);
-@@ -826,8 +843,12 @@
+@@ -826,8 +844,12 @@
          AddLabel(true_label);
          OpBranch(end_label);
          AddLabel(false_label);
@@ -1611,7 +1630,7 @@
          const Id result{CompareShadow(px_texel_x, z)};
          OpBranch(end_label);
          AddLabel(end_label);
-@@ -1075,6 +1096,9 @@
+@@ -1075,6 +1097,9 @@
  }
  
  Id FragmentModule::ProcTexSampler() {
@@ -1621,7 +1640,7 @@
      // Define noise tables at the beginning of the function
      if (config.proctex.noise_enable) {
          noise1d_table =
-@@ -1306,6 +1330,9 @@
+@@ -1306,6 +1331,9 @@
  }
  
  Id FragmentModule::LookupLightingLUT(Id lut_index, Id index, Id delta) {
@@ -1631,7 +1650,7 @@
      // Only load the texture buffer lut once
      if (!Sirit::ValidId(texture_buffer_lut_lf)) {
          texture_buffer_lut_lf = OpLoad(image_buffer_id, texture_buffer_lut_lf_id);
-@@ -1557,7 +1584,9 @@
+@@ -1557,7 +1585,9 @@
  
      AddEntryPoint(spv::ExecutionModel::Fragment, main_func, "main", interface_ids);
      AddExecutionMode(main_func, spv::ExecutionMode::OriginUpperLeft);
