@@ -21,6 +21,7 @@
 #include <vector>
 
 #include "arm_recomp.h"
+#include "mh4g_clock.h"
 #include "mh4g_hooks.h"
 #include "common/settings.h"
 #include "common/zstd_compression.h"
@@ -282,7 +283,8 @@ constexpr float AB_CAP = 59.831f / 2; // two VBlanks of the emulated LCD a frame
 // (S4-02) the vertex shaders' multiplication: 0 plain, 1 the PICA's rule, 2 zero, -1 the run's own.
 // ko (S4-06, profiler builds): the parts the fragment shaders leave out for the ablation A/B, as
 // VideoCore::mh4g_fs_knockout's bits (0 none). b1 (S5-06): the bottom screen at scale 1 above 1x
-// (VideoCore::mh4g_bottom_1x): 1 on, 0 off, -1 the run's own.
+// (VideoCore::mh4g_bottom_1x): 1 on, 0 off, -1 the run's own. gpu (S5-01, E79): the Switch's GPU
+// clock in MHz, 0 the system's, -1 the run's own (--gpu-clock).
 struct AbState {
     int clock;
     float cap;
@@ -291,6 +293,7 @@ struct AbState {
     int mul;
     unsigned knockout = 0;
     int bottom = -1;
+    int gpu = -1;
 };
 std::vector<AbState> g_ab_states = {{0, 0.0f, true, -1, -1},
                                     {100, AB_CAP, true, -1, -1},
@@ -306,6 +309,16 @@ bool g_dekopon_gs = false; // --dekopon-gs (S4-03): Dekopon's quaternion geometr
 // --bottom-1x-from N applies it from Nx, and --bottom-1x from 2x.
 bool g_bottom_1x = true;
 u32 g_bottom_min = 3;
+// S5-01 (E79): the Switch's GPU clock, through clkrst (mh4g_clock.h). Dekopon only raises the CPU's
+// while it loads (CpuBoostScope); the GPU keeps the system's profile. --gpu-clock N sets N MHz for
+// the run (0: the system's), at most kGpuMaxMhz, sys-clk's cap in handheld mode.
+constexpr int kGpuMaxMhz = 460;
+int g_gpu_mhz = 0;
+int g_gpu_want = 0;              // the MHz asked for now (0: the system's)
+std::uint32_t g_gpu_system_hz = 0; // the system's clock, read before the first change
+bool g_clock_open = false;
+unsigned g_gpu_reapplied = 0;    // times the clock was found changed and set again
+std::chrono::steady_clock::time_point g_clock_checked{};
 
 /// S4-03: the geometry shader the run uses outside --ab: 0 none, 1 Dekopon's, 2 the vectors.
 int BaseGs() {
@@ -353,10 +366,14 @@ bool ParseAbStates(const char* text) {
         int mul = -1;
         unsigned knockout = 0;
         int bottom = -1;
+        int gpu = -1;
         int used = 0;
-        if (std::sscanf(p, "%d/%f/%d/%d/%d/%u/%d%n", &state.clock, &state.cap, &filters, &gs, &mul,
-                        &knockout, &bottom, &used) == 7) {
-            // all seven fields
+        if (std::sscanf(p, "%d/%f/%d/%d/%d/%u/%d/%d%n", &state.clock, &state.cap, &filters, &gs,
+                        &mul, &knockout, &bottom, &gpu, &used) == 8) {
+            // all eight fields
+        } else if (std::sscanf(p, "%d/%f/%d/%d/%d/%u/%d%n", &state.clock, &state.cap, &filters, &gs,
+                               &mul, &knockout, &bottom, &used) == 7) {
+            // seven fields (a failed eight-field read sets neither gpu nor used)
         } else if (std::sscanf(p, "%d/%f/%d/%d/%d/%u%n", &state.clock, &state.cap, &filters, &gs,
                                &mul, &knockout, &used) == 6) {
             // six fields (a failed seven-field read sets neither bottom nor used)
@@ -379,6 +396,7 @@ bool ParseAbStates(const char* text) {
         state.mul = mul >= 0 && mul <= 2 ? mul : -1;
         state.knockout = knockout;
         state.bottom = bottom >= 0 && bottom <= 1 ? bottom : -1;
+        state.gpu = gpu >= 0 ? std::min(gpu, kGpuMaxMhz) : -1;
         states.push_back(state);
         p += used;
         if (*p == ',') {
@@ -582,8 +600,62 @@ int BaseClock() {
                            : static_cast<int>(Settings::values.cpu_clock_percentage.GetValue());
 }
 
+/// S5-01 (E79): the clock in MHz, rounded, from Hz.
+unsigned Mhz(std::uint32_t hz) {
+    return (hz + 500'000u) / 1'000'000u;
+}
+
+/// S5-01: puts the system's GPU clock back (at exit, and when a state asks for the system's).
+void RestoreGpu() {
+    if (g_gpu_system_hz != 0) {
+        Clock::SetRate(Clock::Module::Gpu, g_gpu_system_hz);
+    }
+}
+
+/// S5-01: asks for `mhz` on the GPU (0: the system's). The system's clock is read before the
+/// first change, and put back at exit.
+void ApplyGpu(int mhz) {
+    g_gpu_want = mhz;
+    if (!g_clock_open) {
+        return;
+    }
+    if (mhz > 0) {
+        if (g_gpu_system_hz == 0) {
+            g_gpu_system_hz = Clock::Rate(Clock::Module::Gpu);
+            std::atexit(RestoreGpu);
+        }
+        if (!Clock::SetRate(Clock::Module::Gpu, static_cast<std::uint32_t>(mhz) * 1'000'000u)) {
+            std::printf("mh4g-clk: setting the GPU to %d MHz failed (0x%x)\n", mhz,
+                        Clock::LastError());
+        }
+    } else {
+        RestoreGpu();
+    }
+}
+
+/// S5-01: once a second, on the emulation thread: the system may set its own profile again (a
+/// change of performance mode, CPU boost), so a clock asked for is checked and set again.
+void StepClock() {
+    if (!g_clock_open || g_gpu_want <= 0) {
+        return;
+    }
+    const auto now = std::chrono::steady_clock::now();
+    if (now - g_clock_checked < std::chrono::seconds(1)) {
+        return;
+    }
+    g_clock_checked = now;
+    const unsigned now_mhz = Mhz(Clock::Rate(Clock::Module::Gpu));
+    // The service picks its nearest rate (460 -> 460.8): anything within 20 MHz is the one asked.
+    if (now_mhz + 20 < static_cast<unsigned>(g_gpu_want) ||
+        now_mhz > static_cast<unsigned>(g_gpu_want) + 20) {
+        ++g_gpu_reapplied;
+        ApplyGpu(g_gpu_want);
+    }
+}
+
 void ApplyState(Core::System& system, int clock, float cap, bool filters, int gs, int mul,
-                unsigned knockout, int bottom) {
+                unsigned knockout, int bottom, int gpu) {
+    ApplyGpu(gpu >= 0 ? gpu : g_gpu_mhz);
     g_ab_clock = clock > 0 ? clock
                            : static_cast<int>(Settings::values.cpu_clock_percentage.GetValue());
     system.CoreTiming().UpdateClockSpeed(static_cast<u32>(g_ab_clock));
@@ -617,23 +689,25 @@ void ApplyAb(Core::System& system, int state) {
     const AbState& s = g_ab_states[static_cast<std::size_t>(state)];
     g_ab_state = state;
     g_shot_next = 0;
-    ApplyState(system, s.clock, s.cap, s.filters, s.gs, s.mul, s.knockout, s.bottom);
+    ApplyState(system, s.clock, s.cap, s.filters, s.gs, s.mul, s.knockout, s.bottom, s.gpu);
     std::printf("mh4g: ab state %d: clk=%d cap=%.2f heavy filters %s, geometry shader %s, "
-                "multiplication %s, knockout %u, bottom screen %s\n",
+                "multiplication %s, knockout %u, bottom screen %s, GPU %u MHz (asked %d)\n",
                 state, g_ab_clock, static_cast<double>(Hooks::FrameCap()),
                 s.filters ? "drawn" : "skipped", GsName(GsNow()), MulName(MulNow()),
-                s.knockout, BottomNow() ? "at 1x" : "at the resolution");
+                s.knockout, BottomNow() ? "at 1x" : "at the resolution",
+                Mhz(Clock::Rate(Clock::Module::Gpu)), g_gpu_want);
     std::fflush(stdout);
 }
 
 /// Outside --ab (and with --ab-res at another resolution): the run's own settings.
 void ApplyBase(Core::System& system) {
-    ApplyState(system, BaseClock(), g_fps_cap, !g_no_filters, -1, -1, 0, -1);
+    ApplyState(system, BaseClock(), g_fps_cap, !g_no_filters, -1, -1, 0, -1, -1);
     std::printf("mh4g: base state: clk=%d cap=%.2f heavy filters %s, geometry shader %s, "
-                "multiplication %s, bottom screen %s\n",
+                "multiplication %s, bottom screen %s, GPU %u MHz (asked %d)\n",
                 g_ab_clock, static_cast<double>(Hooks::FrameCap()),
                 g_no_filters ? "skipped" : "drawn", GsName(GsNow()), MulName(MulNow()),
-                BottomNow() ? "at 1x" : "at the resolution");
+                BottomNow() ? "at 1x" : "at the resolution", Mhz(Clock::Rate(Clock::Module::Gpu)),
+                g_gpu_want);
     std::fflush(stdout);
 }
 
@@ -971,6 +1045,8 @@ void ParseArgs(int argc, char* argv[]) {
             }
         } else if (std::strcmp(argv[i], "--cpu-clock") == 0 && i + 1 < argc) {
             g_cpu_clock = std::clamp(std::atoi(argv[++i]), 0, 400);
+        } else if (std::strcmp(argv[i], "--gpu-clock") == 0 && i + 1 < argc) {
+            g_gpu_mhz = std::clamp(std::atoi(argv[++i]), 0, kGpuMaxMhz);
         } else if (std::strcmp(argv[i], "--dekopon-gs") == 0) {
             g_dekopon_gs = true;
         } else if (std::strcmp(argv[i], "--no-gs") == 0) {
@@ -1014,7 +1090,7 @@ void ParseArgs(int argc, char* argv[]) {
             g_shot_test = std::strcmp(name, "render") == 0 ? 1 : std::strcmp(name, "send") == 0 ? 2 : 0;
         } else if (std::strcmp(argv[i], "--ab-states") == 0 && i + 1 < argc) {
             if (!ParseAbStates(argv[++i])) {
-                std::printf("mh4g: --ab-states '%s' is not clk/cap/filters[/gs[/mul[/ko[/b1]]]][,...];"
+                std::printf("mh4g: --ab-states '%s' is not clk/cap/filters[/gs[/mul[/ko[/b1[/gpu]]]]][,...];"
                             "keeping the four default states\n", argv[i]);
             }
         }
@@ -1038,9 +1114,38 @@ void AfterRunLoop(Core::System& system) {
             std::printf("mh4g: CPU Clock %d%% for this run\n", g_cpu_clock);
             std::fflush(stdout);
         }
+        // S5-01 (E79): the Switch's clocks, after the load and its CPU boost.
+        if (!g_clock_open) {
+            g_clock_open = Clock::Open();
+            if (!g_clock_open) {
+                std::printf("mh4g-clk: clkrst unavailable (0x%x)\n", Clock::LastError());
+            } else {
+                std::uint32_t rates[32];
+                const int n = Clock::GpuRates(rates, 32);
+                std::printf("mh4g-clk: now cpu=%u gpu=%u mem=%u MHz; the GPU's rates:",
+                            Mhz(Clock::Rate(Clock::Module::Cpu)),
+                            Mhz(Clock::Rate(Clock::Module::Gpu)),
+                            Mhz(Clock::Rate(Clock::Module::Mem)));
+                for (int k = 0; k < n; ++k) {
+                    std::printf(" %.1f", rates[k] / 1e6);
+                }
+                if (n > 0) {
+                    std::printf("\n");
+                } else {
+                    std::printf(" unknown (0x%x)\n", Clock::LastError());
+                }
+            }
+        }
+        if (g_gpu_mhz > 0) {
+            ApplyGpu(g_gpu_mhz);
+            std::printf("mh4g-clk: GPU %d MHz for this run, %u MHz read\n", g_gpu_mhz,
+                        Mhz(Clock::Rate(Clock::Module::Gpu)));
+        }
+        std::fflush(stdout);
         g_restore_async_gpu = false;
     }
     StepAb(system);
+    StepClock();
     StepShots(system);
     StepSend();
     if (!g_perf) {
@@ -1070,7 +1175,8 @@ void AfterRunLoop(Core::System& system) {
     const int clock = g_ab_started ? g_ab_clock : BaseClock();
     std::printf("perf speed=%.0f%% vblank_fps=%.1f game_fps=%.1f vblank_ms=%.2f svc_ms=%.2f "
                 "ipc_ms=%.2f gpu_ms=%.2f swap_ms=%.2f rest_ms=%.2f cpu_ms=%.2f other_ms=%.2f "
-                "heap_mib=%zu res=%u clk=%d cap=%.1f fxd=%u fxs=%u ab=%d gs=%d mul=%d ko=%u b1=%d\n",
+                "heap_mib=%zu res=%u clk=%d cap=%.1f fxd=%u fxs=%u ab=%d gs=%d mul=%d ko=%u b1=%d "
+                "cpu_mhz=%u gpu_mhz=%u mem_mhz=%u gpu_fixes=%u\n",
                 r.emulation_speed * 100.0, r.system_fps, r.game_fps, r.time_vblank_interval * ms,
                 r.time_hle_svc * ms, r.time_hle_ipc * ms, r.time_gpu * ms, r.time_swap * ms,
                 r.time_remaining * ms, r.time_cpu * ms, (r.time_remaining - r.time_cpu) * ms,
@@ -1078,7 +1184,9 @@ void AfterRunLoop(Core::System& system) {
                 static_cast<double>(Hooks::FrameCap()), fx.drawn, fx.skipped,
                 g_ab_started ? g_ab_state : -1,
                 GsNow(), MulNow(), VideoCore::mh4g_fs_knockout.load(std::memory_order_relaxed),
-                BottomField());
+                BottomField(), Mhz(Clock::Rate(Clock::Module::Cpu)),
+                Mhz(Clock::Rate(Clock::Module::Gpu)), Mhz(Clock::Rate(Clock::Module::Mem)),
+                g_gpu_reapplied);
     PrintFrameTimes();
     PrintLoad();
     std::fflush(stdout);

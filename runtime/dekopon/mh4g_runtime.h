@@ -55,6 +55,14 @@ namespace MH4G {
 /// to the main pass (viewport 240x320), not to the bordered passes, and a brake pauses it for 15
 /// reports (b1=2) if its lookups make more than 150 surfaces between two reports, as the title
 /// menu does.
+/// S5-01 (E79): `--gpu-clock N` sets the Switch's GPU clock to N MHz for the run, through clkrst
+/// (Dekopon only raises the CPU's while it loads; the GPU keeps the system's profile), at most 460,
+/// sys-clk's cap in handheld mode; 0 or absent, the system's. An eighth --ab-states field, gpu,
+/// picks it per state: N MHz, 0 the system's, -1 the run's own. The system's clock is read before
+/// the first change and put back at exit; once a second a clock asked for is checked and set again
+/// if the system changed it. The first report prints the CPU, GPU and memory clocks and the GPU's
+/// possible rates (`mh4g-clk`), and the perf line ends with cpu_mhz=, gpu_mhz=, mem_mhz= (read
+/// then) and gpu_fixes= (the times the clock had to be set again).
 /// `--shots LIST` (with --ab) captures both screens at the internal resolution LIST's seconds after
 /// each --ab switch (e.g. 2,20) and prints them on stdout as `mh4g-shot` lines, zstd in base64,
 /// which tools/mh4g_shots.py turns into PNGs and comparisons on the PC. `--shots-test render|send`
