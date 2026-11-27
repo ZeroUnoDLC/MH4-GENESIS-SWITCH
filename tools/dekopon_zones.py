@@ -1123,6 +1123,13 @@ EDITS = {
          "    const bool size_changed"),
     ],
     "src/video_core/renderer_vulkan/vk_rasterizer.cpp": [
+        # S5-01 (E80): VideoCore::mh4g_fs_knockout, for knock-out 128. With the other includes, outside
+        # namespace Vulkan, where an include would declare a Vulkan::VideoCore.
+        ('#include "video_core/renderer_vulkan/vk_scheduler.h"\n',
+         '#include "video_core/renderer_vulkan/vk_scheduler.h"\n'
+         "#ifdef DEKOPON_PROFILING\n"
+         '#include "video_core/gpu_thread.h" // MH4 Genesis S5-01: VideoCore::mh4g_fs_knockout (E80)\n'
+         "#endif\n"),
         # S4-02: the draw report's key and marks.
         ("namespace {\nconstexpr u32 MinCompactionInputSize = 8 * 1024;\n",
          "#ifdef DEKOPON_PROFILING\n"
