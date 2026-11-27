@@ -42,8 +42,8 @@ namespace MH4G {
 /// S4-06: a sixth --ab-states field, ko, leaves parts of the fragment shaders out in profiler builds
 /// (VideoCore::mh4g_fs_knockout: 1 the lighting's shadow, 2 its LUTs, 4 the fog, 8 the whole
 /// lighting, 16 the procedural texture, 32 only the shadow map's reads, 64 the depth write, which
-/// keeps early depth testing off: S5-01, E78; 128 the copy of a target a draw samples, E80), to
-/// measure what each costs.
+/// keeps early depth testing off: S5-01, E78; 128, the copy of a target a draw samples, measured
+/// E80 and was then replaced by the fl field), to measure what each costs.
 /// The image is wrong on purpose.
 /// S5-06: by default the bottom screen is drawn at scale 1 from 3x (VideoCore::mh4g_bottom_1x and
 /// mh4g_bottom_min_scale): with the "Large top" layout the handheld shows it at 0.67x. E74 measured
@@ -64,6 +64,12 @@ namespace MH4G {
 /// if the system changed it. The first report prints the CPU, GPU and memory clocks and the GPU's
 /// possible rates (`mh4g-clk`), and the perf line ends with cpu_mhz=, gpu_mhz=, mem_mhz= (read
 /// then) and gpu_fixes= (the times the clock had to be set again).
+/// S5-01g (E80): a draw that samples its own color target (the game's colour correction) reads it
+/// in place, in VK_EXT_attachment_feedback_loop_layout's layout, instead of Dekopon's copy of the
+/// whole image, which ended the render pass (~2 ms a frame at 3x). `--no-feedback-loop` goes back to
+/// the copy, and a ninth --ab-states field, fl, picks it per state: 1 in place, 0 the copy, -1 the
+/// run's own. The perf line says fl=, and `mh4g-fb` counts the copies and the in-place draws (loops=).
+/// Without the extension, or for a target with mipmaps, the renderer still copies.
 /// `--shots LIST` (with --ab) captures both screens at the internal resolution LIST's seconds after
 /// each --ab switch (e.g. 2,20) and prints them on stdout as `mh4g-shot` lines, zstd in base64,
 /// which tools/mh4g_shots.py turns into PNGs and comparisons on the PC. `--shots-test render|send`

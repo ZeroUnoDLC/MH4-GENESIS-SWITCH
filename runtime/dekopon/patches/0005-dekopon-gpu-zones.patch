@@ -739,7 +739,7 @@
  
  #include <vk_mem_alloc.h>
  
-@@ -483,6 +487,11 @@
+@@ -491,6 +495,11 @@
      const bool has_extended_dynamic_state3 =
          add_extension(VK_EXT_EXTENDED_DYNAMIC_STATE_3_EXTENSION_NAME, is_arm || is_qualcomm,
                        "extended dynamic state is broken on Qualcomm and ARM drivers");
@@ -749,9 +749,9 @@
 +        add_extension(VK_KHR_PIPELINE_EXECUTABLE_PROPERTIES_EXTENSION_NAME);
 +#endif
  
-     const auto family_properties = physical_device.getQueueFamilyProperties();
-     if (family_properties.empty()) {
-@@ -675,6 +684,24 @@
+     // MH4 Genesis S5-01 (E80): draws that sample their own color target, without a copy.
+     const bool has_attachment_feedback_loop_layout =
+@@ -696,6 +705,24 @@
      // LibRetro builds: device already created by frontend, just return after feature detection
      return true;
  #else
@@ -788,7 +788,7 @@
  
  namespace Vulkan {
  
-@@ -320,10 +323,21 @@
+@@ -325,10 +328,21 @@
      if (fail_on_compile_required) {
          pipeline_info.flags |= vk::PipelineCreateFlagBits::eFailOnPipelineCompileRequiredEXT;
      }
@@ -844,7 +844,7 @@
          }
 --- a/src/video_core/gpu_thread.h
 +++ b/src/video_core/gpu_thread.h
-@@ -354,4 +354,48 @@
+@@ -361,4 +361,48 @@
  void NoteBottomCreate(u32 addr, u32 width, u32 height, u32 stride, u32 res_scale, u32 format,
                        u32 type);
  
@@ -1170,17 +1170,7 @@
      const bool vsync_changed = vsync_enabled != use_vsync;
 --- a/src/video_core/renderer_vulkan/vk_rasterizer.cpp
 +++ b/src/video_core/renderer_vulkan/vk_rasterizer.cpp
-@@ -19,6 +19,9 @@
- #include "video_core/renderer_vulkan/vk_instance.h"
- #include "video_core/renderer_vulkan/vk_rasterizer.h"
- #include "video_core/renderer_vulkan/vk_scheduler.h"
-+#ifdef DEKOPON_PROFILING
-+#include "video_core/gpu_thread.h" // MH4 Genesis S5-01: VideoCore::mh4g_fs_knockout (E80)
-+#endif
- #include "video_core/texture/texture_decode.h"
- 
- namespace Vulkan {
-@@ -31,6 +34,11 @@
+@@ -32,6 +32,11 @@
  MICROPROFILE_DEFINE(Vulkan_VertexArray, "Vulkan", "Vertex array upload", MP_RGB(60, 160, 200));
  MICROPROFILE_DEFINE(Vulkan_VertexFlush, "Vulkan", "Vertex range flush", MP_RGB(60, 200, 160));
  MICROPROFILE_DEFINE(Vulkan_VertexCompact, "Vulkan", "Vertex compaction", MP_RGB(160, 60, 200));
@@ -1192,7 +1182,7 @@
  CITRA_PROFILE_COUNTER_DEFINE(compacted_span, "Draw", "compacted vertices");
  
  using TriangleTopology = Pica::PipelineRegs::TriangleTopology;
-@@ -459,6 +467,27 @@
+@@ -464,6 +469,27 @@
      return pipeline_cache.UseFixedGeometryShader(regs);
  }
  
@@ -1220,7 +1210,7 @@
  namespace {
  constexpr u32 MinCompactionInputSize = 8 * 1024;
  constexpr u32 MinCompactionRatio = 4;
-@@ -574,6 +603,32 @@
+@@ -579,6 +605,32 @@
      if (!pipeline_cache.BindPipeline(pipeline_info, wait_built)) {
          return true;
      }
@@ -1253,7 +1243,7 @@
  
      const DrawParams params = {
          .vertex_count = regs.pipeline.num_vertices,
-@@ -584,7 +639,11 @@
+@@ -589,7 +641,11 @@
          .is_indexed = is_indexed,
      };
  
@@ -1266,7 +1256,7 @@
          std::array<vk::DeviceSize, 16> offsets;
          std::transform(params.bindings.begin(), params.bindings.end(), offsets.begin(),
                         [](u32 offset) { return static_cast<vk::DeviceSize>(offset); });
-@@ -594,6 +653,9 @@
+@@ -599,6 +655,9 @@
          } else {
              cmdbuf.draw(params.vertex_count, 1, 0, 0);
          }
@@ -1276,7 +1266,7 @@
      });
  
      return true;
-@@ -660,7 +722,10 @@
+@@ -665,7 +724,10 @@
          (write_depth_fb || regs.framebuffer.output_merger.depth_test_enable != 0 ||
           (has_stencil && pipeline_info.state.depth_stencil.stencil_test_enable));
  
@@ -1288,7 +1278,7 @@
      const Framebuffer* framebuffer = fb_helper.Framebuffer();
      if (!framebuffer->Handle()) {
          return true;
-@@ -682,20 +747,29 @@
+@@ -687,20 +749,29 @@
      }
  
      // Sync and bind the texture surfaces
@@ -1322,9 +1312,9 @@
 +        renderpass_cache.BeginRendering(framebuffer, draw_rect);
 +    }
  
-     // Configure viewport and scissor
-     const auto viewport = fb_helper.Viewport();
-@@ -725,9 +799,19 @@
+     // MH4 Genesis S5-01 (E80): a draw that samples its color target in the feedback loop
+     // layout (SyncTextureUnits) waits, inside the pass, for the color writes before it. Inside
+@@ -749,9 +820,19 @@
          std::memcpy(buffer, vertex_batch.data(), vertex_size);
          stream_buffer.Commit(vertex_size);
  
@@ -1345,24 +1335,6 @@
          });
      }
  
-@@ -798,8 +882,16 @@
-         Sampler& sampler = res_cache.GetSampler(texture.config);
-         const vk::ImageView color_view = framebuffer->ImageView(SurfaceType::Color);
-         const bool is_feedback_loop = color_view == surface.FramebufferView();
-+#ifdef DEKOPON_PROFILING
-+        // MH4 Genesis S5-01: knock-out 128, the target itself instead of a copy (E80).
-+        const bool mh4g_copy =
-+            is_feedback_loop &&
-+            (VideoCore::mh4g_fs_knockout.load(std::memory_order_relaxed) & 128u) == 0;
-+#else
-+        const bool mh4g_copy = is_feedback_loop;
-+#endif
-         const vk::ImageView texture_view =
--            is_feedback_loop ? surface.CopyImageView() : surface.ImageView();
-+            mh4g_copy ? surface.CopyImageView() : surface.ImageView();
-         update_queue.AddImageSampler(texture_set, texture_index, 0, texture_view, sampler.Handle());
-     }
- }
 --- a/src/video_core/renderer_vulkan/vk_shader_disk_cache.cpp
 +++ b/src/video_core/renderer_vulkan/vk_shader_disk_cache.cpp
 @@ -22,6 +22,10 @@
@@ -1574,8 +1546,8 @@
 +// MH4 Genesis S4-06: whether the profiler's ablation A/B leaves this part out of the fragment
 +// shader (Pica::Shader::mh4g_fs_knockout: 1 the lighting's shadow, 2 its LUTs, 4 the fog, 8 the
 +// whole lighting, 16 the procedural texture, 32 only the shadow map's reads, 64 the depth write,
-+// which keeps early depth testing off: S5-01). 128 is not the shader's: vk_rasterizer.cpp
-+// skips the copy of a target a draw samples (E80). Never in other builds.
++// which keeps early depth testing off: S5-01). 128, the copy of a target a draw samples, was
++// measured in E80 and is now 0006's feedback loop layout. Never in other builds.
 +static bool Mh4gKnockedOut([[maybe_unused]] u32 part) {
 +#ifdef DEKOPON_PROFILING
 +    return (Pica::Shader::mh4g_fs_knockout & part) != 0;

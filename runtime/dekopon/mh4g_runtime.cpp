@@ -284,7 +284,9 @@ constexpr float AB_CAP = 59.831f / 2; // two VBlanks of the emulated LCD a frame
 // ko (S4-06, profiler builds): the parts the fragment shaders leave out for the ablation A/B, as
 // VideoCore::mh4g_fs_knockout's bits (0 none). b1 (S5-06): the bottom screen at scale 1 above 1x
 // (VideoCore::mh4g_bottom_1x): 1 on, 0 off, -1 the run's own. gpu (S5-01, E79): the Switch's GPU
-// clock in MHz, 0 the system's, -1 the run's own (--gpu-clock).
+// clock in MHz, 0 the system's, -1 the run's own (--gpu-clock). fl (S5-01g, E80): a draw that samples
+// its own color target reads it in place, in the feedback loop layout (VideoCore::mh4g_feedback_loop):
+// 1 on, 0 the copy, -1 the run's own (--no-feedback-loop).
 struct AbState {
     int clock;
     float cap;
@@ -294,6 +296,7 @@ struct AbState {
     unsigned knockout = 0;
     int bottom = -1;
     int gpu = -1;
+    int feedback = -1;
 };
 std::vector<AbState> g_ab_states = {{0, 0.0f, true, -1, -1},
                                     {100, AB_CAP, true, -1, -1},
@@ -309,6 +312,9 @@ bool g_dekopon_gs = false; // --dekopon-gs (S4-03): Dekopon's quaternion geometr
 // --bottom-1x-from N applies it from Nx, and --bottom-1x from 2x.
 bool g_bottom_1x = true;
 u32 g_bottom_min = 3;
+// S5-01g (E80): a draw that samples its own color target reads it in place (feedback loop layout);
+// --no-feedback-loop goes back to Dekopon's copy.
+bool g_feedback_loop = true;
 // S5-01 (E79): the Switch's GPU clock, through clkrst (mh4g_clock.h). Dekopon only raises the CPU's
 // while it loads (CpuBoostScope); the GPU keeps the system's profile. --gpu-clock N sets N MHz for
 // the run (0: the system's), at most kGpuMaxMhz, sys-clk's cap in handheld mode.
@@ -367,10 +373,14 @@ bool ParseAbStates(const char* text) {
         unsigned knockout = 0;
         int bottom = -1;
         int gpu = -1;
+        int feedback = -1;
         int used = 0;
-        if (std::sscanf(p, "%d/%f/%d/%d/%d/%u/%d/%d%n", &state.clock, &state.cap, &filters, &gs,
-                        &mul, &knockout, &bottom, &gpu, &used) == 8) {
-            // all eight fields
+        if (std::sscanf(p, "%d/%f/%d/%d/%d/%u/%d/%d/%d%n", &state.clock, &state.cap, &filters,
+                        &gs, &mul, &knockout, &bottom, &gpu, &feedback, &used) == 9) {
+            // all nine fields
+        } else if (std::sscanf(p, "%d/%f/%d/%d/%d/%u/%d/%d%n", &state.clock, &state.cap, &filters,
+                               &gs, &mul, &knockout, &bottom, &gpu, &used) == 8) {
+            // eight fields (a failed nine-field read sets neither feedback nor used)
         } else if (std::sscanf(p, "%d/%f/%d/%d/%d/%u/%d%n", &state.clock, &state.cap, &filters, &gs,
                                &mul, &knockout, &bottom, &used) == 7) {
             // seven fields (a failed eight-field read sets neither gpu nor used)
@@ -397,6 +407,7 @@ bool ParseAbStates(const char* text) {
         state.knockout = knockout;
         state.bottom = bottom >= 0 && bottom <= 1 ? bottom : -1;
         state.gpu = gpu >= 0 ? std::min(gpu, kGpuMaxMhz) : -1;
+        state.feedback = feedback >= 0 && feedback <= 1 ? feedback : -1;
         states.push_back(state);
         p += used;
         if (*p == ',') {
@@ -539,12 +550,14 @@ void PrintLoad() {
                     ull(bottom_switches), ull(bottom_creates));
     }
     // S5-01: the copies draws that sample their own target make (Surface::CopyImageView), which
-    // end the render pass and copy the whole image first.
+    // end the render pass and copy the whole image first, and since E80 the draws that read the
+    // target in place instead, in the feedback loop layout (loops).
     const u64 fb_copies = take(LoadStat::FeedbackCopies);
     const u64 fb_pixels = take(LoadStat::FeedbackPixels);
-    if (fb_copies != 0) {
-        std::printf("mh4g-fb copies=%llu mpix=%.1f\n", ull(fb_copies),
-                    static_cast<double>(fb_pixels) / 1e6);
+    const u64 fb_loops = take(LoadStat::FeedbackLoops);
+    if (fb_copies != 0 || fb_loops != 0) {
+        std::printf("mh4g-fb copies=%llu mpix=%.1f loops=%llu\n", ull(fb_copies),
+                    static_cast<double>(fb_pixels) / 1e6, ull(fb_loops));
     }
     // The brake's pause counts down one report at a time; at zero the mode applies again.
     u32 pause = VideoCore::mh4g_bottom_pause.load(std::memory_order_relaxed);
@@ -654,8 +667,10 @@ void StepClock() {
 }
 
 void ApplyState(Core::System& system, int clock, float cap, bool filters, int gs, int mul,
-                unsigned knockout, int bottom, int gpu) {
+                unsigned knockout, int bottom, int gpu, int feedback) {
     ApplyGpu(gpu >= 0 ? gpu : g_gpu_mhz);
+    VideoCore::mh4g_feedback_loop.store(feedback >= 0 ? feedback != 0 : g_feedback_loop,
+                                        std::memory_order_relaxed);
     g_ab_clock = clock > 0 ? clock
                            : static_cast<int>(Settings::values.cpu_clock_percentage.GetValue());
     system.CoreTiming().UpdateClockSpeed(static_cast<u32>(g_ab_clock));
@@ -667,6 +682,12 @@ void ApplyState(Core::System& system, int clock, float cap, bool filters, int gs
     VideoCore::mh4g_fs_knockout.store(knockout, std::memory_order_relaxed);
     VideoCore::mh4g_bottom_1x.store(bottom >= 0 ? bottom != 0 : g_bottom_1x,
                                     std::memory_order_relaxed);
+}
+
+/// S5-01g: whether a draw that samples its own color target reads it in place now (the renderer
+/// still copies it without VK_EXT_attachment_feedback_loop_layout, or for a target with mipmaps).
+bool FeedbackNow() {
+    return VideoCore::mh4g_feedback_loop.load(std::memory_order_relaxed);
 }
 
 /// S5-06: whether the bottom screen is drawn at scale 1 above 1x now.
@@ -689,25 +710,28 @@ void ApplyAb(Core::System& system, int state) {
     const AbState& s = g_ab_states[static_cast<std::size_t>(state)];
     g_ab_state = state;
     g_shot_next = 0;
-    ApplyState(system, s.clock, s.cap, s.filters, s.gs, s.mul, s.knockout, s.bottom, s.gpu);
+    ApplyState(system, s.clock, s.cap, s.filters, s.gs, s.mul, s.knockout, s.bottom, s.gpu,
+               s.feedback);
     std::printf("mh4g: ab state %d: clk=%d cap=%.2f heavy filters %s, geometry shader %s, "
-                "multiplication %s, knockout %u, bottom screen %s, GPU %u MHz (asked %d)\n",
+                "multiplication %s, knockout %u, bottom screen %s, GPU %u MHz (asked %d), "
+                "own target %s\n",
                 state, g_ab_clock, static_cast<double>(Hooks::FrameCap()),
                 s.filters ? "drawn" : "skipped", GsName(GsNow()), MulName(MulNow()),
                 s.knockout, BottomNow() ? "at 1x" : "at the resolution",
-                Mhz(Clock::Rate(Clock::Module::Gpu)), g_gpu_want);
+                Mhz(Clock::Rate(Clock::Module::Gpu)), g_gpu_want,
+                FeedbackNow() ? "read in place" : "copied");
     std::fflush(stdout);
 }
 
 /// Outside --ab (and with --ab-res at another resolution): the run's own settings.
 void ApplyBase(Core::System& system) {
-    ApplyState(system, BaseClock(), g_fps_cap, !g_no_filters, -1, -1, 0, -1, -1);
+    ApplyState(system, BaseClock(), g_fps_cap, !g_no_filters, -1, -1, 0, -1, -1, -1);
     std::printf("mh4g: base state: clk=%d cap=%.2f heavy filters %s, geometry shader %s, "
-                "multiplication %s, bottom screen %s, GPU %u MHz (asked %d)\n",
+                "multiplication %s, bottom screen %s, GPU %u MHz (asked %d), own target %s\n",
                 g_ab_clock, static_cast<double>(Hooks::FrameCap()),
                 g_no_filters ? "skipped" : "drawn", GsName(GsNow()), MulName(MulNow()),
                 BottomNow() ? "at 1x" : "at the resolution", Mhz(Clock::Rate(Clock::Module::Gpu)),
-                g_gpu_want);
+                g_gpu_want, FeedbackNow() ? "read in place" : "copied");
     std::fflush(stdout);
 }
 
@@ -1059,6 +1083,8 @@ void ParseArgs(int argc, char* argv[]) {
             g_bottom_min = static_cast<u32>(std::clamp(std::atoi(argv[++i]), 2, 10));
         } else if (std::strcmp(argv[i], "--no-bottom-1x") == 0) {
             g_bottom_1x = false;
+        } else if (std::strcmp(argv[i], "--no-feedback-loop") == 0) {
+            g_feedback_loop = false;
         } else if (std::strcmp(argv[i], "--mul") == 0 && i + 1 < argc) {
             const char* name = argv[++i];
             g_mul = std::strcmp(name, "plain") == 0  ? 0
@@ -1090,7 +1116,7 @@ void ParseArgs(int argc, char* argv[]) {
             g_shot_test = std::strcmp(name, "render") == 0 ? 1 : std::strcmp(name, "send") == 0 ? 2 : 0;
         } else if (std::strcmp(argv[i], "--ab-states") == 0 && i + 1 < argc) {
             if (!ParseAbStates(argv[++i])) {
-                std::printf("mh4g: --ab-states '%s' is not clk/cap/filters[/gs[/mul[/ko[/b1[/gpu]]]]][,...];"
+                std::printf("mh4g: --ab-states '%s' is not clk/cap/filters[/gs[/mul[/ko[/b1[/gpu[/fl]]]]]][,...];"
                             "keeping the four default states\n", argv[i]);
             }
         }
@@ -1176,7 +1202,7 @@ void AfterRunLoop(Core::System& system) {
     std::printf("perf speed=%.0f%% vblank_fps=%.1f game_fps=%.1f vblank_ms=%.2f svc_ms=%.2f "
                 "ipc_ms=%.2f gpu_ms=%.2f swap_ms=%.2f rest_ms=%.2f cpu_ms=%.2f other_ms=%.2f "
                 "heap_mib=%zu res=%u clk=%d cap=%.1f fxd=%u fxs=%u ab=%d gs=%d mul=%d ko=%u b1=%d "
-                "cpu_mhz=%u gpu_mhz=%u mem_mhz=%u gpu_fixes=%u\n",
+                "cpu_mhz=%u gpu_mhz=%u mem_mhz=%u gpu_fixes=%u fl=%d\n",
                 r.emulation_speed * 100.0, r.system_fps, r.game_fps, r.time_vblank_interval * ms,
                 r.time_hle_svc * ms, r.time_hle_ipc * ms, r.time_gpu * ms, r.time_swap * ms,
                 r.time_remaining * ms, r.time_cpu * ms, (r.time_remaining - r.time_cpu) * ms,
@@ -1186,7 +1212,7 @@ void AfterRunLoop(Core::System& system) {
                 GsNow(), MulNow(), VideoCore::mh4g_fs_knockout.load(std::memory_order_relaxed),
                 BottomField(), Mhz(Clock::Rate(Clock::Module::Cpu)),
                 Mhz(Clock::Rate(Clock::Module::Gpu)), Mhz(Clock::Rate(Clock::Module::Mem)),
-                g_gpu_reapplied);
+                g_gpu_reapplied, FeedbackNow() ? 1 : 0);
     PrintFrameTimes();
     PrintLoad();
     std::fflush(stdout);
@@ -1297,6 +1323,12 @@ void BeforeLoad(Core::System& system) {
         std::printf("mh4g: the bottom screen at scale 1 from %ux for this run\n", g_bottom_min);
     } else {
         std::printf("mh4g: the bottom screen at the internal resolution for this run\n");
+    }
+    // S5-01g (E80): a draw that samples its own color target reads it in place unless the run says
+    // otherwise (the renderer copies it when the driver lacks the feedback loop layout).
+    VideoCore::mh4g_feedback_loop.store(g_feedback_loop, std::memory_order_relaxed);
+    if (!g_feedback_loop) {
+        std::printf("mh4g: draws that sample their own target copy it first for this run\n");
     }
     if (g_want_hooks) {
         for (const std::string& line : Hooks::Install()) {

@@ -1,6 +1,6 @@
 --- a/src/video_core/gpu_thread.h
 +++ b/src/video_core/gpu_thread.h
-@@ -182,4 +182,176 @@
+@@ -182,4 +182,183 @@
      std::thread thread;
  };
  
@@ -51,6 +51,7 @@
 +    BottomCreates,  // S5-06: surfaces CreateSurface made for those draws' lookups
 +    FeedbackCopies, // S5-01: Surface::CopyImageView, a draw sampling its own target (full copy)
 +    FeedbackPixels, //   the scaled pixels those copies moved
++    FeedbackLoops,  // S5-01: such draws that read the target in place instead (no copy, E80)
 +    Count,
 +};
 +[[nodiscard]] u64 LoadNow(); // steady_clock nanoseconds
@@ -105,6 +106,12 @@
 +// map's reads (E64). The image is wrong on purpose, to see what each part costs; other builds never
 +// read it.
 +inline std::atomic<u32> mh4g_fs_knockout{0};
++
++// MH4 Genesis S5-01 (E80): whether a draw that samples its own color target reads it in place, in
++// the feedback loop layout of VK_EXT_attachment_feedback_loop_layout, instead of through
++// Surface::CopyImageView's copy. The hybrid sets it (--no-feedback-loop, --ab-states' ninth
++// field); without the extension the copy stays.
++inline std::atomic<bool> mh4g_feedback_loop{true};
 +
 +// MH4 Genesis S4-02: how the vertex shaders translated from the PICA multiply (MulMode): 0 plain
 +// (Accurate Multiplication off), 1 the PICA's rule as Azahar writes it (per component, the product,
@@ -594,6 +601,195 @@
      auto& copy_handle = handles[Type::Copy];
      vk::ImageLayout copy_layout = vk::ImageLayout::eGeneral;
      if (!copy_handle) {
+--- a/src/video_core/renderer_vulkan/vk_instance.h
++++ b/src/video_core/renderer_vulkan/vk_instance.h
+@@ -194,6 +194,11 @@
+     /// Returns true when VK_KHR_fragment_shader_barycentric is supported
+     bool IsFragmentShaderBarycentricSupported() const {
+         return fragment_shader_barycentric;
++    }
++
++    /// MH4 Genesis S5-01: true when VK_EXT_attachment_feedback_loop_layout is enabled
++    bool IsAttachmentFeedbackLoopLayoutSupported() const {
++        return attachment_feedback_loop_layout;
+     }
+ 
+     /// Returns the vendor ID of the physical device
+@@ -349,6 +354,7 @@
+     bool image_format_list{};
+     bool pipeline_creation_cache_control{};
+     bool fragment_shader_barycentric{};
++    bool attachment_feedback_loop_layout{}; // MH4 Genesis S5-01
+     bool shader_stencil_export{};
+     bool external_memory_host{};
+     u64 min_imported_host_pointer_alignment{};
+--- a/src/video_core/renderer_vulkan/vk_instance.cpp
++++ b/src/video_core/renderer_vulkan/vk_instance.cpp
+@@ -255,6 +255,13 @@
+     if (supports_storage && pixel_format == VideoCore::PixelFormat::RGBA8) {
+         best_usage |= vk::ImageUsageFlagBits::eStorage;
+     }
++    // MH4 Genesis S5-01: a color target a draw also samples stays in the feedback loop layout
++    // (RenderManager::CreateRenderPass), which needs this usage.
++    if (attachment_feedback_loop_layout &&
++        (best_usage & vk::ImageUsageFlagBits::eColorAttachment) &&
++        (best_usage & vk::ImageUsageFlagBits::eSampled)) {
++        best_usage |= vk::ImageUsageFlagBits::eAttachmentFeedbackLoopEXT;
++    }
+ 
+     return FormatTraits{
+         .transfer_support = supports_transfer,
+@@ -404,7 +411,8 @@
+         vk::PhysicalDevicePipelineCreationCacheControlFeaturesEXT,
+         vk::PhysicalDeviceFragmentShaderBarycentricFeaturesKHR,
+         vk::PhysicalDeviceExtendedDynamicState2FeaturesEXT,
+-        vk::PhysicalDeviceExtendedDynamicState3FeaturesEXT>();
++        vk::PhysicalDeviceExtendedDynamicState3FeaturesEXT,
++        vk::PhysicalDeviceAttachmentFeedbackLoopLayoutFeaturesEXT>(); // MH4 Genesis S5-01
+     const vk::StructureChain properties_chain =
+         physical_device
+             .getProperties2<vk::PhysicalDeviceProperties2, vk::PhysicalDeviceDriverProperties,
+@@ -422,7 +430,7 @@
+         return false;
+     }
+ 
+-    boost::container::static_vector<const char*, 15> enabled_extensions;
++    boost::container::static_vector<const char*, 20> enabled_extensions; // MH4 Genesis S5-01
+     const auto add_extension = [&](std::string_view extension, bool blacklist = false,
+                                    std::string_view reason = "") -> bool {
+         const auto result =
+@@ -484,6 +492,10 @@
+         add_extension(VK_EXT_EXTENDED_DYNAMIC_STATE_3_EXTENSION_NAME, is_arm || is_qualcomm,
+                       "extended dynamic state is broken on Qualcomm and ARM drivers");
+ 
++    // MH4 Genesis S5-01 (E80): draws that sample their own color target, without a copy.
++    const bool has_attachment_feedback_loop_layout =
++        add_extension(VK_EXT_ATTACHMENT_FEEDBACK_LOOP_LAYOUT_EXTENSION_NAME);
++
+     const auto family_properties = physical_device.getQueueFamilyProperties();
+     if (family_properties.empty()) {
+         LOG_CRITICAL(Render_Vulkan, "Physical device reported no queues.");
+@@ -543,6 +555,7 @@
+         vk::PhysicalDeviceFragmentShaderBarycentricFeaturesKHR{},
+         vk::PhysicalDeviceExtendedDynamicState2FeaturesEXT{},
+         vk::PhysicalDeviceExtendedDynamicState3FeaturesEXT{},
++        vk::PhysicalDeviceAttachmentFeedbackLoopLayoutFeaturesEXT{}, // MH4 Genesis S5-01
+     };
+ 
+ #define PROP_GET(structName, prop, property) property = properties_chain.get<structName>().prop;
+@@ -648,6 +661,14 @@
+                  fragment_shader_barycentric)
+     } else {
+         device_chain.unlink<vk::PhysicalDeviceFragmentShaderBarycentricFeaturesKHR>();
++    }
++
++    // MH4 Genesis S5-01 (E80)
++    if (has_attachment_feedback_loop_layout) {
++        FEAT_SET(vk::PhysicalDeviceAttachmentFeedbackLoopLayoutFeaturesEXT,
++                 attachmentFeedbackLoopLayout, attachment_feedback_loop_layout)
++    } else {
++        device_chain.unlink<vk::PhysicalDeviceAttachmentFeedbackLoopLayoutFeaturesEXT>();
+     }
+ 
+ #undef PROP_GET
+--- a/src/video_core/renderer_vulkan/vk_render_manager.h
++++ b/src/video_core/renderer_vulkan/vk_render_manager.h
+@@ -58,7 +58,8 @@
+ private:
+     /// Creates a renderpass configured appropriately and stores it in cached_renderpasses
+     vk::UniqueRenderPass CreateRenderPass(vk::Format color, vk::Format depth,
+-                                          vk::AttachmentLoadOp load_op) const;
++                                          vk::AttachmentLoadOp load_op,
++                                          bool color_feedback_loop) const;
+ 
+ private:
+     const Instance& instance;
+--- a/src/video_core/renderer_vulkan/vk_render_manager.cpp
++++ b/src/video_core/renderer_vulkan/vk_render_manager.cpp
+@@ -157,14 +157,20 @@
+         const vk::Format depth_format = instance.GetTraits(depth).native;
+         const vk::AttachmentLoadOp load_op =
+             is_clear ? vk::AttachmentLoadOp::eClear : vk::AttachmentLoadOp::eLoad;
+-        renderpass = CreateRenderPass(color_format, depth_format, load_op);
++        // MH4 Genesis S5-01: the color attachment in the feedback loop layout when its images
++        // have that usage (Instance::DetermineTraits).
++        const bool color_feedback_loop =
++            static_cast<bool>(instance.GetTraits(color).usage &
++                              vk::ImageUsageFlagBits::eAttachmentFeedbackLoopEXT);
++        renderpass = CreateRenderPass(color_format, depth_format, load_op, color_feedback_loop);
+     }
+ 
+     return *renderpass;
+ }
+ 
+ vk::UniqueRenderPass RenderManager::CreateRenderPass(vk::Format color, vk::Format depth,
+-                                                     vk::AttachmentLoadOp load_op) const {
++                                                     vk::AttachmentLoadOp load_op,
++                                                     bool color_feedback_loop) const {
+     u32 attachment_count = 0;
+     std::array<vk::AttachmentDescription, 2> attachments;
+ 
+@@ -184,9 +190,13 @@
+             .finalLayout = vk::ImageLayout::eGeneral,
+         };
+ 
++        // MH4 Genesis S5-01 (E80): a draw may sample this target while it renders to it
++        // (RasterizerVulkan::SyncTextureUnits), which GENERAL does not allow: the pass keeps it
++        // in the feedback loop layout and goes back to GENERAL at its end.
+         color_attachment_ref = vk::AttachmentReference{
+             .attachment = attachment_count++,
+-            .layout = vk::ImageLayout::eGeneral,
++            .layout = color_feedback_loop ? vk::ImageLayout::eAttachmentFeedbackLoopOptimalEXT
++                                          : vk::ImageLayout::eGeneral,
+         };
+ 
+         use_color = true;
+@@ -221,13 +231,29 @@
+         .pDepthStencilAttachment = use_depth ? &depth_attachment_ref : nullptr,
+     };
+ 
++    // MH4 Genesis S5-01 (E80): the self-dependency that lets RasterizerVulkan::Draw record,
++    // inside the pass, the barrier before a draw that samples its color target. Every pass has
++    // it, so they all stay compatible with the pipelines and framebuffers made against any of
++    // them (layouts do not count for compatibility; dependencies do).
++    const bool mh4g_feedback = instance.IsAttachmentFeedbackLoopLayoutSupported();
++    const vk::SubpassDependency mh4g_self_dependency = {
++        .srcSubpass = 0,
++        .dstSubpass = 0,
++        .srcStageMask = vk::PipelineStageFlagBits::eColorAttachmentOutput,
++        .dstStageMask = vk::PipelineStageFlagBits::eFragmentShader,
++        .srcAccessMask = vk::AccessFlagBits::eColorAttachmentWrite,
++        .dstAccessMask = vk::AccessFlagBits::eShaderRead,
++        .dependencyFlags =
++            vk::DependencyFlagBits::eByRegion | vk::DependencyFlagBits::eFeedbackLoopEXT,
++    };
++
+     const vk::RenderPassCreateInfo renderpass_info = {
+         .attachmentCount = attachment_count,
+         .pAttachments = attachments.data(),
+         .subpassCount = 1,
+         .pSubpasses = &subpass,
+-        .dependencyCount = 0,
+-        .pDependencies = nullptr,
++        .dependencyCount = mh4g_feedback ? 1u : 0u,
++        .pDependencies = mh4g_feedback ? &mh4g_self_dependency : nullptr,
+     };
+ 
+     return instance.GetDevice().createRenderPassUnique(renderpass_info);
+--- a/src/video_core/renderer_vulkan/vk_graphics_pipeline.cpp
++++ b/src/video_core/renderer_vulkan/vk_graphics_pipeline.cpp
+@@ -316,6 +316,11 @@
+         .renderPass = renderpass_cache.GetRenderpass(info.state.attachments.color,
+                                                      info.state.attachments.depth, false),
+     };
++    // MH4 Genesis S5-01 (E80): any draw may sample its color target in the feedback loop
++    // layout (RasterizerVulkan::SyncTextureUnits), which the pipeline has to allow.
++    if (instance.IsAttachmentFeedbackLoopLayoutSupported()) {
++        pipeline_info.flags |= vk::PipelineCreateFlagBits::eColorAttachmentFeedbackLoopEXT;
++    }
+ 
+     if (fail_on_compile_required) {
+         pipeline_info.flags |= vk::PipelineCreateFlagBits::eFailOnPipelineCompileRequiredEXT;
 --- a/src/video_core/gpu.cpp
 +++ b/src/video_core/gpu.cpp
 @@ -33,10 +33,37 @@
@@ -709,7 +905,15 @@
          // A bottom-screen-only swap is still something new to present, but it is not a game frame.
 --- a/src/video_core/renderer_vulkan/vk_rasterizer.cpp
 +++ b/src/video_core/renderer_vulkan/vk_rasterizer.cpp
-@@ -52,12 +52,11 @@
+@@ -19,6 +19,7 @@
+ #include "video_core/renderer_vulkan/vk_instance.h"
+ #include "video_core/renderer_vulkan/vk_rasterizer.h"
+ #include "video_core/renderer_vulkan/vk_scheduler.h"
++#include "video_core/gpu_thread.h" // MH4 Genesis S5-01
+ #include "video_core/texture/texture_decode.h"
+ 
+ namespace Vulkan {
+@@ -52,13 +53,16 @@
  constexpr vk::BufferUsageFlags BUFFER_USAGE =
      vk::BufferUsageFlagBits::eVertexBuffer | vk::BufferUsageFlagBits::eIndexBuffer;
  
@@ -723,9 +927,66 @@
 +    // left large parts of the screen dark for a moment in new areas (E43).
      return !async_shaders || num_vertices <= 6;
 -#endif
- }
+-}
++}
++
++// MH4 Genesis S5-01 (E80): SyncTextureUnits bound a draw's own color target in the feedback
++// loop layout, so Draw records the barrier the draw needs inside the render pass.
++bool mh4g_feedback_barrier = false;
  
  struct DrawParams {
+     u32 vertex_count;
+@@ -698,6 +702,25 @@
+     const auto draw_rect = fb_helper.DrawRect();
+     renderpass_cache.BeginRendering(framebuffer, draw_rect);
+ 
++    // MH4 Genesis S5-01 (E80): a draw that samples its color target in the feedback loop
++    // layout (SyncTextureUnits) waits, inside the pass, for the color writes before it. Inside
++    // a render pass the barrier must be by region (one-to-one texel to pixel, as the colour
++    // correction reads).
++    if (mh4g_feedback_barrier) {
++        mh4g_feedback_barrier = false;
++        scheduler.Record([](vk::CommandBuffer cmdbuf) {
++            const vk::MemoryBarrier barrier = {
++                .srcAccessMask = vk::AccessFlagBits::eColorAttachmentWrite,
++                .dstAccessMask = vk::AccessFlagBits::eShaderRead,
++            };
++            cmdbuf.pipelineBarrier(vk::PipelineStageFlagBits::eColorAttachmentOutput,
++                                   vk::PipelineStageFlagBits::eFragmentShader,
++                                   vk::DependencyFlagBits::eByRegion |
++                                       vk::DependencyFlagBits::eFeedbackLoopEXT,
++                                   1, &barrier, 0, nullptr, 0, nullptr);
++        });
++    }
++
+     // Configure viewport and scissor
+     const auto viewport = fb_helper.Viewport();
+     pipeline_info.dynamic_info.viewport = Common::Rectangle<s32>{
+@@ -799,6 +822,24 @@
+         Sampler& sampler = res_cache.GetSampler(texture.config);
+         const vk::ImageView color_view = framebuffer->ImageView(SurfaceType::Color);
+         const bool is_feedback_loop = color_view == surface.FramebufferView();
++        // MH4 Genesis S5-01 (E80): with VK_EXT_attachment_feedback_loop_layout, a draw that
++        // samples its own color target reads it in place, in the feedback loop layout the
++        // render pass keeps it in (RenderManager::CreateRenderPass), after a barrier inside the
++        // pass (Draw). Otherwise, or for a target with mipmaps, Surface::CopyImageView copies
++        // the whole image first and ends the render pass: ~2 ms a frame at 3x for the colour
++        // correction's two draws (E80).
++        if (is_feedback_loop && surface.levels == 1 &&
++            instance.IsAttachmentFeedbackLoopLayoutSupported() &&
++            (instance.GetTraits(surface.pixel_format).usage &
++             vk::ImageUsageFlagBits::eAttachmentFeedbackLoopEXT) &&
++            VideoCore::mh4g_feedback_loop.load(std::memory_order_relaxed)) {
++            mh4g_feedback_barrier = true;
++            VideoCore::AddLoadStat(VideoCore::LoadStat::FeedbackLoops, 1);
++            update_queue.AddImageSampler(texture_set, texture_index, 0, color_view,
++                                         sampler.Handle(),
++                                         vk::ImageLayout::eAttachmentFeedbackLoopOptimalEXT);
++            continue;
++        }
+         const vk::ImageView texture_view =
+             is_feedback_loop ? surface.CopyImageView() : surface.ImageView();
+         update_queue.AddImageSampler(texture_set, texture_index, 0, texture_view, sampler.Handle());
 --- a/src/video_core/renderer_vulkan/vk_pipeline_cache.h
 +++ b/src/video_core/renderer_vulkan/vk_pipeline_cache.h
 @@ -173,6 +173,7 @@
