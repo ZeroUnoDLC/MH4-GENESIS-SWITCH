@@ -1,0 +1,139 @@
+S6-07 / 0004: the guest memory's host layer on Horizon (native/src/memory/host_horizon.cpp, CMakeLists.txt).
+Applies to MH4UltimateDC `native` 4115c4e, after 0003.
+
+host_posix.cpp needs mmap, mprotect and sigaction, none of which Horizon has. host_horizon.cpp
+implements the host.h contract; S6-07 only needs it to COMPILE, and it is minimal:
+- PageSize: real (4 KiB).
+- Reserve/Release: real. A range found with virtmemFindAslr and claimed with virtmemAddReservation
+  so libnx does not use it; nothing is mapped in it.
+- Commit/Decommit: NOT implemented, they return false. They need the AliasCodeData arena of
+  docs/research/native-en-horizon.md (svcMapProcessMemory duplication, as Dekopon's
+  horizon_arena.cpp). svcMapPhysicalMemory is not an option: it fails in application mode (E15).
+- InstallFaultHandler / InstallThreadFaultStack: no-ops (no signals on Horizon).
+TODO(S6-09): the arena and the exception hook, in the Horizon host outside native/.
+fault.cpp stays in the module on Horizon: it only uses write(2), _exit and atomics, and holds the
+table of reservations that guest_memory.cpp registers.
+
+diff --git a/native/src/memory/CMakeLists.txt b/native/src/memory/CMakeLists.txt
+index 0fe625d..8942840 100644
+--- a/native/src/memory/CMakeLists.txt
++++ b/native/src/memory/CMakeLists.txt
+@@ -62,6 +62,9 @@ set(memory_sources
+ )
+ if (WIN32)
+     list(APPEND memory_sources host_win32.cpp)
++elseif (MH4N_SWITCH)
++    # Horizon: no mmap, mprotect or sigaction (host_horizon.cpp; Commit/Decommit are S6-09).
++    list(APPEND memory_sources host_horizon.cpp)
+ else()
+     list(APPEND memory_sources host_posix.cpp)
+ endif()
+diff --git a/native/src/memory/host_horizon.cpp b/native/src/memory/host_horizon.cpp
+new file mode 100755
+index 0000000..695defc
+--- /dev/null
++++ b/native/src/memory/host_horizon.cpp
+@@ -0,0 +1,103 @@
++// The Horizon side of the guest memory (S6-07; ADR-005 stage 1): Switch, devkitA64 and libnx.
++//
++// S6-07 only has to COMPILE this file against the host.h contract. What each function does today:
++//   PageSize        real: Horizon's page is 4 KiB.
++//   Reserve/Release real: a range of the process address space found with virtmemFindAslr and
++//                   claimed with virtmemAddReservation, so libnx's own allocator stays out of it.
++//                   The range is not accessible: nothing is mapped in it.
++//   Commit/Decommit NOT IMPLEMENTED: they return false (GuestMemory reports the failure). They
++//                   need the arena of docs/research/native-en-horizon.md ("Memoria": an
++//                   AliasCodeData backing duplicated into the window with svcMapProcessMemory, as
++//                   Dekopon's horizon_arena.cpp does). svcMapPhysicalMemory is NOT an option: it
++//                   fails in application mode (E15).
++//   Fault handler   no-op: Horizon has no sigaction. The exception hook that prints the fault
++//                   (Dekopon's horizon_exception.cpp, crash.txt) is part of the host.
++// TODO(S6-09): the real Commit/Decommit on the arena and the fault handler, in the Horizon host
++// that lives outside native/ (runtime/switch_native/). S6-06 measures the arena's call counts.
++#if defined(__SWITCH__)
++
++#include <switch.h>
++
++#include "host.h"
++
++namespace mh4n::host {
++namespace {
++
++// The reservations handed out, so Release can give them back (GuestMemory makes one, tests more).
++struct Reservation {
++    void* base = nullptr;
++    VirtmemReservation* handle = nullptr;
++};
++constexpr std::size_t kMaxReservations = 8;
++Reservation g_reservations[kMaxReservations];
++
++}  // namespace
++
++std::size_t PageSize() {
++    return 0x1000;
++}
++
++void* Reserve(std::size_t size) {
++    virtmemLock();
++    void* base = nullptr;
++    // Four GiB plus the guard is above anything libnx would map for itself; one page of guard
++    // on each side keeps neighbours away.
++    void* mem = virtmemFindAslr(size, 0x1000);
++    if (mem != nullptr) {
++        VirtmemReservation* handle = virtmemAddReservation(mem, size);
++        if (handle != nullptr) {
++            for (Reservation& slot : g_reservations) {
++                if (slot.base == nullptr) {
++                    slot.base = mem;
++                    slot.handle = handle;
++                    base = mem;
++                    break;
++                }
++            }
++            if (base == nullptr) {
++                virtmemRemoveReservation(handle);  // no slot left to remember it in
++            }
++        }
++    }
++    virtmemUnlock();
++    return base;
++}
++
++void Release(void* base, std::size_t size) {
++    (void)size;
++    virtmemLock();
++    for (Reservation& slot : g_reservations) {
++        if (slot.base == base && base != nullptr) {
++            virtmemRemoveReservation(slot.handle);
++            slot = Reservation{};
++            break;
++        }
++    }
++    virtmemUnlock();
++}
++
++bool Commit(void* addr, std::size_t size) {
++    // TODO(S6-09): map the arena's backing over [addr, addr + size).
++    (void)addr;
++    (void)size;
++    return false;  // not implemented on Horizon yet (S6-06/S6-09)
++}
++
++bool Decommit(void* addr, std::size_t size) {
++    // TODO(S6-09): unmap and zero the arena's backing.
++    (void)addr;
++    (void)size;
++    return false;  // not implemented on Horizon yet (S6-06/S6-09)
++}
++
++void InstallFaultHandler() {
++    // TODO(S6-09): Horizon's exception hook (svcBreak/exception handler), not signals.
++}
++
++void InstallThreadFaultStack() {
++    // Nothing: there is no alternate signal stack on Horizon.
++}
++
++}  // namespace mh4n::host
++
++#endif  // __SWITCH__

@@ -1,0 +1,33 @@
+# runtime/switch_native
+
+El puerto del runtime `native` de MH4UltimateDC a Horizon ([ADR-005](../../docs/decisions/ADR-005-port-runtime-nativo-horizon.md), etapa 1: la plataforma sin imagen). Vive **fuera** de `native/`, como el resto de nuestros añadidos: el árbol de upstream (`upstream/MH4UltimateDC-native`, `4115c4e`) no se edita. Los cambios sobre él son parches.
+
+## Los parches
+
+`patches/NNNN-<tema>.patch`, para `git apply` sobre el árbol de upstream en `4115c4e`, en orden de número. Cada uno lleva al principio un comentario con qué cambia y por qué. Se generan con `git diff` dentro del árbol del volumen `mh4g-s6`.
+
+| Rango | Tarea | Contenido |
+|---|---|---|
+| `0001`–`0009` | S6-07 | Compilar los módulos sin imagen con devkitA64: CMake, fibras, memoria, archivos. |
+| `0010`–`0019` | S6-08 | El código del juego en `RC_NATIVE` (`recomp/`). |
+
+Los dos rangos tocan los mismos ficheros de `native/src/cpu/` (`code_library.cpp`, `CMakeLists.txt`): `0013` y `0015` de S6-08 no aplican sobre `0003` y `0002`. Hay que rebasarlos antes de juntar los dos rangos en un árbol (`PATCH_GLOB='*.patch'`).
+
+## Compilar los módulos (S6-07)
+
+Compilación cruzada en la PC, sin consola. La imagen es `mh4g-nxvk:a5841f80` (devkitA64 r29.2, GCC 15.2.0, libnx 4.12.0, CMake 3.31.6). Desde la raíz del repositorio, en Git Bash:
+
+```bash
+W=$(pwd -W); IMG=mh4g-nxvk:a5841f80; docker volume create mh4g-s6
+# El árbol: el commit fijado, exportado con finales de línea LF, más los parches.
+git -C upstream/MH4UltimateDC-native -c core.autocrlf=false -c core.eol=lf archive --format=tar 4115c4e |
+  MSYS_NO_PATHCONV=1 docker run --rm -i -v mh4g-s6:/work -v "$W/tools:/tools:ro" \
+    -v "$W/runtime:/runtime:ro" $IMG bash /tools/s6_native.sh prepare
+# Las 52 bibliotecas estáticas, en /work/build-switch/lib de ese volumen.
+MSYS_NO_PATHCONV=1 docker run --rm -e JOBS=8 -v mh4g-s6:/work -v "$W/tools:/tools:ro" \
+  -v "$W/runtime:/runtime:ro" $IMG bash /tools/s6_native.sh switch-modules
+# Que todas enlacen juntas con las especificaciones del NRO (sin símbolos sin definir).
+MSYS_NO_PATHCONV=1 docker run --rm -v mh4g-s6:/work -v "$W/tools:/tools:ro" $IMG bash /tools/s6_native.sh link-check
+```
+
+Repetir `prepare` y `switch-modules` no hace nada si los parches no cambiaron (una huella con sus hashes). Detalle de cada parche y de cada hallazgo: [native-switch-build](../../docs/platform/native-switch-build.md).

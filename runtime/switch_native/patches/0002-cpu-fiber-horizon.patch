@@ -1,0 +1,109 @@
+S6-07 / 0002: the code host's fibers on Horizon (port/src/fiber.cpp and native/src/cpu/CMakeLists.txt).
+Applies to MH4UltimateDC `native` 4115c4e, after 0001.
+
+Ported from runtime/dekopon/patches/0002-mh4u-port-switch.patch (its fiber.cpp hunk). It does not
+apply to this fiber.cpp (another base), so it is rewritten with the same decisions:
+- devkitA64's newlib has no getcontext/makecontext/swapcontext, so Horizon takes the Android
+  AArch64 branch (fiber_arm64.S switches x19-x30, sp and d8-d15).
+- Horizon has no mmap: the stack comes from aligned_alloc (committed at once), and its lowest page
+  is made inaccessible with svcSetMemoryPermission (the guard page; E15) and given back before free.
+- cpu/CMakeLists.txt adds fiber_arm64.S (enable_language(ASM)) to mh4n_cpu on MH4N_SWITCH; upstream
+  compiled only fiber.cpp (the Android build gets the .S from its own Gradle file).
+- CMAKE_DL_LIBS is empty on Horizon, which has no dlopen; the line stays as it is.
+
+diff --git a/native/src/cpu/CMakeLists.txt b/native/src/cpu/CMakeLists.txt
+index 4fb372b..39ddc9f 100644
+--- a/native/src/cpu/CMakeLists.txt
++++ b/native/src/cpu/CMakeLists.txt
+@@ -10,6 +10,11 @@ set(MH4N_RECOMP_RUNTIME "${MH4N_REPO_ROOT}/tools/recomp/runtime")
+ # module; cpu_test.cpp then has nothing to test.
+ if (EXISTS "${MH4N_FIBER_SOURCE}" AND EXISTS "${MH4N_RECOMP_RUNTIME}/recomp.h")
+     set(mh4n_cpu_sources code_host.cpp code_library.cpp "${MH4N_FIBER_SOURCE}")
++    if (MH4N_SWITCH)
++        # Horizon: fiber.cpp's AArch64 switch (the Android one) lives in fiber_arm64.S.
++        enable_language(ASM)
++        list(APPEND mh4n_cpu_sources "${MH4N_REPO_ROOT}/port/src/fiber_arm64.S")
++    endif()
+ else()
+     message(STATUS "mh4n_cpu: fiber.cpp or recomp.h not found around native/: an empty module")
+     set(mh4n_cpu_sources unavailable.cpp)
+@@ -28,7 +33,7 @@ mh4n_module(
+         mh4n_memory
+     THIRD_PARTY
+         mh4n_fmt
+-        ${CMAKE_DL_LIBS}
++        ${CMAKE_DL_LIBS}  # empty on Horizon, which has no dlopen
+ )
+ # fiber.h, and recomp.h also for the files that call the host: tests and the interpreter.
+ get_filename_component(MH4N_FIBER_DIR "${MH4N_FIBER_SOURCE}" DIRECTORY)
+diff --git a/port/src/fiber.cpp b/port/src/fiber.cpp
+index 58e9fde..c9f2e46 100644
+--- a/port/src/fiber.cpp
++++ b/port/src/fiber.cpp
+@@ -14,6 +14,8 @@
+ #ifdef _WIN32
+ #define WIN32_LEAN_AND_MEAN
+ #include <windows.h>
++#elif defined(__SWITCH__)
++#include <switch.h>
+ #else
+ #include <sys/mman.h>
+ #include <ucontext.h>
+@@ -71,9 +73,11 @@ void Fiber::SwitchTo(Fiber& next) {
+     SwitchToFiber(next.impl->handle);
+ }
+ 
+-#elif defined(__ANDROID__)
++#elif defined(__ANDROID__) || defined(__SWITCH__)
+ 
+-// Android's bionic has <ucontext.h> but no getcontext/makecontext/swapcontext, so the
++// Horizon (Switch) reuses the Android AArch64 switch below (devkitA64's newlib has no
++// getcontext/makecontext/swapcontext either) and takes its stacks from the heap: it has no mmap.
++// Android's comment follows. Android's bionic has <ucontext.h> but no getcontext/makecontext/swapcontext, so the
+ // context switch is the small AArch64 routine in fiber_arm64.S. Android builds here are
+ // arm64-v8a only (see android/app/build.gradle.kts).
+ #if !defined(__aarch64__)
+@@ -123,6 +127,22 @@ std::unique_ptr<Fiber> Fiber::FromCurrentThread() {
+ std::unique_ptr<Fiber> Fiber::Create(std::function<void()> entry, std::size_t stack_size) {
+     auto impl = std::make_unique<Impl>();
+     impl->entry = std::move(entry);
++#if defined(__SWITCH__)
++    // Committed at once (Horizon has no lazy reservation); the lowest page is made inaccessible
++    // like the mmap path's guard page, with svcSetMemoryPermission (S2-08 of the hybrid, E15).
++    constexpr std::size_t page = 0x1000;
++    stack_size = (stack_size + page - 1) / page * page;
++    impl->stack_size = stack_size + page;
++    impl->stack = std::aligned_alloc(page, impl->stack_size);
++    if (!impl->stack) {
++        std::fprintf(stderr, "fiber stack allocation failed\n");
++        std::abort();
++    }
++    const Result guard = svcSetMemoryPermission(impl->stack, page, Perm_None);
++    if (R_FAILED(guard)) {
++        std::fprintf(stderr, "fiber guard page rc=0x%x\n", guard); // runs on, without the guard
++    }
++#else
+     const std::size_t page = static_cast<std::size_t>(sysconf(_SC_PAGESIZE));
+     stack_size = (stack_size + page - 1) / page * page;
+     impl->stack_size = stack_size + page;
+@@ -134,6 +154,7 @@ std::unique_ptr<Fiber> Fiber::Create(std::function<void()> entry, std::size_t st
+         std::abort();
+     }
+     mprotect(impl->stack, page, PROT_NONE);
++#endif
+     auto* top = static_cast<std::uint8_t*>(impl->stack) + impl->stack_size;
+     top = reinterpret_cast<std::uint8_t*>(reinterpret_cast<std::uintptr_t>(top) &
+                                           ~std::uintptr_t{15});
+@@ -146,7 +167,12 @@ std::unique_ptr<Fiber> Fiber::Create(std::function<void()> entry, std::size_t st
+ 
+ Fiber::~Fiber() {
+     if (impl->stack) {
++#if defined(__SWITCH__)
++        svcSetMemoryPermission(impl->stack, 0x1000, Perm_Rw); // back to the heap
++        std::free(impl->stack);
++#else
+         munmap(impl->stack, impl->stack_size);
++#endif
+     }
+ }
+ 

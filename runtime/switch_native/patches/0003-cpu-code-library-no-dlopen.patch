@@ -1,0 +1,67 @@
+S6-07 / 0003: the code library on Horizon (native/src/cpu/code_library.cpp).
+Applies to MH4UltimateDC `native` 4115c4e, after 0002.
+
+Horizon has no dlfcn.h (dlopen). The Switch branch compiles: OpenLibrary refuses with an explicit
+error, FindSymbol returns null. The game's code is linked into the NRO instead, as the hybrid does
+(InitStaticCode -> rc_code_init, G06). The static registration is S6-08 (the game's C built with
+RC_NATIVE) and S6-09 (the host).
+TODO(S6-08): replace the refusal with a lookup of the statically linked rc_code_init.
+ResolvePath is only used by the dlopen paths, so it is left out on Horizon (-Wunused-function).
+
+diff --git a/native/src/cpu/code_library.cpp b/native/src/cpu/code_library.cpp
+index 6c95697..bf907e0 100644
+--- a/native/src/cpu/code_library.cpp
++++ b/native/src/cpu/code_library.cpp
+@@ -12,7 +12,7 @@
+ #define NOMINMAX
+ #include <windows.h>
+ #undef Yield  // winbase.h defines it as an empty macro; GuestThread::Yield (mh4n/cpu.h) is a method
+-#else
++#elif !defined(__SWITCH__)
+ #include <dlfcn.h>
+ #endif
+ 
+@@ -29,12 +29,14 @@ namespace {
+ // the current directory is what `--code lib.so` means, so it gets an absolute path; any other
+ // name is left to the loader's search (a system library). The altered search path of Windows needs
+ // an absolute path too.
++#if !defined(__SWITCH__)  // only the dlopen paths resolve names
+ std::filesystem::path ResolvePath(const std::filesystem::path& path) {
+     if (path.has_parent_path() || std::filesystem::exists(path)) {
+         return std::filesystem::absolute(path);
+     }
+     return path;
+ }
++#endif
+ 
+ // ---- the platform's dynamic loader ------------------------------------------------------------
+ 
+@@ -77,6 +79,28 @@ void CloseLibrary(void* handle) {
+     FreeLibrary(static_cast<HMODULE>(handle));
+ }
+ 
++#elif defined(__SWITCH__)
++
++// Horizon has no dlopen: the code of the game is linked into the NRO. S6-07 only needs this to
++// compile; the static registration (rc_code_init of the linked code, as the hybrid's
++// InitStaticCode does) belongs to S6-08 (RC_NATIVE build) and S6-09 (the host).
++// TODO(S6-08): replace the refusal with a lookup of the statically linked code.
++void* OpenLibrary(const std::string& path, std::string* error) {
++    (void)path;
++    *error = "no dlopen on Horizon: the code library must be linked into the NRO (S6-08)";
++    return nullptr;
++}
++
++void* FindSymbol(void* handle, const char* name) {
++    (void)handle;
++    (void)name;
++    return nullptr;
++}
++
++void CloseLibrary(void* handle) {
++    (void)handle;
++}
++
+ #else
+ 
+ void* OpenLibrary(const std::string& path, std::string* error) {
