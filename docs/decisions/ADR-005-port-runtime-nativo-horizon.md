@@ -1,11 +1,11 @@
 # ADR 005 · Port del runtime nativo a Horizon
 
-**Estado:** propuesta, 2026-11-28. Es la escalada al arquitecto que pide la [revisión de ADR-004](ADR-004-ruta-hibrido-luego-nativo.md#revisión-del-2026-11-28-c-se-adelanta) (AGENTS.md, punto 6). La decisión cambia tres cosas que afectan a otros consumidores:
+**Estado:** aceptada por el director el 2026-11-28, **con la etapa 0 salteada**: se va directo a la etapa 1, sin la prueba B ni la B′ (ver la revisión al final). Se escribió como propuesta el mismo día. Es la escalada al arquitecto que pide la [revisión de ADR-004](ADR-004-ruta-hibrido-luego-nativo.md#revisión-del-2026-11-28-c-se-adelanta) (AGENTS.md, punto 6). La decisión cambia tres cosas que afectan a otros consumidores:
 - **el dueño de los servicios del sistema:** pasa del `Core::System` de Dekopon al runtime de `native` (kernel, memoria, servicios, DSP, GPU, entrada);
 - **la representación de la memoria del invitado:** de la tabla de páginas con arena (`RC_PAGED` + `0007`/`0008`) a una ventana plana de 4 GiB (`RC_NATIVE`), la M2 de ADR-003;
 - **el ABI del código traducido:** un `recomp.h` que funde el de `native` con nuestro `0004`.
 
-El director aprueba la arquitectura; este ADR no se aplica hasta que el arquitecto y el director lo acepten.
+El director aprueba la arquitectura, y la aceptó. La escalada queda registrada aquí, con las alternativas y el costo, para el arquitecto.
 
 **Contexto.**
 - **El híbrido corre el juego a 3×** con la GPU a 461 MHz (sys-clk, a mano): 31,4 FPS en los tramos tranquilos y 21–27 en las escenas pesadas, con la espera en la presentación (E86). A 3× la GPU está ocupada ~99 % (E82–E84).
@@ -89,5 +89,19 @@ Mientras tanto, el híbrido sigue siendo la referencia jugable y el NRO de produ
 3. La auditoría muestra que el *renderer* de 4u-native viene de upstream y no lleva los términos de la sección 7: N2 y N1 pasan a ser lo mismo.
 4. G1 sin imagen falla en Horizon por algo que la capa de plataforma no puede resolver, como el presupuesto de memoria: se vuelve a ADR-001.
 5. La meta pasa a 60 FPS: la CPU por dibujo y `RC_NATIVE` ganan peso (condición 2 de ADR-004).
+
+## Revisión del 2026-11-28: el director saltea la etapa 0
+
+**Decisión del director.** Elige programar ya la capa de plataforma (la etapa 1) y no hacer la prueba B ni la B′. La etapa 1 sirve igual para N1, N2 y N3, así que el trabajo sólo se perdería si después se eligiera H.
+
+**Lo que eso deja abierto.**
+- La condición 1 de ADR-004 y la condición de revisión 1 de este ADR quedan sin evaluar: no se sabe cuánta GPU por cuadro ahorraría un *renderer* nativo frente al híbrido.
+- La etapa 2 (N1, N2 o N3) se elegirá sin ese dato. El [protocolo](../testing/s6-prueba-b-reloj-fijo.md) queda escrito por si el director lo quiere correr antes.
+- La auditoría de la fuente de 4u-native (S6-04) sigue pendiente para antes de la etapa 2, y necesita el OK del director para clonarla.
+
+**El orden de la etapa 1** ([sprint 6](../roadmap/SPRINT-06.md)):
+1. primero lo que se hace en la PC: la cadena de herramientas (S6-07) y el código en `RC_NATIVE` (S6-08);
+2. después, en una sola sesión de consola, las sondas de memoria y de Vulkan (S6-06, S6-10);
+3. por último, el anfitrión mínimo hasta G1 sin imagen (S6-09).
 
 [ADR-001](ADR-001-base-de-integracion.md) · [ADR-003](ADR-003-fastmem-codigo-traducido.md) · [ADR-004](ADR-004-ruta-hibrido-luego-nativo.md) · [Native en Horizon](../research/native-en-horizon.md) · [Prueba B](../testing/s6-prueba-b-reloj-fijo.md) · [Sprint 6](../roadmap/SPRINT-06.md)
