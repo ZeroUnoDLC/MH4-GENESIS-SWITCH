@@ -30,7 +30,10 @@
 #include "core/arm/dynarmic/horizon_fastmem.h"
 #include "core/core.h"
 #include "core/core_timing.h"
+#include "core/file_sys/ncch_container.h"
 #include "core/frontend/framebuffer_layout.h"
+#include "core/hle/service/am/am.h"
+#include "core/loader/loader.h"
 #include "core/hle/kernel/client_session.h"
 #include "core/hle/kernel/kernel.h"
 #include "core/hle/kernel/process.h"
@@ -315,6 +318,13 @@ u32 g_bottom_min = 3;
 // S5-01g (E80): a draw that samples its own color target reads it in place (feedback loop layout);
 // --no-feedback-loop goes back to Dekopon's copy.
 bool g_feedback_loop = true;
+// S3-05: whether the NRO was launched with any option after the game's path; without one, the
+// production defaults apply to the recompiled game (BeforeLoad), and --perf reports every
+// g_perf_period seconds into a file on the SD card.
+bool g_any_option = false;
+bool g_production = false;
+int g_perf_period = 1;
+constexpr const char* kProductionLog = "sdmc:/switch/dekopon/mh4g-perf.log";
 // S5-01 (E79): the Switch's GPU clock, through clkrst (mh4g_clock.h). Dekopon only raises the CPU's
 // while it loads (CpuBoostScope); the GPU keeps the system's profile. --gpu-clock N sets N MHz for
 // the run (0: the system's), at most kGpuMaxMhz, sys-clk's cap in handheld mode.
@@ -973,6 +983,94 @@ void StepShots(Core::System& system) {
         layout);
 }
 
+/// S3-05: whether the game at `path` is the one the recompiled code is for, with the very code it
+/// was recompiled from. The code Azahar's loader puts in memory is the installed update's when
+/// there is one, else the game's own, with the code mods of the mods folder applied; any other
+/// code would run in the interpreter, far too slowly. The same checks as upstream's frontend
+/// (PrepareBackendFor and CodeToBeLoaded in port/src/frontend.cpp). `why` says what failed.
+bool IsRecompiledGame(const std::string& path, std::string& why) {
+    u64 program_id = 0;
+    const auto loader = Loader::GetLoader(path);
+    if (!loader || loader->ReadProgramId(program_id) != Loader::ResultStatus::Success ||
+        program_id == 0) {
+        why = "the game's program id can't be read";
+        return false;
+    }
+    std::string error;
+    if (!Port::ARM_Recomp::InitStaticCode(error)) {
+        why = error;
+        return false;
+    }
+    const u64 code_title = Port::ARM_Recomp::CodeTitleId();
+    if (code_title != 0 && code_title != program_id) {
+        char text[96];
+        std::snprintf(text, sizeof(text), "the recompiled code is for %016llx, not %016llx",
+                      static_cast<unsigned long long>(code_title),
+                      static_cast<unsigned long long>(program_id));
+        why = text;
+        return false;
+    }
+    constexpr u64 UPDATE_TID_HIGH = 0x0004000e00000000;
+    FileSys::NCCHContainer update(Service::AM::GetTitleContentPath(
+        Service::FS::MediaType::SDMC, (program_id & 0xFFFFFFFF) | UPDATE_TID_HIGH));
+    FileSys::NCCHContainer base(path);
+    FileSys::NCCHContainer* ncch =
+        update.Load() == Loader::ResultStatus::Success ? &update : &base;
+    std::vector<u8> code;
+    if (ncch->Load() != Loader::ResultStatus::Success ||
+        ncch->LoadSectionExeFS(".code", code) != Loader::ResultStatus::Success) {
+        why = "the game's code can't be read";
+        return false;
+    }
+    const auto patched = ncch->ApplyCodePatch(code);
+    if (patched != Loader::ResultStatus::Success && patched != Loader::ResultStatus::ErrorNotUsed) {
+        why = "the code mods can't be applied";
+        return false;
+    }
+    if (!Port::ARM_Recomp::IsRecompiledCode(code)) {
+        why = "the game's code isn't the recompiled one (its update missing, or a code mod)";
+        return false;
+    }
+    return true;
+}
+
+/// S3-05: the production defaults, for the recompiled game launched without options. What the
+/// console sessions ran with since E52 (`--cpu recomp --async-shaders --fps-cap 29.92 --cpu-clock
+/// 100`), plus --perf every 10 s into a file on the SD card, where nothing reads stdout.
+void ApplyProductionDefaults() {
+    g_production = true;
+    g_cpu = Cpu::Recomp;
+    g_async_shaders = true;
+    g_fps_cap = AB_CAP; // two VBlanks of the emulated LCD a frame
+    g_cpu_clock = 100;
+    g_want_hooks = true;
+    g_perf = true;
+    g_perf_period = 10;
+    // Launched by nxlink (with only the game's path), the reports keep going to the PC.
+    static bool log_open = false;
+    if (!log_open && !Platform::LaunchedByNxlink() &&
+        std::freopen(kProductionLog, "w", stdout) != nullptr) {
+        std::setvbuf(stdout, nullptr, _IOFBF, 16384);
+        log_open = true;
+    }
+}
+
+/// S3-05: back to Dekopon's own behaviour, for a game other than the recompiled one loaded after
+/// it from Dekopon's menu (the log file stays open).
+void ClearProductionDefaults() {
+    if (!g_production) {
+        return;
+    }
+    g_production = false;
+    g_cpu = Cpu::Default;
+    g_async_shaders = false;
+    g_fps_cap = 0;
+    g_cpu_clock = 0;
+    g_want_hooks = false;
+    g_perf = false;
+    g_perf_period = 1;
+}
+
 } // namespace
 
 SvcProbe BeforeSvc(u32 imm, u32 r0) {
@@ -1019,6 +1117,7 @@ void AfterSvc(const SvcProbe& probe) {
 }
 
 void ParseArgs(int argc, char* argv[]) {
+    g_any_option = argc > 2; // S3-05: argv[1] is the game's path
     for (int i = 2; i < argc; ++i) {
         if (std::strcmp(argv[i], "--cpu") == 0 && i + 1 < argc) {
             const char* name = argv[++i];
@@ -1183,7 +1282,7 @@ void AfterRunLoop(Core::System& system) {
     }
 #endif
     const auto now = std::chrono::steady_clock::now();
-    if (now - g_last_perf < std::chrono::seconds(1)) {
+    if (now - g_last_perf < std::chrono::seconds(g_perf_period)) {
         return;
     }
     g_last_perf = now;
@@ -1231,7 +1330,24 @@ bool ExitAfterGuest() {
     return g_exit && g_guest_exited;
 }
 
-void BeforeLoad(Core::System& system) {
+void BeforeLoad(Core::System& system, const std::string& path) {
+    // A game loaded after another one from Dekopon's menu starts with Dynarmic again, as upstream's
+    // frontend does; the recompiled cores come back below only for the recompiled game.
+    system.SetCPUFactory(nullptr);
+    // S3-05: without options, the production defaults for the recompiled game, decided at every
+    // load; Dekopon's own behaviour for any other.
+    if (!g_any_option) {
+        std::string why;
+        if (IsRecompiledGame(path, why)) {
+            ApplyProductionDefaults();
+            std::printf("mh4g: production defaults for the recompiled game (log every %d s)\n",
+                        g_perf_period);
+        } else {
+            ClearProductionDefaults();
+            std::printf("mh4g: Dekopon's own CPU: %s\n", why.c_str());
+        }
+        std::fflush(stdout);
+    }
     if (g_cpu == Cpu::Default && !g_trace && !g_exit && !g_perf && !g_sync_gpu && !g_no_vsync &&
         !g_async_shaders && g_fastmem == Fastmem::Default) {
         return;

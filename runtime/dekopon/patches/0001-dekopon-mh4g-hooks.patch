@@ -73,7 +73,7 @@ index b7793f6b4..ea3c91c6e 100644
          }
  
 +#ifdef MH4G_RUNTIME
-+        MH4G::BeforeLoad(system);
++        MH4G::BeforeLoad(system, path);
 +#endif
          const Core::System::ResultStatus load_result = system.Load(*window, path);
          if (load_result != Core::System::ResultStatus::Success) {

@@ -1,5 +1,6 @@
 #include "mh4g_clock.h"
 
+#include <netinet/in.h> // struct in_addr, for libnx's __nxlink_host
 #include <switch.h>
 
 namespace MH4G::Clock {
@@ -73,3 +74,11 @@ std::uint32_t LastError() {
 }
 
 } // namespace MH4G::Clock
+
+namespace MH4G::Platform {
+
+bool LaunchedByNxlink() {
+    return __nxlink_host.s_addr != 0;
+}
+
+} // namespace MH4G::Platform

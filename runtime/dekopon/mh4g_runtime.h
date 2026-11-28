@@ -3,6 +3,7 @@
 #pragma once
 
 #include <cstdint>
+#include <string>
 
 namespace Core {
 class System;
@@ -101,12 +102,18 @@ bool GuestExited();
 /// Whether to leave Dekopon now: `--exit` was given and the guest has exited.
 bool ExitAfterGuest();
 
-/// Called before System::Load. With `--cpu recomp`, registers the statically linked recompiled
-/// code and makes the system create upstream's ARM_Recomp cores instead of Dynarmic. With any
-/// option, prints the heap hbloader left after loading the NRO and installs a system call observer
-/// that prints the guest's debug output, plus one line per system call with `--trace`, to stdout
-/// (which nxlink -s forwards to the PC).
-void BeforeLoad(Core::System& system);
+/// Called before System::Load with the path of the game about to load. With `--cpu recomp`,
+/// registers the statically linked recompiled code and makes the system create upstream's
+/// ARM_Recomp cores instead of Dynarmic. With any option, prints the heap hbloader left after
+/// loading the NRO and installs a system call observer that prints the guest's debug output, plus
+/// one line per system call with `--trace`, to stdout (which nxlink -s forwards to the PC).
+/// S3-05, production: launched without options (from hbmenu, or nxlink with only the game's path),
+/// if the game is the one the recompiled code is for, with that same code (its installed update's,
+/// and no code mod, as upstream's frontend checks), the production defaults apply: `--cpu recomp`,
+/// the game's hooks, E52's pacing (CPU Clock 100 %, a cap of two VBlanks a frame), async shaders,
+/// and `--perf` every 10 s into sdmc:/switch/dekopon/mh4g-perf.log instead of stdout. Any other
+/// game keeps Dekopon's own behaviour.
+void BeforeLoad(Core::System& system, const std::string& path);
 
 /// S3-07: a system call in progress, from BeforeSvc to AfterSvc.
 struct SvcProbe {

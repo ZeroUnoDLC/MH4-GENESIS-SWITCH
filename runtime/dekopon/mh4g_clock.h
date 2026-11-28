@@ -26,3 +26,11 @@ int GpuRates(std::uint32_t* out, int max);
 std::uint32_t LastError();
 
 } // namespace MH4G::Clock
+
+namespace MH4G::Platform {
+
+/// S3-05: whether nxlink launched the NRO (libnx's __nxlink_host is set), so stdout reaches the
+/// PC. Launched from hbmenu, nothing reads it.
+bool LaunchedByNxlink();
+
+} // namespace MH4G::Platform

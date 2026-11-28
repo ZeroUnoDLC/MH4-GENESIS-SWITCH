@@ -117,6 +117,9 @@ prepare() {
     test "$(git -C "$TREE" rev-parse HEAD)" = dfba28f5e5342310c1ccff5963363be8512862f6
     if ! git -C "$TREE" apply --reverse --check "$hooks" 2>/dev/null; then
         git -C "$TREE" checkout -q -- .
+        # The checkout also undid the patches tree_patches applies; without their stamps they are
+        # applied again below (S3-05: a changed 0001 left 0007's ActiveArenaPages out).
+        rm -f "$TREE"/.mh4g-*-patches
         git -C "$TREE" apply --check "$hooks"
         git -C "$TREE" apply "$hooks"
     fi
