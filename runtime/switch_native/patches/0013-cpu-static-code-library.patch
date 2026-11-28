@@ -1,0 +1,95 @@
+MH4 Genesis S6-08 (ADR-005): the code library linked into the program.
+
+Base: MH4UltimateDC `native` 4115c4e with S6-07's 0001-0005 (after 0003, whose Horizon stub with TODO(S6-08) it supersedes).
+File: native/src/cpu/code_library.cpp.
+What: with MH4N_STATIC_CODE (set by native/CMakeLists.txt when MH4N_STATIC_CODE_LIBRARY names a
+static library, patch 0015) CodeLibrary::Load does not call dlopen/dlsym (Horizon has neither):
+the "loader" hands out the symbols rc_code_init and rc_build_mode of the code linked into the
+program, and `path` (the --code option, still required by Runtime::Boot) names nothing.
+What does NOT change, because it is the same code after the symbols are found: the refusal of a
+build for another runtime (rc_build_mode 0 or above 2, deterministic against not), the version
+and context-size check inside rc_code_init (RC_HOST_VERSION 6, sizeof(RCtx)), and the CRC of
+.text in CodeLibrary::Matches (called by Runtime::Boot against the loaded program).
+diff --git a/native/src/cpu/code_library.cpp b/native/src/cpu/code_library.cpp
+index bf907e0..da88fd1 100644
+--- a/native/src/cpu/code_library.cpp
++++ b/native/src/cpu/code_library.cpp
+@@ -12,15 +12,29 @@
+ #define NOMINMAX
+ #include <windows.h>
+ #undef Yield  // winbase.h defines it as an empty macro; GuestThread::Yield (mh4n/cpu.h) is a method
+-#elif !defined(__SWITCH__)
++#elif !defined(__SWITCH__) && !defined(MH4N_STATIC_CODE)
+ #include <dlfcn.h>
+ #endif
+ 
++#include <cstring>
++
+ #include "callbacks.h"
+ #include "mh4n/cpu.h"
+ #include "mh4n/crc32.h"
+ #include "recomp_c.h"  // last: it defines macros
+ 
++#if defined(MH4N_STATIC_CODE)
++// MH4 Genesis S6-08 (ADR-005): the code library linked into the program. Horizon has no dlopen,
++// so the recompiled code (its functions, its table and rc_dll.c's glue, built with
++// RC_STATIC_CODE) is part of the executable and CodeLibrary::Load finds these two symbols by
++// name where the dynamic build asks the loader. Everything after that is the same code path:
++// the mode and host version checks, rc_code_init's context-size check and Matches' CRC of .text.
++extern "C" {
++extern const u32 rc_build_mode;
++int rc_code_init(const RHost* host, RCodeInfo* info);
++}
++#endif
++
+ namespace mh4n {
+ 
+ namespace {
+@@ -29,7 +43,7 @@ namespace {
+ // the current directory is what `--code lib.so` means, so it gets an absolute path; any other
+ // name is left to the loader's search (a system library). The altered search path of Windows needs
+ // an absolute path too.
+-#if !defined(__SWITCH__)  // only the dlopen paths resolve names
++#if !defined(__SWITCH__) && !defined(MH4N_STATIC_CODE)  // only the dlopen paths resolve names
+ std::filesystem::path ResolvePath(const std::filesystem::path& path) {
+     if (path.has_parent_path() || std::filesystem::exists(path)) {
+         return std::filesystem::absolute(path);
+@@ -40,7 +54,28 @@ std::filesystem::path ResolvePath(const std::filesystem::path& path) {
+ 
+ // ---- the platform's dynamic loader ------------------------------------------------------------
+ 
+-#if defined(_WIN32)
++#if defined(MH4N_STATIC_CODE)
++
++// `path` (the --code option, still required by the runtime) names nothing: there is one code
++// library, the one linked in. Any non-null value is a handle. This replaces the Horizon stub
++// of 0003 (TODO(S6-08)) and also serves the PC build that tests the static code.
++void* OpenLibrary(const std::string&, std::string*) {
++    return const_cast<u32*>(&rc_build_mode);
++}
++
++void* FindSymbol(void*, const char* name) {
++    if (std::strcmp(name, RC_CODE_INIT_SYMBOL) == 0) {
++        return reinterpret_cast<void*>(&rc_code_init);
++    }
++    if (std::strcmp(name, "rc_build_mode") == 0) {
++        return const_cast<u32*>(&rc_build_mode);
++    }
++    return nullptr;
++}
++
++void CloseLibrary(void*) {}
++
++#elif defined(_WIN32)
+ 
+ std::wstring ToWide(const std::string& utf8) {
+     const int n = MultiByteToWideChar(CP_UTF8, 0, utf8.data(), static_cast<int>(utf8.size()), nullptr, 0);
+@@ -84,7 +119,7 @@ void CloseLibrary(void* handle) {
+ // Horizon has no dlopen: the code of the game is linked into the NRO. S6-07 only needs this to
+ // compile; the static registration (rc_code_init of the linked code, as the hybrid's
+ // InitStaticCode does) belongs to S6-08 (RC_NATIVE build) and S6-09 (the host).
+-// TODO(S6-08): replace the refusal with a lookup of the statically linked code.
++// (S6-08: a build with MH4N_STATIC_CODE takes the branch above instead of this refusal.)
+ void* OpenLibrary(const std::string& path, std::string* error) {
+     (void)path;
+     *error = "no dlopen on Horizon: the code library must be linked into the NRO (S6-08)";

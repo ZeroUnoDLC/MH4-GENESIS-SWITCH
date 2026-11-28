@@ -11,7 +11,7 @@ El puerto del runtime `native` de MH4UltimateDC a Horizon ([ADR-005](../../docs/
 | `0001`–`0009` | S6-07 | Compilar los módulos sin imagen con devkitA64: CMake, fibras, memoria, archivos. |
 | `0010`–`0019` | S6-08 | El código del juego en `RC_NATIVE` (`recomp/`). |
 
-Los dos rangos tocan los mismos ficheros de `native/src/cpu/` (`code_library.cpp`, `CMakeLists.txt`): `0013` y `0015` de S6-08 no aplican sobre `0003` y `0002`. Hay que rebasarlos antes de juntar los dos rangos en un árbol (`PATCH_GLOB='*.patch'`).
+Los dos rangos tocan los mismos ficheros de `native/src/cpu/` (`code_library.cpp`, `CMakeLists.txt`). Por eso `0013` y `0015` de S6-08 están rebasados sobre `0002` y `0003`, y la serie entera aplica en orden. `prepare` la aplica completa por defecto; `PATCH_GLOB='000?-*.patch'` aplica sólo la de S6-07. Lo de S6-08 queda detrás de opciones de CMake (`MH4N_STATIC_CODE_LIBRARY`, `MH4N_PREEMPT_DIRECT`), así que sin ellas los módulos compilan igual. Su prueba en la PC está en [s6-08-rc-native-pc](../../docs/testing/s6-08-rc-native-pc.md).
 
 ## Compilar los módulos (S6-07)
 

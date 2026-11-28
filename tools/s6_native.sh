@@ -38,10 +38,10 @@ JOBS=${JOBS:-8}
 TREE=/work/native-src
 BUILD=/work/build-switch
 PATCHES=${PATCHES:-/runtime/switch_native/patches}
-# S6-07 owns 0001-0009; 0010 and up are S6-08's. They patch the same files of cpu (code_library.cpp,
-# CMakeLists.txt), so the two ranges need rebasing before they go in one tree (see the doc).
-# PATCH_GLOB='*.patch' applies every patch in the folder.
-PATCH_GLOB=${PATCH_GLOB:-000?-*.patch}
+# S6-07 owns 0001-0009 and S6-08 0010-0019; S6-08's are rebased on S6-07's, so the whole series
+# applies in order (checked on 2026-11-28: the 52 modules build and link with it, default options).
+# PATCH_GLOB='000?-*.patch' applies only S6-07's range.
+PATCH_GLOB=${PATCH_GLOB:-*.patch}
 TOOLCHAIN=/opt/devkitpro/cmake/Switch.cmake
 GIT_ID=(-c user.name=s6 -c user.email=none)
 

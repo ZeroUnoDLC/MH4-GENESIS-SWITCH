@@ -1,0 +1,40 @@
+MH4 Genesis S6-08 (ADR-005): the scheduler's preemption flag as the code's own word.
+
+Base: MH4UltimateDC `native` 4115c4e with 0001-0005. File: native/include/mh4n/scheduler.h.
+What: with MH4N_PREEMPT_DIRECT (a static code library built with RC_PREEMPT_DIRECT, patches
+0011 and 0012) `preempt_flag_` is a reference to rc_preempt_word, the word the generated code
+reads at every yield point with adrp+ldr+cbnz. The scheduler uses it exactly as before
+(atomic loads and stores, PreemptFlag() for CodeLibrary::Load, whose rc_code_init checks that it
+is that word). One scheduler per process: the runner and the Horizon host create one.
+diff --git a/native/include/mh4n/scheduler.h b/native/include/mh4n/scheduler.h
+index b30fac3..bab2760 100644
+--- a/native/include/mh4n/scheduler.h
++++ b/native/include/mh4n/scheduler.h
+@@ -62,6 +62,12 @@
+ #include "mh4n/kernel.h"
+ #include "mh4n/types.h"
+ 
++#if defined(MH4N_PREEMPT_DIRECT)
++#include <cstdint>
++// Defined by the linked-in code's glue (tools/recomp/runtime/rc_dll.c with RC_PREEMPT_DIRECT).
++extern "C" volatile std::uint32_t rc_preempt_word;
++#endif
++
+ namespace mh4n {
+ 
+ // ---- what a wake-up delivers -----------------------------------------------------------------------
+@@ -322,7 +328,14 @@ private:
+     std::mutex mutex_;
+     std::condition_variable cv_;
+     std::vector<std::function<void()>> posted_;
++#if defined(MH4N_PREEMPT_DIRECT)
++    // MH4 Genesis S6-08: the code is linked into the program and reads this word directly (recomp.h's
++    // RC_PREEMPT_DIRECT, rc_dll.c's rc_preempt_word): the flag is that word, not a member. One
++    // scheduler per process, which is how the program runs; MH4N_STATIC_CODE builds only.
++    volatile u32& preempt_flag_ = rc_preempt_word;
++#else
+     volatile u32 preempt_flag_ = 0;
++#endif
+     bool stop_requested_ = false;  // guarded by mutex_
+ };
+ 

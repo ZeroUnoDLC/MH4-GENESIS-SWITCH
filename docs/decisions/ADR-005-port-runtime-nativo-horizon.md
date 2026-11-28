@@ -78,7 +78,7 @@ Mientras tanto, el híbrido sigue siendo la referencia jugable y el NRO de produ
 
 **Consecuencias si se acepta.**
 - Durante la transición se mantienen dos runtimes: `runtime/dekopon/` (el híbrido, de referencia) y `runtime/switch_native/`. Los parches sobre `native/` (fibras, volk, plume, el anfitrión de memoria) se guardan como en `runtime/dekopon/patches/` y se rebasan con cada avance de upstream.
-- **Modo aplicación obligatorio:** la memoria del invitado, el respaldo de la ventana, 240 MiB de pilas, el NRO (~200–215 MB estimados con `RC_NATIVE`) y los *pipelines* comparten 3189 MiB.
+- **Modo aplicación obligatorio:** la memoria del invitado, el respaldo de la ventana, 240 MiB de pilas, el NRO y los *pipelines* comparten 3189 MiB. Con `RC_NATIVE`, el código del juego ocupa 113 MB de `.text` (E88).
 - Una página sin mapear que toque el juego termina el proceso, como en upstream.
 - `native` lee una carpeta preparada (`exheader.bin`, `code.bin`, `romfs.bin`, `update_romfs.bin`), no el `.3ds`. La prepara el usuario con sus archivos, y queda privada (PLAN §18).
 - Se pierde el pegamento con Dekopon al retirar el híbrido. Se conservan el conocimiento de la X1 y NVK, el código traducido, las herramientas y las mejoras de *shaders*, que hay que portar.
