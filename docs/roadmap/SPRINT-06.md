@@ -17,7 +17,9 @@ El híbrido sigue siendo la referencia jugable y el NRO de producción. Sus pend
 
 ## Encargo para copiar ahora
 
-> **Director, en la consola (una sesión de ~15 min).** Las dos sondas, una detrás de la otra. Las manda el agente, cada una como `dekopon-game.nro`, con nxlink en segundo plano y sin *timeout*:
+> **Agente, en la PC: S6-09.** Decisión del director (28 de noviembre): S6-09 arranca ya, y la sesión de consola de abajo se junta con la primera prueba de S6-09 (G1 sin imagen), en una sola sesión. Las sondas corren primero, y G1 después.
+>
+> **Director, en la consola (cuando S6-09 esté listo).** Las dos sondas, una detrás de la otra. Las manda el agente, cada una como `dekopon-game.nro`, con nxlink en segundo plano y sin *timeout*:
 > 1. **Antes:** el *hotspot* encendido y la Switch conectada, en portátil, con el reposo en "Nunca". hbmenu **en modo aplicación**: mantené R mientras abrís un juego desde el menú HOME (el Álbum no sirve). Y, y avisale al agente.
 > 2. **S6-06, la sonda de memoria** ([protocolo](../testing/s6-06-sonda-arena.md)): corre sola ~1–2 min y vuelve a hbmenu. Se repite dos veces más desde cero (cerrar el juego desde HOME, abrirlo con R, Y).
 > 3. **S6-10, la sonda de Vulkan** ([qué imprime](../testing/s6-10-vkprobe.md)): Y otra vez; la pantalla queda negra unos segundos y termina sola. Si se cuelga, mantené HOME y cerrá el software.
