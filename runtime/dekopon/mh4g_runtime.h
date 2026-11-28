@@ -44,8 +44,9 @@ namespace MH4G {
 /// lighting, 16 the procedural texture, 32 only the shadow map's reads, 64 the depth write, which
 /// keeps early depth testing off: S5-01, E78; 128, the copy of a target a draw samples, measured
 /// E80 and was then replaced by the fl field; S5-02, E83: 256 a fixed shadow map size instead of the
-/// query in every fragment, 512 no byte rounding of each TEV stage's output; E85: 2048 only the
-/// colour's rounding left out, the alpha's kept), to measure what each costs.
+/// query in every fragment, 512 no byte rounding of each TEV stage's alpha (the colour's is left out
+/// by default since E85); E86: 4096 rounds each stage's colour as before), to measure what each
+/// costs.
 /// The image is wrong on purpose.
 /// S5-06: by default the bottom screen is drawn at scale 1 from 3x (VideoCore::mh4g_bottom_1x and
 /// mh4g_bottom_min_scale): with the "Large top" layout the handheld shows it at 0.67x. E74 measured

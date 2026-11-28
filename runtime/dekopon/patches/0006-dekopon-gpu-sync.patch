@@ -1535,7 +1535,30 @@
  
      Id shadow{ConstF32(1.f, 1.f, 1.f, 1.f)};
      if (lighting.enable_shadow) {
-@@ -1520,6 +1551,9 @@
+@@ -655,13 +686,19 @@
+         color_results_2 = AppendColorModifier(stage.color_modifier2, stage.color_source2, index);
+         color_results_3 = AppendColorModifier(stage.color_modifier3, stage.color_source3, index);
+ 
+-        // Round the output of each TEV stage to maintain the PICA's 8 bits of precision
+-        Id color_output{Byteround(AppendColorCombiner(stage.color_op), 3)};
++        // MH4 Genesis S5-02 (E85): each stage's colour is not rounded to the PICA's 8 bits, its
++        // alpha is. The rounding (OpRound) costs instructions on every stage: leaving the colour's
++        // out saves ~4 ms a frame at 3x in the field at 460 MHz (~6 at 307), and the image does
++        // not change to the eye. Each stage still clamps to [0, 1], the final colour is still
++        // rounded, and the alpha keeps the PICA's rounding, so the alpha test and blending stay
++        // as they were.
++        Id color_output{AppendColorCombiner(stage.color_op)};
+         Id alpha_output{};
+ 
+         if (stage.color_op == TevStageConfig::Operation::Dot3_RGBA) {
+             // result of Dot3_RGBA operation is also placed to the alpha component
+-            alpha_output = OpCompositeExtract(f32_id, color_output, 0);
++            // MH4 Genesis S5-02: rounded here, as it was when it came from the rounded colour.
++            alpha_output = Byteround(OpCompositeExtract(f32_id, color_output, 0));
+         } else {
+             alpha_results_1 =
+                 AppendAlphaModifier(stage.alpha_modifier1, stage.alpha_source1, index);
+@@ -1520,6 +1557,9 @@
      if (use_fragment_shader_barycentric) {
          interface_ids.push_back(gl_bary_coord_id);
      }
@@ -1545,7 +1568,7 @@
  
      AddEntryPoint(spv::ExecutionModel::Fragment, main_func, "main", interface_ids);
      AddExecutionMode(main_func, spv::ExecutionMode::OriginUpperLeft);
-@@ -1580,6 +1614,9 @@
+@@ -1580,6 +1620,9 @@
          normquat_id = DefineInput(vec_ids.Get(4), 6);
      }
      view_id = DefineInput(vec_ids.Get(3), 7);

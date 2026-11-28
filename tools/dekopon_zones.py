@@ -1448,8 +1448,8 @@ std::optional<std::pair<u64, Shader* const>> ShaderDiskCache::UseFragmentShader(
          "// which keeps early depth testing off: S5-01). 128, the copy of a target a draw samples, was\n"
          "// measured in E80 and is now 0006's feedback loop layout. S5-02 (E83): 256 a fixed shadow map\n"
          "// size instead of querying it in every fragment, 512 no byte rounding of each TEV stage's\n"
-         "// output (the final colour's stays); E85: 2048 only the colour's, the alpha's stays (it feeds\n"
-         "// the alpha test). Never in other builds.\n"
+         "// alpha (0006 leaves the colour's out since E85; the final colour's stays); E86: 4096 rounds\n"
+         "// each stage's colour as before. Never in other builds.\n"
          "static bool Mh4gKnockedOut([[maybe_unused]] u32 part) {\n"
          "#ifdef DEKOPON_PROFILING\n"
          "    return (Pica::Shader::mh4g_fs_knockout & part) != 0;\n"
@@ -1511,13 +1511,14 @@ std::optional<std::pair<u64, Shader* const>> ShaderDiskCache::UseFragmentShader(
          "    // MH4 Genesis S5-02: knock-out 256 takes a fixed size instead of querying it (E83).\n"
          "    const Id px_size{Mh4gKnockedOut(256) ? ConstS32(1024, 1024)\n"
          "                                         : OpImageQuerySize(ivec_ids.Get(2), shadow_texture_px)};\n"),
-        # S5-02 (E83): knock-out 512, no byte rounding of each TEV stage's output (the final colour's
-        # stays): the ceiling of skipping the redundant ones, as 4u-native does.
-        ("        Id color_output{Byteround(AppendColorCombiner(stage.color_op), 3)};\n",
-         "        // MH4 Genesis S5-02: knock-out 512 leaves this rounding out (E83).\n"
+        # S5-02 (E86): knock-out 4096 rounds each TEV stage's colour as the PICA does, as before 0006
+        # left it out (E85), to A/B the two in one run. On top of 0006's text.
+        ("        Id color_output{AppendColorCombiner(stage.color_op)};\n",
+         "        // MH4 Genesis S5-02: knock-out 4096 rounds the colour as before (E86).\n"
          "        const Id mh4g_color{AppendColorCombiner(stage.color_op)};\n"
-         "        Id color_output{(Mh4gKnockedOut(512) || Mh4gKnockedOut(2048)) ? mh4g_color\n"
-         "                                                                  : Byteround(mh4g_color, 3)};\n"),
+         "        Id color_output{Mh4gKnockedOut(4096) ? Byteround(mh4g_color, 3) : mh4g_color};\n"),
+        # S5-02 (E83): knock-out 512 leaves out the alpha's byte rounding too (the colour's is already
+        # out since E85; the final colour's stays).
         ("            alpha_output = Byteround(AppendAlphaCombiner(stage.alpha_op));\n",
          "            const Id mh4g_alpha{AppendAlphaCombiner(stage.alpha_op)};\n"
          "            alpha_output = Mh4gKnockedOut(512) ? mh4g_alpha : Byteround(mh4g_alpha);\n"),

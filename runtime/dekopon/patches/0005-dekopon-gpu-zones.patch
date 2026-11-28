@@ -1549,8 +1549,8 @@
 +// which keeps early depth testing off: S5-01). 128, the copy of a target a draw samples, was
 +// measured in E80 and is now 0006's feedback loop layout. S5-02 (E83): 256 a fixed shadow map
 +// size instead of querying it in every fragment, 512 no byte rounding of each TEV stage's
-+// output (the final colour's stays); E85: 2048 only the colour's, the alpha's stays (it feeds
-+// the alpha test). Never in other builds.
++// alpha (0006 leaves the colour's out since E85; the final colour's stays); E86: 4096 rounds
++// each stage's colour as before. Never in other builds.
 +static bool Mh4gKnockedOut([[maybe_unused]] u32 part) {
 +#ifdef DEKOPON_PROFILING
 +    return (Pica::Shader::mh4g_fs_knockout & part) != 0;
@@ -1600,19 +1600,18 @@
          shadow = OpFunctionCall(vec_ids.Get(4), sample_tex_unit_func[lighting.shadow_selector]);
          if (lighting.shadow_invert) {
              shadow = OpFSub(vec_ids.Get(4), ConstF32(1.f, 1.f, 1.f, 1.f), shadow);
-@@ -687,7 +708,10 @@
-         color_results_3 = AppendColorModifier(stage.color_modifier3, stage.color_source3, index);
- 
-         // Round the output of each TEV stage to maintain the PICA's 8 bits of precision
--        Id color_output{Byteround(AppendColorCombiner(stage.color_op), 3)};
-+        // MH4 Genesis S5-02: knock-out 512 leaves this rounding out (E83).
+@@ -692,7 +713,9 @@
+         // not change to the eye. Each stage still clamps to [0, 1], the final colour is still
+         // rounded, and the alpha keeps the PICA's rounding, so the alpha test and blending stay
+         // as they were.
+-        Id color_output{AppendColorCombiner(stage.color_op)};
++        // MH4 Genesis S5-02: knock-out 4096 rounds the colour as before (E86).
 +        const Id mh4g_color{AppendColorCombiner(stage.color_op)};
-+        Id color_output{(Mh4gKnockedOut(512) || Mh4gKnockedOut(2048)) ? mh4g_color
-+                                                                  : Byteround(mh4g_color, 3)};
++        Id color_output{Mh4gKnockedOut(4096) ? Byteround(mh4g_color, 3) : mh4g_color};
          Id alpha_output{};
  
          if (stage.color_op == TevStageConfig::Operation::Dot3_RGBA) {
-@@ -701,7 +725,8 @@
+@@ -707,7 +730,8 @@
              alpha_results_3 =
                  AppendAlphaModifier(stage.alpha_modifier3, stage.alpha_source3, index);
  
@@ -1622,7 +1621,7 @@
          }
  
          color_output = OpVectorTimesScalar(
-@@ -806,7 +831,9 @@
+@@ -812,7 +836,9 @@
                            OpISub(i32_id, OpConvertFToS(i32_id, abs_min_w), shadow_texture_bias))};
      const Id z{OpBitcast(u32_id, z_i32)};
      const Id shadow_texture_px{OpLoad(image_r32_id, shadow_texture_px_id)};
@@ -1633,7 +1632,7 @@
      const Id coord{OpFma(vec_ids.Get(2), OpConvertSToF(vec_ids.Get(2), px_size), texcoord0,
                           ConstF32(-0.5f, -0.5f))};
      const Id coord_floor{OpFloor(vec_ids.Get(2), coord)};
-@@ -826,8 +853,12 @@
+@@ -832,8 +858,12 @@
          AddLabel(true_label);
          OpBranch(end_label);
          AddLabel(false_label);
@@ -1648,7 +1647,7 @@
          const Id result{CompareShadow(px_texel_x, z)};
          OpBranch(end_label);
          AddLabel(end_label);
-@@ -1075,6 +1106,9 @@
+@@ -1081,6 +1111,9 @@
  }
  
  Id FragmentModule::ProcTexSampler() {
@@ -1658,7 +1657,7 @@
      // Define noise tables at the beginning of the function
      if (config.proctex.noise_enable) {
          noise1d_table =
-@@ -1306,6 +1340,9 @@
+@@ -1312,6 +1345,9 @@
  }
  
  Id FragmentModule::LookupLightingLUT(Id lut_index, Id index, Id delta) {
@@ -1668,7 +1667,7 @@
      // Only load the texture buffer lut once
      if (!Sirit::ValidId(texture_buffer_lut_lf)) {
          texture_buffer_lut_lf = OpLoad(image_buffer_id, texture_buffer_lut_lf_id);
-@@ -1557,7 +1594,9 @@
+@@ -1563,7 +1599,9 @@
  
      AddEntryPoint(spv::ExecutionModel::Fragment, main_func, "main", interface_ids);
      AddExecutionMode(main_func, spv::ExecutionMode::OriginUpperLeft);

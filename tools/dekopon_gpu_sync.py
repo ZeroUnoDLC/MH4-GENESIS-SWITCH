@@ -79,6 +79,11 @@ a time, each verified on the console:
   extension's proposal calls feedback loops in GENERAL against the specification.
   VideoCore::mh4g_feedback_loop turns it off, and a target with mipmaps still takes the copy.
   LoadStat counts those draws (mh4g-fb loops=).
+- S5-02 (E85, the director's decision): the SPIR-V fragment shaders do not round each TEV stage's
+  colour to the PICA's 8 bits; the alpha is still rounded (it decides the alpha test and blending),
+  and so is the final colour. OpRound costs instructions on every stage: ~4 ms a frame at 3x in the
+  field at 460 MHz (~6 at 307), with no change to the eye. A Dot3_RGBA stage's alpha, taken from the
+  colour, is rounded where it is taken, as it was.
 
 Reads the pinned Dekopon files from git (HEAD of the tree given), applies anchored edits and
 writes a unified diff relative to the tree's root. Every anchor must occur exactly once.
@@ -1337,6 +1342,28 @@ static std::string GetVertexInterfaceDeclaration(bool is_output, bool use_clip_p
          "    if (Mh4gVectors(config, use_fragment_shader_barycentric)) {\n"
          "        mh4g_tangent_id = DefineInput(vec_ids.Get(2), 8); // MH4 Genesis S4-03\n"
          "    }\n"),
+        # S5-02 (E85, director's decision): the TEV stages' colour is not rounded to 8 bits; the alpha
+        # is, as the PICA does.
+        ("        // Round the output of each TEV stage to maintain the PICA's 8 bits of precision\n"
+         "        Id color_output{Byteround(AppendColorCombiner(stage.color_op), 3)};\n"
+         "        Id alpha_output{};\n"
+         "\n"
+         "        if (stage.color_op == TevStageConfig::Operation::Dot3_RGBA) {\n"
+         "            // result of Dot3_RGBA operation is also placed to the alpha component\n"
+         "            alpha_output = OpCompositeExtract(f32_id, color_output, 0);\n",
+         "        // MH4 Genesis S5-02 (E85): each stage's colour is not rounded to the PICA's 8 bits, its\n"
+         "        // alpha is. The rounding (OpRound) costs instructions on every stage: leaving the colour's\n"
+         "        // out saves ~4 ms a frame at 3x in the field at 460 MHz (~6 at 307), and the image does\n"
+         "        // not change to the eye. Each stage still clamps to [0, 1], the final colour is still\n"
+         "        // rounded, and the alpha keeps the PICA's rounding, so the alpha test and blending stay\n"
+         "        // as they were.\n"
+         "        Id color_output{AppendColorCombiner(stage.color_op)};\n"
+         "        Id alpha_output{};\n"
+         "\n"
+         "        if (stage.color_op == TevStageConfig::Operation::Dot3_RGBA) {\n"
+         "            // result of Dot3_RGBA operation is also placed to the alpha component\n"
+         "            // MH4 Genesis S5-02: rounded here, as it was when it came from the rounded colour.\n"
+         "            alpha_output = Byteround(OpCompositeExtract(f32_id, color_output, 0));\n"),
     ],
     "src/video_core/renderer_vulkan/renderer_vulkan.cpp": [
         ('#include "video_core/gpu.h"\n',
