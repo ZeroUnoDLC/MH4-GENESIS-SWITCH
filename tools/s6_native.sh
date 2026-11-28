@@ -41,7 +41,28 @@
 #                     MSYS_NO_PATHCONV=1 docker run --rm -e JOBS=8 -v mh4g-s6:/work -v "$W/tools:/tools:ro" \
 #                       --mount type=volume,src=mh4g-g03,dst=/nxvk,volume-subpath=nxvk,readonly \
 #                       -v "$W/$A:/out" $IMG bash /tools/s6_native.sh vkprobe
-#   clean           removes /work/build-switch and /work/build-vkprobe.
+#   code-switch V   S6-09: the recompiled code of variant V as a static archive for Horizon (devkitA64 GCC 15.2,
+#                   the G06 flags -O1 -ffp-contract=off -frounding-math -fno-strict-aliasing -fwrapv, no
+#                   -fvisibility=hidden, rc_dll.c from the patched tree). Objects and libcode.a go to /code (the
+#                   volume mh4g-s609a, created by the first run; the game's code is PRIVATE and stays in it).
+#                     svc   svc_test (mh4g-s608:/svc/emit/src at /s608), RC_NATIVE RC_STATIC_CODE RC_PREEMPT_DIRECT
+#                           (real-time mode, rc_build_mode 1)
+#                     g1    the game (mh4g-g04:/s1/new/src at /g04), RC_NATIVE RC_NATIVE_DETERMINISTIC RC_STATIC_CODE
+#                           (the deterministic mode, rc_build_mode 2, for the trace comparison; no PREEMPT_DIRECT: 0011)
+#                     g1rt  the game, RC_NATIVE RC_STATIC_CODE RC_PREEMPT_DIRECT (real-time mode 1, for the CPU per frame)
+#                   A stamp (the flags, the runtime header and the list of sources) skips a rebuild; FORCE=1 redoes it.
+#                   The game takes ~7-10 minutes with JOBS=14 (about 1 GB of RAM per job).
+#                     MSYS_NO_PATHCONV=1 docker run --rm -e JOBS=14 -v mh4g-s6:/work -v mh4g-s609a:/code -v "$W/tools:/tools:ro" \
+#                       -v mh4g-s608:/s608:ro -v mh4g-g04:/g04:ro $IMG bash /tools/s6_native.sh code-switch g1
+#   runner-nro V    S6-09: native's runner as an NRO (patches 0030-0034) linking the archive of variant V
+#                   (-DMH4N_STATIC_CODE_LIBRARY; -DMH4N_PREEMPT_DIRECT for svc and g1rt). Build directory
+#                   /work/build-nro-V. To /out: mh4u_native_runner.nro, send/dekopon-game.nro (the one name every NRO
+#                   sent to the console has), SHA256SUMS and the build log; for svc also the guest ELF the code was
+#                   emitted from, as sd/switch/mh4g/native/svc_test.elf. Nothing runs here.
+#                     A=artifacts/S6-09-20261128/g1; mkdir -p "$A"
+#                     MSYS_NO_PATHCONV=1 docker run --rm -e JOBS=14 -v mh4g-s6:/work -v mh4g-s609a:/code:ro -v "$W/tools:/tools:ro" \
+#                       -v mh4g-s608:/s608:ro -v "$W/$A:/out" $IMG bash /tools/s6_native.sh runner-nro g1
+#   clean           removes /work/build-switch, /work/build-vkprobe and /work/build-nro-*.
 set -euo pipefail
 
 EXPECTED_COMMIT=4115c4ec4746ea5649bdff7ce0d68ec1a2ea933f
@@ -188,11 +209,147 @@ stage_vkprobe() {
     echo "NRO: $(stat -c %s "$out/mh4n_vkprobe.nro") bytes; ELF: $(stat -c %s "$vk/bin/mh4n_vkprobe_nx.elf") bytes"
 }
 
+# The three variants of the code for the console (see the usage at the top). Sets V_SRC, V_DEFS, V_DIRECT, V_NAME.
+variant_of() {
+    case "$1" in
+        svc)  V_SRC=/s608/svc/emit/src; V_DEFS="-DRC_NATIVE -DRC_STATIC_CODE -DRC_PREEMPT_DIRECT"; V_DIRECT=ON ;;
+        g1)   V_SRC=/g04/s1/new/src;    V_DEFS="-DRC_NATIVE -DRC_NATIVE_DETERMINISTIC -DRC_STATIC_CODE"; V_DIRECT=OFF ;;
+        g1rt) V_SRC=/g04/s1/new/src;    V_DEFS="-DRC_NATIVE -DRC_STATIC_CODE -DRC_PREEMPT_DIRECT"; V_DIRECT=ON ;;
+        *) echo "variant: svc, g1 or g1rt" >&2; exit 2 ;;
+    esac
+    V_NAME=$1
+}
+
+stage_code_switch() {
+    variant_of "${1:-}"
+    local code=${CODE:-/code} rt=$TREE/tools/recomp/runtime dk=/opt/devkitpro/devkitA64/bin
+    local cc=$dk/aarch64-none-elf-gcc ar=$dk/aarch64-none-elf-ar size=$dk/aarch64-none-elf-size
+    [ -d "$rt" ] || { echo "code-switch: run prepare first" >&2; exit 2; }
+    [ -d "$V_SRC" ] || { echo "code-switch: $V_SRC is not mounted" >&2; exit 2; }
+    [ -d "$code" ] || { echo "code-switch: $code is not mounted (the volume mh4g-s609a)" >&2; exit 2; }
+    local od=$code/obj-$V_NAME lib=$code/$V_NAME/libcode.a
+    mkdir -p "$od" "$code/$V_NAME"
+    # the flags of the hybrid's build of the game (tools/s6_rc_native.sh game-size) and of G06
+    local flags=(-march=armv8-a+crc+crypto -mtune=cortex-a57 -mtp=soft -fPIE -ffunction-sections -D__SWITCH__
+                 -O1 -ffp-contract=off -frounding-math -fno-strict-aliasing -fwrapv -w -fno-lto -std=gnu11
+                 $V_DEFS "-I$rt" "-I$V_SRC")
+    local stamp
+    stamp=$({ echo "${flags[*]}"; sha256sum "$rt/recomp.h" "$rt/rc_dll.c"; (cd "$V_SRC" && ls -l --time-style=+ *.c | awk '{print $5, $6}'); } | sha256sum | cut -d' ' -f1)
+    if [ "${FORCE:-0}" != 1 ] && [ -f "$lib" ] && [ -f "$code/$V_NAME/stamp" ] && [ "$(cat "$code/$V_NAME/stamp")" = "$stamp" ]; then
+        echo "code-switch $V_NAME: $lib is up to date (stamp $stamp)"
+        return
+    fi
+    rm -f "$od"/*.o "$od"/*.err "$lib" "$code/$V_NAME/stamp"
+    echo "code-switch $V_NAME: $($cc --version | head -n1); defs: $V_DEFS; JOBS=$JOBS"
+    local t0=$SECONDS
+    ls "$V_SRC"/*.c "$rt/rc_dll.c" | xargs -P "$JOBS" -I{} sh -c \
+        "f={}; b=\$(basename \$f .c); $cc ${flags[*]} -c \$f -o $od/\$b.o 2> $od/\$b.err || echo FAILED \$b"  > "$code/code-$V_NAME.log" 2>&1
+    local built failed
+    built=$(ls "$od"/*.o 2>/dev/null | wc -l)
+    failed=$(grep -c FAILED "$code/code-$V_NAME.log" || true)
+    echo "code-switch $V_NAME: $built objects, $failed failed, $((SECONDS - t0)) s"
+    [ "$failed" = 0 ] || { echo "code-switch: some units failed (the messages quote the code: see $od/*.err in the volume)" >&2; exit 1; }
+    "$ar" rcs "$lib" "$od"/*.o
+    echo "$stamp" > "$code/$V_NAME/stamp"
+    echo "libcode.a: $(stat -c %s "$lib") bytes; .text of the objects (sum of .text*): $("$size" -A "$od"/*.o | awk '/^\.text/ {s += $2} END {print s}') bytes"
+}
+
+stage_runner_nro() {
+    variant_of "${1:-}"
+    local code=${CODE:-/code} out=${OUT:-/out} b=/work/build-nro-$V_NAME lib
+    lib=$code/$V_NAME/libcode.a
+    [ -d "$TREE/native" ] || { echo "runner-nro: run prepare first" >&2; exit 2; }
+    [ -f "$lib" ] || { echo "runner-nro: $lib not found (run code-switch $V_NAME first)" >&2; exit 2; }
+    [ -d "$out" ] || { echo "runner-nro: $out is not mounted (the artifacts folder)" >&2; exit 2; }
+    local start=$SECONDS direct=()
+    [ "$V_DIRECT" = ON ] && direct=(-DMH4N_PREEMPT_DIRECT=ON)
+    run cmake -S "$TREE/native" -B "$b" -G Ninja -DCMAKE_TOOLCHAIN_FILE="$TOOLCHAIN" \
+        -DCMAKE_BUILD_TYPE=Release -DMH4N_APP=OFF -DMH4N_TESTS=OFF -DMH4N_WERROR=OFF \
+        -DMH4N_STATIC_CODE_LIBRARY="$lib" "${direct[@]}"
+    run ninja -C "$b" -j "$JOBS" mh4u_native_runner_nx_nro 2>&1 | tee "$b.log"
+    echo "build time: $((SECONDS - start)) s"
+    local warnings
+    warnings=$(grep -c "warning:" "$b.log" || true)
+    echo "compiler warnings: $warnings (log: $b.log)"
+    local elf=$b/bin/mh4u_native_runner_nx.elf
+    # the code is linked in: no dlopen in the program, and the game's table is there
+    if /opt/devkitpro/devkitA64/bin/aarch64-none-elf-nm "$elf" | grep -qE ' [TtWw] dlopen$'; then
+        echo "runner-nro: the program defines dlopen" >&2; exit 1
+    fi
+    /opt/devkitpro/devkitA64/bin/aarch64-none-elf-nm "$elf" | grep -E ' [TtDdBb] (rc_code_init|rc_build_mode|rc_preempt_word)$' || true
+    mkdir -p "$out/send"
+    cp "$b/bin/mh4u_native_runner.nro" "$out/mh4u_native_runner.nro"
+    cp "$b/bin/mh4u_native_runner.nro" "$out/send/dekopon-game.nro"
+    cp "$b.log" "$out/runner-nro-build.log"
+    if [ "$V_NAME" = svc ] && [ -f /s608/svc/emit/svc_test.elf ]; then
+        mkdir -p "$out/sd/switch/mh4g/native"
+        cp /s608/svc/emit/svc_test.elf "$out/sd/switch/mh4g/native/svc_test.elf"
+    fi
+    (cd "$out" && sha256sum mh4u_native_runner.nro send/dekopon-game.nro $(ls sd/switch/mh4g/native/svc_test.elf 2>/dev/null) | tee SHA256SUMS)
+    echo "variant $V_NAME ($V_DEFS)"
+    echo "NRO: $(stat -c %s "$out/mh4u_native_runner.nro") bytes; ELF: $(stat -c %s "$elf") bytes"
+    /opt/devkitpro/devkitA64/bin/aarch64-none-elf-size -A "$elf" | awk '/^\.(text|rodata|data|bss) / {print "  ELF section " $1 ": " $2 " bytes"}'
+}
+
+# S6-09: the same runner and the same series of patches built for the PC (clang, the PC image of S6-08), with the same
+# static svc_test code in both modes, to see that nothing of 0030-0034 broke the PC and that the deterministic static
+# build (which S6-08 never ran) works. Needs: /work (mh4g-s6, prepared), /s608 (mh4g-s608, read-only: the emitted
+# svc_test), /mh4g (this repository, read-only: the expected output) and /code (mh4g-s609a: the build directories).
+#   MSYS_NO_PATHCONV=1 docker run --rm -e JOBS=14 -v mh4g-s6:/work -v mh4g-s609a:/code -v mh4g-s608:/s608:ro -v "$PWD":/mh4g:ro \
+#     opensauce04/azahar-build-environment@sha256:b62af13c7c6bf17bb530aa56ce67458f1cfba44379055865af0d12fbd060e2cd \
+#     bash /mh4g/tools/s6_native.sh pc-check
+stage_pc_check() {
+    local code=${CODE:-/code} rt=$TREE/tools/recomp/runtime emit=/s608/svc/emit
+    local expected=/mh4g/upstream/MH4UltimateDC-native/port/tests/expected/svc_test.txt
+    [ -f "$emit/svc_test.elf" ] && [ -f "$expected" ] && [ -d "$TREE/native" ] || { echo "pc-check: mounts missing" >&2; exit 2; }
+    export PATH=/usr/lib/llvm-19/bin:$PATH
+    local d=$code/pc; rm -rf "$d"; mkdir -p "$d"
+    tr -d '\r' < "$expected" > "$d/expected.lf"
+    local ok=1 v
+    for v in rt det; do
+        local defs="-DRC_NATIVE -DRC_STATIC_CODE" direct=()
+        if [ $v = rt ]; then defs="$defs -DRC_PREEMPT_DIRECT"; direct=(-DMH4N_PREEMPT_DIRECT=ON); else defs="$defs -DRC_NATIVE_DETERMINISTIC"; fi
+        mkdir -p "$d/obj-$v"
+        for f in "$emit"/src/*.c "$rt/rc_dll.c"; do
+            clang -O1 -fPIC -ffp-contract=off -frounding-math -fno-strict-aliasing -fwrapv -w $defs "-I$rt" "-I$emit/src" \
+                -c "$f" -o "$d/obj-$v/$(basename "$f" .c).o"
+        done
+        ar rcs "$d/libcode-$v.a" "$d"/obj-$v/*.o
+        cmake -S "$TREE/native" -B "$d/build-$v" -G Ninja -DCMAKE_BUILD_TYPE=Release -DCMAKE_C_COMPILER=clang \
+            -DCMAKE_CXX_COMPILER=clang++ -DMH4N_TESTS=OFF -DMH4N_APP=OFF -DMH4N_STATIC_CODE_LIBRARY="$d/libcode-$v.a" "${direct[@]}" > "$d/cmake-$v.log" 2>&1
+        cmake --build "$d/build-$v" --target mh4u_native_runner --parallel "$JOBS" > "$d/build-$v.log" 2>&1
+        echo "pc-check $v: built, $(grep -c 'warning:' "$d/build-$v.log" || true) warnings"
+        local n
+        for n in 1 2; do
+            local extra=(); [ $v = det ] && extra=(--deterministic)
+            rm -rf "$d/user-$v-$n"
+            set +e
+            "$d/build-$v/bin/mh4u_native_runner" "$emit/svc_test.elf" --code static --ms 5000 --user "$d/user-$v-$n" \
+                "${extra[@]}" --trace-svc "$d/$v-$n.trace" > "$d/$v-$n.raw" 2> "$d/$v-$n.err"
+            echo "$v-$n exit=$?"
+            set -e
+            grep -o 'OutputDebugString:[0-9]*: .*' "$d/$v-$n.raw" | cut -d' ' -f2- > "$d/$v-$n.out" || true
+            if cmp -s "$d/$v-$n.out" "$d/expected.lf"; then echo "$v-$n: output == expected ($(wc -l < "$d/$v-$n.out") lines)"
+            else echo "$v-$n: output DIFFERS from expected"; ok=0; fi
+            echo "$v-$n: $(grep -vc '^#' "$d/$v-$n.trace") SVC lines, sha256 after the first line $(tail -n +2 "$d/$v-$n.trace" | sha256sum | cut -c1-16)"
+        done
+        if [ $v = det ]; then
+            if cmp -s <(tail -n +2 "$d/det-1.trace") <(tail -n +2 "$d/det-2.trace"); then echo "det: the two SVC traces are identical after the header"
+            else echo "det: the two SVC traces DIFFER"; ok=0; fi
+        fi
+    done
+    echo "pc-check: $([ $ok = 1 ] && echo PASS || echo FAIL)"
+    [ $ok = 1 ]
+}
+
 case "${1:-}" in
+    pc-check) stage_pc_check ;;
     prepare) stage_prepare ;;
     switch-modules) stage_modules ;;
     link-check) stage_link_check ;;
     vkprobe) stage_vkprobe ;;
-    clean) run rm -rf "$BUILD" /work/build-vkprobe ;;
-    *) sed -n '2,46p' "$0"; exit 2 ;;
+    code-switch) stage_code_switch "${2:-}" ;;
+    runner-nro) stage_runner_nro "${2:-}" ;;
+    clean) run rm -rf "$BUILD" /work/build-vkprobe /work/build-nro-svc /work/build-nro-g1 /work/build-nro-g1rt ;;
+    *) sed -n '2,70p' "$0"; exit 2 ;;
 esac

@@ -1,0 +1,170 @@
+MH4 Genesis S6-09 (ADR-005): the fault hook of the Horizon host.
+
+Base: MH4UltimateDC `native` 4115c4e with 0001-0005, 0010-0015, 0020-0023 and 0030-0031. Files:
+native/src/memory/{horizon_exception.cpp,CMakeLists.txt}.
+What: `__libnx_exception_handler` (libnx's stock entry, no resume): writes the registers and the fault address to
+sdmc:/switch/mh4g/native/logs/crash.txt and to stderr (nxlink) with a fixed buffer and no stdio, as Dekopon's
+horizon_exception.cpp does, then, for a data abort, gives the address to fault::HandleFault, which prints the PC's
+"bad guest memory access: read|write at 0x... (guest thread N, lr ...)" and ends with status 3; any other exception ends
+the process with svcExitProcess. Nothing hangs silently.
+
+diff --git a/native/src/memory/CMakeLists.txt b/native/src/memory/CMakeLists.txt
+index 8942840..b8242db 100644
+--- a/native/src/memory/CMakeLists.txt
++++ b/native/src/memory/CMakeLists.txt
+@@ -64,7 +64,7 @@ if (WIN32)
+     list(APPEND memory_sources host_win32.cpp)
+ elseif (MH4N_SWITCH)
+     # Horizon: no mmap, mprotect or sigaction (host_horizon.cpp; Commit/Decommit are S6-09).
+-    list(APPEND memory_sources host_horizon.cpp)
++    list(APPEND memory_sources host_horizon.cpp horizon_exception.cpp)
+ else()
+     list(APPEND memory_sources host_posix.cpp)
+ endif()
+diff --git a/native/src/memory/horizon_exception.cpp b/native/src/memory/horizon_exception.cpp
+new file mode 100755
+index 0000000..300a93a
+--- /dev/null
++++ b/native/src/memory/horizon_exception.cpp
+@@ -0,0 +1,141 @@
++// The fault hook of the Horizon host (MH4 Genesis S6-09; ADR-005): what the POSIX host does with
++// sigaction, here with libnx's `__libnx_exception_handler`.
++//
++// A bad guest access (a page of the window that is not committed, or the guard after it) is a data
++// abort. The handler writes a report with the registers to sdmc:/switch/mh4g/native/logs/crash.txt
++// and to stderr (nxlink), then hands the fault address to fault::HandleFault: if it lies inside a
++// guest window it prints the same line as on the PC ("bad guest memory access: read at 0x...", the
++// guest thread and lr) and ends the process with status 3. Any other exception ends the process too:
++// nothing hangs silently.
++//
++// The registers are written with the same scheme as Dekopon's horizon_exception.cpp (Azahar
++// Emulator Project, Copyright (c) 2026 PalindromicBreadLoaf, GPL-2.0-or-later): a fixed buffer and
++// hand-made hex, no stdio, because the handler runs on libnx's small exception stack. Unlike Dekopon's
++// it never resumes the thread: libnx's stock entry is enough.
++#if defined(__SWITCH__)
++
++#include <switch.h>
++
++#include <cstddef>
++#include <cstdint>
++#include <unistd.h>
++
++#include "host.h"
++
++extern "C" void _start();
++
++namespace {
++
++constexpr const char* kCrashPath = "/switch/mh4g/native/logs/crash.txt";
++// ESR exception classes of a data abort (from a lower or the current exception level).
++constexpr std::uint32_t kEsrDataAbortLower = 0x24;
++constexpr std::uint32_t kEsrDataAbortSame = 0x25;
++constexpr std::uint32_t kEsrWriteNotRead = 0x40;  // ISS bit 6 of a data abort
++
++char s_report[4096];
++std::size_t s_report_len;
++
++void Put(char c) {
++    if (s_report_len < sizeof(s_report)) {
++        s_report[s_report_len++] = c;
++    }
++}
++
++void Put(const char* text) {
++    while (*text != '\0') {
++        Put(*text++);
++    }
++}
++
++void PutHex(std::uint64_t value, int digits) {
++    static constexpr char kHex[] = "0123456789abcdef";
++    for (int shift = (digits - 1) * 4; shift >= 0; shift -= 4) {
++        Put(kHex[(value >> shift) & 0xF]);
++    }
++}
++
++void PutField(const char* name, std::uint64_t value) {
++    Put(name);
++    Put(" = ");
++    PutHex(value, 16);
++    Put("\n");
++}
++
++void PutCodeField(const char* name, std::uint64_t value, std::uintptr_t base) {
++    Put(name);
++    Put(" = ");
++    PutHex(value, 16);
++    if (value >= base) {
++        Put("  (module + 0x");
++        PutHex(value - base, 8);
++        Put(")");
++    }
++    Put("\n");
++}
++
++void BuildReport(const ThreadExceptionDump* ctx) {
++    const std::uintptr_t base = reinterpret_cast<std::uintptr_t>(&_start);
++    Put("mh4n: unhandled CPU exception\n");
++    PutField("module base", base);
++    if (!threadExceptionIsAArch64(const_cast<ThreadExceptionDump*>(ctx))) {
++        PutField("aarch32 pc ", ctx->pc.w);
++        return;
++    }
++    PutField("error_desc ", ctx->error_desc);
++    PutField("esr        ", ctx->esr);
++    PutCodeField("pc         ", ctx->pc.x, base);
++    PutCodeField("lr         ", ctx->lr.x, base);
++    PutField("sp         ", ctx->sp.x);
++    PutField("fp         ", ctx->fp.x);
++    PutField("far        ", ctx->far.x);
++    PutField("pstate     ", ctx->pstate);
++    for (int i = 0; i < 29; ++i) {
++        Put("x");
++        Put(i < 10 ? ' ' : static_cast<char>('0' + i / 10));
++        Put(static_cast<char>('0' + i % 10));
++        Put("         = ");
++        PutHex(ctx->cpu_gprs[i].x, 16);
++        Put("\n");
++    }
++}
++
++void WriteReportToSd() {
++    FsFileSystem* sdmc = fsdevGetDeviceFileSystem("sdmc");
++    if (sdmc == nullptr) {
++        return;
++    }
++    fsFsCreateDirectory(sdmc, "/switch");
++    fsFsCreateDirectory(sdmc, "/switch/mh4g");
++    fsFsCreateDirectory(sdmc, "/switch/mh4g/native");
++    fsFsCreateDirectory(sdmc, "/switch/mh4g/native/logs");
++    fsFsDeleteFile(sdmc, kCrashPath);
++    if (R_FAILED(fsFsCreateFile(sdmc, kCrashPath, static_cast<s64>(s_report_len), 0))) {
++        return;
++    }
++    FsFile file;
++    if (R_FAILED(fsFsOpenFile(sdmc, kCrashPath, FsOpenMode_Write, &file))) {
++        return;
++    }
++    fsFileWrite(&file, 0, s_report, s_report_len, FsWriteOption_Flush);
++    fsFileClose(&file);
++}
++
++}  // namespace
++
++extern "C" void __libnx_exception_handler(ThreadExceptionDump* ctx) {
++    BuildReport(ctx);
++    WriteReportToSd();
++    (void)!write(STDERR_FILENO, s_report, s_report_len);
++    if (threadExceptionIsAArch64(ctx)) {
++        const std::uint32_t exception_class = (ctx->esr >> 26) & 0x3F;
++        if (exception_class == kEsrDataAbortLower || exception_class == kEsrDataAbortSame) {
++            const auto access = (ctx->esr & kEsrWriteNotRead) != 0 ? mh4n::FaultAccess::Write : mh4n::FaultAccess::Read;
++            mh4n::fault::HandleFault(static_cast<std::uintptr_t>(ctx->far.x), access);  // exits with 3 inside a window
++        }
++    }
++    svcExitProcess();
++    for (;;) {
++    }
++}
++
++#endif  // __SWITCH__
