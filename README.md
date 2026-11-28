@@ -2,7 +2,7 @@
 
 Proyecto de port progresivo de Monster Hunter 4 Ultimate a Nintendo Switch 1. El objetivo inicial es ejecutar una cacería a 30 FPS estables, a resolución interna original y frecuencias normales. La revisión inicial de las fuentes se realizó el 19 de noviembre de 2026. El relevo para ejecución se preparó el 20 de noviembre.
 
-**28 de noviembre: el sprint 5 cierra y la ruta pasa al runtime nativo** ([revisión de ADR 004](docs/decisions/ADR-004-ruta-hibrido-luego-nativo.md)). El estado final del híbrido y lo pendiente están en el [cierre del sprint 5](docs/roadmap/SPRINT-05.md#cierre-28-de-noviembre). Lo que sigue describe el híbrido.
+**28 de noviembre: el sprint 5 cierra y la ruta pasa al runtime nativo** ([revisión de ADR 004](docs/decisions/ADR-004-ruta-hibrido-luego-nativo.md)). El estado final del híbrido y lo pendiente están en el [cierre del sprint 5](docs/roadmap/SPRINT-05.md#cierre-28-de-noviembre). El [sprint 6](docs/roadmap/SPRINT-06.md) mide y escala el port: [ADR 005](docs/decisions/ADR-005-port-runtime-nativo-horizon.md) está en propuesta para el arquitecto, y [native en Horizon](docs/research/native-en-horizon.md) reúne lo que el runtime le pide a la Switch. Lo que sigue describe el híbrido.
 
 **Sprint 5 ([fila de cada tarea](docs/roadmap/SPRINT-05.md)).** La ruta es **híbrida** ([ADR 001](docs/decisions/ADR-001-base-de-integracion.md), revisada el 26 de noviembre): Dekopon conserva su sistema y sólo cambia la CPU por el código del juego traducido por MH4UltimateDC. Este es el estado al 26 de noviembre de 2026:
 - **El juego corre en la Switch:** arranque, aldea, menús, guardado y misiones. Lo hace con las 40 562 funciones traducidas y sin paradas del modo estricto (G08, E22; E41).
@@ -28,11 +28,11 @@ El NRO se lanza desde el PC con [nxlink](docs/testing/lanzamiento-remoto.md). Lo
 | Para qué | Documento |
 |---|---|
 | Decidir arquitectura, prioridades, riesgos y criterios de éxito | [Plan maestro en 20 secciones](docs/PLAN.md) |
-| Asignar trabajo con el mínimo contexto | [Sprint y encargos copiables](docs/roadmap/SPRINT-05.md) |
-| Revisar decisiones de arquitectura | [ADR 001](docs/decisions/ADR-001-base-de-integracion.md), [ADR 002](docs/decisions/ADR-002-sincronizacion-gpu-asincrona.md), [ADR 003](docs/decisions/ADR-003-fastmem-codigo-traducido.md) y [ADR 004](docs/decisions/ADR-004-ruta-hibrido-luego-nativo.md) |
+| Asignar trabajo con el mínimo contexto | [Sprint y encargos copiables](docs/roadmap/SPRINT-06.md) |
+| Revisar decisiones de arquitectura | [ADR 001](docs/decisions/ADR-001-base-de-integracion.md), [ADR 002](docs/decisions/ADR-002-sincronizacion-gpu-asincrona.md), [ADR 003](docs/decisions/ADR-003-fastmem-codigo-traducido.md), [ADR 004](docs/decisions/ADR-004-ruta-hibrido-luego-nativo.md) y [ADR 005](docs/decisions/ADR-005-port-runtime-nativo-horizon.md) (propuesta) |
 | Comparar rendimiento | [La aldea, escena de referencia](docs/performance/aldea.md) |
 | Ver lo probado y lo pendiente | [Registro de experimentos](docs/EXPERIMENTOS.md) |
 | Repetir los comandos o preparar un entorno | [Primeras 72 horas](docs/integration/arranque.md) y [sonda](docs/integration/sonda.md) |
-| Inspeccionar hechos por revisión | [MH4UltimateDC](docs/research/mh4ultimatedc.md) y [Dekopon/Azahar](docs/research/dekopon-azahar.md) |
+| Inspeccionar hechos por revisión | [MH4UltimateDC](docs/research/mh4ultimatedc.md), [Dekopon/Azahar](docs/research/dekopon-azahar.md) y [native en Horizon](docs/research/native-en-horizon.md) |
 
 `tools/` reúne el build del híbrido (`g06_hybrid.sh`), los generadores de los parches de `runtime/dekopon/patches` y las utilidades de análisis de los logs (`zone_report.py`, `wait_report.py`, `frame_times.py`). Siguen pendientes la ruta jugable completa con guardado recargable, el rendimiento medido por percentiles, la estabilidad en sesiones largas y la independencia de Azahar.
