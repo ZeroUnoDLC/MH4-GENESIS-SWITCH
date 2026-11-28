@@ -1,0 +1,69 @@
+MH4 Genesis S6-10 (ADR-005): the live probe without dlopen on Horizon.
+
+Base: MH4UltimateDC `native` 4115c4e with 0001-0005, 0010-0015 and 0020. File: native/src/vkprobe/live.cpp.
+What: with __SWITCH__ the live probe takes the entry point of the linked-in NXVK
+(vk_icdGetInstanceProcAddr) instead of opening a loader library: OpenLibrary and Symbol are not compiled,
+dlfcn.h is not included, DefaultLoaderNames names the linked driver and `--loader` is ignored. Other
+platforms: unchanged.
+Why: S6-10 builds `mh4n_vkprobe` as an NRO (0022, 0023); Horizon has no dlopen.
+diff --git a/native/src/vkprobe/live.cpp b/native/src/vkprobe/live.cpp
+index b0d0786..1f42a4c 100644
+--- a/native/src/vkprobe/live.cpp
++++ b/native/src/vkprobe/live.cpp
+@@ -24,6 +24,10 @@
+ #define NOMINMAX
+ #endif
+ #include <windows.h>
++#elif defined(__SWITCH__)
++// MH4 Genesis S6-10: Horizon has no dlfcn.h. The driver (NXVK) is linked into the program and
++// vk_icdGetInstanceProcAddr is its loader entry point.
++extern "C" VKAPI_ATTR PFN_vkVoidFunction VKAPI_CALL vk_icdGetInstanceProcAddr(VkInstance instance, const char* name);
+ #else
+ #include <dlfcn.h>
+ #endif
+@@ -34,6 +38,7 @@ namespace {
+ 
+ // ---- the loader library ---------------------------------------------------------------------
+ 
++#if !defined(__SWITCH__)
+ void* OpenLibrary(const std::string& name) {
+ #if defined(_WIN32)
+     return reinterpret_cast<void*>(LoadLibraryW(utf8::ToWide(name).c_str()));
+@@ -49,6 +54,7 @@ void* Symbol(void* library, const char* name) {
+     return dlsym(library, name);
+ #endif
+ }
++#endif
+ 
+ // ---- the structure missing from vulkan_core.h --------------------------------------------------
+ // VK_KHR_portability_subset is in vulkan_beta.h, which is not vendored. The layout is that of the
+@@ -366,6 +372,8 @@ void ReadDevice(const Api& api, VkPhysicalDevice device, u32 instance_api, bool
+ std::vector<std::string> DefaultLoaderNames() {
+ #if defined(_WIN32)
+     return {"vulkan-1.dll"};
++#elif defined(__SWITCH__)
++    return {"vk_icdGetInstanceProcAddr (NXVK, linked in)"};
+ #elif defined(__APPLE__)
+     return {"libvulkan.1.dylib",
+             "libvulkan.dylib",
+@@ -384,6 +392,12 @@ bool ProbeLive(const std::vector<std::string>& loader_names, std::vector<Facts>*
+     Api api;
+     void* library = nullptr;
+     std::string tried;
++#if defined(__SWITCH__)
++    // No library to open: the driver is part of the program and `loader_names` names nothing.
++    (void)loader_names;
++    library = reinterpret_cast<void*>(&vk_icdGetInstanceProcAddr);
++    api.get_instance_proc = reinterpret_cast<PFN_vkGetInstanceProcAddr>(&vk_icdGetInstanceProcAddr);
++#else
+     for (const std::string& name : loader_names) {
+         void* handle = OpenLibrary(name);
+         if (handle != nullptr) {
+@@ -396,6 +410,7 @@ bool ProbeLive(const std::vector<std::string>& loader_names, std::vector<Facts>*
+         }
+         tried += (tried.empty() ? "" : ", ") + name;
+     }
++#endif
+     if (library == nullptr) {
+         *error = "no Vulkan loader found (tried " + (tried.empty() ? std::string("nothing") : tried) +
+                  "): install the GPU driver or the Vulkan runtime";

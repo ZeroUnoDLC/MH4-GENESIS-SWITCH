@@ -30,7 +30,18 @@
 #   link-check      links every built module whole into a throwaway ELF with the NRO's specs, to find
 #                   what compiles but does not link (S6-07 found pread/pwrite this way). Needs no
 #                   game code. Fails on any undefined reference.
-#   clean           removes /work/build-switch.
+#   vkprobe         S6-10: native's `mh4n_vkprobe` as an NRO that links NXVK statically (patches 0020-0023),
+#                   to measure on the console what the driver gives plume. Own build directory
+#                   /work/build-vkprobe (the same tree and patches as above; it needs prepare first).
+#                   NXVK is only read: mount the `nxvk` folder of the volume mh4g-g03 at /nxvk (NXVK_ROOT),
+#                   with libnvk.a and the 17 support archives built (docs/platform/dekopon-nxvk.md). The
+#                   NRO goes to /out (the mounted artifacts folder) as mh4n_vkprobe.nro, as send/dekopon-game.nro
+#                   (the one name every NRO sent to the console has) and with SHA256SUMS. Nothing runs here.
+#                     A=artifacts/S6-10-20261128; mkdir -p "$A"
+#                     MSYS_NO_PATHCONV=1 docker run --rm -e JOBS=8 -v mh4g-s6:/work -v "$W/tools:/tools:ro" \
+#                       --mount type=volume,src=mh4g-g03,dst=/nxvk,volume-subpath=nxvk,readonly \
+#                       -v "$W/$A:/out" $IMG bash /tools/s6_native.sh vkprobe
+#   clean           removes /work/build-switch and /work/build-vkprobe.
 set -euo pipefail
 
 EXPECTED_COMMIT=4115c4ec4746ea5649bdff7ce0d68ec1a2ea933f
@@ -38,9 +49,9 @@ JOBS=${JOBS:-8}
 TREE=/work/native-src
 BUILD=/work/build-switch
 PATCHES=${PATCHES:-/runtime/switch_native/patches}
-# S6-07 owns 0001-0009 and S6-08 0010-0019; S6-08's are rebased on S6-07's, so the whole series
-# applies in order (checked on 2026-11-28: the 52 modules build and link with it, default options).
-# PATCH_GLOB='000?-*.patch' applies only S6-07's range.
+# S6-07 owns 0001-0009, S6-08 0010-0019 and S6-10 0020-0029; S6-08's are rebased on S6-07's and S6-10's
+# on both, so the whole series applies in order (checked on 2026-11-28: the 52 modules build and link
+# with it, default options). PATCH_GLOB='000?-*.patch' applies only S6-07's range.
 PATCH_GLOB=${PATCH_GLOB:-*.patch}
 TOOLCHAIN=/opt/devkitpro/cmake/Switch.cmake
 GIT_ID=(-c user.name=s6 -c user.email=none)
@@ -150,10 +161,38 @@ stage_link_check() {
     fi
 }
 
+stage_vkprobe() {
+    local nxvk=${NXVK_ROOT:-/nxvk} out=${OUT:-/out} vk=/work/build-vkprobe
+    [ -d "$TREE/native" ] || { echo "vkprobe: run prepare first" >&2; exit 2; }
+    [ -f "$nxvk/switch/build/cross/src/nouveau/vulkan/libnvk.a" ] || {
+        echo "vkprobe: $nxvk/switch/build/cross/src/nouveau/vulkan/libnvk.a not found (mount the nxvk folder of mh4g-g03 at /nxvk)" >&2
+        exit 2
+    }
+    [ -d "$out" ] || { echo "vkprobe: $out is not mounted (the artifacts folder)" >&2; exit 2; }
+    local start=$SECONDS
+    run cmake -S "$TREE/native" -B "$vk" -G Ninja -DCMAKE_TOOLCHAIN_FILE="$TOOLCHAIN" \
+        -DCMAKE_BUILD_TYPE=Release -DMH4N_APP=OFF -DMH4N_TESTS=OFF -DMH4N_WERROR=OFF -DMH4N_NXVK_ROOT="$nxvk"
+    run ninja -C "$vk" -j "$JOBS" mh4n_vkprobe_nx_nro 2>&1 | tee "$vk.log"
+    echo "build time: $((SECONDS - start)) s"
+    echo "compiler warnings: $(grep -c "warning:" "$vk.log" || true) (log: $vk.log)"
+    # the driver is linked in: no dlopen in the final program
+    if /opt/devkitpro/devkitA64/bin/aarch64-none-elf-nm "$vk/bin/mh4n_vkprobe_nx.elf" | grep -qE ' [TtWw] dlopen$'; then
+        echo "vkprobe: the program defines dlopen" >&2
+        exit 1
+    fi
+    mkdir -p "$out/send"
+    cp "$vk/bin/mh4n_vkprobe.nro" "$out/mh4n_vkprobe.nro"
+    cp "$vk/bin/mh4n_vkprobe.nro" "$out/send/dekopon-game.nro"
+    cp "$vk.log" "$out/vkprobe-build.log"
+    (cd "$out" && sha256sum mh4n_vkprobe.nro send/dekopon-game.nro | tee SHA256SUMS)
+    echo "NRO: $(stat -c %s "$out/mh4n_vkprobe.nro") bytes; ELF: $(stat -c %s "$vk/bin/mh4n_vkprobe_nx.elf") bytes"
+}
+
 case "${1:-}" in
     prepare) stage_prepare ;;
     switch-modules) stage_modules ;;
     link-check) stage_link_check ;;
-    clean) run rm -rf "$BUILD" ;;
-    *) sed -n '2,36p' "$0"; exit 2 ;;
+    vkprobe) stage_vkprobe ;;
+    clean) run rm -rf "$BUILD" /work/build-vkprobe ;;
+    *) sed -n '2,46p' "$0"; exit 2 ;;
 esac

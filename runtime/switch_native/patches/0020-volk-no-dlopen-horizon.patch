@@ -1,0 +1,57 @@
+MH4 Genesis S6-10 (ADR-005): volk without dlopen on Horizon.
+
+Base: MH4UltimateDC `native` 4115c4e with 0001-0005 and 0010-0015. File: native/third_party/rhi/volk/volk.c.
+What: with __SWITCH__ (devkitA64 defines it) volk.c includes no dlfcn.h and volkInitialize() calls
+volkInitializeCustom(vk_icdGetInstanceProcAddr): the Vulkan driver (NXVK) is linked into the NRO, as
+Dekopon links it (vk_platform.cpp), and plume's `volkInitialize()` (plume_vulkan.cpp, not touched) works
+as it is. volkFinalize has nothing to close. Other platforms: unchanged.
+Why: Horizon has no dlfcn.h; without this plume_vulkan.cpp does not compile for the Switch.
+The host sets NVK_I_WANT_A_BROKEN_VULKAN_DRIVER=1 before making the instance (tools/vkprobe, 0023).
+diff --git a/native/third_party/rhi/volk/volk.c b/native/third_party/rhi/volk/volk.c
+index 90b08e9..ad9ce43 100644
+--- a/native/third_party/rhi/volk/volk.c
++++ b/native/third_party/rhi/volk/volk.c
+@@ -13,6 +13,13 @@
+ 	#else
+ 		typedef int (__stdcall* FARPROC)(void);
+ 	#endif
++#elif defined(__SWITCH__)
++/* MH4 Genesis S6-10: Horizon has no dlfcn.h. The Vulkan driver (NXVK) is linked into the program
++   and its loader entry point is called directly (see volkInitialize). */
++#ifdef __cplusplus
++extern "C"
++#endif
++VKAPI_ATTR PFN_vkVoidFunction VKAPI_CALL vk_icdGetInstanceProcAddr(VkInstance instance, const char* pName);
+ #else
+ #	include <dlfcn.h>
+ #endif
+@@ -72,6 +79,12 @@ static PFN_vkVoidFunction nullProcAddrStub(void* context, const char* name)
+ 
+ VkResult volkInitialize(void)
+ {
++#if defined(__SWITCH__)
++	/* MH4 Genesis S6-10: no dlopen on Horizon; the driver is linked in (what Dekopon does in
++	   vk_platform.cpp). The host sets NVK_I_WANT_A_BROKEN_VULKAN_DRIVER=1 before the instance. */
++	volkInitializeCustom((PFN_vkGetInstanceProcAddr)(void(*)(void))vk_icdGetInstanceProcAddr);
++	return VK_SUCCESS;
++#else
+ #if defined(_WIN32)
+ 	HMODULE module = LoadLibraryA("vulkan-1.dll");
+ 	if (!module)
+@@ -114,6 +127,7 @@ VkResult volkInitialize(void)
+ 	volkGenLoadLoader(NULL, vkGetInstanceProcAddrStub);
+ 
+ 	return VK_SUCCESS;
++#endif /* __SWITCH__ */
+ }
+ 
+ void volkInitializeCustom(PFN_vkGetInstanceProcAddr handler)
+@@ -130,6 +144,8 @@ void volkFinalize(void)
+ 	{
+ #if defined(_WIN32)
+ 		FreeLibrary((HMODULE)loadedModule);
++#elif defined(__SWITCH__)
++		/* loadedModule is always NULL here: volkInitialize does not open a library */
+ #else
+ 		dlclose(loadedModule);
+ #endif
