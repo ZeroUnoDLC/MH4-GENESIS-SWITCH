@@ -29,3 +29,17 @@ Sin confirmar. Después del cambio de escala, la caché de superficies de Dekopo
 
 - **En las sesiones de medición:** después de subir de 1× a 2×, si falta la pantalla de abajo, bajar a 1× y volver a 2×. En el análisis, descartar las ventanas con el detector de arriba.
 - **Antes del NRO de producción** (S3-05): corregirlo. Cualquier jugador que cambie la resolución con el juego en marcha lo va a ver.
+
+## Lectura del código (2026-11-28) y estado
+
+Pospuesta por decisión del director: se retoma con una sesión de diagnóstico. En el NRO de producción, elegir la resolución antes de cargar la partida, o repetir el cambio si falta la pantalla de abajo.
+
+Lo leído en `rasterizer_cache.h` de Dekopon:
+- Al cambiar `resolution_factor`, `TickFrame` llama a `UnregisterAll`, que descarga todo, manda cada superficie a la cola de borrado (`sentenced`), llama a `runtime.Finish()` y corre el recolector.
+- Las superficies entran a la cola con el *tick* actual (`GetResourceTick`), y el recolector borra sólo las que cumplen `GetResourceFreeTick() > tick`. Justo después de `Finish` es probable que ninguna lo cumpla todavía, así que quedan en la cola. En los cuadros siguientes, `CreateSurface` las **recicla** cuando tienen los mismos parámetros y una escala igual o menor, y las sube con `ScaleUp`, que llama antes a `RemoveFramebuffers`. A primera vista, ese camino está bien.
+- Sospechosos sin confirmar:
+  1. El caché `framebuffers` usa como clave los identificadores de las superficies, que se reutilizan. Hay que ver si algún camino borra una superficie sin `RemoveFramebuffers`; `UnregisterSurface` borra las de relleno directamente.
+  2. En `FindMatch`, las superficies de relleno (`SurfaceType::Fill`, escala `u16` máxima) coinciden con cualquier escala, aun con `ScaleMatch::Exact`.
+- De paso: en `Handle::Create` (`vk_texture_runtime.cpp`), `image_views[ViewType::Mip0] = image_views[ViewType::Mip0]` se asigna a sí misma. Es inofensivo, porque la vista se crea cuando se pide, pero probablemente quería copiar la de `ViewType::Sample`.
+
+**Diagnóstico propuesto.** Un NRO que, en los cuadros que siguen a un cambio de escala, imprima cada destino de dibujo con escala distinta de `resolution_scale_factor`: su identificador, si vino de la cola de borrado, del caché de *framebuffers* o de una superficie de relleno, y su escala. En la consola: unos minutos a 1× y subir a 2×, tres o cuatro veces.
