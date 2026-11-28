@@ -20,6 +20,24 @@
   - nivel 7 (S3-03) y G09 (S3-04).
 - **Al final del camino**, el NRO de producción (S3-05). No es objetivo de este sprint.
 
+## Cierre (28 de noviembre)
+
+**El director cierra el sprint 5 y pasa al port nativo** ([revisión de ADR-004](../decisions/ADR-004-ruta-hibrido-luego-nativo.md)). Así queda el híbrido:
+- **3× con la GPU a 461 MHz** (sys-clk, a mano): 31,4 FPS en los tramos tranquilos, con el 89 % de los cuadros a 2 VBlanks. En las escenas pesadas cae a 21–27 FPS (E86).
+- **Por defecto en todas las compilaciones:**
+  - la lectura en el lugar de las copias de retroalimentación (E81);
+  - el color del TEV sin redondeo por etapa (E85);
+  - la pantalla de abajo a escala 1 desde 3× (E75).
+- **El NRO de producción** activa solo el modo del juego recompilado (E86).
+
+**Pendientes anotados.** Quedan sin dueño hasta que el director los retome:
+- **S3-05 desde hbmenu:** abrir `dekopon-game.nro` desde hbmenu, jugar un minuto y comprobar que aparece `switch/dekopon/mh4g-perf.log` en la SD. Lo hace el director, sin el agente.
+- **Las caídas a 3× (E86):** una sesión con el NRO del perfilador (`PROF=1`) en la escena que cae, anotando cuál es (pelea, zona, efectos), para saber qué pasada se pasa del presupuesto.
+- **La interfaz de una pantalla** (ADR-004, alternativa A): no se hizo en el híbrido. Pasa al port nativo, con las tres piezas que describe ADR-004.
+- **S4-05:** pospuesta. El plan del NRO de diagnóstico está en [cambio-de-resolucion-escala-1.md](../troubleshooting/cambio-de-resolucion-escala-1.md).
+- **S5-05:** la medida del sprint no se hizo con el perfilador. E86 da la velocidad y los cuadros, pero no la GPU por cuadro.
+- **El resto de la cola:** S5-03 (la pelea), S5-04 (FSR, a decidir), S3-08, S3-03, S3-04 y S3-07, cada uno con su fila.
+
 ## Encargo para copiar ahora
 
 > **Director, en la consola.** Confirmar S5-06 por defecto, con el NRO del perfilador de `artifacts/S5-06h-20261126/`, lanzado con `--cpu recomp --perf --async-shaders --fps-cap 29.92 --cpu-clock 100`, sin A/B:
