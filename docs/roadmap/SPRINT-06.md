@@ -17,7 +17,11 @@ El híbrido sigue siendo la referencia jugable y el NRO de producción. Sus pend
 
 ## Encargo para copiar ahora
 
-> **Agente, en la PC, sin la consola.** S6-07 (los módulos de `native` sin imagen compilados con devkitA64) y S6-08 (el código del juego en `RC_NATIVE`, comprobado en la PC), en paralelo, en la rama `sp6/s6-07-08-pc`. El director no tiene que hacer nada hasta la sesión de consola de S6-06 y S6-10.
+> **Director, en la consola (una sesión de ~15 min).** Las dos sondas, una detrás de la otra. Las manda el agente, cada una como `dekopon-game.nro`, con nxlink en segundo plano y sin *timeout*:
+> 1. **Antes:** el *hotspot* encendido y la Switch conectada, en portátil, con el reposo en "Nunca". hbmenu **en modo aplicación**: mantené R mientras abrís un juego desde el menú HOME (el Álbum no sirve). Y, y avisale al agente.
+> 2. **S6-06, la sonda de memoria** ([protocolo](../testing/s6-06-sonda-arena.md)): corre sola ~1–2 min y vuelve a hbmenu. Se repite dos veces más desde cero (cerrar el juego desde HOME, abrirlo con R, Y).
+> 3. **S6-10, la sonda de Vulkan** ([qué imprime](../testing/s6-10-vkprobe.md)): Y otra vez; la pantalla queda negra unos segundos y termina sola. Si se cuelga, mantené HOME y cerrá el software.
+> 4. **Al terminar:** apagá el *hotspot*, porque corta la VPN.
 
 ## Cola de ejecución
 
