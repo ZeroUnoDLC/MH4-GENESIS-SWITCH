@@ -15,6 +15,15 @@ El híbrido sigue siendo la referencia jugable y el NRO de producción. Sus pend
 
 **Sesiones de consola previstas** (el director prefiere pocas): S6-06 y S6-10 juntas, porque son dos NRO de prueba; después S6-09 con S6-11.
 
+## Cierre (29 de noviembre)
+
+**Objetivo cumplido.** La plataforma sin imagen corre en la consola, y G1 da las mismas trazas que la PC (E92). Lo que dejó el sprint:
+- las sondas de la arena (E90) y de NXVK (E91);
+- la auditoría de 4u-native (S6-04);
+- el audio y la entrada, listos para probar en la consola (S6-11).
+
+El director eligió N2 para la etapa 2 (S6-12, [revisión de ADR-005](../decisions/ADR-005-port-runtime-nativo-horizon.md)). Se sigue en el [sprint 7](SPRINT-07.md), cuya primera sesión de consola junta la prueba de S6-11 con la primera imagen.
+
 ## Encargo para copiar ahora
 
 > **La etapa 1 está cumplida** (29 de noviembre: E90, E91, E92). La sesión única de consola corrió las dos sondas y G1, que dio en la consola las mismas trazas que la PC en tres arranques en frío. El director tiene que elegir qué sigue:
@@ -40,6 +49,6 @@ El híbrido sigue siendo la referencia jugable y el NRO de producción. Sus pend
 | S6-09 · hecha (E92): G1 sin imagen en la consola, con las trazas de SVC, IPC y estado idénticas a la PC en tres arranques en frío; 5,7 ms de CPU por cuadro en tiempo real ([guion](../testing/s6-09-g1-consola.md)) | Agente + director | S6-06, S6-07, S6-08 | **El anfitrión mínimo de Horizon** en `runtime/switch_native/`, fuera de `native/`. Incluye:<br>• la memoria sobre la arena y el manejador de fallos;<br>• el temporizador de preempción y los hilos anclados a sus núcleos;<br>• los archivos, con un descriptor por hilo en vez de `pread`;<br>• `Runtime::Boot` con la GPU `null`.<br>La carpeta del juego la prepara el director con `prepare_game.py` y queda privada. Criterio: G1 sin imagen en la consola, con la misma traza de SVC e IPC que en la PC, en tres arranques en frío; la CPU por cuadro anotada frente al híbrido. |
 | S6-10 · hecha (E91): NXVK da todo lo que pide `native`, salvo el *interlock*, que tiene alternativa ([prueba](../testing/s6-10-vkprobe.md)) | Agente + director | S6-07 | **Lo que NXVK le da a plume:** `src/vkprobe` como NRO, con `vk_icdGetInstanceProcAddr` en vez de `dlopen`. Criterio: la tabla de Vulkan de [native en Horizon](../research/native-en-horizon.md) con valores medidos (D24S8, `nullDescriptor`, *interlock*, familias de cola, `present_wait`). |
 | S6-11 · NRO listos (`g1-rt` con `--play`); las pruebas de la PC pasan y G1 determinista sigue idéntico; falta la sesión de consola ([guion](../testing/s6-11-audio-entrada.md)) | Agente + director | S6-09 | **Audio y entrada:** `StreamSink` hacia `audout`, remuestreado de 32 728 a 48 000 Hz, y `LiveInput` desde `PadState`, la pantalla táctil y el giroscopio. Criterio: sin imagen, la música del título suena 60 s sin cortes (contadores de *underrun* en cero) y el volcado de `InputState` sigue los botones y el táctil. |
-| S6-12 · etapa 2 de ADR-005 | Arquitecto + director | S6-05, S6-09, S6-10 | **Elegir el *renderer*:** N1 (propio sobre `native`), N2 (el de 4u-native con su sección 7) o N3 (el `video_core` de Dekopon), con los datos de S6-02 a S6-04, S6-09 y S6-10. |
+| S6-12 · hecha: el director eligió N2 (29 de noviembre) | Arquitecto + director | S6-05, S6-09, S6-10 | **Elegir el *renderer*:** N1 (propio sobre `native`), N2 (el de 4u-native con su sección 7) o N3 (el `video_core` de Dekopon), con los datos de S6-02 a S6-04, S6-09 y S6-10. |
 
 Al cerrar cada tarea, actualizar su estado aquí y añadir una línea en [EXPERIMENTOS](../EXPERIMENTOS.md). [Sprint 5](SPRINT-05.md) · [Plan maestro](../PLAN.md)

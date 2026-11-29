@@ -107,4 +107,20 @@ Mientras tanto, el híbrido sigue siendo la referencia jugable y el NRO de produ
 2. después, en una sola sesión de consola, las sondas de memoria y de Vulkan (S6-06, S6-10);
 3. por último, el anfitrión mínimo hasta G1 sin imagen (S6-09).
 
+## Revisión del 2026-11-29: la etapa 1 se cumple y el director elige N2
+
+**Etapa 1, cumplida** (E90–E92). En la consola, el runtime de `native` recorre G1 sin imagen con las trazas de SVC, IPC y estado idénticas a la PC, en tres arranques en frío. Antes de eso, la consola encontró dos fallas que la PC no podía ver:
+- el respaldo de la arena no arrancaba en cero;
+- `std::filesystem::copy` falla sobre la SD.
+
+**Etapa 2, decisión del director: N2.** Se porta a Horizon el *renderer* de 4u-native, cumpliendo los términos de su sección 7. Según la [auditoría de la fuente](../research/4u-native-fuente.md), es trabajo de khorne-hub y lleva escalado, caché de *pipelines*, integración de fragmentos y el *renderer* como GPU del runtime. N2 se estima en L y N1 en XL.
+
+**Lo que se acepta con N2:**
+- **Las obligaciones de la sección 7:** la atribución a khorne-hub con su página oficial, marcar la versión como modificada, no usar el nombre "4u-native" y la fuente completa al distribuir.
+- **Un *renderer* que nunca corrió en la X1.**
+- **Ninguna de las mejoras de GPU del híbrido:** hay que portarlas (E56, E59, E81, E85 y la pantalla de abajo a escala 1). Hasta entonces, lo esperable es que dibuje más lento que el híbrido.
+- **El costo de GPU por cuadro sigue sin medir,** porque no se hizo la prueba B. La primera medida comparable, la aldea a 3× contra E82/E86, llega cuando el *renderer* dibuje.
+
+**Se sigue en el [sprint 7](../roadmap/SPRINT-07.md).** La base del árbol pasa a ser el `mh4n/` de 4u-native, con nuestra serie de parches rebasada. La serie sobre `native` `4115c4e` se conserva como la referencia de la etapa 1.
+
 [ADR-001](ADR-001-base-de-integracion.md) · [ADR-003](ADR-003-fastmem-codigo-traducido.md) · [ADR-004](ADR-004-ruta-hibrido-luego-nativo.md) · [Native en Horizon](../research/native-en-horizon.md) · [Prueba B](../testing/s6-prueba-b-reloj-fijo.md) · [Sprint 6](../roadmap/SPRINT-06.md)

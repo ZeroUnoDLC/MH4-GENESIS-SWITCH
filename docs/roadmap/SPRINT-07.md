@@ -1,0 +1,28 @@
+# Sprint 7 · La etapa 2: el *renderer* de 4u-native en la Switch
+
+**Estado al 29 de noviembre de 2026.** El [sprint 6](SPRINT-06.md#cierre-29-de-noviembre) cerró la etapa 1 de [ADR-005](../decisions/ADR-005-port-runtime-nativo-horizon.md): el runtime de `native` corre MH4 en la consola sin imagen, y G1 da las mismas trazas que la PC (E92). Para la etapa 2, el director eligió **N2**: portar a Horizon el *renderer* de 4u-native (`khorne-hub/4u-native` `cd1b36ed`), cumpliendo los términos de su sección 7 ([auditoría](../research/4u-native-fuente.md)).
+
+El híbrido sigue siendo la versión jugable y el NRO de producción, hasta que el nativo lo supere en la misma escena.
+
+**Objetivo del sprint:**
+- **La primera imagen:** el *renderer* de 4u-native dibujando G1 hasta el título en la consola, presentado por el `swapchain/` y el `present/` de `native` sobre la superficie VI, no por OpenGL.
+- **La sección 7 cumplida desde el primer parche:** atribución, versión marcada como modificada, el nombre, la fuente.
+- **La primera sesión de consola** junta esa imagen con la prueba de audio y entrada de S6-11.
+- **No es objetivo todavía:** el rendimiento contra el híbrido. Primero hay que portar las mejoras de GPU (S7-05) y después medir (S7-06).
+
+## Encargo para copiar ahora
+
+> **Agente, en la PC: S7-01 y S7-02**, en la rama `sp7/s7-01-renderer`. El director no tiene que hacer nada hasta la sesión de consola de S7-04.
+
+## Cola de ejecución
+
+| Orden / estado | Responsable | Dependencias | Encargo acotado y criterio de aceptación |
+|---|---|---|---|
+| S7-01 · en curso | Agente | S6-12 | **La base nueva del árbol:** el `mh4n/` de 4u-native `cd1b36ed`, con nuestra serie (`0001`–`0043`) rebasada encima en una carpeta propia de parches. La serie sobre `native` `4115c4e` se conserva como la referencia de la etapa 1. Lleva el aviso de la sección 7 en el README de esa carpeta y en la cabecera de cada parche que toque código de khorne-hub. Criterio: los módulos y el *runner* compilan para Horizon sin avisos, y G1 determinista sin imagen sobre la base nueva da en la PC los hashes de E92, o se explica la diferencia. |
+| S7-02 · después de S7-01 | Agente | S7-01 | **La primera imagen:** el *renderer* de 4u-native como GPU del runtime en Horizon. Presenta por el `swapchain/` y el `present/` de `native` sobre VI con NXVK, compila los *shaders* con glslang y deja de lado lo de teléfono y PC (OpenGL, FSR 1, generación de cuadros). Guarda capturas en la SD como respaldo, y al arrancar imprime los créditos que pide la sección 7. Criterio: un NRO que en la PC compila y enlaza sin avisos, con un guion de consola para que el título se vea en la pantalla y quede en las capturas. |
+| S7-03 · con S7-01 y S7-02 | Agente | S6-12 | **La sección 7 en la práctica:**<br>• los créditos con khorne-hub y su página oficial, al arrancar y, cuando haya interfaz, en una página de créditos;<br>• la versión marcada como modificada en el nombre y en los créditos;<br>• no usar el nombre "4u-native";<br>• `ADDITIONAL-TERMS` y la fuente completa si algún día se distribuye.<br>Criterio: una lista de cumplimiento en el README de los parches, revisada contra el texto de `ADDITIONAL-TERMS`. |
+| S7-04 · después de S7-02 | Director + agente | S6-11, S7-02 | **Una sola sesión de consola:**<br>• S6-11: la música del título ~100 s sin cortes, cada botón y la pantalla táctil, y G1 determinista como control ([guion](../testing/s6-11-audio-entrada.md));<br>• la primera imagen: G1 hasta el título con el *renderer*.<br>Criterio: los contadores de audio sin cortes, el volcado de entrada siguiendo cada botón, los hashes de E92 en el control, y el título en la pantalla y en las capturas. |
+| S7-05 · después de S7-04 | Agente + director | S7-04 | **Las mejoras de GPU del híbrido, en el *renderer* nativo,** de a una y con A/B: `fmulz` (E56), las normales por vectores (E59; 4u-native tiene un equivalente parcial), la lectura en el lugar de la retroalimentación (E81), el color del TEV sin redondeo por etapa (E85) y la pantalla de abajo a escala 1 (E73–E75). Criterio: menos GPU por cuadro en cada A/B, con la imagen igual. |
+| S7-06 · después de S7-05 | Agente + director | S7-05 | **La medida contra el híbrido:** la aldea a 3× y 461 MHz, con el mismo criterio que E82 y E86. Después, la interfaz de una pantalla (`onescreen` de 4u-native, con su tabla generada en local). |
+
+Al cerrar cada tarea, actualizar su estado aquí y añadir una línea en [EXPERIMENTOS](../EXPERIMENTOS.md). [Sprint 6](SPRINT-06.md) · [Plan maestro](../PLAN.md)
