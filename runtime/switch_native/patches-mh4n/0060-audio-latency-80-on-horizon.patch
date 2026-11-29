@@ -1,0 +1,27 @@
+S7-05 / 0060 (new in this folder): the audio stream's default target fill is 80 ms on Horizon (40 elsewhere).
+On the console the game's audio reaches the stream in bursts: with the 40 ms default, G1 to the title gave 12 underruns
+(the stream reads full between them), each a cut until the stream fills to the target again; --render-thread on took them
+to 8, and --audio-latency 80 to 0 over 2.5 minutes with the renderer on the scheduler's core (E101). 80 ms adds 40 ms of
+audio latency, which this game does not show. --audio-latency still chooses; its help text (stream_factory.cpp) still
+says "default 40", the default of every other build. The overflow mark (kOverflowFrames, 200 ms) stays above it.
+Section 7: audio_out.h is a file of khorne-hub's mh4n/ tree. The tree built from this folder is a MODIFIED version of his
+material, under GPL-3.0-or-later with the additional terms of section 7 (ADDITIONAL-TERMS in this folder): it is not the
+official version and it is not made or endorsed by khorne-hub. Checklist: README.md.
+
+--- a/native/src/audio_out/audio_out.h
++++ b/native/src/audio_out/audio_out.h
+@@ -55,7 +55,14 @@
+ // ---- the stream's numbers ----------------------------------------------------------------------------
+ 
+ inline constexpr std::size_t kRingFrames = 8192;     // about 250 ms; a power of two
++#if defined(__SWITCH__)
++// (MH4 Genesis S7-05, E101) On the Switch the game's audio reaches the stream in bursts, and 40 ms ran dry between them:
++// 12 underruns in G1 to the title, each a cut until the stream filled again. 80 ms gave none (and 40 ms more of latency,
++// which this game does not show). --audio-latency still chooses.
++inline constexpr u32 kDefaultLatencyMs = 80;
++#else
+ inline constexpr u32 kDefaultLatencyMs = 40;         // the target fill: first guess
++#endif
+ inline constexpr u32 kMinLatencyMs = 10;             // --audio-latency's range: first guess
+ inline constexpr u32 kMaxLatencyMs = 200;
+ inline constexpr std::size_t kOverflowFrames = 6546; // 200 ms: the fill above which the oldest frames are dropped (first guess)

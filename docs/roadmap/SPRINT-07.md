@@ -32,6 +32,10 @@ El híbrido sigue siendo la versión jugable y el NRO de producción, hasta que 
 >   2. `--audio-latency 80` por defecto en Horizon.
 >
 >   Después vienen el desglose de los ~25 ms base del *renderer* y, al final, las mejoras de GPU del híbrido.
+> - **Hecho en la PC (E103):**
+>   - `0060`, el audio a 80 ms;
+>   - `0061`, `--screens-zero-copy`: la misma imagen en la PC, sin la lectura de vuelta.
+> - **Director, en la consola:** la [sesión 2 de S7-05](../testing/s7-05-consola-2.md), la A/B en la aldea a 3×.
 
 ## Cola de ejecución
 

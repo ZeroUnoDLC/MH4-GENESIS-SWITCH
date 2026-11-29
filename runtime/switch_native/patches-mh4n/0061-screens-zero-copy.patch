@@ -1,0 +1,506 @@
+S7-05 / 0061 (new in this folder): --screens-zero-copy on: the screens the renderer drew reach the presenter as its GPU images.
+On the console the renderer and the presenter share one device (0052), yet every screen reached the compositor as CPU pixels:
+display_mem asked the renderer for the picture of the framebuffer shown (ReadScaledScreen), whose upright picture the GPU had
+copied to a host buffer; the scheduler's core waited for that copy and copied it again, and the compositor uploaded it once more
+("compositor screen upload") before it drew it. In the village at 3x that core spent 51.4 ms a frame against 39.2 at 1x, about
+12 ms that grow with the pixels, and the wait made the CPU and the GPU take turns, while the GPU itself needed only ~19.9 ms a
+frame (E102). present.h already has the form for this, a backend image with its region and the timeline value of the submission
+that drew it, and compositor.cpp already draws it: it samples the image in GENERAL, its submission waits for that value at the
+fragment stage, and it keeps the image until its own submission has passed. No display gave that form until now.
+With the runner's new option --screens-zero-copy on|off (default off; an option because the console's NRO passes only
+arguments), when shared pictures are not used (the Android app's), display_mem asks the renderer for image screens
+(ScaledScreens::SetImageScreens, scaled_screens.h) and publishes a screen the renderer drew as that image (BuildImageScreen,
+ReadImageScreen) the VBlank its drawing was submitted: nothing is copied, read back, waited for or uploaded by the CPU. In
+DrawScaledScreen the upright picture is then not copied for the host: its pass is settled (rhi::PrepareSampledImage: GENERAL, its
+writes visible), as the compositor's contract asks of an image another thread samples, and a picture is never drawn into an
+image that something else still holds (the presenter's mailbox or last frame, the compositor's frame images until its
+submission has passed: a use count above 1): it goes into a spare image of that framebuffer that nothing holds
+(TakeFreeScreenImage; at most two free spares are kept). No image changes owner or layout while it is published: the
+compositor only samples it. The shots read such a screen through ReadScreen (ReadImagePixels: a copy in GENERAL with CopyImages,
+so the published image's layout never changes while the compositor may sample it, then ReadImage of the copy). Screens the
+renderer did not draw (fills, CPU-drawn and 1x-only framebuffers) still come as pixels. The one difference: above 1x the CPU path
+paints the display's last column's top N x N block with the pixel one past the framebuffer (PutExtraPixel); the image keeps what
+the GPU drew there, as the shared screens do (6 pixels of a screen at 3x, none at 1x). MH4N_SCREEN_WAIT=1 (display_mem, a
+measurement aid): the CPU path waits for the GPU's picture instead of showing the frame before or the last one again, the picture
+the image path publishes, so that two runs show the same pictures.
+Verified on the PC only (Docker, lavapipe, tools/s7_view_pc.sh, deterministic G1 to the title and G2 to the village, off and on
+side by side; nothing ran on the console). With MH4N_SCREEN_WAIT=1 and the composed pictures of every tenth sequence dumped, off
+against on: at 1x G1's 32 shots and 49 compositions are identical byte for byte, and G2's 70 shots and 229 of 230 compositions
+(the other, frame 2350, has one source pixel off by 9, and two runs with it off differ in the same 9 pixels: the usual run to
+run difference, E94); at 3x the corner block above is the only difference, in 7 of G1's 32 shots and 24 of its 43
+compositions, 39 of G2's 70 shots and 219 of its 231 compositions. Without the aid, two runs of the CPU path differ in 8 of
+G1's 32 shots (the frame before shown while the GPU was behind); two runs of the image path in none. No framebuffer needed more
+than 3 images. The timings on lavapipe say little (its GPU is the CPU), medians of the seconds off/on: G1's title 50.9/48.9
+game frames a second at 1x, 28.9/29.9 at 3x; G2's village 20.9/20.9 at 1x, 12.9/12.9 at 3x; the GPU's time a frame within 5%.
+The console's NRO (runner-nro view) builds with 0 warnings.
+Section 7: display_mem.h, display_mem.cpp, gpu/native/scaled_screens.h and gpu/native/native_gpu.cpp are files of khorne-hub's
+mh4n/ tree. The tree built from this folder is a MODIFIED version of his material, under GPL-3.0-or-later with the additional
+terms of section 7 (ADDITIONAL-TERMS in this folder): it is not the official version and it is not made or endorsed by
+khorne-hub. Checklist: README.md.
+
+--- a/native/src/display_mem/display_mem.h
++++ b/native/src/display_mem/display_mem.h
+@@ -24,6 +24,13 @@
+ // its drawing was submitted, finished or not (the sink waits for the GPU on its side): nothing is read back or copied
+ // by the CPU. Any other screen comes as before.
+ //
++// (MH4 Genesis S7-05) With the runner's `--screens-zero-copy on`, when shared pictures are not used, the renderer is asked
++// for image screens (scaled_screens.h) and a screen it drew so is published as its backend image (present::ScreenImage's
++// first form, at the renderer's scale with `scale` 1 as the CPU form of these screens has it) the VBlank its drawing was
++// submitted, with the timeline value the sink's GPU waits for: nothing is read back, enlarged or uploaded by the CPU. The
++// sinks of the runner take that form: the presenter's compositor samples it on the same backend, and the shots read it
++// through ReadScreen. Any other screen (a fill, a CPU-drawn or 1x-only framebuffer) comes as CPU pixels as before.
++//
+ // Threads (principle 6): only the scheduler thread calls it; sinks are added before the run and
+ // removed after it.
+ #pragma once
+@@ -76,6 +83,8 @@
+     // Gives the GPU the runtime's clock, the top screen's rows and the game's frame counter.
+     void Attach(std::shared_ptr<RuntimeLink> link);
+     gpu::Gpu& Inner() { return *inner_; }
++    // (MH4 Genesis S7-05) `--screens-zero-copy on`: the renderer's screens as its backend images (above). Before the run.
++    void SetScreensZeroCopy(bool on);
+ 
+ private:
+     std::optional<present::ScreenImage> BuildScreen(u32 screen);
+@@ -87,6 +96,8 @@
+     std::optional<present::ScreenImage> BuildScaledScreen(u32 screen);
+     // The same as a shared picture (shared screens); nullopt when the renderer has none of that framebuffer.
+     std::optional<present::ScreenImage> BuildSharedScreen(u32 screen);
++    // (MH4 Genesis S7-05) The same as the renderer's backend image (image screens); nullopt when it has none of it.
++    std::optional<present::ScreenImage> BuildImageScreen(u32 screen);
+     // The framebuffer the screen shows is about to be read from guest memory: the inner GPU writes it first if it still
+     // owes it (asynchronous screens).
+     void PrepareScreenMemory(u32 screen);
+@@ -102,6 +113,8 @@
+     std::vector<present::ScreenSink*> sinks_;
+     bool shared_wanted_ = false;  // every sink shows shared pictures
+     bool shared_asked_ = false;   // what the renderer was last asked (on its own thread, at a VBlank)
++    bool zero_copy_ = false;      // (S7-05) --screens-zero-copy on
++    bool images_asked_ = false;   // (S7-05) image screens, as the renderer was last asked (as shared_asked_)
+     bool touch_hidden_ = false;   // a sink hides the touch screen (ScreenHidden(1)), as the renderer was last told
+     std::shared_ptr<RuntimeLink> link_;
+     u64 next_sequence_ = 0;
+--- a/native/src/display_mem/display_mem.cpp
++++ b/native/src/display_mem/display_mem.cpp
+@@ -320,6 +320,20 @@
+                 return shared;
+             }
+         }
++        // (MH4 Genesis S7-05) --screens-zero-copy on, shared pictures not used: the renderer's own image of the screen
++        const bool images = zero_copy_ && !wanted;
++        if (images_asked_ != images) {  // (asked here, on the renderer's own thread)
++            MH4N_LOG(Info, kLog, "image screens asked of the renderer: {}", images ? "on" : "off");
++            scaled_->SetImageScreens(images);
++            images_asked_ = images;
++        }
++        if (images) {
++            if (std::optional<present::ScreenImage> image = BuildImageScreen(screen)) {
++                last_error_[screen].clear();
++                last_scaled_[screen] = LastScaled{};
++                return image;
++            }
++        }
+         if (std::optional<present::ScreenImage> scaled = BuildScaledScreen(screen)) {
+             last_error_[screen].clear();
+             return scaled;
+@@ -525,7 +539,13 @@
+     auto pixels = std::make_shared<std::vector<u8>>();
+     u64 sequence = 0;
+     using Read = gpu::ScaledScreens::ScreenRead;
+-    Read read = scaled_->ReadScaledScreen(address, format, stride, rows, *pixels, /*wait=*/false, &sequence);
++    // (MH4 Genesis S7-05) MH4N_SCREEN_WAIT=1, a measurement aid: the GPU's picture of the framebuffer shown is waited for
++    // (not the frame before, nor the last one again), the picture image screens publish: two runs then show the same ones.
++    static const bool wait_always = [] {
++        const char* v = std::getenv("MH4N_SCREEN_WAIT");
++        return v != nullptr && *v == '1';
++    }();
++    Read read = scaled_->ReadScaledScreen(address, format, stride, rows, *pixels, /*wait=*/wait_always, &sequence);
+     if (read == Read::Pending) {
+         // The GPU has not finished this picture (it may be frames behind the game): the screen's other framebuffer, the
+         // frame before, when its picture is done and not older than the last one shown; else the last one again, for
+@@ -585,6 +605,46 @@
+     return result;
+ }
+ 
++std::optional<present::ScreenImage> DisplayMemGpu::BuildImageScreen(u32 screen) {
++    // (MH4 Genesis S7-05; the registers as BuildScaledScreen reads them)
++    const u32 fb = kFbConfigBase + kFbConfigWords * screen;
++    const u32 fill = shadow_.LcdReg(screen == 0 ? kLcdColorFillTop : kLcdColorFillBottom);
++    if (((fill >> 24) & 1) != 0) {
++        return std::nullopt;
++    }
++    const u32 address = shadow_.GpuReg(fb + (shadow_.GpuReg(fb + kFbActive) == 0 ? kFbAddressLeft1 : kFbAddressLeft2));
++    const u32 format = shadow_.GpuReg(fb + kFbFormat) & 7;
++    const u32 bpp = gpu_capture::BytesPerPixel(format);
++    const u32 stride = shadow_.GpuReg(fb + kFbStride);
++    const u32 rows = shadow_.GpuReg(fb + kFbSize) >> 16;
++    if (bpp == 0 || stride / bpp == 0 || rows == 0) {
++        return std::nullopt;
++    }
++    gpu::ScaledScreens::ImageScreen got;
++    if (scaled_->ReadImageScreen(address, format, stride, rows, got) != gpu::ScaledScreens::ScreenRead::Ready ||
++        got.image == nullptr) {
++        return std::nullopt;
++    }
++    present::ScreenImage result;
++    result.image = std::move(got.image);
++    result.region = got.region;
++    result.timeline_value = got.timeline_value;  // (the compositor's submission waits for it)
++    result.width = got.region.width;  // (the size at the renderer's scale, scale 1, as the CPU form of these screens has it)
++    result.height = got.region.height;
++    if (!result.Valid()) {
++        return std::nullopt;
++    }
++    return result;
++}
++
++void DisplayMemGpu::SetScreensZeroCopy(bool on) {
++    zero_copy_ = on;
++    if (on && scaled_ == nullptr) {
++        MH4N_LOG(Info, kLog, "--screens-zero-copy on: the renderer makes no screens here (1x without --async-screens): the "
++                 "screens come from guest memory as before");
++    }
++}
++
+ bool DisplayMemGpu::ShownFramebufferLeftOut(u32 screen) {
+     // (the registers as BuildScaledScreen reads them; a colour fill shows no framebuffer)
+     const u32 fb = kFbConfigBase + kFbConfigWords * screen;
+@@ -628,6 +688,19 @@
+         for (std::size_t i = 0; i < count; ++i) {
+             std::copy_n(screen.pixels->data() + 4 * i, 3, out.rgb.data() + 3 * i);
+         }
++    } else if (screen.Valid() && screen.IsBackendImage() && scaled_ != nullptr) {
++        // (MH4 Genesis S7-05) an image screen: the renderer reads its image back (on its own thread, which publishes)
++        std::vector<u8> rgba;
++        if (scaled_->ReadImagePixels(screen, rgba) &&
++            rgba.size() == static_cast<std::size_t>(screen.region.width) * screen.region.height * 4) {
++            out.width = screen.region.width;
++            out.height = screen.region.height;
++            const std::size_t count = static_cast<std::size_t>(out.width) * out.height;
++            out.rgb.resize(count * 3);
++            for (std::size_t i = 0; i < count; ++i) {
++                std::copy_n(rgba.data() + 4 * i, 3, out.rgb.data() + 3 * i);
++            }
++        }
+     }
+     done(std::move(out));
+ }
+@@ -677,7 +750,14 @@
+             inner->WriteReg(addr, value);
+         }
+     }
+-    return std::make_unique<DisplayMemGpu>(host, std::move(inner));
++    auto display = std::make_unique<DisplayMemGpu>(host, std::move(inner));
++    // (MH4 Genesis S7-05) `--screens-zero-copy on`: the screens the renderer draws go to the sinks as its images. Off by
++    // default until the console has measured it: there, at 3x in the village, the scheduler's core spent 12 ms a frame
++    // more than at 1x on the screens' readback, its copies and their upload (E102). An option, not a variable: the
++    // console's NRO passes only arguments.
++    const std::string zero_copy = options.GetString("--screens-zero-copy", "off");
++    display->SetScreensZeroCopy(zero_copy == "on" || zero_copy == "1");
++    return display;
+ }
+ 
+ // `--render-thread on` (or MH4N_RENDER_THREAD=1): the renderer and the screens' publication run on a thread of their
+@@ -741,6 +821,9 @@
+             "--render-thread on: the frames the game may run ahead of the renderer, 2 to 4 (default 2)");
+ MH4N_OPTION("runner", "--render-thread", "on|off",
+             "--gpu native-display: run the renderer on a thread of its own (default off; MH4N_RENDER_THREAD=1 too)");
++MH4N_OPTION("runner", "--screens-zero-copy", "on|off",
++            "--gpu native-display: the screens the renderer draws go to the presenter as its GPU images, with no readback, "
++            "copy or upload by the CPU (default off; MH4 Genesis S7-05)");
+ MH4N_REGISTER(present::DisplayGpu, "native-display", {});
+ MH4N_REGISTER(BootStep, "display_mem.attach", BootStep{Phase::Services, AttachStep});
+ 
+--- a/native/src/gpu/native/scaled_screens.h
++++ b/native/src/gpu/native/scaled_screens.h
+@@ -45,6 +45,16 @@
+ // images the renderer goes on as before. The top screen's picture is not even drawn: it is the render target's own
+ // image, which the reader turns upright (present::SharedPicture::Target, native_gpu.cpp's screen targets;
+ // MH4N_TARGET_SCREENS=0: drawn upright as the touch screen's is).
++//
++// IMAGE SCREENS (MH4 Genesis S7-05: SetImageScreens, asked by the display GPU with the runner's `--screens-zero-copy on` when
++// shared screens are not used). The upright picture stays in the renderer's own image, which the display publishes as the
++// screen's backend image (present::ScreenImage's first form: the image, its region, the timeline value of the submission
++// that drew it) for a sink on the same backend to sample (the presenter's compositor waits for that value on the GPU):
++// nothing is copied for the host, read back or uploaded again. The image is settled in GENERAL when its drawing is
++// submitted, as the compositor's contract asks of an image another thread samples, and it is not drawn into again while
++// anything else holds it (a published screen, a composition the GPU has not passed): the next picture of that framebuffer
++// goes into a spare image of it that nothing holds. A framebuffer whose picture was drawn so has no CPU copy
++// (ReadScaledScreen gives None for it); ReadImagePixels reads one for the display's ReadScreen (the shots).
+ #pragma once
+ 
+ #include <memory>
+@@ -102,6 +112,29 @@
+         (void)paddr, (void)format, (void)stride, (void)rows, (void)out;
+         return ScreenRead::None;
+     }
++
++    // (MH4 Genesis S7-05) Image screens (above): asked on the renderer's own thread; the renderer makes them from its next
++    // screen on.
++    virtual void SetImageScreens(bool on) { (void)on; }
++    struct ImageScreen {
++        std::shared_ptr<const void> image;  // the backend's image (gpu::rhi::Image), held for as long as this is
++        present::ImageRegion region;        // the screen in it, upright: (rows * N) x (stride / bytes per pixel * N)
++        u64 timeline_value = 0;             // the submission that drew it: a reader's submission waits for it
++        u64 sequence = 0;                   // as ReadScaledScreen's
++    };
++    // As ReadScaledScreen, for a picture drawn as an image screen: Ready with `out` filled as soon as its drawing is
++    // submitted, finished or not (the reader's GPU waits for it), or None. On the renderer's own thread.
++    virtual ScreenRead ReadImageScreen(u32 paddr, u32 format, u32 stride, u32 rows, ImageScreen& out) {
++        (void)paddr, (void)format, (void)stride, (void)rows, (void)out;
++        return ScreenRead::None;
++    }
++    // The pixels of a screen published as one of the renderer's images (ReadImageScreen's): `screen.region` as RGBA8, top
++    // row first, once the GPU has drawn it. False for an image the renderer did not make. On the renderer's own thread
++    // (the display's ReadScreen, from a sink's Publish).
++    virtual bool ReadImagePixels(const present::ScreenImage& screen, std::vector<u8>& rgba) {
++        (void)screen, (void)rgba;
++        return false;
++    }
+ };
+ 
+ }  // namespace mh4n::gpu
+--- a/native/src/gpu/native/native_gpu.cpp
++++ b/native/src/gpu/native/native_gpu.cpp
+@@ -621,6 +621,10 @@
+     rhi::TimelineValue ready = 0;          // the submission that filled `readback`
+     // A shared screen: the picture went into a shared buffer instead of `image`, and `readback` does not hold it.
+     std::shared_ptr<const SharedScreenPicture> picture;
++    // (MH4 Genesis S7-05) An image screen (scaled_screens.h): the picture stays in `image`, which a published screen may
++    // hold, and `readback` is null. The framebuffer's earlier images, of the same size, a published screen or a
++    // composition may still hold (use count above 1); the next picture goes into one of them that nothing holds.
++    std::vector<std::shared_ptr<rhi::Image>> spare_images;
+     bool valid = false;                    // nothing has written the framebuffer since
+     // An asynchronous transfer (--async-screens): the GX engine did not blit, so the framebuffer's memory is not written
+     // yet. Materialize writes it when something is about to read that memory: the transfer's source rows, kept at 1x
+@@ -1375,6 +1379,146 @@
+         return ScreenRead::None;
+     }
+ 
++    // ---- image screens (MH4 Genesis S7-05, scaled_screens.h) ----
++    void SetImageScreens(bool on) override {
++        if (on != image_screens_) {
++            MH4N_LOG(Info, kLog, "image screens {}",
++                     on ? "on: the pictures stay in the renderer's images for the presenter (nothing read back)" : "off");
++        }
++        image_screens_ = on;
++    }
++
++    ScreenRead ReadImageScreen(u32 paddr, u32 format, u32 stride, u32 rows, ImageScreen& out) override {
++        if (!HasScreens() || !renderer_ready_ || !image_screens_) {
++            return ScreenRead::None;
++        }
++        FlushHeldCpuDraw();
++        for (ScaledScreen& s : scaled_screens_) {
++            if (!s.valid || s.address != paddr) {
++                continue;
++            }
++            // (a shared screen, or a picture drawn before image screens were on and copied for the host: not this way)
++            if (s.picture != nullptr || s.image == nullptr || s.readback != nullptr || s.format != format ||
++                stride != s.width * gx::BytesPerPixel(format) || rows == 0 || rows > s.height) {
++                return ScreenRead::None;
++            }
++            if (s.ready > backend_->LastSubmittedValue()) {
++                FlushRecording();
++            }
++            // The display's last column takes its top pixel from one pixel past the framebuffer (PutExtraPixel): the image
++            // has black there, as the shared screens' pictures have.
++            out.image = s.image;
++            out.region = present::ImageRegion{0, 0, rows * scale_, s.width * scale_};
++            out.timeline_value = s.ready;
++            out.sequence = s.ready;
++            return ScreenRead::Ready;
++        }
++        return ScreenRead::None;
++    }
++
++    bool ReadImagePixels(const present::ScreenImage& screen, std::vector<u8>& rgba) override {
++        if (!screen.IsBackendImage() || !renderer_ready_ || screen.orientation != present::Orientation::Upright) {
++            return false;
++        }
++        const auto* image = static_cast<const rhi::Image*>(screen.image.get());
++        const bool ours = std::any_of(scaled_screens_.begin(), scaled_screens_.end(), [&](const ScaledScreen& s) {
++            return s.image.get() == image ||
++                   std::any_of(s.spare_images.begin(), s.spare_images.end(), [&](const auto& i) { return i.get() == image; });
++        });
++        const present::ImageRegion& r = screen.region;
++        if (!ours || r.width == 0 || r.height == 0 || u64{r.x} + r.width > image->Width() ||
++            u64{r.y} + r.height > image->Height()) {
++            return false;
++        }
++        // Copied first, in GENERAL (CopyImages: no layout change, so the compositor may sample the image meanwhile), into an
++        // image of the renderer's own, which is then read back.
++        if (image_read_ == nullptr || image_read_->Width() != r.width || image_read_->Height() != r.height) {
++            if (image_read_ != nullptr) {
++                backend_->Retire(std::move(image_read_), last_submit_);
++            }
++            rhi::ImageDesc desc;
++            desc.format = rhi::Format::Rgba8Unorm;
++            desc.width = r.width;
++            desc.height = r.height;
++            desc.name = "image screen read";
++            rhi::Result<std::shared_ptr<rhi::Image>> made = backend_->CreateImage(desc);
++            if (!made.ok()) {
++                MH4N_LOG(Error, kLog, "an image screen's read: {}", made.error());
++                image_read_.reset();
++                return false;
++            }
++            image_read_ = *made;
++        }
++        FlushRecording();
++        EnsureRecording();
++        composer_->EndPass(*rec_);
++        rhi::ImageCopyRegion region;
++        region.src_x = r.x;
++        region.src_y = r.y;
++        region.width = r.width;
++        region.height = r.height;
++        const rhi::ImageCopyJob job{image, image_read_.get(), std::span<const rhi::ImageCopyRegion>(&region, 1)};
++        rec_->CopyImages(std::span<const rhi::ImageCopyJob>(&job, 1));
++        FlushRecording();
++        rhi::Result<std::vector<u8>> bytes = backend_->ReadImage(*image_read_, 0, 0, r.width, r.height);
++        if (!bytes.ok() || bytes->size() != u64{r.width} * r.height * 4) {
++            MH4N_LOG(Error, kLog, "an image screen's read: {}", bytes.ok() ? std::string("its size") : bytes.error());
++            return false;
++        }
++        rgba = std::move(*bytes);
++        return true;
++    }
++
++    // Image screens: a picture is drawn into the entry's image only when nothing else holds it (a published screen, the
++    // presenter's frames, the compositor's frame images until its submission has passed: use count 1); else into a spare
++    // of the entry's that nothing holds, made when there is none. The images a draw leaves are kept as spares, a few free
++    // ones at most.
++    bool TakeFreeScreenImage(ScaledScreen& entry, u32 width, u32 height) {
++        if (entry.image == nullptr || entry.image.use_count() <= 1) {
++            return entry.image != nullptr;
++        }
++        auto& spares = entry.spare_images;
++        const auto unheld = std::find_if(spares.begin(), spares.end(), [](const auto& i) { return i.use_count() == 1; });
++        std::shared_ptr<rhi::Image> next;
++        if (unheld != spares.end()) {
++            next = std::move(*unheld);
++            spares.erase(unheld);
++        } else {
++            rhi::ImageDesc desc;
++            desc.format = rhi::Format::Rgba8Unorm;
++            desc.width = width;
++            desc.height = height;
++            desc.name = "scaled screen";
++            rhi::Result<std::shared_ptr<rhi::Image>> made = backend_->CreateImage(desc);
++            if (!made.ok()) {
++                MH4N_LOG(Error, kLog, "an image screen {}x{}: {}", width, height, made.error());
++                return false;
++            }
++            next = *made;
++            if (spares.size() + 2 > image_screen_most_) {
++                image_screen_most_ = static_cast<u32>(spares.size() + 2);
++                if (image_screen_most_ > 3) {
++                    MH4N_LOG(Info, kLog, "image screens: {} images of the framebuffer {:08x} ({}x{}), the others still held",
++                             image_screen_most_, entry.address, width, height);
++                }
++            }
++        }
++        spares.push_back(std::move(entry.image));
++        entry.image = std::move(next);
++        // (free spares beyond two: given back once the GPU has passed what drew them)
++        constexpr size_t kFreeSpares = 2;
++        size_t free_count = 0;
++        for (auto it = spares.begin(); it != spares.end();) {
++            if (it->use_count() == 1 && ++free_count > kFreeSpares) {
++                backend_->Retire(std::move(*it), last_submit_);
++                it = spares.erase(it);
++            } else {
++                ++it;
++            }
++        }
++        return true;
++    }
++
+     // Shared images, made the first time they are asked for (null: shared screens are off, or the device cannot).
+     rhi::SharedImages* EnsureShared() {
+         if (!shared_wanted_) {
+@@ -1626,6 +1770,7 @@
+             }
+             for (const ScaledScreen& s : scaled_screens_) {
+                 screens += mb(s.image.get());
++                for (const auto& spare : s.spare_images) screens += mb(spare.get());  // (image screens, S7-05)
+             }
+             for (const auto& slot : shared_slots_) {
+                 shared += slot->image != nullptr ? u64{slot->image->Width()} * slot->image->Height() * 4 : 0;
+@@ -4349,12 +4494,18 @@
+         SharedSlot* const slot =
+             picture && (direct == nullptr || TargetScreensCheck()) ? TakeSharedSlot(image_width, image_height) : nullptr;
+         const bool upright = picture && (direct == nullptr || slot != nullptr);
++        // ((MH4 Genesis S7-05) an image screen's entry has no readback: made again when the pictures are copied once more)
+         if (upright && slot == nullptr &&
+-            (entry->image == nullptr || entry->image->Width() != image_width || entry->image->Height() != image_height)) {
++            (entry->image == nullptr || entry->image->Width() != image_width || entry->image->Height() != image_height ||
++             (!image_screens_ && entry->readback == nullptr))) {
+             if (entry->image != nullptr) {
+                 backend_->Retire(entry->image, last_submit_);
+                 backend_->Retire(entry->readback, last_submit_);
+             }
++            for (std::shared_ptr<rhi::Image>& spare : entry->spare_images) {
++                backend_->Retire(std::move(spare), last_submit_);
++            }
++            entry->spare_images.clear();
+             entry->image.reset();
+             entry->readback.reset();
+             entry->valid = false;
+@@ -4369,7 +4520,10 @@
+             buffer.heap = rhi::Heap::Readback;
+             buffer.usage = rhi::BufferUsage::Transfer;
+             buffer.name = "scaled screen readback";
+-            rhi::Result<std::shared_ptr<rhi::Buffer>> readback = backend_->CreateBuffer(buffer);
++            rhi::Result<std::shared_ptr<rhi::Buffer>> readback = std::shared_ptr<rhi::Buffer>();
++            if (!image_screens_) {
++                readback = backend_->CreateBuffer(buffer);
++            }
+             if (!image.ok() || !readback.ok()) {
+                 MH4N_LOG(Error, kLog, "a scaled screen {}x{}: {} {}", image_width, image_height, image.error(), readback.error());
+                 return nullptr;
+@@ -4377,6 +4531,17 @@
+             entry->image = *image;
+             entry->readback = *readback;
+         }
++        // (MH4 Genesis S7-05) image screens: never drawn into an image a published screen or a composition still holds
++        if (upright && slot == nullptr && image_screens_) {
++            if (entry->readback != nullptr) {
++                backend_->Retire(std::move(entry->readback), last_submit_);  // (copied before: this picture is not)
++                entry->readback.reset();
++            }
++            if (!TakeFreeScreenImage(*entry, image_width, image_height)) {
++                entry->valid = false;
++                return nullptr;
++            }
++        }
+         entry->format = out_format;
+         entry->width = width;
+         entry->height = height;
+@@ -4456,6 +4621,12 @@
+             if (slot != nullptr) {
+                 shared_->Release(*rec_, *slot->image);
+                 slot->released = true;
++            } else if (image_screens_) {
++                // (MH4 Genesis S7-05) an image screen: the pass settled now, the picture in GENERAL with its writes
++                // visible, for the compositor on its own thread to sample after its wait for this submission. No copy.
++                if (rhi::Result<void> settled = rhi::PrepareSampledImage(*entry->image); !settled.ok()) {
++                    MH4N_LOG(Error, kLog, "an image screen: {}", settled.error());
++                }
+             } else {
+                 rhi::BufferImageRegion region;
+                 region.image_rect = rhi::Rect{0, 0, image_width, image_height};
+@@ -8149,6 +8320,11 @@
+     // shared screens (SetSharedScreens, TakeSharedSlot, ReadSharedScreen)
+     bool shared_wanted_ = false, shared_tried_ = false;
+     std::unique_ptr<rhi::SharedImages> shared_;
++    // (MH4 Genesis S7-05) image screens (SetImageScreens, ReadImageScreen, TakeFreeScreenImage), the copy ReadImagePixels
++    // reads back, the most images a framebuffer has had (logged above 3)
++    bool image_screens_ = false;
++    std::shared_ptr<rhi::Image> image_read_;
++    u32 image_screen_most_ = 2;
+     // screen targets (gpu3): hand-overs owed (RecordScreenReleases), those recorded into the recording being submitted,
+     // images of a target that is no screen target any more (kept while a picture holds them), log lines written
+     bool any_release_owed_ = false;

@@ -16,6 +16,15 @@
 # S7-05: USER_BASE (the user folder copied for the run; default S6-09b's, no save), INPUT_FILE (default G1.txt) and SHOT_EVERY
 # (default f100) choose another start. The repository is at /mh4g inside, so a private base in artifacts/ is
 # /mh4g/artifacts/<task>/... (read-only), and a script of tools/inputs/ is /mh4g/tools/inputs/<name>.
+# S7-05 (0061): SCALE (the renderer's --scale; default none, the runner's 1), EXTRA_ARGS (more runner arguments, e.g.
+# "--screens-zero-copy on") and VIEW (the run's folder in the volume, /w/<VIEW>; default view, so two runs can go side by
+# side), DUMP_EVERY (--display-dump-every, default 30) and DUMP_KEEP (while it runs, only the dumps presented_<sequence>
+# whose sequence is a multiple of DUMP_KEEP are kept: with DUMP_EVERY=1, two runs dump the same frames), STATS_FROM (the
+# game frame from which the closing line takes its medians) and MH4N_SCREEN_WAIT (=1: the display waits for the GPU's
+# picture of each screen instead of showing the last one again, so that the pictures do not depend on the GPU's timing)
+# for run and png; and
+#   VIEW=a tools/s7_view_pc.sh compare b   # the shots and the composed dumps of /w/a and /w/b of the same name: pixels that
+#                                          # differ per file (counts only), into /out/compare-a-b.txt
 set -euo pipefail
 
 IMG_PC='opensauce04/azahar-build-environment@sha256:b62af13c7c6bf17bb530aa56ce67458f1cfba44379055865af0d12fbd060e2cd'
@@ -23,14 +32,17 @@ IMG_PC='opensauce04/azahar-build-environment@sha256:b62af13c7c6bf17bb530aa56ce67
 if [ -z "${INSIDE:-}" ]; then
     stage=${1:-}
     case "$stage" in
-        probe|run|png) ;;
+        probe|run|png|compare) ;;
         all) for s in probe run png; do "$0" "$s" "${2:-}"; done; exit 0 ;;
-        *) sed -n '2,19p' "$0"; exit 2 ;;
+        *) sed -n '2,27p' "$0"; exit 2 ;;
     esac
     out=${OUT:-artifacts/S7-02-20261129/pc-view}
     mkdir -p "$out"
     MSYS_NO_PATHCONV=1 docker run --rm -e INSIDE=1 -e FRAMES="${2:-1700}" -e USER_BASE="${USER_BASE:-/s609/userbase}" \
         -e INPUT_FILE="${INPUT_FILE:-/s609/g1-inputs/G1.txt}" -e SHOT_EVERY="${SHOT_EVERY:-f100}" \
+        -e SCALE="${SCALE:-}" -e EXTRA_ARGS="${EXTRA_ARGS:-}" -e VIEW="${VIEW:-view}" -e OTHER="${2:-}" \
+        -e DUMP_EVERY="${DUMP_EVERY:-30}" -e DUMP_KEEP="${DUMP_KEEP:-}" -e STATS_FROM="${STATS_FROM:-0}" \
+        -e MH4N_SCREEN_WAIT="${MH4N_SCREEN_WAIT:-}" \
         -v mh4g-s7pc:/w -v mh4g-s7:/s7:ro -v mh4g-s609:/s609:ro \
         -v "$PWD":/mh4g:ro -v "$PWD/$out":/out "$IMG_PC" bash /mh4g/tools/s7_view_pc.sh "$stage"
     exit 0
@@ -50,21 +62,37 @@ stage_probe() {
     else echo "vulkaninfo: not installed"; fi
 }
 
+# DUMP_KEEP: the composed dumps whose sequence is not a multiple of it go
+prune_dumps() {
+    [ -n "${DUMP_KEEP:-}" ] || return 0
+    local f s
+    for f in "$1"/presented_*.ppm; do
+        [ -f "$f" ] || continue
+        s=${f##*_}; s=${s%.ppm}
+        [ $((s % DUMP_KEEP)) -eq 0 ] || rm -f "$f"
+    done
+}
+
 stage_run() {
     [ -x "$RUNNER" ] && [ -f "$W/lib/g1-det/g1-det.so" ] || { echo "run: build the runner and the library first (tools/s7_g1_pc.sh build, lib)" >&2; exit 2; }
-    local d=$W/view
-    rm -rf "$d" "$W/view-user"; mkdir -p "$d/shots" "$d/pipelines" "$d/display"
-    cp -a "${USER_BASE:-/s609/userbase}" "$W/view-user"
-    local t0=$SECONDS rc
+    local d=$W/${VIEW:-view} user=$W/${VIEW:-view}-user
+    rm -rf "$d" "$user"; mkdir -p "$d/shots" "$d/pipelines" "$d/display"
+    cp -a "${USER_BASE:-/s609/userbase}" "$user"
+    local t0=$SECONDS rc extra=()
+    [ -n "${SCALE:-}" ] && extra+=(--scale "$SCALE")
+    # (word-split on purpose: EXTRA_ARGS holds plain option words)
+    # shellcheck disable=SC2206
+    [ -n "${EXTRA_ARGS:-}" ] && extra+=($EXTRA_ARGS)
+    echo "view run: ${VIEW:-view}, frames ${FRAMES:-1700}, extra arguments: ${extra[*]:-none}"
     # The runner does not exit by itself on this image once the renderer has run: its last line ("N keys known", the pipeline cache's)
     # comes out, then the process hangs in its static destructors (observed in a runner with no --display too, and with
     # MH4N_DECODE_THREADS=0 it exits in 15 s: the pool's detached decode threads, gpu/texture/decode.cpp, wait for work for ever, which
     # glibc's condition variable destroy waits for). The PC build is not what the console runs (newlib's does not wait). So: wait for
     # that last line, give it 20 s, and end the process.
-    "$RUNNER" /s609/game --code "$W/lib/g1-det/g1-det.so" --user "$W/view-user" --frames "${FRAMES:-1700}" \
+    "$RUNNER" /s609/game --code "$W/lib/g1-det/g1-det.so" --user "$user" --frames "${FRAMES:-1700}" \
         --input-file "${INPUT_FILE:-/s609/g1-inputs/G1.txt}" --observable /s609/g1-inputs/observable.txt --deterministic \
         --gpu native-display --shots "$d/shots" --shot-every "${SHOT_EVERY:-f100}" --pipeline-dir "$d/pipelines" \
-        --display --display-dump "$d/display" --display-dump-every 30 > "$d/stdout.txt" 2> "$d/stderr.txt" &
+        --display --display-dump "$d/display" --display-dump-every "${DUMP_EVERY:-30}" "${extra[@]}" > "$d/stdout.txt" 2> "$d/stderr.txt" &
     local pid=$! killed=no
     while kill -0 "$pid" 2> /dev/null; do
         if grep -q "keys known" "$d/stderr.txt" 2> /dev/null; then
@@ -73,6 +101,7 @@ stage_run() {
             break
         fi
         if [ $((SECONDS - t0)) -gt 10800 ]; then kill -9 "$pid"; killed=timeout; break; fi
+        prune_dumps "$d/display"
         sleep 5
     done
     set +e
@@ -82,11 +111,84 @@ stage_run() {
     echo "view run: exit=$rc time=$((SECONDS - t0))s frames=${FRAMES:-1700}; $(ls "$d/shots" | grep -c '_top.ppm') top shots, $(ls "$d/shots" | grep -c '_bottom.ppm') bottom shots"
     grep -E "device:|Vulkan|pipeline check|the renderer|screens|shot" "$d/stderr.txt" "$d/stdout.txt" | head -20 | cut -c1-220 || true
     tail -3 "$d/stderr.txt" | cut -c1-220
+    prune_dumps "$d/display"
+    # the stats line of each second (horizon_display): medians of the game's frames a second and of the GPU's time a frame,
+    # over the seconds from game frame STATS_FROM on (default 0)
+    local fps gpu
+    fps=$(awk -v from="${STATS_FROM:-0}" '/^view: t=/ && $6 + 0 >= from { s = $8; sub(/\/s\),?/, "", s); print s }' "$d/stdout.txt" |
+        sort -n | awk '{a[NR]=$1} END {print a[int((NR+1)/2)]}')
+    gpu=$(awk -v from="${STATS_FROM:-0}" '/^view: t=/ && $6 + 0 >= from { for (i = 1; i < NF; ++i) if ($i == "GPU" && $(i + 2) == "ms/frame,") print $(i + 1) }' \
+        "$d/stdout.txt" | sort -n | awk '{a[NR]=$1} END {print a[int((NR+1)/2)]}')
+    echo "view run: medians from game frame ${STATS_FROM:-0}: ${fps:-?} game frames/s, GPU ${gpu:-?} ms/frame; $(grep "view: end" "$d/stdout.txt" | cut -c1-110)"
+}
+
+# S7-05: the files of two runs (/w/$VIEW and /w/$OTHER) with the same name, pixel by pixel: per file the pixels that differ
+# and the largest difference of a channel; the files only one run has are counted. A C++ tool built here (no python).
+stage_compare() {
+    local a=$W/${VIEW:-view} b=$W/${OTHER:-}
+    [ -n "${OTHER:-}" ] && [ -d "$a" ] && [ -d "$b" ] || { echo "compare: VIEW=a tools/s7_view_pc.sh compare b (two runs)" >&2; exit 2; }
+    cat > "$W/ppmdiff.cpp" <<'EOF'
+#include <algorithm>
+#include <cstdio>
+#include <cstdlib>
+#include <vector>
+// ppmdiff A B: "<pixels that differ> <largest channel difference> <pixels> <box>" (box: x0,y0-x1,y1 of the pixels that
+// differ, or -), or "size" / "read" when they cannot be compared
+static bool Read(const char* path, unsigned& w, unsigned& h, std::vector<unsigned char>& rgb) {
+    FILE* f = std::fopen(path, "rb");
+    if (!f) return false;
+    unsigned maxv = 0;
+    const bool ok = std::fscanf(f, "P6 %u %u %u", &w, &h, &maxv) == 3 && std::fgetc(f) != EOF;
+    rgb.resize(size_t{w} * h * 3);
+    const bool all = ok && std::fread(rgb.data(), 1, rgb.size(), f) == rgb.size();
+    std::fclose(f);
+    return all;
+}
+int main(int argc, char** argv) {
+    if (argc != 3) return 2;
+    unsigned aw = 0, ah = 0, bw = 0, bh = 0;
+    std::vector<unsigned char> a, b;
+    if (!Read(argv[1], aw, ah, a) || !Read(argv[2], bw, bh, b)) { std::printf("read\n"); return 1; }
+    if (aw != bw || ah != bh) { std::printf("size\n"); return 1; }
+    size_t differ = 0;
+    unsigned x0 = aw, y0 = ah, x1 = 0, y1 = 0;
+    int most = 0;
+    for (size_t i = 0; i < size_t{aw} * ah; ++i) {
+        int d = 0;
+        for (int c = 0; c < 3; ++c) d = std::max(d, std::abs(int(a[3 * i + c]) - int(b[3 * i + c])));
+        differ += d != 0;
+        if (d != 0) {
+            const unsigned x = unsigned(i % aw), y = unsigned(i / aw);
+            x0 = std::min(x0, x), y0 = std::min(y0, y), x1 = std::max(x1, x), y1 = std::max(y1, y);
+        }
+        most = std::max(most, d);
+    }
+    if (differ != 0) std::printf("%zu %d %zu %u,%u-%u,%u\n", differ, most, size_t{aw} * ah, x0, y0, x1, y1);
+    else std::printf("0 0 %zu -\n", size_t{aw} * ah);
+    return 0;
+}
+EOF
+    clang++ -O2 -std=c++17 "$W/ppmdiff.cpp" -o "$W/ppmdiff"
+    local report=/out/compare-${VIEW:-view}-$OTHER.txt kind f name same=0 differ=0 only=0
+    : > "$report"
+    for kind in shots display; do
+        for f in "$a/$kind"/*.ppm; do
+            [ -f "$f" ] || continue
+            name=$(basename "$f")
+            if [ ! -f "$b/$kind/$name" ]; then only=$((only + 1)); continue; fi
+            read -r n most px box <<< "$("$W/ppmdiff" "$f" "$b/$kind/$name" || true)"
+            if [ "$n" = 0 ]; then same=$((same + 1)); else differ=$((differ + 1)); fi
+            echo "$kind/$name ${n:-?} ${most:-?} ${px:-?} ${box:--}" >> "$report"
+        done
+    done
+    echo "compare ${VIEW:-view} $OTHER: $same files the same, $differ differ, $only only in ${VIEW:-view} (per file: name, pixels that differ, largest channel difference, pixels, their box)"
+    grep -v " 0 0 " "$report" | head -40 || true
 }
 
 # the PPM shots to PNG with the tree's own lodepng (no python or imagemagick in the image)
 stage_png() {
-    local d=$W/view/shots t=/s7/mh4n-src/native/third_party/png
+    local v=$W/${VIEW:-view}
+    local d=$v/shots t=/s7/mh4n-src/native/third_party/png
     [ -d "$d" ] || { echo "png: run first" >&2; exit 2; }
     cat > "$W/ppm2png.cpp" <<'EOF'
 #include <cstdio>
@@ -116,13 +218,13 @@ EOF
         n=$((n + 1))
     done
     # what the presenter composed (1280x720, the layout of the panel), from --display-dump
-    for f in "$W"/view/display/*.ppm; do
+    for f in "$v"/display/*.ppm; do
         [ -f "$f" ] || continue
         "$W/ppm2png" "$f" "/out/display/$(basename "$f" .ppm).png"
         n=$((n + 1))
     done
-    cp "$W/view/stderr.txt" /out/stderr.txt 2>/dev/null || true
-    cp "$W/view/stdout.txt" /out/stdout.txt 2>/dev/null || true
+    cp "$v/stderr.txt" /out/stderr.txt 2>/dev/null || true
+    cp "$v/stdout.txt" /out/stdout.txt 2>/dev/null || true
     (cd /out && sha256sum shots/*.png display/*.png > SHA256SUMS)
     echo "png: $n shots to /out/shots"
 }
@@ -131,4 +233,5 @@ case "${1:-}" in
     probe) stage_probe ;;
     run) stage_run ;;
     png) stage_png ;;
+    compare) stage_compare ;;
 esac
