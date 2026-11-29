@@ -62,7 +62,19 @@
 #                     A=artifacts/S6-09-20261128/g1; mkdir -p "$A"
 #                     MSYS_NO_PATHCONV=1 docker run --rm -e JOBS=14 -v mh4g-s6:/work -v mh4g-s609a:/code:ro -v "$W/tools:/tools:ro" \
 #                       -v mh4g-s608:/s608:ro -v "$W/$A:/out" $IMG bash /tools/s6_native.sh runner-nro g1
+#   devices-test    S6-11: the unit test of native/tests/horizon_devices_test.cpp (the pure parts of the Horizon audio sink and
+#                   input source: resampler, audio pump, pad/stick/touch mapping), compiled standalone with clang on the PC
+#                   image (it needs only the module's two sources, audio_out's stream and drift controller and doctest) and run.
+#                   The module's other files (libnx) build in switch-modules and in the NROs; the PC build of the whole tree
+#                   (pc-check) compiles the pure ones too. Needs the prepared tree /work/native-src (mh4g-s6) and /work rw:
+#                     MSYS_NO_PATHCONV=1 docker run --rm -v mh4g-s6:/work -v "$W/tools:/tools:ro" \
+#                       opensauce04/azahar-build-environment@sha256:b62af13c7c6bf17bb530aa56ce67458f1cfba44379055865af0d12fbd060e2cd \
+#                       bash /tools/s6_native.sh devices-test
 #   clean           removes /work/build-switch, /work/build-vkprobe and /work/build-nro-*.
+#
+# S6-11 (patches 0040-0043): the NROs of the three variants carry `--audio horizon` (audout, 48 kHz, the stream of native with the
+# drift controller and a cubic resampler) and `--input-source horizon` (pad, touch, quit combo); `--play` is both. They are off
+# unless asked for, and make nothing with --deterministic, so the traces of g1 do not change.
 set -euo pipefail
 
 EXPECTED_COMMIT=4115c4ec4746ea5649bdff7ce0d68ec1a2ea933f
@@ -70,8 +82,8 @@ JOBS=${JOBS:-8}
 TREE=/work/native-src
 BUILD=/work/build-switch
 PATCHES=${PATCHES:-/runtime/switch_native/patches}
-# S6-07 owns 0001-0009, S6-08 0010-0019 and S6-10 0020-0029; S6-08's are rebased on S6-07's and S6-10's
-# on both, so the whole series applies in order (checked on 2026-11-28: the 52 modules build and link
+# S6-07 owns 0001-0009, S6-08 0010-0019, S6-10 0020-0029, S6-09 0030-0039 and S6-11 0040-0049; S6-08's are
+# rebased on S6-07's and S6-10's on both, so the whole series applies in order (checked on 2026-11-28: the 52 modules build and link
 # with it, default options). PATCH_GLOB='000?-*.patch' applies only S6-07's range.
 PATCH_GLOB=${PATCH_GLOB:-*.patch}
 TOOLCHAIN=/opt/devkitpro/cmake/Switch.cmake
@@ -80,7 +92,7 @@ GIT_ID=(-c user.name=s6 -c user.email=none)
 # Headless set: no renderer (gpu backends, fragment/shader/texture, present, swapchain, vkprobe,
 # hdpack, native/app), no SDL3. gpu_gx and gpu_null are what the runtime's default `null` GPU needs.
 CORE_MODULES="common memory cpu loader kernel ipc runtime platform perf layeredfs code_patch
- audio dsp_hle audio_out input_live input_script applets gpu_gx gpu_null ir_device
+ audio dsp_hle audio_out input_live input_script horizon_devices applets gpu_gx gpu_null ir_device
  services_ac services_act services_am services_apt services_boss services_cam services_cecd
  services_cfg services_dsp services_err services_frd services_fs services_gsp services_hid
  services_http services_ir services_ndm services_nim services_nwm services_ptm services_soc
@@ -342,7 +354,22 @@ stage_pc_check() {
     [ $ok = 1 ]
 }
 
+# S6-11: the pure parts of the Horizon devices, tested on the PC (no console, no libnx). See the usage at the top.
+stage_devices_test() {
+    local t=$TREE/native o=/work/pc-test-s611
+    [ -f "$t/src/horizon_devices/audio_pump.cpp" ] || { echo "devices-test: the tree has no horizon_devices (run prepare)" >&2; exit 2; }
+    export PATH=/usr/lib/llvm-19/bin:$PATH
+    mkdir -p "$o"
+    clang++ -std=c++20 -O1 -g -Wall -Wextra -Werror -DMH4N_DEBUG_GUARD=0 -I"$t/include" -I"$t/src" -I"$t/third_party/doctest" \
+        -I"$t/third_party/fmt/include" "$t/tests/horizon_devices_test.cpp" "$t/src/horizon_devices/audio_pump.cpp" \
+        "$t/src/horizon_devices/input_map.cpp" "$t/src/audio_out/stream_sink.cpp" "$t/src/audio_out/drift_controller.cpp" \
+        "$t/tests/support/test_main.cpp" "$t/tests/support/doctest_impl.cpp" -o "$o/horizon_devices_test"
+    echo "devices-test: built with clang -Wall -Wextra -Werror, 0 warnings"
+    "$o/horizon_devices_test"
+}
+
 case "${1:-}" in
+    devices-test) stage_devices_test ;;
     pc-check) stage_pc_check ;;
     prepare) stage_prepare ;;
     switch-modules) stage_modules ;;
@@ -351,5 +378,5 @@ case "${1:-}" in
     code-switch) stage_code_switch "${2:-}" ;;
     runner-nro) stage_runner_nro "${2:-}" ;;
     clean) run rm -rf "$BUILD" /work/build-vkprobe /work/build-nro-svc /work/build-nro-g1 /work/build-nro-g1rt ;;
-    *) sed -n '2,70p' "$0"; exit 2 ;;
+    *) sed -n '2,/^set -euo/p' "$0"; exit 2 ;;
 esac

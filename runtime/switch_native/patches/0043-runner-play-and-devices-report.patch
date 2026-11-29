@@ -1,0 +1,127 @@
+S6-11 / 0043: the runner's Horizon entry takes `--play` and prints the devices' report; the NRO links the module.
+Files: native/src/horizon_devices/{horizon_report.cpp,CMakeLists.txt}, native/runner/{CMakeLists.txt,switch_entry.cpp}.
+- CMakeLists.txt (runner): `horizon_devices` is appended to MH4N_SWITCH_RUNNER_MODULES after the CACHE STRING (a build
+  directory that already has the cached list would keep its old value; S6-11 found this when the NRO linked without the module).
+  tools/s6_native.sh's CORE_MODULES has it too.
+- switch_entry.cpp: `--play` (entry only, removed before the runner) is `--audio horizon --input-source horizon`; after the run the
+  lines of mh4n_horizon_devices_report (audio and input; nothing when neither device was made) are printed with Say, so they also
+  reach run.txt. Without --play, --audio and --input-source nothing changes: the defaults are `null` audio and `script` input,
+  and with --deterministic both devices make nothing anyway.
+- horizon_report.cpp: mh4n_horizon_devices_report(char*, size_t), what the entry calls.
+
+diff --git a/native/runner/CMakeLists.txt b/native/runner/CMakeLists.txt
+index 43742d0..950a4b3 100644
+--- a/native/runner/CMakeLists.txt
++++ b/native/runner/CMakeLists.txt
+@@ -13,6 +13,10 @@ if (MH4N_SWITCH)
+         services_srv services_y2r
+         cpu_interp dsp_replay ipc_replay shots screen_layout display_mem gpu_capture gpu_pica
+         CACHE STRING "The modules the Horizon runner links")
++    # S6-11: the audio and input devices of the console. Appended here, not in the list above, because a build directory
++    # that already has the cached list would keep its old value (a CACHE STRING is set only once).
++    list(APPEND MH4N_SWITCH_RUNNER_MODULES horizon_devices)
++    list(REMOVE_DUPLICATES MH4N_SWITCH_RUNNER_MODULES)
+     add_executable(mh4u_native_runner_nx main.cpp switch_entry.cpp)
+     target_include_directories(mh4u_native_runner_nx PRIVATE "${CMAKE_BINARY_DIR}/generated")
+     add_dependencies(mh4u_native_runner_nx mh4n_version)
+diff --git a/native/runner/switch_entry.cpp b/native/runner/switch_entry.cpp
+index 9400d99..ea6416c 100755
+--- a/native/runner/switch_entry.cpp
++++ b/native/runner/switch_entry.cpp
+@@ -11,9 +11,11 @@
+ //   - a 100 ms probe of the host timer the preemption thread uses (what slice it really gets);
+ //   - `--fresh-user SRC DST` (entry only, removed before the runner sees it): DST is replaced by a copy
+ //     of SRC, so that every cold boot starts from the same user folder;
++//   - `--play` (entry only, S6-11): shorthand for `--audio horizon --input-source horizon`, the Switch's audio
++//     device and controls (native/src/horizon_devices); without it the runner's defaults (null audio, script input) stand;
+ //   - after the run: for each --trace-svc/--trace-ipc/--state-trace file, its size, lines and the
+ //     SHA-256 of everything after its first line (the header carries the date; the PC's side hashes
+-//     the same way), the arena's counters, the CPU time of the scheduler thread per frame, the wall
++//     the same way), the arena's counters, the audio and input counters (S6-11), the CPU time of the scheduler thread per frame, the wall
+ //     time, and one EXIT line.
+ // A crash is the exception hook of native/src/memory/horizon_exception.cpp (crash.txt on the SD card).
+ #if defined(__SWITCH__)
+@@ -43,6 +45,7 @@
+ 
+ extern "C" void mh4n_horizon_arena_report(char* out, std::size_t capacity);
+ extern "C" bool mh4n_horizon_arena_shutdown();
++extern "C" std::size_t mh4n_horizon_devices_report(char* out, std::size_t capacity);
+ int mh4u_runner_main(int argc, char** argv);
+ 
+ namespace {
+@@ -258,7 +261,12 @@ int main(int argc, char** argv) {
+ 
+     // Entry-only option, removed from the runner's command line.
+     std::vector<char*> args;
++    static char kOptAudio[] = "--audio", kHorizon[] = "horizon", kOptInput[] = "--input-source";
+     for (int i = 0; i < argc; ++i) {
++        if (std::strcmp(argv[i], "--play") == 0) {
++            args.insert(args.end(), {kOptAudio, kHorizon, kOptInput, kHorizon});
++            continue;
++        }
+         if (std::strcmp(argv[i], "--fresh-user") == 0 && i + 2 < argc) {
+             const auto t0 = std::chrono::steady_clock::now();
+             std::error_code ec;
+@@ -311,7 +319,19 @@ int main(int argc, char** argv) {
+     char arena_line[256];
+     mh4n_horizon_arena_report(arena_line, sizeof arena_line);
+     Say("mh4n-switch: %s\n", arena_line);
+-
++    {
++        // S6-11: the audio and input counters (each line already begins with "mh4n-switch:"); nothing without --audio / --input-source horizon.
++        static char devices[4096];
++        mh4n_horizon_devices_report(devices, sizeof devices);
++        for (char* line = devices; *line != '\0';) {
++            char* end = std::strchr(line, '\n');
++            if (end != nullptr) {
++                *end = '\0';
++            }
++            Say("%s\n", line);
++            line = end != nullptr ? end + 1 : line + std::strlen(line);
++        }
++    }
+ 
+     double frames = 0;
+     for (std::size_t i = 1; i + 1 < count; ++i) {
+diff --git a/native/src/horizon_devices/CMakeLists.txt b/native/src/horizon_devices/CMakeLists.txt
+index 220df5f..e23120a 100755
+--- a/native/src/horizon_devices/CMakeLists.txt
++++ b/native/src/horizon_devices/CMakeLists.txt
+@@ -6,7 +6,7 @@
+ # included as "horizon_devices/<name>.h".
+ set(horizon_devices_sources audio_pump.cpp input_map.cpp)
+ if (MH4N_SWITCH)
+-    list(APPEND horizon_devices_sources horizon_audio.cpp horizon_input.cpp)
++    list(APPEND horizon_devices_sources horizon_audio.cpp horizon_input.cpp horizon_report.cpp)
+ endif()
+ mh4n_module(
+     SOURCES ${horizon_devices_sources}
+diff --git a/native/src/horizon_devices/horizon_report.cpp b/native/src/horizon_devices/horizon_report.cpp
+new file mode 100755
+index 0000000..e986797
+--- /dev/null
++++ b/native/src/horizon_devices/horizon_report.cpp
+@@ -0,0 +1,23 @@
++// MH4 Genesis S6-11 (ADR-005): the end-of-run counters of the Horizon sink and source, for the entry to print.
++#if defined(__SWITCH__)
++
++#include <algorithm>
++#include <cstring>
++#include <string>
++
++#include "horizon_devices/horizon_devices.h"
++
++extern "C" std::size_t mh4n_horizon_devices_report(char* out, std::size_t capacity) {
++    if (out == nullptr || capacity == 0) {
++        return 0;
++    }
++    std::string text;
++    mh4n::horizon_devices::AppendAudioReport(text);
++    mh4n::horizon_devices::AppendInputReport(text);
++    const std::size_t n = std::min(text.size(), capacity - 1);
++    std::memcpy(out, text.data(), n);
++    out[n] = '\0';
++    return n;
++}
++
++#endif  // __SWITCH__
