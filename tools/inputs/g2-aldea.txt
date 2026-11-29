@@ -1,0 +1,15 @@
+# name: G2
+# needs: a user folder with a save (the director's, private: artifacts/S7-05-20261129/sd/switch/mh4g/native/playbase), the game
+#        folder of S6-09b
+# frames: 3600
+#
+# G2: power-on to the village with a save, standing still, for S7-05's image checks (each GPU change behind a flag must give the
+# same picture with the flag off, and the village is where lighting, the bottom screen and 3x matter). Unlike G1 (no save: eight
+# answers to the first-start prompts), a start with a save goes title -> "choose a character" -> loading -> the village.
+#
+# Found on the PC with lavapipe (S7-05, a draft that pressed A every 150 frames to 3300, shots every 150): the title by ~1360,
+# "Elegir personaje" (the save) at 1500, the loading screen at 1800, the village (Val Habar, the hunter standing, the village map on
+# the bottom screen) from 2100, unchanged to 3900. The presses after 2100 did nothing, so they are gone. From ~2100 the scene
+# is the hybrid's reference "the village, standing still" (E82, E86).
+f300:A:f6,f450:A:f6,f600:A:f6,f750:A:f6,f900:A:f6,f1050:A:f6,f1200:A:f6,f1350:A:f6
+f1500:A:f6,f1650:A:f6,f1800:A:f6,f1950:A:f6,f2100:A:f6

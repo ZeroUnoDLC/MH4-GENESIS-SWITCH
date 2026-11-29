@@ -19,7 +19,11 @@ El híbrido sigue siendo la versión jugable y el NRO de producción, hasta que 
 >   - la lista atascada, arreglada en `0059`, con su prueba;
 > - **los *underruns***: se miden en la próxima sesión de consola, sin recompilar. Es `view` con `--audio-print 300`, con y sin `--render-thread on`, y con `--audio-latency 80`.
 >
-> La próxima sesión de consola junta esa medida con la primera A/B de S7-05.
+> **S7-05 en marcha.** El director eligió medir en la aldea a 3× con su partida (A).
+> - **Hecho en la PC:**
+>   - el [mapa de las mejoras](../research/s7-05-mejoras-gpu-nativo.md), con un orden propuesto: E85, E56, E73–E75, E59, E81. Agrega la copia de las pantallas por la CPU como candidato propio del nativo;
+>   - **G2**, del encendido a la aldea con el cazador quieto, automático (E100).
+> - **Director, en la consola:** la [sesión 1 de S7-05](../testing/s7-05-consola-1.md). Tiene dos partes: el momento de los *underruns* (A1–A3), y la aldea a 1×, 3× y opcionalmente 2× con la GPU a 460,8 MHz, contra los 33,85 ms de E82 (B1–B4). Antes copia `g2/G2.txt` a la SD.
 
 ## Cola de ejecución
 

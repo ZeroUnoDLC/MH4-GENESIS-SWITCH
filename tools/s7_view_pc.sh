@@ -13,6 +13,9 @@
 #   tools/s7_view_pc.sh run [FRAMES]    # G1 with `--gpu native-display --shots`, one shot every 100 frames; default 1700 frames
 #   tools/s7_view_pc.sh png             # the shots as PNG into /out (artifacts/S7-02-20261129/pc-view)
 #   OUT=artifacts/S7-02-20261129/pc-view tools/s7_view_pc.sh all
+# S7-05: USER_BASE (the user folder copied for the run; default S6-09b's, no save), INPUT_FILE (default G1.txt) and SHOT_EVERY
+# (default f100) choose another start. The repository is at /mh4g inside, so a private base in artifacts/ is
+# /mh4g/artifacts/<task>/... (read-only), and a script of tools/inputs/ is /mh4g/tools/inputs/<name>.
 set -euo pipefail
 
 IMG_PC='opensauce04/azahar-build-environment@sha256:b62af13c7c6bf17bb530aa56ce67458f1cfba44379055865af0d12fbd060e2cd'
@@ -26,7 +29,9 @@ if [ -z "${INSIDE:-}" ]; then
     esac
     out=${OUT:-artifacts/S7-02-20261129/pc-view}
     mkdir -p "$out"
-    MSYS_NO_PATHCONV=1 docker run --rm -e INSIDE=1 -e FRAMES="${2:-1700}" -v mh4g-s7pc:/w -v mh4g-s7:/s7:ro -v mh4g-s609:/s609:ro \
+    MSYS_NO_PATHCONV=1 docker run --rm -e INSIDE=1 -e FRAMES="${2:-1700}" -e USER_BASE="${USER_BASE:-/s609/userbase}" \
+        -e INPUT_FILE="${INPUT_FILE:-/s609/g1-inputs/G1.txt}" -e SHOT_EVERY="${SHOT_EVERY:-f100}" \
+        -v mh4g-s7pc:/w -v mh4g-s7:/s7:ro -v mh4g-s609:/s609:ro \
         -v "$PWD":/mh4g:ro -v "$PWD/$out":/out "$IMG_PC" bash /mh4g/tools/s7_view_pc.sh "$stage"
     exit 0
 fi
@@ -49,7 +54,7 @@ stage_run() {
     [ -x "$RUNNER" ] && [ -f "$W/lib/g1-det/g1-det.so" ] || { echo "run: build the runner and the library first (tools/s7_g1_pc.sh build, lib)" >&2; exit 2; }
     local d=$W/view
     rm -rf "$d" "$W/view-user"; mkdir -p "$d/shots" "$d/pipelines" "$d/display"
-    cp -a /s609/userbase "$W/view-user"
+    cp -a "${USER_BASE:-/s609/userbase}" "$W/view-user"
     local t0=$SECONDS rc
     # The runner does not exit by itself on this image once the renderer has run: its last line ("N keys known", the pipeline cache's)
     # comes out, then the process hangs in its static destructors (observed in a runner with no --display too, and with
@@ -57,8 +62,8 @@ stage_run() {
     # glibc's condition variable destroy waits for). The PC build is not what the console runs (newlib's does not wait). So: wait for
     # that last line, give it 20 s, and end the process.
     "$RUNNER" /s609/game --code "$W/lib/g1-det/g1-det.so" --user "$W/view-user" --frames "${FRAMES:-1700}" \
-        --input-file /s609/g1-inputs/G1.txt --observable /s609/g1-inputs/observable.txt --deterministic \
-        --gpu native-display --shots "$d/shots" --shot-every f100 --pipeline-dir "$d/pipelines" \
+        --input-file "${INPUT_FILE:-/s609/g1-inputs/G1.txt}" --observable /s609/g1-inputs/observable.txt --deterministic \
+        --gpu native-display --shots "$d/shots" --shot-every "${SHOT_EVERY:-f100}" --pipeline-dir "$d/pipelines" \
         --display --display-dump "$d/display" --display-dump-every 30 > "$d/stdout.txt" 2> "$d/stderr.txt" &
     local pid=$! killed=no
     while kill -0 "$pid" 2> /dev/null; do
