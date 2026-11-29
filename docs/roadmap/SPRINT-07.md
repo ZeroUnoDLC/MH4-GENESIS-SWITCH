@@ -12,12 +12,13 @@ El híbrido sigue siendo la versión jugable y el NRO de producción, hasta que 
 
 ## Encargo para copiar ahora
 
-> **Director, en la consola: S7-04**, según el [guion](../testing/s7-04-consola.md). Es una sola sesión, en este orden:
-> 1. G1 determinista sobre la base nueva, como control;
-> 2. el audio y la entrada de S6-11;
-> 3. la primera imagen del título, con la caché fría y después tibia.
+> **Agente, en la PC: S7-05**, salvo que el director elija otro orden. Antes de la primera A/B quedan cuatro pendientes de S7-04:
+> 1. recompilar `g1` y `g1rt` con la serie completa (`0036`–`0058`);
+> 2. revisar las 11 capturas de la SD;
+> 3. los *underruns* del audio en el título con el *renderer* (12 en el núcleo 2, 6 con `--render-thread on`);
+> 4. la lista de *pipelines* que se atasca con `--render-thread on`.
 >
-> El *hotspot* va encendido sólo durante la sesión.
+> La próxima sesión de consola junta la primera A/B de S7-05 con lo que haga falta de estos puntos.
 
 ## Cola de ejecución
 
@@ -26,7 +27,7 @@ El híbrido sigue siendo la versión jugable y el NRO de producción, hasta que 
 | S7-01 · hecha (E93): la serie rebasada en `patches-mh4n/`; 62 módulos sin avisos; G1 determinista con los hashes de E92 ([receta](../platform/native-switch-build-mh4n.md)) | Agente | S6-12 | **La base nueva del árbol:** el `mh4n/` de 4u-native `cd1b36ed`, con nuestra serie (`0001`–`0043`) rebasada encima en una carpeta propia de parches. La serie sobre `native` `4115c4e` se conserva como la referencia de la etapa 1. Lleva el aviso de la sección 7 en el README de esa carpeta y en la cabecera de cada parche que toque código de khorne-hub. Criterio: los módulos y el *runner* compilan para Horizon sin avisos, y G1 determinista sin imagen sobre la base nueva da en la PC los hashes de E92, o se explica la diferencia. |
 | S7-02 · hecha en la PC (E94): el título se dibuja con el *renderer* nativo (lavapipe); el NRO `view` está listo y falta la consola | Agente | S7-01 | **La primera imagen:** el *renderer* de 4u-native como GPU del runtime en Horizon. Presenta por el `swapchain/` y el `present/` de `native` sobre VI con NXVK, compila los *shaders* con glslang y deja de lado lo de teléfono y PC (OpenGL, FSR 1, generación de cuadros). Guarda capturas en la SD como respaldo, y al arrancar imprime los créditos que pide la sección 7. Criterio: un NRO que en la PC compila y enlaza sin avisos, con un guion de consola para que el título se vea en la pantalla y quede en las capturas. |
 | S7-03 · en parte: el README con la lista, `ADDITIONAL-TERMS` copiado, los créditos al arrancar y el nombre «MH4 Genesis (modified)»; falta la página de créditos cuando haya interfaz | Agente | S6-12 | **La sección 7 en la práctica:**<br>• los créditos con khorne-hub y su página oficial, al arrancar y, cuando haya interfaz, en una página de créditos;<br>• la versión marcada como modificada en el nombre y en los créditos;<br>• no usar el nombre "4u-native";<br>• `ADDITIONAL-TERMS` y la fuente completa si algún día se distribuye.<br>Criterio: una lista de cumplimiento en el README de los parches, revisada contra el texto de `ADDITIONAL-TERMS`. |
-| S7-04 · después de S7-02 | Director + agente | S6-11, S7-02 | **Una sola sesión de consola:**<br>• S6-11: la música del título ~100 s sin cortes, cada botón y la pantalla táctil, y G1 determinista como control ([guion](../testing/s6-11-audio-entrada.md));<br>• la primera imagen: G1 hasta el título con el *renderer*.<br>Criterio: los contadores de audio sin cortes, el volcado de entrada siguiendo cada botón, los hashes de E92 en el control, y el título en la pantalla y en las capturas. |
+| S7-04 · hecha en la consola (E95–E98): G1 con los hashes de E92; S6-11 (el audio con 3 *underruns* en las cargas, la entrada completa); **el título en el panel, «perfecto» para el director**, con 1–2 ms de GPU a 1×. Hubo cuatro fallas que sólo da la consola, arregladas en `0036`, `0056`, `0057` y `0058` ([troubleshooting](../troubleshooting/horizon-cierre-sin-volcado-2168-0001.md)) | Director + agente | S6-11, S7-02 | **Una sola sesión de consola:**<br>• S6-11: la música del título ~100 s sin cortes, cada botón y la pantalla táctil, y G1 determinista como control ([guion](../testing/s6-11-audio-entrada.md));<br>• la primera imagen: G1 hasta el título con el *renderer*.<br>Criterio: los contadores de audio sin cortes, el volcado de entrada siguiendo cada botón, los hashes de E92 en el control, y el título en la pantalla y en las capturas. |
 | S7-05 · después de S7-04 | Agente + director | S7-04 | **Las mejoras de GPU del híbrido, en el *renderer* nativo,** de a una y con A/B: `fmulz` (E56), las normales por vectores (E59; 4u-native tiene un equivalente parcial), la lectura en el lugar de la retroalimentación (E81), el color del TEV sin redondeo por etapa (E85) y la pantalla de abajo a escala 1 (E73–E75). Criterio: menos GPU por cuadro en cada A/B, con la imagen igual. |
 | S7-06 · después de S7-05 | Agente + director | S7-05 | **La medida contra el híbrido:** la aldea a 3× y 461 MHz, con el mismo criterio que E82 y E86. Después, la interfaz de una pantalla (`onescreen` de 4u-native, con su tabla generada en local). |
 

@@ -1,0 +1,83 @@
+S7-04 / 0058 (new in this folder; applies after 0057): pthread_detach works on Horizon.
+libnx 4.12 defines no __syscall_thread_detach, so newlib's pthread_detach answers ENOSYS (88) and std::thread::detach throws
+std::system_error. khorne-hub's code detaches threads in eight places (gpu/texture/decode.cpp's DecodePool, native_gpu.cpp's memory
+reservation, platform/weapon_names.cpp and monster_names.cpp, four in net/hubs.cpp). On the console the first texture decode of the
+view run threw inside `std::thread(...).detach()` (DecodePool's constructor): the temporary's destructor called std::terminate, abort
+exited to hbloader, and hbloader unloaded the program while its other threads ran; one of them faulted, its exception went to the
+program's base, already unmapped (Atmosphère's crash report: hbloader, 2168-0001, an instruction abort; the main thread's stack
+trace: __libnx_exit, abort, __terminate, __cxa_throw, __throw_system_error, std::thread::detach, DecodeToRgba8, LoadRows...). The
+director saw "the software was closed" and the HOME menu; the hook of 0032 never ran, as nothing had faulted yet.
+switch_entry.cpp now defines __syscall_thread_detach: the thread goes on a list, and a reaper thread (off the scheduler's core, a
+64 KiB stack of its own) joins each one once its handle is signalled (it has exited), so the join does not wait. A struct __pthread_t
+begins with its libnx Thread and a Thread with its handle (libnx 4.12's __syscall_thread_join and thread.h). In the linked ELF,
+pthread_detach branches to it. The PC build does not change (MH4N_SWITCH only).
+Section 7: switch_entry.cpp is ours (0030). The tree built from this folder is a MODIFIED version of khorne-hub's material, under
+GPL-3.0-or-later with the additional terms of section 7 (ADDITIONAL-TERMS in this folder): it is not the official version and it is
+not made or endorsed by khorne-hub. Checklist: README.md.
+
+--- a/native/runner/switch_entry.cpp
++++ b/native/runner/switch_entry.cpp
+@@ -87,6 +87,63 @@
+     return result;
+ }
+ 
++// S7-04: libnx 4.12 defines no __syscall_thread_detach, so newlib's pthread_detach answers ENOSYS (88) and std::thread::detach
++// throws std::system_error. khorne-hub's code detaches threads in eight places (the texture decode pool, a memory reservation, the
++// name tables, the net hubs). On the console the first texture decode threw inside `std::thread(...).detach()`: the temporary's
++// destructor called std::terminate, abort exited to hbloader, and hbloader unloaded the program under its other threads (an
++// instruction abort at the program's base, Atmosphère's report 2168-0001, the HOME menu). Here detach is what newlib asks for: the
++// thread goes on a list, and a reaper thread (off the scheduler's core, a small stack) joins each one once its handle says it has
++// exited (pthread_join is libnx's threadWaitForExit, threadClose and free: then it does not wait). A struct __pthread_t begins with
++// its libnx Thread, and a Thread with its handle (libnx 4.12: __syscall_thread_join, thread.h).
++namespace {
++std::mutex g_detached_mutex;
++std::vector<pthread_t> g_detached;  // detached and not yet seen to exit
++bool g_reaper_started = false;
++
++void* ReapDetachedThreads(void*) {
++    mh4n::KeepThisThreadOffSchedulerCore();
++    std::vector<pthread_t> exited;
++    for (;;) {
++        svcSleepThread(100'000'000);  // every 100 ms
++        {
++            std::lock_guard lock(g_detached_mutex);
++            for (auto it = g_detached.begin(); it != g_detached.end();) {
++                const Handle handle = reinterpret_cast<const Thread*>(*it)->handle;
++                if (R_SUCCEEDED(svcWaitSynchronizationSingle(handle, 0))) {
++                    exited.push_back(*it);
++                    it = g_detached.erase(it);
++                } else {
++                    ++it;
++                }
++            }
++        }
++        for (pthread_t thread : exited) {
++            pthread_join(thread, nullptr);
++        }
++        exited.clear();
++    }
++    return nullptr;
++}
++}  // namespace
++
++extern "C" int __syscall_thread_detach(pthread_t thread) {
++    std::lock_guard lock(g_detached_mutex);
++    if (!g_reaper_started) {
++        pthread_attr_t attr;
++        pthread_attr_init(&attr);
++        pthread_attr_setstacksize(&attr, std::size_t{64} << 10);  // (a size of its own: __wrap_pthread_create keeps it)
++        pthread_t reaper;
++        const int made = pthread_create(&reaper, &attr, ReapDetachedThreads, nullptr);
++        pthread_attr_destroy(&attr);
++        if (made != 0) {
++            return made;
++        }
++        g_reaper_started = true;
++    }
++    g_detached.push_back(thread);
++    return 0;
++}
++
+ extern "C" void mh4n_horizon_arena_report(char* out, std::size_t capacity);
+ extern "C" bool mh4n_horizon_arena_shutdown();
+ extern "C" std::size_t mh4n_horizon_devices_report(char* out, std::size_t capacity);

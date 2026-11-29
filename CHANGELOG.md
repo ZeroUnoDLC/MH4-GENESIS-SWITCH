@@ -1,5 +1,15 @@
 # Historial
 
+## 2026-11-29 · S7-04: la primera imagen del runtime nativo en la consola
+
+El runtime nativo, con el *renderer* de 4u-native (khorne-hub, versión modificada), dibuja MH4U del encendido al título en la Switch. Lo presenta el `swapchain/` de `native` sobre VI con NXVK, sin OpenGL. El director vio el título correcto en el panel, y las capturas lo confirman:
+- **la GPU:** 1–2 ms por cuadro a 1×;
+- **la caché de *pipelines*:** la segunda corrida arranca sin compilar nada;
+- **la base nueva:** G1 determinista da las mismas trazas que E92;
+- **el audio y la entrada de la consola:** funcionan.
+
+Hicieron falta cuatro arreglos que sólo la consola mostró: un *heap* heredado entre NRO, la lectura del contador virtual de la CPU, `present_wait` en la superficie VI de NXVK y `pthread_detach`, que libnx no implementa. [E95–E98](docs/EXPERIMENTOS.md)
+
 ## 2026-11-24 · S3-12: el *geometry shader* de la iluminación, medido
 
 `--no-gs` apaga el *geometry shader* con el que Dekopon corrige los cuaterniones de la iluminación por fragmento. A 3× sube los FPS un 8–12 %, pero el sombreado de superficies curvas, como el arma, cambia a la vista, así que queda encendido por defecto. Jugando ~13 minutos con el ritmo nuevo (CPU al 100 % y tope de 30), el juego va a 30 cuadros parejos, y el peor 1 % de los cuadros de la aldea bajó de 52 a 38 ms. La conversión y2r con NEON sólo acorta el video de introducción. [E53](docs/EXPERIMENTOS.md)

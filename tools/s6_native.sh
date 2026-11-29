@@ -356,6 +356,9 @@ stage_runner_nro() {
     run cmake -S "$TREE/native" -B "$b" -G Ninja -DCMAKE_TOOLCHAIN_FILE="$TOOLCHAIN" \
         -DCMAKE_BUILD_TYPE=Release -DMH4N_APP=OFF -DMH4N_TESTS=OFF -DMH4N_WERROR=OFF \
         -DMH4N_STATIC_CODE_LIBRARY="$lib" "${direct[@]}" "${nxvk[@]}"
+    # The ELF takes the modules whole through link flags (runner/CMakeLists.txt, 0030 and 0055), so ninja has no edge from a
+    # module's library to it: a rebuilt library left the old ELF and NRO, with the old hash (S7-04). The link takes seconds: redo it.
+    rm -f "$b/bin/mh4u_native_runner_nx.elf" "$b/bin/mh4u_native_runner.nro"
     run ninja -C "$b" -j "$JOBS" mh4u_native_runner_nx_nro 2>&1 | tee "$b.log"
     echo "build time: $((SECONDS - start)) s"
     local warnings

@@ -1,0 +1,29 @@
+S7-04 / 0036 (new in this folder; no stage-1 counterpart): the scheduler's counters read the CPU's physical counter on Horizon.
+GuestScheduler::AccountNowNs (native/src/kernel/scheduler.cpp), with the real-time source on arm64, reads CNTVCT_EL0 directly: Linux and
+Android let user code read the virtual counter, Horizon does not, and the read traps (EC 0x18, an "unhandled CPU exception" with
+error_desc 0x100 at the mrs). Found on the console in the first real-time run of S7-04 (the g1rt NRO, --play). The deterministic g1 never
+reaches it (its time source is not the steady clock, so the multiplier stays 0). On Horizon it reads CNTPCT_EL0, the counter libnx's
+armGetSystemTick and so the steady clock read; the frequency (CNTFRQ_EL0, read at construction) is the same, so the multiplier holds.
+Only the counters see this clock (time spent, never a deadline or a value the game gets).
+Section 7: scheduler.cpp is a file that khorne-hub changed in mh4n/ (AccountNowNs is his: native 4115c4e does not have it). The tree built
+from this folder is a MODIFIED version of his material, under GPL-3.0-or-later with the additional terms of section 7 (ADDITIONAL-TERMS in
+this folder): it is not the official version and it is not made or endorsed by khorne-hub. Checklist: README.md.
+
+diff --git a/native/src/kernel/scheduler.cpp b/native/src/kernel/scheduler.cpp
+index 60d02d6..f57958e 100644
+--- a/native/src/kernel/scheduler.cpp
++++ b/native/src/kernel/scheduler.cpp
+@@ -955,7 +955,13 @@ s64 GuestScheduler::AccountNowNs() {
+ #if defined(__aarch64__)
+     if (account_counter_mult_ != 0) {
+         u64 ticks;
++#if defined(__SWITCH__)
++        // Horizon lets user code read only the physical counter (CNTPCT_EL0, what libnx's armGetSystemTick and so the steady
++        // clock read there): a read of CNTVCT_EL0 traps (EC 0x18). Same frequency (CNTFRQ_EL0), so the multiplier holds.
++        asm volatile("mrs %0, cntpct_el0" : "=r"(ticks));
++#else
+         asm volatile("mrs %0, cntvct_el0" : "=r"(ticks));
++#endif
+         return static_cast<s64>((static_cast<unsigned __int128>(ticks) * account_counter_mult_) >> 32);
+     }
+ #endif

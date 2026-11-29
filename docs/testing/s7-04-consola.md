@@ -1,6 +1,6 @@
 # S7-04: la sesión única de consola. G1 y S6-11 con la base mh4n, y la primera imagen
 
-Estado: los NRO de S7-02 están **compilados y enlazados en la PC; nada corrió en la consola.** Este documento es el guion de la sesión de consola de la tarea S7-04 de [ADR-005](../decisions/ADR-005-port-runtime-nativo-horizon.md) (etapa 2, opción N2): lo mismo que las sesiones de [S6-09](s6-09-g1-consola.md) y [S6-11](s6-11-audio-entrada.md), ahora sobre el `mh4n/` de 4u-native (khorne-hub), **más la primera imagen**: el *renderer* de 4u-native dibuja el juego y lo muestra en el panel de la Switch por el `swapchain/` y el `present/` de `native` sobre una superficie de VI con NXVK (nada de OpenGL). Parches `0050`–`0055` de [`runtime/switch_native/patches-mh4n`](../../runtime/switch_native/patches-mh4n/README.md); la receta, en [native-switch-build-mh4n](../platform/native-switch-build-mh4n.md).
+Estado: **ejecutado en la consola el 29 de noviembre de 2026 (E95–E98); los resultados están [al final](#resultados-29-de-noviembre).** Los NRO que corrieron al final llevan los arreglos de la sesión (`0036`, `0056`–`0058`). Este documento es el guion de la sesión de consola de la tarea S7-04 de [ADR-005](../decisions/ADR-005-port-runtime-nativo-horizon.md) (etapa 2, opción N2): lo mismo que las sesiones de [S6-09](s6-09-g1-consola.md) y [S6-11](s6-11-audio-entrada.md), ahora sobre el `mh4n/` de 4u-native (khorne-hub), **más la primera imagen**: el *renderer* de 4u-native dibuja el juego y lo muestra en el panel de la Switch por el `swapchain/` y el `present/` de `native` sobre una superficie de VI con NXVK (nada de OpenGL). Parches `0050`–`0055` de [`runtime/switch_native/patches-mh4n`](../../runtime/switch_native/patches-mh4n/README.md); la receta, en [native-switch-build-mh4n](../platform/native-switch-build-mh4n.md).
 
 Los créditos de la sección 7 salen en las primeras líneas de cada NRO (khorne-hub y su página oficial; «MH4 Genesis (modified)»). No los toques.
 
@@ -22,11 +22,16 @@ Todos son privados (llevan el código del juego): quedan en `artifacts/S7-02-202
 
 (Los mismos hashes están en `SHA256SUMS` de la carpeta y de cada subcarpeta.)
 
+**Los que corrieron al final**, en `artifacts/S7-04-20261129/`:
+- `g1rt/send/dekopon-game.nro` es `fbc06705…`, con `0036`;
+- `view/send/dekopon-game.nro` es `9637cffb…`, con `0036` y `0056`–`0058`;
+- `g1` es el de S7-02, `e7ebf890…`. Su camino determinista no pasa por ninguno de los arreglos.
+
 ## Antes de la sesión
 
-Nada nuevo en la SD: la carpeta del juego, `userbase/` y `g1/G1.txt` son las de S6-09 y S6-11. Las carpetas de usuario que usan los NRO las crean ellos copiando `userbase/` (`--fresh-user`); esta vez con letras nuevas, para no depender de que el borrado de una carpeta existente ande: **`user-h`** (G1 determinista), **`user-i`** (audio), **`user-j`** (entrada), **`user-k`** (la imagen, caché fría), **`user-l`** (la imagen, caché tibia) y **`user-m`** (la imagen con el *renderer* en un hilo propio, opcional). Las de S6-09 y S6-11 (`user-a` a `user-g`) no se tocan.
+Nada nuevo en la SD: la carpeta del juego, `userbase/` y `g1/G1.txt` son las de S6-09 y S6-11. La carpeta de usuario la crea el NRO copiando `userbase/` (`--fresh-user`). Por pedido del director, para no acumular archivos en la SD, todas las corridas usan **una sola carpeta, `user-h`**: `--fresh-user` la borra y la vuelve a copiar, y en la consola eso tarda ~150 ms (E95). Las de S6-09 y S6-11 (`user-a` a `user-g`) y la `user-i` de un intento de hoy quedan en la SD, con ~35 KB cada una; se pueden borrar por MTP.
 
-Los NRO crean solos, con `mkdir`, `sdmc:/switch/mh4g/native/cache/` (la caché de *pipelines* y de SPIR-V, que **se queda** entre corridas: es lo que hace que la segunda vez sea rápida) y `sdmc:/switch/mh4g/native/shots/` (las capturas). Hay espacio de sobra: las capturas pesan ~0,5 MB cada par; la caché, decenas de MB.
+Los NRO crean solos, con `mkdir`, `sdmc:/switch/mh4g/native/cache/` (la caché de *pipelines* y de SPIR-V, que **se queda** entre corridas: es lo que hace que la segunda vez sea rápida) y `sdmc:/switch/mh4g/native/shots/` (las capturas). Las capturas van todas a `shots/view/`, con el mismo intervalo (`f500`), así que cada corrida pisa a la anterior. Hay espacio de sobra: las capturas pesan ~0,5 MB cada par; la caché, unos pocos MB.
 
 Volumen de la consola a mitad (el audio sale por los parlantes en portátil). **Portátil**, siempre: el panel es de 1280×720.
 
@@ -34,7 +39,7 @@ Volumen de la consola a mitad (el audio sale por los parlantes en portátil). **
 
 | Paso | Qué hacés vos | Qué manda el agente | Tiempo |
 |---|---|---|---|
-| 0 | Encendé el *hotspot* de la PC y conectá la Switch **en portátil**, con el reposo en «Nunca». hbmenu **en modo aplicación**: mantené **R** al abrir un juego desde HOME (el Álbum abre el modo *applet*, que no alcanza). **Y** (netloader). Avisale al agente | — | 3 min |
+| 0 | Encendé el *hotspot* de la PC y conectá la Switch **en portátil**, con el reposo en «Nunca». **Si hbmenu quedó suspendido de otra sesión, cerralo primero:** HOME, **X** sobre el ícono, **Cerrar**. Mantener **R** sobre un software suspendido sólo lo reanuda, y el NRO recibe el *heap* sucio de los anteriores (E95). hbmenu **en modo aplicación**: mantené **R** al abrir un juego desde HOME (el Álbum abre el modo *applet*, que no alcanza). **Y** (netloader). Avisale al agente | — | 3 min |
 | 1 | **G1 determinista ×1 en frío** (el control). No toques nada | la línea **(1)** | ~4 min |
 | 2 | **Audio.** Cerrá el juego desde HOME, abrí hbmenu con **R**, **Y**. No toques nada: escuchá cortes, chasquidos, tartamudeo, velocidad rara, o que no suene nada | la línea **(2a)** | ~3 min |
 | 3 | **Entrada.** Cerrar, **R**, **Y**. Cuando lleguen líneas `INPUT`, apretá lo de la lista de S6-11 (un botón por vez, medio segundo cada uno), y el combo de salida al final ([la lista](s6-11-audio-entrada.md#qué-apretar-en-la-prueba-b-en-este-orden)) | la línea **(2b)** | ~4 min |
@@ -55,34 +60,34 @@ Si algo se cuelga: mantené HOME, cerrá el software y seguí desde ese paso. Si
 nxlink -a <IP> -s --args "--fresh-user switch/mh4g/native/userbase switch/mh4g/native/user-h switch/mh4g/native/game --code static --user switch/mh4g/native/user-h --frames 1700 --input-file switch/mh4g/native/g1/G1.txt --trace-svc switch/mh4g/native/logs/svc.txt --trace-ipc switch/mh4g/native/logs/ipc.txt --trace-ipc-full --state-trace switch/mh4g/native/logs/state.txt --observable switch/mh4g/native/g1/observable.txt --perf-log switch/mh4g/native/logs/perf.csv --deterministic" dekopon-game.nro
 ```
 
-**(2a) Audio** (NRO de `g1rt/send/`; la línea de S6-11 (a) con `user-i`):
+**(2a) Audio** (NRO de `g1rt/send/`; la línea de S6-11 (a) con `user-h`):
 
 ```
-nxlink -a <IP> -s --args "--fresh-user switch/mh4g/native/userbase switch/mh4g/native/user-i switch/mh4g/native/game --code static --user switch/mh4g/native/user-i --frames 5400 --input-file switch/mh4g/native/g1/G1.txt --observable switch/mh4g/native/g1/observable.txt --play --audio-print 300" dekopon-game.nro
+nxlink -a <IP> -s --args "--fresh-user switch/mh4g/native/userbase switch/mh4g/native/user-h switch/mh4g/native/game --code static --user switch/mh4g/native/user-h --frames 5400 --input-file switch/mh4g/native/g1/G1.txt --observable switch/mh4g/native/g1/observable.txt --play --audio-print 300" dekopon-game.nro
 ```
 
-**(2b) Entrada** (el mismo NRO `g1rt`; la línea de S6-11 (b) con `user-j`, sin *script*):
+**(2b) Entrada** (el mismo NRO `g1rt`; la línea de S6-11 (b) con `user-h`, sin *script*):
 
 ```
-nxlink -a <IP> -s --args "--fresh-user switch/mh4g/native/userbase switch/mh4g/native/user-j switch/mh4g/native/game --code static --user switch/mh4g/native/user-j --frames 7000 --observable switch/mh4g/native/g1/observable.txt --play --input-dump 300 --input-dump-changes" dekopon-game.nro
+nxlink -a <IP> -s --args "--fresh-user switch/mh4g/native/userbase switch/mh4g/native/user-h switch/mh4g/native/game --code static --user switch/mh4g/native/user-h --frames 7000 --observable switch/mh4g/native/g1/observable.txt --play --input-dump 300 --input-dump-changes" dekopon-game.nro
 ```
 
-**(3a) La primera imagen, caché fría** (NRO de `view/send/`). `--view` es `--gpu native-display --display` (sólo lo entiende el NRO); `--play` es el audio y la entrada de la consola; `--pipeline-dir` pone la caché en la SD; `--pipeline-wait` hace que un dibujo cuyo *pipeline* todavía no está lo espere (la imagen sale **correcta desde el primer cuadro**, a costa de que el juego se frene en cada *shader* nuevo; sin eso, esos dibujos se omiten hasta que un hilo los compila); `--shots` guarda las dos pantallas cada 250 cuadros del juego (`f0000250_top.ppm`, `f0000250_bottom.ppm`...: PPM, 400×240 y 320×240):
+**(3a) La primera imagen, caché fría** (NRO de `view/send/`). `--view` es `--gpu native-display --display` (sólo lo entiende el NRO); `--play` es el audio y la entrada de la consola; `--pipeline-dir` pone la caché en la SD; `--pipeline-wait` hace que un dibujo cuyo *pipeline* todavía no está lo espere (la imagen sale **correcta desde el primer cuadro**, a costa de que el juego se frene en cada *shader* nuevo; sin eso, esos dibujos se omiten hasta que un hilo los compila); `--shots` guarda las dos pantallas cada 500 cuadros del juego (`f0000500_top.ppm`, `f0000500_bottom.ppm`...: PPM, 400×240 y 320×240), siempre en `shots/view`:
 
 ```
-nxlink -a <IP> -s --args "--fresh-user switch/mh4g/native/userbase switch/mh4g/native/user-k switch/mh4g/native/game --code static --user switch/mh4g/native/user-k --frames 4000 --input-file switch/mh4g/native/g1/G1.txt --observable switch/mh4g/native/g1/observable.txt --play --view --pipeline-dir switch/mh4g/native/cache --pipeline-wait --shots switch/mh4g/native/shots/k --shot-every f250" dekopon-game.nro
+nxlink -a <IP> -s --args "--fresh-user switch/mh4g/native/userbase switch/mh4g/native/user-h switch/mh4g/native/game --code static --user switch/mh4g/native/user-h --frames 4000 --input-file switch/mh4g/native/g1/G1.txt --observable switch/mh4g/native/g1/observable.txt --play --view --pipeline-dir switch/mh4g/native/cache --pipeline-wait --shots switch/mh4g/native/shots/view --shot-every f500" dekopon-game.nro
 ```
 
 **(3b) La imagen, caché tibia** (el mismo NRO `view`; sin `--pipeline-wait`, que es como va a andar el juego de verdad: un dibujo sin su *pipeline* se omite y la caché de la corrida anterior ya los tiene casi todos; `--frames 6000` para ver el título un rato largo):
 
 ```
-nxlink -a <IP> -s --args "--fresh-user switch/mh4g/native/userbase switch/mh4g/native/user-l switch/mh4g/native/game --code static --user switch/mh4g/native/user-l --frames 6000 --input-file switch/mh4g/native/g1/G1.txt --observable switch/mh4g/native/g1/observable.txt --play --view --pipeline-dir switch/mh4g/native/cache --shots switch/mh4g/native/shots/l --shot-every f500" dekopon-game.nro
+nxlink -a <IP> -s --args "--fresh-user switch/mh4g/native/userbase switch/mh4g/native/user-h switch/mh4g/native/game --code static --user switch/mh4g/native/user-h --frames 6000 --input-file switch/mh4g/native/g1/G1.txt --observable switch/mh4g/native/g1/observable.txt --play --view --pipeline-dir switch/mh4g/native/cache --shots switch/mh4g/native/shots/view --shot-every f500" dekopon-game.nro
 ```
 
 **(3c) El *renderer* en su propio hilo** (opcional; probado en la PC con *lavapipe*: corre y sale 0; el mismo NRO; `--render-thread on` saca el dibujo del hilo del planificador, que es el del núcleo 2: el juego y el *renderer* dejan de competir por él; `--render-queue 2` son los cuadros que el juego puede adelantarse):
 
 ```
-nxlink -a <IP> -s --args "--fresh-user switch/mh4g/native/userbase switch/mh4g/native/user-m switch/mh4g/native/game --code static --user switch/mh4g/native/user-m --frames 6000 --input-file switch/mh4g/native/g1/G1.txt --observable switch/mh4g/native/g1/observable.txt --play --view --pipeline-dir switch/mh4g/native/cache --render-thread on --render-queue 2 --shots switch/mh4g/native/shots/m --shot-every f500" dekopon-game.nro
+nxlink -a <IP> -s --args "--fresh-user switch/mh4g/native/userbase switch/mh4g/native/user-h switch/mh4g/native/game --code static --user switch/mh4g/native/user-h --frames 6000 --input-file switch/mh4g/native/g1/G1.txt --observable switch/mh4g/native/g1/observable.txt --play --view --pipeline-dir switch/mh4g/native/cache --render-thread on --render-queue 2 --shots switch/mh4g/native/shots/view --shot-every f500" dekopon-game.nro
 ```
 
 Opciones de la imagen que el agente puede cambiar en una corrida de más (no hacen falta en el guion): `--layout overlay|stacked|side|single|large` (por defecto `large`), `--scale N` (resolución interna, 1 a 10; por defecto 1), `--filter nearest|linear`, `--vsync off`, `--stats SEGUNDOS`, `--present-log ARCHIVO`.
@@ -164,3 +169,24 @@ Pegale al agente las últimas líneas del `nxlink` (y, si la consola se colgó, 
 Prueba (si todo sale): el control de G1 de la base mh4n en la consola, el audio y la entrada de S6-11 con la base nueva, y **la primera imagen**: el *renderer* de 4u-native sobre NXVK en la X1, presentado por el `swapchain/` de `native` sobre VI, con el título en el panel y en las capturas. **No prueba:** el rendimiento (los tiempos de la primera corrida se miden, no se comparan con nada), la corrección del *renderer* más allá del título, la sombra sin *interlock*, las resoluciones internas mayores que 1×, la pantalla táctil sobre el diseño de la imagen, ni el juego más allá del título.
 
 **Lo que ya se vio en la PC (sin consola):** con *lavapipe* (Vulkan por software de la imagen de la PC), G1 hasta los 1750 cuadros con `--gpu native-display` dibuja el título («Monster Hunter 4 Ultimate», fondo turquesa) y la composición de 1280×720 con este diseño queda como se describe arriba; las capturas están en `artifacts/S7-02-20261129/pc-view/` (privadas: derivan del título). Sólo prueba que el *renderer* y la presentación están bien conectados y que el diseño es el que se quiere; nada de rendimiento.
+
+## Resultados (29 de noviembre)
+
+Una sola sesión, del paso 0 al 7, con la consola de E06 en portátil y conectada por el *hotspot*. El detalle está en [E95–E98](../EXPERIMENTOS.md). Hubo cuatro fallas que la PC no da. Las cuatro se diagnosticaron y se arreglaron en la misma sesión ([troubleshooting](../troubleshooting/horizon-cierre-sin-volcado-2168-0001.md)).
+
+| Paso | Resultado |
+|---|---|
+| 1 · G1 determinista (`g1` `e7ebf890`) | El primer intento falló por el *heap* heredado de una sesión anterior. **En frío**, SVC `083bb72d`, IPC `221f8e01` y estado `3263684a`, **iguales a E92**; `EXIT status=0` (E95) |
+| 2 · Audio (`g1rt`) | `a662f9b3` cayó por la lectura de `CNTVCT_EL0`, que se arregló con `0036`. **`fbc06705`** dio 131 s de sonido, con el lado de la consola perfecto y 3 *underruns* en el arranque y las cargas, ninguno en el título. El director lo escuchó bien (E96) |
+| 3 · Entrada | Los 16 botones, las palancas hasta ±156, el táctil y el combo de salida; `EXIT status=0` (E96) |
+| 4 · La imagen, caché fría (`view`) | La primera presentación cayó por `present_wait` (`0056`). Después, el cierre sin volcado por `pthread_detach` (`0058`; antes se probó `0057`). **`9637cffb`** dio `EXIT status=0`, y el director vio **el título en el panel, «perfecto»**. Fueron 5227 cuadros presentados, con 1–2 ms de GPU a 1× y 27 *pipelines*, y el juego nunca se frenó (E97) |
+| 5 · La imagen, caché tibia | 21 *pipelines* desde la caché en 43 ms, y 9084 presentados con 14 perdidos. La GPU, con mediana de 1,29 ms. 12 *underruns*. «Se vio bien y más rápido» (E98) |
+| 6 · El *renderer* en su hilo | 9046 presentados. **6 *underruns***, la mitad. 4 *pipelines* de la lista quedan atascados, sin dibujos omitidos después de los 20 s (E98) |
+| 7 · Cierre | Las 11 capturas de la SD están en `artifacts/S7-04-20261129/shots/` (privadas), y en PNG en `shots-png/`. En el cuadro 1000 está el logo de CAPCOM, y en el 2000 en adelante, el título con «ver 1.1» arriba y «PRESS A» abajo. El *hotspot* se apaga |
+
+**Criterio de S7-04: se cumple.** Los hashes de E92 en el control, los contadores de audio sin cortes en el título, el volcado de entrada con cada botón, y el título en el panel y en las capturas.
+
+**Pendiente:**
+- los *underruns* del título con el *renderer* en el núcleo 2;
+- la lista atascada con `--render-thread on`;
+- recompilar `g1` y `g1rt` con la serie completa.

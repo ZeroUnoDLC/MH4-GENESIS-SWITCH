@@ -1,0 +1,33 @@
+S7-04 / 0056 (new in this folder; applies after 0054): on Horizon the presenter does not use VK_KHR_present_wait.
+NXVK's VI swapchain (src/vulkan/wsi/wsi_switch.c of the driver) sets no wait_for_present, unlike Mesa's other WSI platforms
+(display, headless, wayland, x11), while NVK offers KHR_present_wait and KHR_present_wait2 unconditionally. native's presenter
+picks VK_KHR_present_wait to know when each frame was shown, so its first vkWaitForPresentKHR reached Mesa's wsi_WaitForPresentKHR,
+which calls swapchain->wait_for_present (a null pointer; the assert is off in a release build): an instruction abort at pc 0 on the
+console, right after "presenter: swapchain 1280x720 ... made" (lr in Presenter::Impl::PresentToWindow, from
+VkSwapchain::WaitForPresent). horizon_display (0054) now makes the presenter with TestHooks::disable_present_wait on Horizon: the
+display time is chosen as if the device had no present wait. FIFO paces the frames the same; only the time each frame was shown
+is not measured. The PC build (lavapipe, offscreen target) does not change: an offscreen target never used present wait.
+Section 7: horizon_display is a new module of ours (0054), not a file of khorne-hub's. The tree built from this folder is a MODIFIED
+version of his material, under GPL-3.0-or-later with the additional terms of section 7 (ADDITIONAL-TERMS in this folder): it is not
+the official version and it is not made or endorsed by khorne-hub. Checklist: README.md.
+
+--- a/native/src/horizon_display/horizon_display.cpp
++++ b/native/src/horizon_display/horizon_display.cpp
+@@ -344,7 +344,16 @@
+ #else
+     const swapchain::Target target = swapchain::Target::Offscreen(1280, 720);
+ #endif
+-    rhi::Result<std::unique_ptr<swapchain::Presenter>> made = swapchain::Presenter::Create(s.backend, target, layout, presenter_options);
++    // NXVK's VI swapchain (src/vulkan/wsi/wsi_switch.c) has no wait_for_present, unlike Mesa's other WSI platforms, while
++    // NVK offers VK_KHR_present_wait: vkWaitForPresentKHR jumps to a null pointer (S7-04, the first present on the console: pc 0, from
++    // VkSwapchain::WaitForPresent). On Horizon the display time is chosen as if the device had no present wait: FIFO paces
++    // the frames the same; only the time each frame was shown is not measured.
++    swapchain::TestHooks hooks;
++#if defined(__SWITCH__)
++    hooks.disable_present_wait = true;
++#endif
++    rhi::Result<std::unique_ptr<swapchain::Presenter>> made =
++        swapchain::Presenter::Create(s.backend, target, layout, presenter_options, std::move(hooks));
+     if (!made) {
+         return Fail(rt, "the presenter could not be made: " + made.error());
+     }

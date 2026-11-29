@@ -30,6 +30,7 @@ Aplican en orden sobre el árbol `mh4n/` exportado de `cd1b36ed` (`git archive �
 | `0033` fs-per-thread-descriptors | `positioned_file.cpp` suma `base_` al desplazamiento | **Adaptado:** el camino de Horizon conserva esa línea antes del `lseek` del descriptor del hilo. |
 | `0034` threads-off-the-scheduler-core | `preemption_timer.cpp` e `io.cpp` nombran sus hilos | Contexto desplazado; `horizon_affinity.h` se incluye antes de `mh4n/scheduler.h`. |
 | `0035` gcc15-warnings-in-mh4n-code | `code_host.cpp`, `net/room_server.cpp`, `swkbd_bridge.cpp` | **Nuevo:** tres avisos de GCC 15.2 en código de khorne-hub (un destructor de `thread_local` que devkitA64 no registra; dos falsos positivos de `-Wmaybe-uninitialized`). Sin cambio de comportamiento. |
+| `0036` scheduler-counter-cntpct-on-horizon | `kernel/scheduler.cpp` (`AccountNowNs`, de khorne-hub) | **Nuevo (S7-04, consola):** los contadores del planificador leían `CNTVCT_EL0`, y Horizon atrapa esa lectura (EC 0x18). Ahora se lee `CNTPCT_EL0`, con la misma frecuencia. Sólo en tiempo real (E96). |
 | `0040`–`0043` audio y entrada de la consola | `runner/CMakeLists.txt` sin cambios en ese punto | Aplican igual. |
 | `0050` renderer-horizon-memory-and-cores | `gpu/native/process_memory.cpp`, los *pools* de *pipelines*, texturas y decodificación | **Nuevo (S7-02):** Horizon en vez de `sysconf`; los *pools* dimensionados para 3 núcleos y fuera del núcleo 2; `DecodePool` no se destruye (sus hilos esperaban una variable de condición ya destruida). |
 | `0051` renderer-gcc15-warnings | `swapchain/presenter.cpp`, `shader/vertex_shader.cpp`, `fragment/state.cpp`, `native/native_gpu.cpp` | **Nuevo (S7-02):** los 9 avisos de GCC 15.2, corregidos en el código, sin *pragmas*. |
@@ -37,6 +38,9 @@ Aplican en orden sobre el árbol `mh4n/` exportado de `cd1b36ed` (`git archive �
 | `0053` screen-layout-large-mode | `screen_layout` (de `native`) | **Nuevo (S7-02):** `Mode::Large`, la disposición «Large top» de Azahar: arriba a 2,67× y abajo a 0,67× en 1280×720. |
 | `0054` horizon-display-module | ninguno: módulo nuevo | **Nuevo (S7-02):** `horizon_display`, que crea la superficie VI, el dispositivo y el presentador de `native`, y muestra una línea por segundo. |
 | `0055` runner-renderer-nxvk-link-and-entry | `runner/CMakeLists.txt` y la entrada | **Nuevo (S7-02):** enlaza NXVK; agrega `--view` y las carpetas de capturas y de la caché de *pipelines* en la SD. |
+| `0056` presenter-no-present-wait-on-vi | ninguno: el módulo de `0054` | **Nuevo (S7-04, consola):** el `wsi_switch.c` de NXVK no define `wait_for_present`, pero NVK anuncia `KHR_present_wait`, y `vkWaitForPresentKHR` saltaba a 0. En Horizon el presentador se crea con `disable_present_wait` (E97). |
+| `0057` runner-thread-stacks-on-horizon | `runner/CMakeLists.txt` (el bloque de Horizon) | **Nuevo (S7-04, consola):** `-Wl,--wrap=pthread_create`. Todo hilo creado sin tamaño de pila, como los de `std::thread` y los de Mesa, recibe 2 MiB en vez de los 128 KiB de libnx. Fue una hipótesis equivocada para la falla de E97, pero se conserva. |
+| `0058` runner-thread-detach-on-horizon | ninguno: `switch_entry.cpp` | **Nuevo (S7-04, consola):** libnx 4.12 no define `__syscall_thread_detach`, y `std::thread::detach` lanzaba una excepción que terminaba en `std::terminate` y en la salida a hbloader. Ahora un hilo recolector une los hilos soltados cuando terminan. Cubre los 8 `detach()` de khorne-hub (E97). |
 
 ## Lista de cumplimiento (`ADDITIONAL-TERMS`, texto en inglés de `cd1b36ed`)
 

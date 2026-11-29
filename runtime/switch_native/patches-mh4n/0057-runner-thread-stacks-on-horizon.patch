@@ -1,0 +1,71 @@
+S7-04 / 0057 (new in this folder; applies after 0055): threads made without a stack size get 2 MiB on Horizon, not libnx's 128 KiB.
+libnx's __syscall_thread_create gives 128 KiB to a thread whose attributes name no stack size, and every std::thread is made so
+(libstdc++ passes no attributes), as are Mesa's (thrd_create). Linux gives 8 MiB and Android about 1 MiB. On the console, the first
+view run that got past the presenter (0056) died right after the renderer's "[mem] texture budget" line, with no report from the
+hook of 0032 and straight to the HOME menu: the next step is the pipeline check, a std::thread that compiles GLSL with glslang and
+builds a graphics pipeline with NXVK (native_gpu.cpp, check_thread_), and an overflowed stack leaves the kernel no room for the
+exception's context. The program now links with -Wl,--wrap=pthread_create (runner/CMakeLists.txt, the Horizon block of 0030), and
+switch_entry.cpp's __wrap_pthread_create gives kThreadStack (2 MiB) to a thread whose attributes name no size; a thread that asks
+for a size keeps it. In the view ELF the only callers of the wrapper are std::thread::_M_start_thread and Mesa's thrd_create, and
+the only caller of the real pthread_create is the wrapper. The PC build does not change (MH4N_SWITCH only).
+Section 7: switch_entry.cpp is ours (0030); runner/CMakeLists.txt is a file of khorne-hub's mh4n/ tree, changed here only in the
+Horizon block our series adds. The tree built from this folder is a MODIFIED version of his material, under GPL-3.0-or-later with the
+additional terms of section 7 (ADDITIONAL-TERMS in this folder): it is not the official version and it is not made or endorsed by
+khorne-hub. Checklist: README.md.
+
+--- a/native/runner/CMakeLists.txt
++++ b/native/runner/CMakeLists.txt
+@@ -112,6 +112,8 @@
+         "-Wl,--whole-archive" ${nx_whole_archives} "-Wl,--no-whole-archive"
+         "-Wl,--start-group" -lnx -lc -lm -lstdc++ -pthread "-Wl,--end-group")
+     endif()
++    # S7-04: every pthread_create goes through switch_entry.cpp's __wrap_pthread_create (the thread stacks: 128 KiB is libnx's default).
++    target_link_options(mh4u_native_runner_nx PRIVATE "-Wl,--wrap=pthread_create")
+     nx_generate_nacp(OUTPUT mh4u_native_runner.nacp NAME "MH4 Genesis (modified)" AUTHOR "MH4 Genesis" VERSION "S7-02")
+     nx_create_nro(mh4u_native_runner_nx
+         OUTPUT "${CMAKE_BINARY_DIR}/bin/mh4u_native_runner.nro"
+--- a/native/runner/switch_entry.cpp
++++ b/native/runner/switch_entry.cpp
+@@ -37,6 +37,7 @@
+ #endif
+ 
+ #include <dirent.h>
++#include <pthread.h>
+ #include <sys/stat.h>
+ #include <unistd.h>
+ 
+@@ -58,6 +59,34 @@
+ #include "../src/common/horizon_affinity.h"
+ #include "mh4n/host_thread_name.h"
+ 
++// S7-04: libnx gives a thread made without a stack size 128 KiB (__syscall_thread_create), and every std::thread is made so
++// (libstdc++ passes no attributes). Linux gives 8 MiB and Android about 1 MiB, and the code here was written for them: glslang's
++// parser and the driver's shader compiler (NXVK) run on the renderer's threads (the pipeline check, the pipeline workers), and on
++// the console the first of them died with no report, straight to the HOME menu (an overflowed stack: the kernel has nowhere to put
++// the exception's context, so the hook of 0032 never runs). -Wl,--wrap=pthread_create (runner/CMakeLists.txt) sends every
++// pthread_create of the program here, NXVK's own threads included (Mesa's thrd_create); a thread whose attributes name no size gets
++// kThreadStack, one that asks for a size keeps it.
++extern "C" int __real_pthread_create(pthread_t* thread, const pthread_attr_t* attr, void* (*start)(void*), void* arg);
++extern "C" int __wrap_pthread_create(pthread_t* thread, const pthread_attr_t* attr, void* (*start)(void*), void* arg) {
++    constexpr std::size_t kThreadStack = std::size_t{2} << 20;
++    std::size_t size = 0;
++    if (attr != nullptr && pthread_attr_getstacksize(attr, &size) == 0 && size != 0) {
++        return __real_pthread_create(thread, attr, start, arg);
++    }
++    pthread_attr_t sized;
++    if (attr != nullptr) {
++        sized = *attr;
++    } else {
++        pthread_attr_init(&sized);
++    }
++    pthread_attr_setstacksize(&sized, kThreadStack);
++    const int result = __real_pthread_create(thread, &sized, start, arg);
++    if (attr == nullptr) {
++        pthread_attr_destroy(&sized);
++    }
++    return result;
++}
++
+ extern "C" void mh4n_horizon_arena_report(char* out, std::size_t capacity);
+ extern "C" bool mh4n_horizon_arena_shutdown();
+ extern "C" std::size_t mh4n_horizon_devices_report(char* out, std::size_t capacity);

@@ -166,3 +166,30 @@ Que NXVK sostenga los parches 13–24 de plume y las capacidades que el *rendere
 ### NRO (privados)
 
 `artifacts/S7-02-20261129/{g1,g1rt,view}/send/dekopon-game.nro` y `SHA256SUMS`: `g1` 121 673 925 B `e7ebf890…`, `g1rt` 121 227 461 B `a662f9b3…`, `view` 140 306 629 B `f79136ab…` (los hashes completos, en la carpeta y en [el guion](../testing/s7-04-consola.md)). **No se enviaron a la consola.**
+
+## S7-04: lo que dijo la consola
+
+La sesión de S7-04 ([guion y resultados](../testing/s7-04-consola.md), E95–E98) contestó lo que la sección anterior dejaba abierto:
+- **NXVK con plume:** sostiene el *renderer* hasta el título. El dispositivo sale en 45 ms y el *swapchain* sobre VI, en 562 ms. La presentación desde un hilo que no es el principal anda.
+- **Los *pipelines* en frío:** con un hilo en el A57, 27 *pipelines* hasta el título. El más lento tardó 28,6 s, detrás del *ubershader*, sin frenar el juego. Con la caché, 43 ms.
+- **Las texturas:** 192 MB alcanzan para el título de sobra (11 MB usados).
+- **Lo que no se probó:** la sombra sin *interlock*, el toque sobre el diseño y todo lo que viene después del título.
+
+Hicieron falta cuatro parches nuevos, por fallas que sólo da la consola ([troubleshooting](../troubleshooting/horizon-cierre-sin-volcado-2168-0001.md)):
+
+| Parche | Qué |
+|---|---|
+| `0036` | `CNTPCT_EL0` en vez de `CNTVCT_EL0` en los contadores del planificador, porque Horizon atrapa la lectura del contador virtual |
+| `0056` | Sin `present_wait` en VI: el `wsi_switch.c` de NXVK no tiene `wait_for_present` |
+| `0057` | Pilas de 2 MiB para los hilos sin tamaño, con `-Wl,--wrap=pthread_create`, en vez de los 128 KiB de libnx |
+| `0058` | `__syscall_thread_detach`, que libnx 4.12 no define: sin él, `std::thread::detach` termina el programa |
+
+**La serie completa** (35 parches) aplica en orden sobre un `cd1b36ed` limpio, y el árbol que sale es idéntico al del volumen `mh4g-s7`, con el que se compilaron los NRO. Se comprobó con `git apply` y `diff -r`.
+
+**`tools/s6_native.sh runner-nro`** borra ahora el ELF y el NRO antes de ninja. El ELF toma los módulos con banderas de enlace, sin arista en ninja, así que una biblioteca recompilada dejaba el NRO viejo con el mismo hash.
+
+**NRO (privados), en `artifacts/S7-04-20261129/`:**
+- `g1rt/send/dekopon-game.nro`: `fbc06705…`, con `0036`;
+- `view/send/dekopon-game.nro`: `9637cffb…`, con `0036` y `0056`–`0058`.
+
+`g1` sigue siendo el de S7-02. Los tres hay que recompilarlos con la serie completa (pendiente de S7-04).
