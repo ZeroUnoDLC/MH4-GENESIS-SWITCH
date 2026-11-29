@@ -1,0 +1,296 @@
+S7-01 (ADR-005, option N2): this is runtime/switch_native/patches/0042-horizon-input-source-pad-touch.patch of stage 1 rebased onto the mh4n/ folder of
+4u-native cd1b36ed (khorne-hub), after the lower-numbered patches of this folder. Where the stage-1 text below says `native` 4115c4e,
+read that tree. Unchanged: it applies as it is (offsets only).
+Section 7: it touches no file that khorne-hub changed, but it applies to a tree that is a modified version of his work (README.md).
+
+S6-11 / 0042: `--input-source horizon`, the Horizon input source (padUpdate + touch).
+Files: native/src/horizon_devices/{horizon_input.cpp,CMakeLists.txt}. Horizon only (MH4N_SWITCH).
+At each change of the game's frame counter (Runtime::OnFrame, D59: the game sees a change only between two frames) the console is
+read once and latched: padInitializeDefault/padUpdate (handheld and player 1; buttons, both sticks) and hidGetTouchScreenStates
+(first finger), mapped by input_map (0040). Sample answers with the latched state. Six-axis: not read (accel and gyro stay 0).
+- `--input-dump N` prints one `INPUT f=<frame> buttons=... circle=(x,y) cstick=(x,y) touch=down(x,y) raw_touch=(rx,ry of 1280x720)`
+  line every N game frames; `--input-dump-changes` prints one whenever what is read changes (marked `*`).
+- With --input / --input-file the script source is made as well (before ours, so its frame subscription runs first) and its presses
+  are ORed with the live ones: the G1 script takes the game to the title while the director's hands stay free.
+- With --deterministic nothing is read from the console: the script alone, if there is one.
+- Holding ZL+ZR+L+R+(+)+(-) asks the runtime to exit with status 0 (RequestExit), so the end-of-run report prints without HOME.
+- The report: frames read, changes, the buttons seen, the largest stick deflection, and the range of the touch in raw and bottom
+  screen coordinates.
+
+diff --git a/native/src/horizon_devices/CMakeLists.txt b/native/src/horizon_devices/CMakeLists.txt
+index f5d3f16..220df5f 100755
+--- a/native/src/horizon_devices/CMakeLists.txt
++++ b/native/src/horizon_devices/CMakeLists.txt
+@@ -6,7 +6,7 @@
+ # included as "horizon_devices/<name>.h".
+ set(horizon_devices_sources audio_pump.cpp input_map.cpp)
+ if (MH4N_SWITCH)
+-    list(APPEND horizon_devices_sources horizon_audio.cpp)
++    list(APPEND horizon_devices_sources horizon_audio.cpp horizon_input.cpp)
+ endif()
+ mh4n_module(
+     SOURCES ${horizon_devices_sources}
+diff --git a/native/src/horizon_devices/horizon_input.cpp b/native/src/horizon_devices/horizon_input.cpp
+new file mode 100755
+index 0000000..8fc1c65
+--- /dev/null
++++ b/native/src/horizon_devices/horizon_input.cpp
+@@ -0,0 +1,258 @@
++// MH4 Genesis S6-11 (ADR-005): `--input-source horizon`, the input source of the Horizon runner. Horizon only.
++//
++// Each time the game's frame counter changes (Runtime::OnFrame, D59: the game sees a change only between two of
++// its frames, as with the live source) this reads the console once and latches what the game will see:
++// padUpdate / PadState for the buttons and both sticks (handheld and the first controller), and the touch
++// screen (hidGetTouchScreenStates) mapped to the bottom screen (input_map.h: the whole panel for now). Sample
++// answers with the latched state, so every read of one frame agrees. The six-axis sensor is not read yet
++// (input_map.h, TODO(S6-11b)); accel and gyro stay 0.
++//
++// A scripted boot can ride on top: with --input / --input-file the script source is made as well and its
++// presses are ORed with the live ones (the G1 script's eight taps of A take the game to the title while the
++// director's hands stay free to press things). With --deterministic nothing live is read: only the script,
++// if there is one, so the golden runs do not depend on the console's controls.
++//
++// Options (scope runner):
++//   --input-source horizon   this source
++//   --input-dump N           every N game frames print the state read from the console, one INPUT line to stdout
++//   --input-dump-changes     also print a line whenever the state read changes
++// A held ZL+ZR+L+R+(+)+(-) quits cleanly (exit status 0) so that the end-of-run report (and the audio report) are
++// printed without HOME.
++#if defined(__SWITCH__)
++
++#include <switch.h>
++
++#include <algorithm>
++#include <cstdio>
++#include <cstdlib>
++#include <memory>
++#include <string>
++
++#include "horizon_devices/horizon_devices.h"
++#include "horizon_devices/input_map.h"
++#include "mh4n/host.h"
++#include "mh4n/log.h"
++#include "mh4n/options.h"
++#include "mh4n/registry.h"
++#include "mh4n/runtime.h"
++
++namespace mh4n::horizon_devices {
++
++namespace {
++
++constexpr const char* kLog = "InputHorizon";
++
++static_assert(kNpadA == HidNpadButton_A && kNpadB == HidNpadButton_B && kNpadX == HidNpadButton_X && kNpadY == HidNpadButton_Y);
++static_assert(kNpadStickL == HidNpadButton_StickL && kNpadStickR == HidNpadButton_StickR);
++static_assert(kNpadL == HidNpadButton_L && kNpadR == HidNpadButton_R && kNpadZL == HidNpadButton_ZL && kNpadZR == HidNpadButton_ZR);
++static_assert(kNpadPlus == HidNpadButton_Plus && kNpadMinus == HidNpadButton_Minus);
++static_assert(kNpadLeft == HidNpadButton_Left && kNpadUp == HidNpadButton_Up && kNpadRight == HidNpadButton_Right &&
++              kNpadDown == HidNpadButton_Down);
++
++std::string g_report;  // set when the run ends, read by the entry after Boot returns
++
++class HorizonInput final : public InputSource {
++public:
++    HorizonInput(Runtime& rt, std::unique_ptr<InputSource> script, s64 dump_every, bool dump_changes)
++        : rt_(rt), script_(std::move(script)), dump_every_(dump_every), dump_changes_(dump_changes) {
++        padConfigureInput(1, HidNpadStyleSet_NpadStandard);
++        padInitializeDefault(&pad_);
++        hidInitializeTouchScreen();
++    }
++
++    InputState Sample(u64 tick) override {
++        rt_.PollFrame();  // a change of the frame counter is latched before this sample is answered
++        if (script_ == nullptr) {
++            return live_;
++        }
++        return Overlay(live_, script_->Sample(tick));
++    }
++
++    void OnFrame(u32 frame) {
++        Read();
++        ++frames_;
++        if (!(live_ == last_)) {
++            ++changes_;
++        }
++        const bool changed = !(live_ == last_) || raw_touch_ != last_raw_touch_;
++        if ((dump_changes_ && changed) || (dump_every_ > 0 && frame % static_cast<u32>(dump_every_) == 0)) {
++            Dump(frame, changed);
++        }
++        last_ = live_;
++        last_raw_touch_ = raw_touch_;
++        if (QuitCombo(held_) && !quit_asked_) {
++            quit_asked_ = true;
++            std::printf("INPUT f=%u quit combo held (ZL+ZR+L+R+Plus+Minus): ending the run\n", frame);
++            rt_.RequestExit(0, "quit combo (ZL+ZR+L+R+Plus+Minus)");
++        }
++    }
++
++    std::string Report() const {
++        char line[320];
++        std::string seen;
++        for (unsigned bit = 0; bit < 16; ++bit) {
++            if ((seen_ & (1ull << bit)) != 0) {
++                static const char* const kNames[16] = {"A", "B", "X", "Y", "StickL", "StickR", "L", "R",
++                                                       "ZL", "ZR", "Plus", "Minus", "Left", "Up", "Right", "Down"};
++                seen += (seen.empty() ? "" : " ");
++                seen += kNames[bit];
++            }
++        }
++        std::snprintf(line, sizeof line,
++                      "mh4n-switch: input: %llu frames read, %llu changes; buttons seen: %s; stick max circle %d cstick %d; ",
++                      static_cast<unsigned long long>(frames_), static_cast<unsigned long long>(changes_), seen.empty() ? "none" : seen.c_str(),
++                      max_circle_, max_cstick_);
++        std::string out = line;
++        if (touch_frames_ == 0) {
++            return out + "touch never\n";
++        }
++        std::snprintf(line, sizeof line, "touch frames %llu (raw x %u..%u y %u..%u -> bottom x %u..%u y %u..%u)\n",
++                      static_cast<unsigned long long>(touch_frames_), touch_raw_min_x_, touch_raw_max_x_, touch_raw_min_y_, touch_raw_max_y_,
++                      touch_min_x_, touch_max_x_, touch_min_y_, touch_max_y_);
++        return out + line;
++    }
++
++private:
++    void Read() {
++        padUpdate(&pad_);
++        held_ = padGetButtons(&pad_);
++        const HidAnalogStickState left = padGetStickPos(&pad_, 0);
++        const HidAnalogStickState right = padGetStickPos(&pad_, 1);
++        HidTouchScreenState touch{};
++        const bool touching = hidGetTouchScreenStates(&touch, 1) != 0 && touch.count > 0;
++
++        live_ = InputState{};
++        live_.buttons = MapButtons(held_);
++        live_.zl = Zl(held_);
++        live_.zr = Zr(held_);
++        const Stick circle = MapStick(left.x, left.y);
++        const Stick cstick = MapStick(right.x, right.y);
++        live_.circle_x = circle.x;
++        live_.circle_y = circle.y;
++        live_.cstick_x = cstick.x;
++        live_.cstick_y = cstick.y;
++        raw_touch_ = {};
++        if (touching) {
++            raw_touch_ = {true, touch.touches[0].x, touch.touches[0].y};
++            const Touch t = MapTouch(touch.touches[0].x, touch.touches[0].y);
++            live_.touch_down = t.down;
++            live_.touch_x = t.x;
++            live_.touch_y = t.y;
++            Note(raw_touch_, t);
++        }
++        seen_ |= held_ & 0xFFFFull;
++        max_circle_ = std::max(max_circle_, std::max(std::abs(int{circle.x}), std::abs(int{circle.y})));
++        max_cstick_ = std::max(max_cstick_, std::max(std::abs(int{cstick.x}), std::abs(int{cstick.y})));
++    }
++
++    struct RawTouch {
++        bool down = false;
++        u32 x = 0;
++        u32 y = 0;
++        friend bool operator==(const RawTouch&, const RawTouch&) = default;
++    };
++
++    void Note(const RawTouch& raw, const Touch& t) {
++        if (touch_frames_ == 0) {
++            touch_raw_min_x_ = touch_raw_max_x_ = raw.x;
++            touch_raw_min_y_ = touch_raw_max_y_ = raw.y;
++            touch_min_x_ = touch_max_x_ = t.x;
++            touch_min_y_ = touch_max_y_ = t.y;
++        }
++        ++touch_frames_;
++        touch_raw_min_x_ = std::min(touch_raw_min_x_, raw.x);
++        touch_raw_max_x_ = std::max(touch_raw_max_x_, raw.x);
++        touch_raw_min_y_ = std::min(touch_raw_min_y_, raw.y);
++        touch_raw_max_y_ = std::max(touch_raw_max_y_, raw.y);
++        touch_min_x_ = std::min<u32>(touch_min_x_, t.x);
++        touch_max_x_ = std::max<u32>(touch_max_x_, t.x);
++        touch_min_y_ = std::min<u32>(touch_min_y_, t.y);
++        touch_max_y_ = std::max<u32>(touch_max_y_, t.y);
++    }
++
++    void Dump(u32 frame, bool changed) const {
++        const std::string text = DescribeInput(live_);
++        if (raw_touch_.down) {
++            std::printf("INPUT f=%u%s %s raw_touch=(%u,%u of 1280x720)\n", frame, changed ? " *" : "", text.c_str(), raw_touch_.x, raw_touch_.y);
++        } else {
++            std::printf("INPUT f=%u%s %s\n", frame, changed ? " *" : "", text.c_str());
++        }
++    }
++
++    Runtime& rt_;
++    std::unique_ptr<InputSource> script_;
++    s64 dump_every_;
++    bool dump_changes_;
++    PadState pad_{};
++    u64 held_ = 0;
++    InputState live_{};
++    InputState last_{};
++    RawTouch raw_touch_{};
++    RawTouch last_raw_touch_{};
++    bool quit_asked_ = false;
++
++    u64 frames_ = 0;
++    u64 changes_ = 0;
++    u64 seen_ = 0;
++    int max_circle_ = 0;
++    int max_cstick_ = 0;
++    u64 touch_frames_ = 0;
++    u32 touch_raw_min_x_ = 0, touch_raw_max_x_ = 0, touch_raw_min_y_ = 0, touch_raw_max_y_ = 0;
++    u32 touch_min_x_ = 0, touch_max_x_ = 0, touch_min_y_ = 0, touch_max_y_ = 0;
++};
++
++// What the runtime owns: it forwards to the shared source, which the frame callbacks and the end-of-run report keep alive.
++class Forwarder final : public InputSource {
++public:
++    explicit Forwarder(std::shared_ptr<HorizonInput> source) : source_(std::move(source)) {}
++    InputState Sample(u64 tick) override { return source_->Sample(tick); }
++
++private:
++    std::shared_ptr<HorizonInput> source_;
++};
++
++std::unique_ptr<InputSource> MakeScript(Runtime& rt) {
++    const Options& options = rt.GetOptions();
++    if (!options.Has("--input") && !options.Has("--input-file")) {
++        return nullptr;
++    }
++    const InputSourceFactory* factory = Registry<InputSourceFactory>::Instance().Find("script");
++    return factory != nullptr ? (*factory)(rt) : nullptr;
++}
++
++std::unique_ptr<InputSource> MakeHorizonInput(Runtime& rt) {
++    const Options& options = rt.GetOptions();
++    // The script is made first: its frame subscription must run before ours (it is how the script knows the frame).
++    std::unique_ptr<InputSource> script = MakeScript(rt);
++    if (options.Has("--deterministic")) {
++        MH4N_LOG(Info, kLog, "--deterministic: the console's controls are not read{}", script ? " (the script alone)" : "");
++        return script;
++    }
++    s64 dump_every = 0;
++    try {
++        dump_every = options.GetInt("--input-dump", 0);
++    } catch (const OptionError& e) {
++        MH4N_LOG(Error, kLog, "bad --input-dump: {}", e.what());
++        rt.RequestExit(2, "bad --input-dump");
++        return nullptr;
++    }
++    auto source = std::make_shared<HorizonInput>(rt, std::move(script), dump_every, options.Has("--input-dump-changes"));
++    rt.OnFrame([source](u32 frame, u64) { source->OnFrame(frame); });
++    rt.OnFinish([source] { g_report = source->Report(); });
++    MH4N_LOG(Info, kLog, "horizon input: pad + touch (the whole 1280x720 panel is the 320x240 bottom screen); quit with ZL+ZR+L+R+Plus+Minus");
++    return std::make_unique<Forwarder>(std::move(source));
++}
++
++MH4N_OPTION("runner", "--input-dump", "N", "with --input-source horizon: every N game frames print the controls read from the console (INPUT lines)");
++MH4N_OPTION("runner", "--input-dump-changes", "", "with --input-source horizon: print an INPUT line whenever the controls read change");
++MH4N_REGISTER(InputSourceFactory, "horizon", [](Runtime& rt) { return MakeHorizonInput(rt); });
++
++}  // namespace
++
++void AppendInputReport(std::string& out) {
++    out += g_report;
++}
++
++}  // namespace mh4n::horizon_devices
++
++#endif  // __SWITCH__

@@ -1,0 +1,370 @@
+S7-01 (ADR-005, option N2): this is runtime/switch_native/patches/0041-horizon-audio-sink-audout.patch of stage 1 rebased onto the mh4n/ folder of
+4u-native cd1b36ed (khorne-hub), after the lower-numbered patches of this folder. Where the stage-1 text below says `native` 4115c4e,
+read that tree. Unchanged: it applies as it is (offsets only).
+Section 7: it touches no file that khorne-hub changed, but it applies to a tree that is a modified version of his work (README.md).
+
+S6-11 / 0041: `--audio horizon`, the Horizon audio sink (audout).
+Files: native/src/horizon_devices/{horizon_audio.cpp,horizon_devices.h,CMakeLists.txt}. Horizon only (MH4N_SWITCH).
+The runtime's `stream` sink (native/src/audio_out) is made by its own factory (so --audio-latency MS, default 40, applies) and the
+device is added behind it: audoutInitialize at the console's rate (48 000 Hz, stereo), 4 buffers of 1024 frames (21.3 ms; 85 ms
+in all), a thread that refills each buffer as audout releases it with an AudioPump (0040). The thread is Dekopon's
+(audio_core/horizon_audio_out.cpp): core 1, priority 38, never locks, allocates or prints. The buffers are zeroed at creation.
+- Counters at the end of the run: refills with several buffers released at once (the device was late), with all four released
+  (silence possible), wait timeouts, worst gap between refills, the stream's queued/pulled/UNDERRUNS/OVERFLOWS/dropped, what the
+  pump discarded after an overflow, the fill at the end, the source frames that came from the game and how many are non-zero (so a
+  silent game cannot pass for a working device), the peak, and the drift factor's range.
+- `--audio-print N`: every N game frames one `AUDIO f=... fill=... underruns=... overflows=...` line to stdout.
+- With --deterministic no device is made and the sink is null: the golden runs do not depend on it.
+- audout failing to start leaves the stream running (it counts what it drops) and the report says NO DEVICE.
+
+diff --git a/native/src/horizon_devices/CMakeLists.txt b/native/src/horizon_devices/CMakeLists.txt
+index 827ba39..f5d3f16 100755
+--- a/native/src/horizon_devices/CMakeLists.txt
++++ b/native/src/horizon_devices/CMakeLists.txt
+@@ -5,7 +5,9 @@
+ # `horizon` and the report for the entry (horizon_*.cpp, libnx) build only for Horizon. The headers are
+ # included as "horizon_devices/<name>.h".
+ set(horizon_devices_sources audio_pump.cpp input_map.cpp)
+-
++if (MH4N_SWITCH)
++    list(APPEND horizon_devices_sources horizon_audio.cpp)
++endif()
+ mh4n_module(
+     SOURCES ${horizon_devices_sources}
+     DEPENDS
+diff --git a/native/src/horizon_devices/horizon_audio.cpp b/native/src/horizon_devices/horizon_audio.cpp
+new file mode 100755
+index 0000000..ad7c9f0
+--- /dev/null
++++ b/native/src/horizon_devices/horizon_audio.cpp
+@@ -0,0 +1,307 @@
++// MH4 Genesis S6-11 (ADR-005): `--audio horizon`, the audio sink of the Horizon runner. Horizon only.
++//
++// The runtime's `stream` sink (native/src/audio_out) receives the DSP's frames on the scheduler thread, in a
++// ring. This file adds the device: an audout output at the console's rate (48 000 Hz), four buffers of 1024
++// frames (21.3 ms each, 85 ms in all), and a thread that refills each buffer as audout releases it, through an
++// AudioPump (audio_pump.h: drift controller + cubic resampler). The thread is Dekopon's
++// (audio_core/horizon_audio_out.cpp): pinned to core 1, priority 38 (lower is higher: above the 44 of the
++// main thread and the 59 of a pthread), so that nothing the scheduler (core 2) does can starve it, and it
++// never takes a lock, allocates or prints.
++//
++// With --deterministic nothing is made: the golden runs must not depend on a device (the sink is null, as the
++// default `--audio null`'s traces are).
++//
++// Options (scope runner):
++//   --audio horizon          this sink (the `stream` sink's own --audio-latency MS applies: default 40 ms)
++//   --audio-print N          every N game frames print one line of the stream's state to stdout
++// The counters are printed once at the end (mh4n_horizon_devices_report, called by the entry).
++#if defined(__SWITCH__)
++
++#include <switch.h>
++
++#include <atomic>
++#include <chrono>
++#include <cstdio>
++#include <cstdlib>
++#include <cstring>
++#include <memory>
++#include <new>
++#include <string>
++#include <thread>
++
++#include "../common/horizon_affinity.h"
++#include "audio_out/audio_out.h"
++#include "horizon_devices/audio_pump.h"
++#include "horizon_devices/horizon_devices.h"
++#include "mh4n/host.h"
++#include "mh4n/log.h"
++#include "mh4n/options.h"
++#include "mh4n/registry.h"
++#include "mh4n/runtime.h"
++
++namespace mh4n::horizon_devices {
++
++namespace {
++
++constexpr const char* kLog = "AudioHorizon";
++constexpr std::size_t kBufferFrames = 1024;
++constexpr std::size_t kBufferBytes = kBufferFrames * 2 * sizeof(s16);
++constexpr std::size_t kBufferCount = 4;
++constexpr u64 kWaitNs = 100'000'000;
++constexpr int kAudioCore = 1;
++constexpr s32 kAudioPriority = 38;
++static_assert(kBufferBytes % 0x1000 == 0, "audout wants whole pages");
++
++double Seconds() {
++    return std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count();
++}
++
++class Device {
++public:
++    explicit Device(std::shared_ptr<audio_out::StreamSink> stream) : stream_(std::move(stream)) {}
++    ~Device() { Stop(); }
++
++    // False (with the reason logged) when audout cannot be started: the stream then keeps counting what it drops.
++    bool Start() {
++        const Result init = audoutInitialize();
++        if (R_FAILED(init)) {
++            MH4N_LOG(Warning, kLog, "audoutInitialize failed: 0x{:x}; the game plays without sound", static_cast<u32>(init));
++            return false;
++        }
++        initialized_ = true;
++        rate_ = audoutGetSampleRate();
++        channels_ = audoutGetChannelCount();
++        if (rate_ == 0 || channels_ != 2) {
++            MH4N_LOG(Warning, kLog, "audout reports {} Hz and {} channels: only stereo is handled; the game plays without sound",
++                     rate_, channels_);
++            return false;
++        }
++        pump_ = std::make_unique<AudioPump>(stream_, rate_);
++        for (std::size_t i = 0; i < kBufferCount; ++i) {
++            void* memory = std::aligned_alloc(0x1000, kBufferBytes);
++            if (memory == nullptr) {
++                MH4N_LOG(Warning, kLog, "no memory for the audout buffers; the game plays without sound");
++                return false;
++            }
++            std::memset(memory, 0, kBufferBytes);
++            memory_[i] = memory;
++            buffers_[i] = AudioOutBuffer{};
++            buffers_[i].next = nullptr;
++            buffers_[i].buffer = memory;
++            buffers_[i].buffer_size = kBufferBytes;
++            buffers_[i].data_size = kBufferBytes;
++            buffers_[i].data_offset = 0;
++        }
++        const Result start = audoutStartAudioOut();
++        if (R_FAILED(start)) {
++            MH4N_LOG(Warning, kLog, "audoutStartAudioOut failed: 0x{:x}; the game plays without sound", static_cast<u32>(start));
++            return false;
++        }
++        started_ = true;
++        for (AudioOutBuffer& buffer : buffers_) {
++            Refill(buffer);
++            const Result appended = audoutAppendAudioOutBuffer(&buffer);
++            if (R_FAILED(appended)) {
++                MH4N_LOG(Warning, kLog, "audoutAppendAudioOutBuffer failed: 0x{:x}", static_cast<u32>(appended));
++                return false;
++            }
++        }
++        quit_.store(false, std::memory_order_relaxed);
++        thread_ = std::thread([this] { Run(); });
++        MH4N_LOG(Info, kLog, "audout: {} Hz, {} channels, {} buffers of {} frames ({:.1f} ms each); stream target {} frames",
++                 rate_, channels_, kBufferCount, kBufferFrames, 1000.0 * kBufferFrames / rate_, stream_->Target());
++        return true;
++    }
++
++    void Stop() {
++        quit_.store(true, std::memory_order_relaxed);
++        if (thread_.joinable()) {
++            thread_.join();
++        }
++        if (started_) {
++            audoutStopAudioOut();
++            started_ = false;
++        }
++        if (initialized_) {
++            audoutExit();
++            initialized_ = false;
++        }
++        for (void*& memory : memory_) {
++            std::free(memory);
++            memory = nullptr;
++        }
++    }
++
++    // The lines of the end-of-run report (each begins with "mh4n-switch: audio:").
++    std::string Report(bool device_ok) const {
++        const audio_out::StreamStats stats = stream_->Stats();
++        char line[512];
++        std::string out;
++        if (!device_ok || !pump_) {
++            std::snprintf(line, sizeof line,
++                          "mh4n-switch: audio: NO DEVICE (audout did not start); stream queued %llu frames, dropped %llu\n",
++                          static_cast<unsigned long long>(stats.queued), static_cast<unsigned long long>(stats.dropped));
++            return line;
++        }
++        const PumpCounters c = pump_->Counters();
++        std::snprintf(line, sizeof line,
++                      "mh4n-switch: audio: device audout %u Hz, %u ch, %zu x %zu frames; thread core %d (%s), priority %d (%s)\n",
++                      rate_, channels_, kBufferCount, kBufferFrames, kAudioCore, core_ok_ ? "pinned" : "NOT pinned",
++                      kAudioPriority, priority_ok_ ? "set" : "NOT set");
++        out += line;
++        std::snprintf(line, sizeof line,
++                      "mh4n-switch: audio: %llu blocks (%.1f s of sound); device late: %llu refills with several buffers released at once, "
++                      "%llu with all %zu released (silence possible), %llu wait timeouts; worst gap between refills %.1f ms (a block lasts %.1f ms)\n",
++                      static_cast<unsigned long long>(c.blocks), static_cast<double>(c.out_frames) / rate_,
++                      static_cast<unsigned long long>(late_.load()), static_cast<unsigned long long>(dry_.load()), kBufferCount,
++                      static_cast<unsigned long long>(timeouts_.load()), worst_gap_ms_.load(), 1000.0 * kBufferFrames / rate_);
++        out += line;
++        std::snprintf(line, sizeof line,
++                      "mh4n-switch: audio: stream queued %llu, pulled %llu, UNDERRUNS %llu, OVERFLOWS %llu, dropped %llu; "
++                      "discarded after overflow %llu (%llu resets); fill at the end %zu of target %zu frames\n",
++                      static_cast<unsigned long long>(stats.queued), static_cast<unsigned long long>(stats.pulled),
++                      static_cast<unsigned long long>(stats.underruns), static_cast<unsigned long long>(stats.overflows),
++                      static_cast<unsigned long long>(stats.dropped), static_cast<unsigned long long>(c.discarded_frames),
++                      static_cast<unsigned long long>(c.overflow_resets), stream_->Fill(), stream_->Target());
++        out += line;
++        const double nonzero = c.source_real > 0 ? 100.0 * static_cast<double>(c.source_nonzero) / static_cast<double>(c.source_real) : 0.0;
++        std::snprintf(line, sizeof line,
++                      "mh4n-switch: audio: sound from the game: %llu source frames, %llu non-zero (%.1f %%), peak %d of 32768; "
++                      "drift factor min %.5f max %.5f last %.5f\n",
++                      static_cast<unsigned long long>(c.source_real), static_cast<unsigned long long>(c.source_nonzero), nonzero, c.peak,
++                      c.factor_min, c.factor_max, c.factor_last);
++        out += line;
++        return out;
++    }
++
++    // One line for --audio-print (the scheduler thread).
++    void Print(u32 frame) const {
++        const audio_out::StreamStats stats = stream_->Stats();
++        const PumpCounters c = pump_ ? pump_->Counters() : PumpCounters{};
++        std::printf("AUDIO f=%u fill=%zu/%zu underruns=%llu overflows=%llu dropped=%llu factor=%.5f peak=%d late=%llu\n", frame,
++                    stream_->Fill(), stream_->Target(), static_cast<unsigned long long>(stats.underruns),
++                    static_cast<unsigned long long>(stats.overflows), static_cast<unsigned long long>(stats.dropped), c.factor_last,
++                    c.peak, static_cast<unsigned long long>(late_.load()));
++    }
++
++private:
++    void Refill(AudioOutBuffer& buffer) {
++        pump_->Fill(static_cast<s16*>(buffer.buffer), kBufferFrames, Seconds());
++        buffer.data_offset = 0;
++        buffer.data_size = kBufferBytes;
++    }
++
++    void Run() {
++        u64 allowed = 0;
++        const u64 mask = 1ull << kAudioCore;
++        if (R_SUCCEEDED(svcGetInfo(&allowed, InfoType_CoreMask, CUR_PROCESS_HANDLE, 0)) && (allowed & mask) != 0) {
++            core_ok_ = R_SUCCEEDED(svcSetThreadCoreMask(CUR_THREAD_HANDLE, kAudioCore, mask));
++        }
++        if (!core_ok_) {
++            KeepThisThreadOffSchedulerCore();
++        }
++        priority_ok_ = R_SUCCEEDED(svcSetThreadPriority(CUR_THREAD_HANDLE, kAudioPriority));
++        double last_refill = Seconds();
++        while (!quit_.load(std::memory_order_relaxed)) {
++            AudioOutBuffer* released = nullptr;
++            u32 released_count = 0;
++            const Result result = audoutWaitPlayFinish(&released, &released_count, kWaitNs);
++            if (R_FAILED(result) || released_count == 0) {
++                timeouts_.fetch_add(1, std::memory_order_relaxed);
++                continue;
++            }
++            const double now = Seconds();
++            const double gap_ms = (now - last_refill) * 1000.0;
++            last_refill = now;
++            if (gap_ms > worst_gap_ms_.load(std::memory_order_relaxed)) {
++                worst_gap_ms_.store(gap_ms, std::memory_order_relaxed);
++            }
++            if (released_count > 1) {
++                late_.fetch_add(1, std::memory_order_relaxed);
++            }
++            if (released_count >= kBufferCount) {
++                dry_.fetch_add(1, std::memory_order_relaxed);
++            }
++            while (released != nullptr) {
++                AudioOutBuffer* const next = released->next;
++                Refill(*released);
++                audoutAppendAudioOutBuffer(released);
++                released = next;
++            }
++        }
++    }
++
++    std::shared_ptr<audio_out::StreamSink> stream_;
++    std::unique_ptr<AudioPump> pump_;
++    AudioOutBuffer buffers_[kBufferCount];
++    void* memory_[kBufferCount] = {};
++    std::thread thread_;
++    std::atomic<bool> quit_{false};
++    bool initialized_ = false;
++    bool started_ = false;
++    u32 rate_ = 0;
++    u32 channels_ = 0;
++    std::atomic<bool> core_ok_{false};
++    std::atomic<bool> priority_ok_{false};
++    std::atomic<u64> late_{0};
++    std::atomic<u64> dry_{0};
++    std::atomic<u64> timeouts_{0};
++    std::atomic<double> worst_gap_ms_{0.0};
++};
++
++std::string g_report;  // set when the run ends, read by the entry after Boot returns
++
++std::unique_ptr<AudioSink> MakeHorizonAudio(Runtime& rt) {
++    const Options& options = rt.GetOptions();
++    if (options.Has("--deterministic")) {
++        MH4N_LOG(Info, kLog, "--deterministic: no audio device (the golden runs do not depend on one)");
++        return nullptr;
++    }
++    s64 print_every = 0;
++    try {
++        print_every = options.GetInt("--audio-print", 0);
++    } catch (const OptionError& e) {
++        MH4N_LOG(Error, kLog, "bad --audio-print: {}", e.what());
++        rt.RequestExit(2, "bad --audio-print");
++        return nullptr;
++    }
++    const AudioSinkFactory* stream_factory = Registry<AudioSinkFactory>::Instance().Find("stream");
++    if (stream_factory == nullptr) {
++        MH4N_LOG(Error, kLog, "the `stream` audio sink is not registered");
++        rt.RequestExit(2, "no stream sink");
++        return nullptr;
++    }
++    std::unique_ptr<AudioSink> sink = (*stream_factory)(rt);
++    std::shared_ptr<audio_out::StreamSink> stream = sink ? audio_out::Find(rt) : nullptr;
++    if (!sink || !stream) {
++        return nullptr;
++    }
++    auto device = std::make_shared<Device>(stream);
++    // Open early, before the game makes a sound: a late device finds old audio (the pump discards it after an overflow).
++    const bool ok = device->Start();
++    if (print_every > 0) {
++        rt.OnFrame([device, print_every](u32 frame, u64) {
++            if (frame % static_cast<u32>(print_every) == 0) {
++                device->Print(frame);
++            }
++        });
++    }
++    rt.OnFinish([device, ok] {
++        device->Stop();
++        g_report = device->Report(ok);
++    });
++    return sink;
++}
++
++MH4N_OPTION("runner", "--audio-print", "N", "with --audio horizon: every N game frames print one AUDIO line (stream fill, underruns, overflows)");
++MH4N_REGISTER(AudioSinkFactory, "horizon", [](Runtime& rt) { return MakeHorizonAudio(rt); });
++
++}  // namespace
++
++void AppendAudioReport(std::string& out) {
++    out += g_report;
++}
++
++}  // namespace mh4n::horizon_devices
++
++#endif  // __SWITCH__
+diff --git a/native/src/horizon_devices/horizon_devices.h b/native/src/horizon_devices/horizon_devices.h
+new file mode 100755
+index 0000000..d01d838
+--- /dev/null
++++ b/native/src/horizon_devices/horizon_devices.h
+@@ -0,0 +1,17 @@
++// MH4 Genesis S6-11 (ADR-005): what the Horizon sink and source of this module tell the entry (switch_entry.cpp).
++#pragma once
++
++#include <cstddef>
++#include <string>
++
++namespace mh4n::horizon_devices {
++
++// Append the lines of the end-of-run report ("mh4n-switch: audio: ..." / "mh4n-switch: input: ..."), each ending in
++// '\n'. Empty when the sink or the source was not made. Defined only for Horizon.
++void AppendAudioReport(std::string& out);
++void AppendInputReport(std::string& out);
++
++}  // namespace mh4n::horizon_devices
++
++// The whole report in `out` (at most capacity - 1 bytes, NUL-terminated); returns its length.
++extern "C" std::size_t mh4n_horizon_devices_report(char* out, std::size_t capacity);

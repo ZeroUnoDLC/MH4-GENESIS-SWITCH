@@ -1,0 +1,575 @@
+S7-01 (ADR-005, option N2): this is runtime/switch_native/patches/0031-memory-arena-commit-decommit.patch of stage 1 rebased onto the mh4n/ folder of
+4u-native cd1b36ed (khorne-hub), after the lower-numbered patches of this folder. Where the stage-1 text below says `native` 4115c4e,
+read that tree. Unchanged: it applies as it is (offsets only).
+Section 7: it touches no file that khorne-hub changed, but it applies to a tree that is a modified version of his work (README.md).
+
+MH4 Genesis S6-09 (ADR-005): the real Commit/Decommit on Horizon, on the arena of S6-06.
+
+Base: MH4UltimateDC `native` 4115c4e with 0001-0005, 0010-0015, 0020-0023 and 0030. Files:
+native/src/memory/{arena_horizon.h,host_horizon.cpp}.
+What: replaces the stub of 0004 (Commit and Decommit returned false). arena_horizon.h is the pure logic (no libnx; it
+is tested on the PC against a fake kernel), derived from tests/arena_logic.c of S6-06: the backing offset of a guest
+page is a fixed function of its address, over these regions: zero 1 MiB at 0, image 32 MiB at 0x00100000, heap 128 MiB
+at 0x08000000, shared 64 MiB at 0x10000000, VRAM 6 MiB, sys 1 MiB at 0x1FF00000 (DSP RAM, config, shared page, TLS),
+linear 128 MiB at 0x30000000 (FCRAM of the old 3DS), the last 64 KiB; 360.06 MiB in all. A Commit outside them fails
+with the address on stderr; a Decommit outside them is a no-op. host_horizon.cpp: the first Reserve builds the backing
+(aligned_alloc, svcMapProcessCodeMemory, svcSetProcessMemoryPermission Rw: AliasCodeData) and finds the 4 GiB + 64 KiB
+window (virtmemFindAslr); Commit is svcMapProcessMemory of the run, Decommit is svcUnmapProcessMemory and a memset of
+the backing through its canonical view (so a later Commit reads zero). Every failing kernel call is printed with its
+result code. mh4n_horizon_arena_report() gives the counters for the end of a run and mh4n_horizon_arena_shutdown() gives the backing back (svcUnmapProcessCodeMemory, free). svcMapPhysicalMemory is not used
+(E15).
+
+diff --git a/native/src/memory/arena_horizon.h b/native/src/memory/arena_horizon.h
+new file mode 100755
+index 0000000..8b26c74
+--- /dev/null
++++ b/native/src/memory/arena_horizon.h
+@@ -0,0 +1,232 @@
++// The flat-window arena of the Horizon host (MH4 Genesis S6-09, ADR-005): the logic of Commit and
++// Decommit with no libnx in it, so that it also runs on the PC (its test is a program of the S6-09
++// notes, not part of native's ctest).
++//
++// Derived from tests/arena_logic.c of MH4 Genesis (S6-06, the unit-tested logic of the arena probe),
++// rewritten in C++ and with a layout that covers every guest region native maps (below). On the
++// Switch the backend is svcMapProcessMemory / svcUnmapProcessMemory over a backing that is
++// AliasCodeData (host_horizon.cpp); here it is only an interface.
++//
++// The backing offset of a guest page is a FIXED function of its address: every region of the
++// layout owns a slice of the backing, so there is no allocator. A Commit that falls outside every
++// region fails (host::Commit returns false and GuestMemory asserts with the address); a Decommit
++// of pages outside every region is a no-op, because nothing could have committed them.
++#pragma once
++
++#include <cstddef>
++#include <cstdint>
++#include <cstring>
++#include <mutex>
++#include <vector>
++
++namespace mh4n::host::arena {
++
++inline constexpr std::uint32_t kPage = 0x1000;
++inline constexpr std::uint64_t kMiB = 1024 * 1024;
++
++struct Spec {
++    const char* name;
++    std::uint32_t vaddr;
++    std::uint32_t size;  // bytes, a multiple of kPage
++};
++
++// The regions native maps (native/include/mh4n/memory.h, guest_memory.cpp, loader, kernel):
++//   zero    HostCommitZeroRegions: config/native/zero_regions.txt is 0x0-0xfffff, committed at start
++//   image   the process image, from kProcessImageVaddr; 32 MiB is more than text+ro+data+bss of the game
++//   heap    [kHeapVaddr, kHeapVaddrEnd): svcControlMemory heap, thread stacks, the main stack below
++//           kHeapVaddrEnd. The heap of the old 3DS is at most the application region (64 MiB in memory
++//           mode 0, the game's), but the address range is 128 MiB and the range is mapped in full
++//   shared  [kSharedMemoryVaddr, +64 MiB): MapMemoryBlock (svc_memory.cpp, kSharedMemoryVaddrEnd)
++//   vram    kVramVaddr, 6 MiB (mapped by GuestMemory::Init)
++//   sys     DSP RAM (512 KiB), config memory, shared page and the TLS area, up to 0x20000000
++//   linear  kNewLinearHeapVaddr (kernel version 0x22C and later, the game's): FCRAM of the old 3DS,
++//           128 MiB (kFcramSize)
++//   top     the last 64 KiB of the managed range (the probe's window+0x3FFFFFFC)
++inline constexpr Spec kSpecs[] = {
++    {"zero", 0x00000000u, 1u << 20},
++    {"image", 0x00100000u, 32u << 20},
++    {"heap", 0x08000000u, 128u << 20},
++    {"shared", 0x10000000u, 64u << 20},
++    {"vram", 0x1F000000u, 6u << 20},
++    {"sys", 0x1FF00000u, 1u << 20},
++    {"linear", 0x30000000u, 128u << 20},
++    {"top", 0x3FFF0000u, 64u << 10},
++};
++inline constexpr std::size_t kRegionCount = sizeof(kSpecs) / sizeof(kSpecs[0]);
++
++constexpr std::uint64_t BackingOffsetOf(std::size_t index) {
++    std::uint64_t off = 0;
++    for (std::size_t i = 0; i < index; ++i) {
++        off += kSpecs[i].size;
++    }
++    return off;
++}
++inline constexpr std::uint64_t kBackingBytes = BackingOffsetOf(kRegionCount);
++inline constexpr std::uint64_t kBackingPages = kBackingBytes / kPage;
++
++constexpr bool LayoutIsSound() {
++    for (std::size_t i = 0; i < kRegionCount; ++i) {
++        const Spec& s = kSpecs[i];
++        if (s.size == 0 || s.size % kPage != 0 || s.vaddr % kPage != 0) {
++            return false;
++        }
++        if (static_cast<std::uint64_t>(s.vaddr) + s.size > 0x40000000ull) {  // kManagedEnd
++            return false;
++        }
++        if (i > 0 && static_cast<std::uint64_t>(kSpecs[i - 1].vaddr) + kSpecs[i - 1].size > s.vaddr) {
++            return false;  // sorted and disjoint
++        }
++    }
++    return true;
++}
++static_assert(LayoutIsSound(), "arena layout: regions must be page aligned, sorted and disjoint");
++
++// The two kernel calls. A non-zero result is the kernel's (Switch) or a fake's error code.
++class Backend {
++public:
++    virtual ~Backend() = default;
++    virtual std::uint32_t Map(std::uint64_t window_off, std::uint64_t backing_off, std::uint64_t size) = 0;
++    virtual std::uint32_t Unmap(std::uint64_t window_off, std::uint64_t backing_off, std::uint64_t size) = 0;
++};
++
++class Arena {
++public:
++    // `backing` is a writable view of the backing (kBackingBytes), used to zero it on Decommit.
++    Arena(Backend& backend, std::uint8_t* backing)
++        : backend_(backend), backing_(backing), state_(kBackingPages, 0) {}
++
++    // Makes [window_off, window_off + size) readable and writable, zero where it was not committed
++    // before. Pages that are committed already are left alone. One Map call per contiguous run of
++    // new pages. False if the range is not inside the layout or the kernel refused (last_error()).
++    bool Commit(std::uint64_t window_off, std::uint64_t size) {
++        std::lock_guard<std::mutex> lock(mutex_);
++        return Walk(window_off, size, /*commit=*/true);
++    }
++
++    // Unmaps every committed page of the range and zeroes its backing, so that a later Commit reads
++    // zero. Pages outside the layout are ignored.
++    bool Decommit(std::uint64_t window_off, std::uint64_t size) {
++        std::lock_guard<std::mutex> lock(mutex_);
++        return Walk(window_off, size, /*commit=*/false);
++    }
++
++    bool DecommitAll() {
++        bool ok = true;
++        for (const Spec& s : kSpecs) {
++            ok &= Decommit(s.vaddr, s.size);
++        }
++        return ok;
++    }
++
++    std::uint32_t last_error() const { return last_error_; }
++    std::uint64_t committed_pages() const { return committed_; }
++    std::uint64_t peak_committed_pages() const { return peak_; }
++    std::uint64_t map_calls() const { return map_calls_; }
++    std::uint64_t unmap_calls() const { return unmap_calls_; }
++    std::uint64_t failures() const { return failures_; }
++    // Where the last failing Commit stopped (guest address), 0 if it never failed.
++    std::uint32_t failed_vaddr() const { return failed_vaddr_; }
++
++private:
++    bool Walk(std::uint64_t lo, std::uint64_t size, bool commit) {
++        if (size == 0) {
++            return true;
++        }
++        const std::uint64_t hi = lo + size;
++        if ((lo | size) % kPage != 0 || hi > 0x100000000ull) {
++            return Fail(static_cast<std::uint32_t>(lo), 0xFFFFFFFFu, commit);
++        }
++        std::uint64_t at = lo;
++        for (std::size_t i = 0; i < kRegionCount && at < hi; ++i) {
++            const std::uint64_t r_lo = kSpecs[i].vaddr;
++            const std::uint64_t r_hi = r_lo + kSpecs[i].size;
++            if (r_hi <= at) {
++                continue;
++            }
++            if (r_lo > at) {  // a hole in the layout before the next region
++                if (commit) {
++                    return Fail(static_cast<std::uint32_t>(at), 0xFFFFFFFEu, commit);
++                }
++                at = r_lo;
++            }
++            if (at >= hi) {
++                break;
++            }
++            const std::uint64_t end = hi < r_hi ? hi : r_hi;
++            if (!Region(i, at, end, commit)) {
++                return false;
++            }
++            at = end;
++        }
++        if (at < hi && commit) {  // past the last region
++            return Fail(static_cast<std::uint32_t>(at), 0xFFFFFFFEu, commit);
++        }
++        return true;
++    }
++
++    // [lo, hi) is inside region i.
++    bool Region(std::size_t i, std::uint64_t lo, std::uint64_t hi, bool commit) {
++        const std::uint64_t first = (BackingOffsetOf(i) + (lo - kSpecs[i].vaddr)) / kPage;
++        const std::uint64_t end = first + (hi - lo) / kPage;
++        const std::uint8_t want = commit ? 0 : 1;
++        std::uint64_t from = first;
++        while (from < end) {
++            std::uint64_t start = from;
++            while (start < end && state_[start] != want) {
++                ++start;
++            }
++            if (start == end) {
++                break;
++            }
++            std::uint64_t stop = start;
++            while (stop < end && state_[stop] == want) {
++                ++stop;
++            }
++            const std::uint64_t window_off = lo + (start - first) * kPage;
++            const std::uint64_t len = (stop - start) * kPage;
++            std::uint32_t rc;
++            if (commit) {
++                ++map_calls_;
++                rc = backend_.Map(window_off, start * kPage, len);
++            } else {
++                ++unmap_calls_;
++                rc = backend_.Unmap(window_off, start * kPage, len);
++            }
++            if (rc != 0) {
++                return Fail(static_cast<std::uint32_t>(window_off), rc, commit);
++            }
++            if (commit) {
++                std::memset(state_.data() + start, 1, stop - start);
++                committed_ += stop - start;
++                if (committed_ > peak_) {
++                    peak_ = committed_;
++                }
++            } else {
++                if (backing_ != nullptr) {
++                    std::memset(backing_ + start * kPage, 0, len);
++                }
++                std::memset(state_.data() + start, 0, stop - start);
++                committed_ -= stop - start;
++            }
++            from = stop;
++        }
++        return true;
++    }
++
++    bool Fail(std::uint32_t vaddr, std::uint32_t rc, bool commit) {
++        if (failures_++ == 0 || commit) {
++            last_error_ = rc;
++            failed_vaddr_ = vaddr;
++        }
++        return false;
++    }
++
++    Backend& backend_;
++    std::uint8_t* backing_;
++    std::vector<std::uint8_t> state_;  // one byte per backing page: 1 committed
++    std::mutex mutex_;
++    std::uint64_t committed_ = 0, peak_ = 0, map_calls_ = 0, unmap_calls_ = 0, failures_ = 0;
++    std::uint32_t last_error_ = 0, failed_vaddr_ = 0;
++};
++
++}  // namespace mh4n::host::arena
+diff --git a/native/src/memory/host_horizon.cpp b/native/src/memory/host_horizon.cpp
+index 695defc..5d03ec3 100755
+--- a/native/src/memory/host_horizon.cpp
++++ b/native/src/memory/host_horizon.cpp
+@@ -1,35 +1,135 @@
+-// The Horizon side of the guest memory (S6-07; ADR-005 stage 1): Switch, devkitA64 and libnx.
++// The Horizon side of the guest memory (MH4 Genesis S6-07 and S6-09; ADR-005): Switch, devkitA64 and libnx.
+ //
+-// S6-07 only has to COMPILE this file against the host.h contract. What each function does today:
+-//   PageSize        real: Horizon's page is 4 KiB.
+-//   Reserve/Release real: a range of the process address space found with virtmemFindAslr and
+-//                   claimed with virtmemAddReservation, so libnx's own allocator stays out of it.
+-//                   The range is not accessible: nothing is mapped in it.
+-//   Commit/Decommit NOT IMPLEMENTED: they return false (GuestMemory reports the failure). They
+-//                   need the arena of docs/research/native-en-horizon.md ("Memoria": an
+-//                   AliasCodeData backing duplicated into the window with svcMapProcessMemory, as
+-//                   Dekopon's horizon_arena.cpp does). svcMapPhysicalMemory is NOT an option: it
+-//                   fails in application mode (E15).
+-//   Fault handler   no-op: Horizon has no sigaction. The exception hook that prints the fault
+-//                   (Dekopon's horizon_exception.cpp, crash.txt) is part of the host.
+-// TODO(S6-09): the real Commit/Decommit on the arena and the fault handler, in the Horizon host
+-// that lives outside native/ (runtime/switch_native/). S6-06 measures the arena's call counts.
++// What each function does:
++//   PageSize        Horizon's page: 4 KiB.
++//   Reserve         the guest window: [4 GiB + 64 KiB] of address space found with virtmemFindAslr and
++//                   claimed with virtmemAddReservation so that libnx stays out of it. The FIRST Reserve
++//                   also builds the backing of the arena (below); one window at a time.
++//   Commit/Decommit the arena of docs/research/native-en-horizon.md ("Memoria") and tests/arena_probe.c
++//                   (S6-06): a backing of `arena::kBackingBytes` allocated with aligned_alloc and turned
++//                   into AliasCodeData with svcMapProcessCodeMemory + svcSetProcessMemoryPermission(Rw)
++//                   (the only state that may be aliased); Commit maps a run of it into the window with
++//                   svcMapProcessMemory and Decommit unmaps it and zeroes the backing through its canonical
++//                   view, so that a later Commit reads zero. The map from a guest page to its backing page
++//                   is a fixed function of the address (arena_horizon.h), so there is no allocator.
++//                   svcMapPhysicalMemory is NOT used: it fails in application mode (E15).
++//   Release         unmaps everything and gives the window back; the backing stays for the next window
++//                   until mh4n_horizon_arena_shutdown(), which the entry of the runner calls at the end.
++//   Fault handler   libnx has no signals: the exception hook is horizon_exception.cpp.
++// A failed kernel call is printed on stderr (nxlink) with its result code before the call returns false.
+ #if defined(__SWITCH__)
+ 
+ #include <switch.h>
+ 
++#include <cinttypes>
++#include <cstdio>
++#include <cstdlib>
++#include <malloc.h>
++#include <memory>
++#include <mutex>
++
++#include "arena_horizon.h"
+ #include "host.h"
+ 
+ namespace mh4n::host {
+ namespace {
+ 
+-// The reservations handed out, so Release can give them back (GuestMemory makes one, tests more).
+-struct Reservation {
+-    void* base = nullptr;
+-    VirtmemReservation* handle = nullptr;
++using arena::kBackingBytes;
++using arena::kMiB;
++
++class SvcBackend final : public arena::Backend {
++public:
++    std::uint32_t Map(std::uint64_t window_off, std::uint64_t backing_off, std::uint64_t size) override {
++        return svcMapProcessMemory(window + window_off, self, reinterpret_cast<std::uint64_t>(canonical) + backing_off,
++                                   size);
++    }
++    std::uint32_t Unmap(std::uint64_t window_off, std::uint64_t backing_off, std::uint64_t size) override {
++        return svcUnmapProcessMemory(window + window_off, self,
++                                     reinterpret_cast<std::uint64_t>(canonical) + backing_off, size);
++    }
++    Handle self = INVALID_HANDLE;
++    std::uint8_t* canonical = nullptr;
++    std::uint8_t* window = nullptr;
++};
++
++struct State {
++    std::mutex mutex;
++    bool backing_ready = false;
++    void* heap = nullptr;  // the aligned_alloc block: inaccessible while it is aliased
++    VirtmemReservation* canonical_reservation = nullptr;
++    VirtmemReservation* window_reservation = nullptr;
++    SvcBackend backend;
++    std::unique_ptr<arena::Arena> arena;
++    std::uint64_t setup_ms = 0;
+ };
+-constexpr std::size_t kMaxReservations = 8;
+-Reservation g_reservations[kMaxReservations];
++State g;
++
++std::uint64_t NowNs() {
++    return armTicksToNs(armGetSystemTick());
++}
++
++// Backing + canonical view, once. False (with the failing call on stderr) if anything is refused.
++bool SetupBacking() {
++    if (g.backing_ready) {
++        return true;
++    }
++    const std::uint64_t t0 = NowNs();
++    SvcBackend& b = g.backend;
++    b.self = envGetOwnProcessHandle();
++    static const struct {
++        unsigned number;
++        const char* name;
++    } needed[] = {{0x73, "svcSetProcessMemoryPermission"}, {0x74, "svcMapProcessMemory"},
++                  {0x75, "svcUnmapProcessMemory"},         {0x77, "svcMapProcessCodeMemory"},
++                  {0x78, "svcUnmapProcessCodeMemory"}};
++    if (b.self == INVALID_HANDLE) {
++        std::fprintf(stderr, "mh4n: arena: no own-process handle (not started from hbmenu in application mode?)\n");
++        return false;
++    }
++    for (const auto& call : needed) {
++        if (!envIsSyscallHinted(call.number)) {
++            std::fprintf(stderr, "mh4n: arena: %s is not available to this process (syscall hint)\n", call.name);
++            return false;
++        }
++    }
++    g.heap = aligned_alloc(arena::kPage, kBackingBytes);
++    if (g.heap == nullptr) {
++        std::fprintf(stderr, "mh4n: arena: no memory for the %" PRIu64 " MiB backing (hbmenu in applet mode?)\n",
++                     kBackingBytes / kMiB);
++        return false;
++    }
++    // aligned_alloc does not zero, and hbloader keeps one heap across NROs, so the backing starts with what
++    // earlier programs left there (the S6-06 probe read it on the console, 2026-11-29). native's contract is
++    // that a fresh Commit reads zero: zero the whole backing once, while the heap block is still accessible.
++    std::memset(g.heap, 0, kBackingBytes);
++    virtmemLock();
++    b.canonical = static_cast<std::uint8_t*>(virtmemFindCodeMemory(kBackingBytes, arena::kPage));
++    g.canonical_reservation = b.canonical != nullptr ? virtmemAddReservation(b.canonical, kBackingBytes) : nullptr;
++    virtmemUnlock();
++    if (g.canonical_reservation == nullptr) {
++        std::fprintf(stderr, "mh4n: arena: no address space for the canonical view of the backing\n");
++        return false;
++    }
++    Result rc = svcMapProcessCodeMemory(b.self, reinterpret_cast<std::uint64_t>(b.canonical),
++                                        reinterpret_cast<std::uint64_t>(g.heap), kBackingBytes);
++    if (R_FAILED(rc)) {
++        std::fprintf(stderr, "mh4n: arena: svcMapProcessCodeMemory failed: 0x%x\n", rc);
++        return false;
++    }
++    rc = svcSetProcessMemoryPermission(b.self, reinterpret_cast<std::uint64_t>(b.canonical), kBackingBytes, Perm_Rw);
++    if (R_FAILED(rc)) {
++        std::fprintf(stderr, "mh4n: arena: svcSetProcessMemoryPermission(Rw) failed: 0x%x\n", rc);
++        svcUnmapProcessCodeMemory(b.self, reinterpret_cast<std::uint64_t>(b.canonical),
++                                  reinterpret_cast<std::uint64_t>(g.heap), kBackingBytes);
++        return false;
++    }
++    g.arena = std::make_unique<arena::Arena>(b, b.canonical);
++    g.backing_ready = true;
++    g.setup_ms = (NowNs() - t0) / 1000000;
++    std::fprintf(stderr, "mh4n: arena: backing %" PRIu64 " MiB (%zu regions) as AliasCodeData at %p, set up in %" PRIu64 " ms\n",
++                 kBackingBytes / kMiB, arena::kRegionCount, static_cast<void*>(b.canonical), g.setup_ms);
++    return true;
++}
+ 
+ }  // namespace
+ 
+@@ -38,60 +138,72 @@ std::size_t PageSize() {
+ }
+ 
+ void* Reserve(std::size_t size) {
+-    virtmemLock();
+-    void* base = nullptr;
+-    // Four GiB plus the guard is above anything libnx would map for itself; one page of guard
+-    // on each side keeps neighbours away.
+-    void* mem = virtmemFindAslr(size, 0x1000);
+-    if (mem != nullptr) {
+-        VirtmemReservation* handle = virtmemAddReservation(mem, size);
+-        if (handle != nullptr) {
+-            for (Reservation& slot : g_reservations) {
+-                if (slot.base == nullptr) {
+-                    slot.base = mem;
+-                    slot.handle = handle;
+-                    base = mem;
+-                    break;
+-                }
+-            }
+-            if (base == nullptr) {
+-                virtmemRemoveReservation(handle);  // no slot left to remember it in
+-            }
+-        }
++    std::lock_guard<std::mutex> lock(g.mutex);
++    if (g.window_reservation != nullptr) {
++        std::fprintf(stderr, "mh4n: the Horizon host keeps one guest window at a time\n");
++        return nullptr;
+     }
++    if (!SetupBacking()) {
++        return nullptr;
++    }
++    virtmemLock();
++    void* window = virtmemFindAslr(size, 0);
++    VirtmemReservation* reservation = window != nullptr ? virtmemAddReservation(window, size) : nullptr;
+     virtmemUnlock();
+-    return base;
++    if (reservation == nullptr) {
++        std::fprintf(stderr, "mh4n: arena: no %zu MiB of address space for the guest window\n", size >> 20);
++        return nullptr;
++    }
++    g.window_reservation = reservation;
++    g.backend.window = static_cast<std::uint8_t*>(window);
++    std::fprintf(stderr, "mh4n: arena: guest window %zu MiB at %p\n", size >> 20, window);
++    return window;
+ }
+ 
+ void Release(void* base, std::size_t size) {
+     (void)size;
+-    virtmemLock();
+-    for (Reservation& slot : g_reservations) {
+-        if (slot.base == base && base != nullptr) {
+-            virtmemRemoveReservation(slot.handle);
+-            slot = Reservation{};
+-            break;
+-        }
++    std::lock_guard<std::mutex> lock(g.mutex);
++    if (base == nullptr || base != g.backend.window) {
++        return;
++    }
++    if (g.arena != nullptr && !g.arena->DecommitAll()) {
++        std::fprintf(stderr, "mh4n: arena: Decommit of the window at release failed: 0x%x\n", g.arena->last_error());
+     }
++    virtmemLock();
++    virtmemRemoveReservation(g.window_reservation);
+     virtmemUnlock();
++    g.window_reservation = nullptr;
++    g.backend.window = nullptr;
+ }
+ 
+ bool Commit(void* addr, std::size_t size) {
+-    // TODO(S6-09): map the arena's backing over [addr, addr + size).
+-    (void)addr;
+-    (void)size;
+-    return false;  // not implemented on Horizon yet (S6-06/S6-09)
++    const auto off = reinterpret_cast<std::uintptr_t>(addr) - reinterpret_cast<std::uintptr_t>(g.backend.window);
++    if (g.arena == nullptr || g.backend.window == nullptr || reinterpret_cast<std::uintptr_t>(addr) < reinterpret_cast<std::uintptr_t>(g.backend.window)) {
++        return false;
++    }
++    if (!g.arena->Commit(off, size)) {
++        std::fprintf(stderr, "mh4n: arena: Commit of guest 0x%08x + 0x%zx failed (result 0x%x, stopped at guest 0x%08x)\n",
++                     static_cast<unsigned>(off), size, g.arena->last_error(), g.arena->failed_vaddr());
++        return false;
++    }
++    return true;
+ }
+ 
+ bool Decommit(void* addr, std::size_t size) {
+-    // TODO(S6-09): unmap and zero the arena's backing.
+-    (void)addr;
+-    (void)size;
+-    return false;  // not implemented on Horizon yet (S6-06/S6-09)
++    const auto off = reinterpret_cast<std::uintptr_t>(addr) - reinterpret_cast<std::uintptr_t>(g.backend.window);
++    if (g.arena == nullptr || g.backend.window == nullptr || reinterpret_cast<std::uintptr_t>(addr) < reinterpret_cast<std::uintptr_t>(g.backend.window)) {
++        return false;
++    }
++    if (!g.arena->Decommit(off, size)) {
++        std::fprintf(stderr, "mh4n: arena: Decommit of guest 0x%08x + 0x%zx failed (result 0x%x)\n",
++                     static_cast<unsigned>(off), size, g.arena->last_error());
++        return false;
++    }
++    return true;
+ }
+ 
+ void InstallFaultHandler() {
+-    // TODO(S6-09): Horizon's exception hook (svcBreak/exception handler), not signals.
++    // Horizon has no signals: the exception hook is __libnx_exception_handler (horizon_exception.cpp).
+ }
+ 
+ void InstallThreadFaultStack() {
+@@ -100,4 +212,44 @@ void InstallThreadFaultStack() {
+ 
+ }  // namespace mh4n::host
+ 
++// One line with what the arena did, for the end of a run (the Horizon entry of the runner prints it).
++extern "C" void mh4n_horizon_arena_report(char* out, std::size_t capacity) {
++    using namespace mh4n::host;
++    if (g.arena == nullptr) {
++        std::snprintf(out, capacity, "arena: not set up");
++        return;
++    }
++    std::snprintf(out, capacity,
++                  "arena: backing %" PRIu64 " MiB, peak committed %" PRIu64 " MiB, committed now %" PRIu64
++                  " MiB, map calls %" PRIu64 ", unmap calls %" PRIu64 ", failed calls %" PRIu64,
++                  arena::kBackingBytes / arena::kMiB, g.arena->peak_committed_pages() * arena::kPage / arena::kMiB,
++                  g.arena->committed_pages() * arena::kPage / arena::kMiB, g.arena->map_calls(),
++                  g.arena->unmap_calls(), g.arena->failures());
++}
++
++// After the run, once the guest window is released: gives the backing back to the process (the heap block is
++// AliasCodeData until svcUnmapProcessCodeMemory). False if the kernel refused; the block is then leaked on purpose.
++extern "C" bool mh4n_horizon_arena_shutdown() {
++    using namespace mh4n::host;
++    std::lock_guard<std::mutex> lock(g.mutex);
++    if (!g.backing_ready || g.window_reservation != nullptr) {
++        return !g.backing_ready;
++    }
++    g.arena.reset();
++    const Result rc = svcUnmapProcessCodeMemory(g.backend.self, reinterpret_cast<std::uint64_t>(g.backend.canonical),
++                                                reinterpret_cast<std::uint64_t>(g.heap), arena::kBackingBytes);
++    if (R_FAILED(rc)) {
++        std::fprintf(stderr, "mh4n: arena: svcUnmapProcessCodeMemory failed: 0x%x (the backing is left mapped)\n", rc);
++        return false;
++    }
++    virtmemLock();
++    virtmemRemoveReservation(g.canonical_reservation);
++    virtmemUnlock();
++    std::free(g.heap);
++    g.heap = nullptr;
++    g.canonical_reservation = nullptr;
++    g.backing_ready = false;
++    return true;
++}
++
+ #endif  // __SWITCH__

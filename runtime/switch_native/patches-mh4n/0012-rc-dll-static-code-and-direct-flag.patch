@@ -1,0 +1,60 @@
+S7-01 (ADR-005, option N2): this is runtime/switch_native/patches/0012-rc-dll-static-code-and-direct-flag.patch of stage 1 rebased onto the mh4n/ folder of
+4u-native cd1b36ed (khorne-hub), after the lower-numbered patches of this folder. Where the stage-1 text below says `native` 4115c4e,
+read that tree. Unchanged: it applies as it is (offsets only).
+Section 7: it touches no file that khorne-hub changed, but it applies to a tree that is a modified version of his work (README.md).
+
+MH4 Genesis S6-08 (ADR-005), patch 3 of 3 on the code's runtime header (after 0011).
+
+Base: MH4UltimateDC `native` 4115c4e with 0010 and 0011. File: tools/recomp/runtime/rc_dll.c.
+What: the glue of a code library that is linked into the host (RC_STATIC_CODE) and not loaded.
+With RC_PREEMPT_DIRECT it defines `rc_preempt_word` (the preemption flag that recomp.h reads
+directly) and rc_code_init refuses a host whose RHost.preempt_flag is another word, instead of a
+library that would never be preempted. Without the define the file is as upstream's.
+Build the objects of a static library without -fvisibility=hidden: native's CodeLibrary
+(MH4N_STATIC_CODE, patch 0013) finds rc_code_init and rc_build_mode by name.
+diff --git a/tools/recomp/runtime/rc_dll.c b/tools/recomp/runtime/rc_dll.c
+index b813472..97c81be 100644
+--- a/tools/recomp/runtime/rc_dll.c
++++ b/tools/recomp/runtime/rc_dll.c
+@@ -11,6 +11,13 @@
+ #error "a code library is built with RC_PAGED or RC_NATIVE"
+ #endif
+ 
++/* MH4 Genesis S6-08: RC_STATIC_CODE (or RC_PREEMPT_DIRECT) links these objects into the host
++ * instead of loading them (no dlopen on Horizon; native's CodeLibrary under MH4N_STATIC_CODE
++ * finds rc_code_init and rc_build_mode by name). Build them without -fvisibility=hidden. */
++#if defined(RC_PREEMPT_DIRECT) && !defined(RC_STATIC_CODE)
++#error "RC_PREEMPT_DIRECT needs RC_STATIC_CODE: a loaded library does not share the host's flag"
++#endif
++
+ #if defined(_WIN32)
+ #define RC_EXPORT __declspec(dllexport)
+ #else
+@@ -42,8 +49,14 @@ static RHost host;
+ /* The preemption flag that RC_NATIVE builds read at every yield point (RC_TICK): the
+  * host's (RHost.preempt_flag) once rc_code_init has run, a word that stays 0 for a host
+  * that passes none. RC_PAGED builds never read it. */
++#if defined(RC_PREEMPT_DIRECT)
++/* MH4 Genesis S6-08: the code is linked into the host, which uses this word as its preemption
++ * flag (MH4N_PREEMPT_DIRECT, scheduler.h): RC_TICK reads it directly (see recomp.h). */
++volatile u32 rc_preempt_word;
++#else
+ static volatile u32 rc_no_preempt;
+ volatile u32 *rc_preempt_flag = &rc_no_preempt;
++#endif
+ 
+ /* Function lookup inside the library (open addressing, keys are addr | thumb bit); only
+  * targets that aren't recompiled go to the host (which interprets them). */
+@@ -131,7 +144,12 @@ RC_EXPORT int rc_code_init(const RHost *h, RCodeInfo *info) {
+     }
+     host = *h;
+     if (rc_func_count > (1u << 16)) return 0;   /* hash table too small */
++#if defined(RC_PREEMPT_DIRECT)
++    /* the generated code reads rc_preempt_word: a host with another flag would never preempt */
++    if (h->preempt_flag != &rc_preempt_word) return 0;
++#else
+     rc_preempt_flag = h->preempt_flag ? h->preempt_flag : &rc_no_preempt;
++#endif
+     build_slots();
+     info->table = rc_func_table;
+     info->count = rc_func_count;

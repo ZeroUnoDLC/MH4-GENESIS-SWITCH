@@ -1,0 +1,1026 @@
+S7-01 (ADR-005, option N2): this is runtime/switch_native/patches/0040-horizon-devices-resampler-pump-input-map.patch of stage 1 rebased onto the mh4n/ folder of
+4u-native cd1b36ed (khorne-hub), after the lower-numbered patches of this folder. Where the stage-1 text below says `native` 4115c4e,
+read that tree. Unchanged: it applies as it is (offsets only).
+Section 7: it touches no file that khorne-hub changed, but it applies to a tree that is a modified version of his work (README.md).
+
+S6-11 / 0040: the pure parts of the Horizon audio sink and input source (module mh4n_horizon_devices).
+Applies to MH4UltimateDC `native` 4115c4e after 0001-0005, 0010-0015, 0020-0023 and 0030-0034. Files: native/src/horizon_devices/
+{CMakeLists.txt,resampler.h,audio_pump.h,audio_pump.cpp,input_map.h,input_map.cpp}, native/tests/horizon_devices_test.cpp.
+Nothing here touches libnx or SDL, so it builds on the PC and the test runs there (tools/s6_native.sh devices-test).
+- resampler.h: a 4-point Catmull-Rom cubic resampler (DSP 32 728.498 Hz -> audout 48 000 Hz, step changing per block).
+  native/ has no resampler outside SDL's feeder (SDL converts there), so this is new; a cubic because linear attenuates and
+  images more, a windowed sinc is a stage-2 decision.
+- audio_pump.{h,cpp}: the Horizon counterpart of native/app/audio/feeder.cpp without SDL: after an overflow of the stream throw
+  the excess away down to the target, steer with DriftController on the fill in the middle of the block (factor 1 while the
+  stream primes), resample, and count (blocks, real/non-zero source frames, peak, discards, factor range).
+- input_map.{h,cpp}: Switch buttons -> kPad* bits (A B X Y L R, D-pad, + Start, - Select, ZL/ZR separate), sticks -> +-156 with a
+  15 % radial dead zone (Dekopon's), touch 1280x720 -> 320x240 (the whole panel is the bottom screen until the renderer gives a
+  layout), the quit combo ZL+ZR+L+R+(+)+(-), Overlay (a script's presses on the live ones) and DescribeInput (the dump line).
+- horizon_devices_test.cpp: 16 doctest cases (unity at step 1, DC kept, source consumed per block, tone level and image, no click
+  when the step changes, the pump on a simulated clock for 2 minutes at 0, +100 and -300 ppm, +-2000 ppm, one underrun counted and
+  silence after it, a late device discards down to the target, every button, the sticks, the touch corners and the centre, the
+  overlay, the dump line).
+Without MH4N_SWITCH the module is just these files; the Horizon-only files arrive in 0041-0043.
+
+diff --git a/native/src/horizon_devices/CMakeLists.txt b/native/src/horizon_devices/CMakeLists.txt
+new file mode 100755
+index 0000000..827ba39
+--- /dev/null
++++ b/native/src/horizon_devices/CMakeLists.txt
+@@ -0,0 +1,17 @@
++# mh4n_horizon_devices (MH4 Genesis S6-11, ADR-005): the Switch's audio device and controls behind native's
++# AudioSink / InputSource interfaces (mh4n/host.h). The pure parts (the cubic resampler, the audio pump that
++# steers the stream with the drift controller, the mapping of the pad, the sticks and the touch screen) build
++# everywhere and are tested on the PC (native/tests/horizon_devices_test.cpp); the sink `horizon`, the source
++# `horizon` and the report for the entry (horizon_*.cpp, libnx) build only for Horizon. The headers are
++# included as "horizon_devices/<name>.h".
++set(horizon_devices_sources audio_pump.cpp input_map.cpp)
++
++mh4n_module(
++    SOURCES ${horizon_devices_sources}
++    DEPENDS
++        mh4n_audio_out
++        mh4n_runtime
++    THIRD_PARTY
++        mh4n_fmt
++)
++target_include_directories(mh4n_horizon_devices PUBLIC "${MH4N_SRC_DIR}")
+diff --git a/native/src/horizon_devices/audio_pump.cpp b/native/src/horizon_devices/audio_pump.cpp
+new file mode 100755
+index 0000000..b6ec86f
+--- /dev/null
++++ b/native/src/horizon_devices/audio_pump.cpp
+@@ -0,0 +1,111 @@
++// MH4 Genesis S6-11 (ADR-005): see audio_pump.h. The overflow rule and the steering are those of
++// native/app/audio/feeder.cpp (Feeder::OnRequest); the resampling is ours (resampler.h).
++#include "horizon_devices/audio_pump.h"
++
++#include <algorithm>
++#include <cstdlib>
++
++namespace mh4n::horizon_devices {
++
++AudioPump::AudioPump(std::shared_ptr<audio_out::StreamSink> stream, u32 device_rate)
++    : stream_(std::move(stream)),
++      device_rate_(device_rate),
++      nominal_step_(audio_out::kDspRate.Value() / static_cast<double>(device_rate)),
++      scratch_(kDiscardChunk * 2, 0) {
++    seen_overflows_ = stream_->Stats().overflows;
++}
++
++std::size_t AudioPump::PullCounted(s16* dst, std::size_t frames) {
++    const std::size_t real = stream_->Pull(dst, frames);
++    if (real > 0) {
++        u64 nonzero = 0;
++        int peak = peak_.load(std::memory_order_relaxed);
++        for (std::size_t i = 0; i < real; ++i) {
++            const int l = std::abs(static_cast<int>(dst[i * 2]));
++            const int r = std::abs(static_cast<int>(dst[i * 2 + 1]));
++            nonzero += (l != 0 || r != 0) ? 1 : 0;
++            peak = std::max(peak, std::max(l, r));
++        }
++        source_real_.fetch_add(real, std::memory_order_relaxed);
++        source_nonzero_.fetch_add(nonzero, std::memory_order_relaxed);
++        peak_.store(peak, std::memory_order_relaxed);
++    }
++    return real;
++}
++
++std::size_t AudioPump::Discard(std::size_t keep_frames) {
++    std::size_t excess = stream_->Fill() > keep_frames ? stream_->Fill() - keep_frames : 0;
++    std::size_t thrown = 0;
++    while (excess > 0) {
++        const std::size_t n = std::min(excess, kDiscardChunk);
++        const std::size_t real = stream_->Pull(scratch_.data(), n);
++        if (real == 0) {
++            break;
++        }
++        thrown += real;
++        excess -= std::min(excess, real);
++    }
++    discarded_.fetch_add(thrown, std::memory_order_relaxed);
++    return thrown;
++}
++
++void AudioPump::Fill(s16* out, std::size_t frames, double now_seconds) {
++    blocks_.fetch_add(1, std::memory_order_relaxed);
++    out_frames_.fetch_add(frames, std::memory_order_relaxed);
++    const double target = static_cast<double>(stream_->Target());
++    const double block = static_cast<double>(frames) * nominal_step_;  // source frames this block takes
++
++    // 1. The ring reached its mark while nobody pulled: play from the target, not from 200 ms of old audio.
++    const u64 overflows = stream_->Stats().overflows;
++    if (overflows != seen_overflows_) {
++        seen_overflows_ = overflows;
++        const std::size_t keep = std::max(static_cast<std::size_t>(target + block / 2.0), static_cast<std::size_t>(block) + 1);
++        if (Discard(keep) > 0) {
++            controller_.Reset();
++            resets_.fetch_add(1, std::memory_order_relaxed);
++        }
++    }
++
++    // 2. Steer on the fill in the middle of the block about to be taken, or hold 1 while the stream primes.
++    double factor = 1.0;
++    if (stream_->Priming()) {
++        controller_.Reset();
++    } else {
++        const double dt = have_last_ ? now_seconds - last_s_ : 0.0;
++        const double steered = static_cast<double>(stream_->Fill()) - block / 2.0;
++        factor = controller_.Update(steered, target, dt);
++        fill_last_.store(steered, std::memory_order_relaxed);
++        if (!steered_once_) {
++            steered_once_ = true;
++            factor_min_.store(factor, std::memory_order_relaxed);
++            factor_max_.store(factor, std::memory_order_relaxed);
++        } else {
++            factor_min_.store(std::min(factor_min_.load(std::memory_order_relaxed), factor), std::memory_order_relaxed);
++            factor_max_.store(std::max(factor_max_.load(std::memory_order_relaxed), factor), std::memory_order_relaxed);
++        }
++    }
++    have_last_ = true;
++    last_s_ = now_seconds;
++    factor_last_.store(factor, std::memory_order_relaxed);
++
++    // 3. Resample.
++    resampler_.Render([this](s16* dst, std::size_t n) { PullCounted(dst, n); }, nominal_step_ * factor, out, frames);
++}
++
++PumpCounters AudioPump::Counters() const {
++    PumpCounters c;
++    c.blocks = blocks_.load(std::memory_order_relaxed);
++    c.out_frames = out_frames_.load(std::memory_order_relaxed);
++    c.source_real = source_real_.load(std::memory_order_relaxed);
++    c.source_nonzero = source_nonzero_.load(std::memory_order_relaxed);
++    c.peak = peak_.load(std::memory_order_relaxed);
++    c.discarded_frames = discarded_.load(std::memory_order_relaxed);
++    c.overflow_resets = resets_.load(std::memory_order_relaxed);
++    c.factor_min = factor_min_.load(std::memory_order_relaxed);
++    c.factor_max = factor_max_.load(std::memory_order_relaxed);
++    c.factor_last = factor_last_.load(std::memory_order_relaxed);
++    c.fill_last = fill_last_.load(std::memory_order_relaxed);
++    return c;
++}
++
++}  // namespace mh4n::horizon_devices
+diff --git a/native/src/horizon_devices/audio_pump.h b/native/src/horizon_devices/audio_pump.h
+new file mode 100755
+index 0000000..8202531
+--- /dev/null
++++ b/native/src/horizon_devices/audio_pump.h
+@@ -0,0 +1,90 @@
++// MH4 Genesis S6-11 (ADR-005): the device side of the audio, without the device. Pure (no libnx, no SDL): it is
++// the Horizon counterpart of native/app/audio/feeder.cpp, so that the part that decides things is code the PC
++// tests.
++//
++// An AudioPump pulls from the runtime's StreamSink (32 728 Hz, the DSP's rate) and makes blocks of stereo s16
++// at the device's rate (audout: 48 000 Hz). For each block it does what the feeder does for SDL:
++//   1. after an overflow of the stream (the consumer was away long enough for the ring to reach its mark) it
++//      throws the excess over the target away and resets the controller, so that audio starts from the target
++//      and not from 200 ms of old sound;
++//   2. it steers with the DriftController on the fill in the middle of the block about to be taken, or holds
++//      the factor at 1 while the stream primes;
++//   3. it resamples with the CubicResampler at (kDspRate / device rate) * factor source frames per output
++//      frame, pulling the source from the stream.
++// Every counter is a relaxed atomic: one thread (the device's) writes, any thread reads.
++#pragma once
++
++#include <atomic>
++#include <cstddef>
++#include <memory>
++#include <vector>
++
++#include "audio_out/audio_out.h"
++#include "audio_out/drift_controller.h"
++#include "horizon_devices/resampler.h"
++#include "mh4n/types.h"
++
++namespace mh4n::horizon_devices {
++
++struct PumpCounters {
++    u64 blocks = 0;              // Fill calls
++    u64 out_frames = 0;          // frames given to the device
++    u64 source_real = 0;         // source frames that came from the ring (not the fade or the silence)
++    u64 source_nonzero = 0;      // of those, frames with a sample other than 0
++    int peak = 0;                // the largest |sample| of the source, 0..32768
++    u64 discarded_frames = 0;    // source frames thrown away after an overflow
++    u64 overflow_resets = 0;     // times that happened
++    double factor_min = 1.0;     // the controller's factor while steering (not while priming)
++    double factor_max = 1.0;
++    double factor_last = 1.0;
++    double fill_last = 0.0;      // the steered fill of the last block, in source frames
++};
++
++class AudioPump {
++public:
++    static constexpr std::size_t kDiscardChunk = 1024;
++
++    AudioPump(std::shared_ptr<audio_out::StreamSink> stream, u32 device_rate);
++
++    // `frames` stereo frames at the device's rate into `out`. `now_seconds`: a monotonic clock.
++    void Fill(s16* out, std::size_t frames, double now_seconds);
++
++    // The source frames one output frame uses at factor 1: kDspRate / device rate.
++    double NominalStep() const { return nominal_step_; }
++    u32 DeviceRate() const { return device_rate_; }
++    audio_out::StreamSink& Stream() { return *stream_; }
++
++    // Any thread (each value is atomic; together they are as of the last or the current block).
++    PumpCounters Counters() const;
++
++private:
++    std::size_t PullCounted(s16* dst, std::size_t frames);
++    std::size_t Discard(std::size_t keep_frames);
++
++    std::shared_ptr<audio_out::StreamSink> stream_;
++    u32 device_rate_;
++    double nominal_step_;
++    audio_out::DriftController controller_;
++    CubicResampler resampler_;
++    std::vector<s16> scratch_;
++    bool have_last_ = false;
++    double last_s_ = 0.0;
++    u64 seen_overflows_ = 0;
++    bool steered_once_ = false;
++
++    std::atomic<u64> blocks_{0};
++    std::atomic<u64> out_frames_{0};
++    std::atomic<u64> source_real_{0};
++    std::atomic<u64> source_nonzero_{0};
++    std::atomic<int> peak_{0};
++    std::atomic<u64> discarded_{0};
++    std::atomic<u64> resets_{0};
++    std::atomic<double> factor_min_{1.0};
++    std::atomic<double> factor_max_{1.0};
++    std::atomic<double> factor_last_{1.0};
++    std::atomic<double> fill_last_{0.0};
++};
++
++static_assert(std::atomic<double>::is_always_lock_free, "the device thread publishes its numbers with plain atomics");
++
++}  // namespace mh4n::horizon_devices
+diff --git a/native/src/horizon_devices/input_map.cpp b/native/src/horizon_devices/input_map.cpp
+new file mode 100755
+index 0000000..3313f5a
+--- /dev/null
++++ b/native/src/horizon_devices/input_map.cpp
+@@ -0,0 +1,104 @@
++// MH4 Genesis S6-11 (ADR-005): see input_map.h.
++#include "horizon_devices/input_map.h"
++
++#include <algorithm>
++#include <cmath>
++#include <cstdio>
++
++namespace mh4n::horizon_devices {
++
++u32 MapButtons(u64 held) {
++    struct Pair {
++        u64 npad;
++        u32 pad;
++    };
++    static constexpr Pair kPairs[] = {
++        {kNpadA, kPadA},         {kNpadB, kPadB},       {kNpadX, kPadX},         {kNpadY, kPadY},
++        {kNpadL, kPadL},         {kNpadR, kPadR},       {kNpadPlus, kPadStart},  {kNpadMinus, kPadSelect},
++        {kNpadLeft, kPadLeft},   {kNpadUp, kPadUp},     {kNpadRight, kPadRight}, {kNpadDown, kPadDown},
++    };
++    u32 out = 0;
++    for (const Pair& p : kPairs) {
++        if ((held & p.npad) != 0) {
++            out |= p.pad;
++        }
++    }
++    return out;
++}
++
++Stick MapStick(s32 raw_x, s32 raw_y) {
++    const double x = std::clamp(static_cast<double>(raw_x) / kStickRaw, -1.0, 1.0);
++    const double y = std::clamp(static_cast<double>(raw_y) / kStickRaw, -1.0, 1.0);
++    const double magnitude = std::sqrt(x * x + y * y);
++    if (magnitude <= kStickDeadZone) {
++        return {};
++    }
++    // The part of the travel past the dead zone, rescaled to 0..1 along the same direction.
++    const double scaled = (std::min(magnitude, 1.0) - kStickDeadZone) / (1.0 - kStickDeadZone);
++    const double k = scaled / magnitude * kCirclePadMax;
++    return {static_cast<s16>(std::lround(x * k)), static_cast<s16>(std::lround(y * k))};
++}
++
++Touch MapTouch(u32 raw_x, u32 raw_y) {
++    const u32 x = std::min(raw_x, kTouchSourceWidth - 1);
++    const u32 y = std::min(raw_y, kTouchSourceHeight - 1);
++    Touch t;
++    t.down = true;
++    t.x = static_cast<u16>(x * kBottomWidth / kTouchSourceWidth);
++    t.y = static_cast<u16>(y * kBottomHeight / kTouchSourceHeight);
++    return t;
++}
++
++namespace {
++s16 AddClamped(s16 a, s16 b) {
++    return static_cast<s16>(std::clamp(static_cast<int>(a) + static_cast<int>(b), -kCirclePadMax, kCirclePadMax));
++}
++}  // namespace
++
++InputState Overlay(const InputState& live, const InputState& script) {
++    InputState out = live;
++    out.buttons = live.buttons | script.buttons;
++    out.zl = live.zl || script.zl;
++    out.zr = live.zr || script.zr;
++    out.circle_x = AddClamped(live.circle_x, script.circle_x);
++    out.circle_y = AddClamped(live.circle_y, script.circle_y);
++    out.cstick_x = AddClamped(live.cstick_x, script.cstick_x);
++    out.cstick_y = AddClamped(live.cstick_y, script.cstick_y);
++    if (!live.touch_down && script.touch_down) {
++        out.touch_down = true;
++        out.touch_x = script.touch_x;
++        out.touch_y = script.touch_y;
++    }
++    return out;
++}
++
++std::string DescribeInput(const InputState& s) {
++    static constexpr struct {
++        u32 bit;
++        const char* name;
++    } kNames[] = {{kPadA, "A"},         {kPadB, "B"},         {kPadX, "X"},       {kPadY, "Y"},
++                  {kPadL, "L"},         {kPadR, "R"},         {kPadStart, "Start"}, {kPadSelect, "Select"},
++                  {kPadUp, "Up"},       {kPadDown, "Down"},   {kPadLeft, "Left"}, {kPadRight, "Right"}};
++    std::string buttons;
++    for (const auto& n : kNames) {
++        if ((s.buttons & n.bit) != 0) {
++            buttons += (buttons.empty() ? "" : "+");
++            buttons += n.name;
++        }
++    }
++    if (buttons.empty()) {
++        buttons = "-";
++    }
++    char line[192];
++    if (s.touch_down) {
++        std::snprintf(line, sizeof line, "buttons=%s zl=%d zr=%d circle=(%d,%d) cstick=(%d,%d) touch=down(%u,%u)", buttons.c_str(),
++                      s.zl ? 1 : 0, s.zr ? 1 : 0, s.circle_x, s.circle_y, s.cstick_x, s.cstick_y,
++                      static_cast<unsigned>(s.touch_x), static_cast<unsigned>(s.touch_y));
++    } else {
++        std::snprintf(line, sizeof line, "buttons=%s zl=%d zr=%d circle=(%d,%d) cstick=(%d,%d) touch=up", buttons.c_str(),
++                      s.zl ? 1 : 0, s.zr ? 1 : 0, s.circle_x, s.circle_y, s.cstick_x, s.cstick_y);
++    }
++    return line;
++}
++
++}  // namespace mh4n::horizon_devices
+diff --git a/native/src/horizon_devices/input_map.h b/native/src/horizon_devices/input_map.h
+new file mode 100755
+index 0000000..1dac942
+--- /dev/null
++++ b/native/src/horizon_devices/input_map.h
+@@ -0,0 +1,84 @@
++// MH4 Genesis S6-11 (ADR-005): how the Switch's controls become the 3DS's InputState (mh4n/host.h). Pure: no
++// libnx, so the PC tests it. The Horizon source (horizon_input.cpp) reads the hardware and calls these.
++//
++// The mapping is Dekopon's (citra_switch/input.cpp): A B X Y, L R, ZL ZR and the D-pad by name, + is Start,
++// - is Select, the left stick is the circle pad and the right stick is the C-stick.
++//   - A, B, X and Y keep their names, not their positions (the Switch's A is the east button, as the 3DS's).
++//   - Sticks: libnx gives -32767..32767 on each axis. A radial dead zone of 15 % (Dekopon's), then the rest of
++//     the travel is scaled so that full deflection is 156, the circle pad's range in HID's shared memory.
++//   - Touch: the Switch's screen is 1280 x 720 and the 3DS's bottom screen is 320 x 240. Until the renderer
++//     gives a layout (stage 2) the whole touch screen is the bottom screen, 4 x 3 px per 3DS pixel (the 16:9
++//     panel is stretched over a 4:3 screen; a circle drawn on the 3DS looks like an ellipse on this map).
++//     screen_layout's mapping takes over with the renderer.
++//   - Six-axis sensor: not read yet. accel and gyro stay 0 (TODO(S6-11b): hidInitializeSevenSixAxisSensor /
++//     the six-axis handles of the handheld; MH4U does not need them to reach the title).
++#pragma once
++
++#include <string>
++
++#include "mh4n/host.h"
++#include "mh4n/types.h"
++
++namespace mh4n::horizon_devices {
++
++// HidNpadButton of libnx (switch/services/hid.h); horizon_input.cpp static_asserts them against the header.
++inline constexpr u64 kNpadA = 1ull << 0;
++inline constexpr u64 kNpadB = 1ull << 1;
++inline constexpr u64 kNpadX = 1ull << 2;
++inline constexpr u64 kNpadY = 1ull << 3;
++inline constexpr u64 kNpadStickL = 1ull << 4;
++inline constexpr u64 kNpadStickR = 1ull << 5;
++inline constexpr u64 kNpadL = 1ull << 6;
++inline constexpr u64 kNpadR = 1ull << 7;
++inline constexpr u64 kNpadZL = 1ull << 8;
++inline constexpr u64 kNpadZR = 1ull << 9;
++inline constexpr u64 kNpadPlus = 1ull << 10;
++inline constexpr u64 kNpadMinus = 1ull << 11;
++inline constexpr u64 kNpadLeft = 1ull << 12;
++inline constexpr u64 kNpadUp = 1ull << 13;
++inline constexpr u64 kNpadRight = 1ull << 14;
++inline constexpr u64 kNpadDown = 1ull << 15;
++
++inline constexpr int kCirclePadMax = 156;           // the circle pad's range, HID shared memory units
++inline constexpr double kStickDeadZone = 0.15;      // radial, of the full travel (Dekopon's)
++inline constexpr s32 kStickRaw = 32767;             // libnx's analog stick range
++inline constexpr u32 kTouchSourceWidth = 1280;      // the Switch's touch screen
++inline constexpr u32 kTouchSourceHeight = 720;
++inline constexpr u32 kBottomWidth = 320;            // the 3DS's bottom screen
++inline constexpr u32 kBottomHeight = 240;
++
++// The kPad* word of InputState::buttons for the held Switch buttons (ZL and ZR are separate: see Zl, Zr).
++u32 MapButtons(u64 npad_held);
++inline bool Zl(u64 npad_held) { return (npad_held & kNpadZL) != 0; }
++inline bool Zr(u64 npad_held) { return (npad_held & kNpadZR) != 0; }
++
++// The held buttons that quit the program: L, R, ZL, ZR, + and - together (ZL+ZR+L+R+Start+Select on the 3DS side).
++inline constexpr u64 kQuitCombo = kNpadL | kNpadR | kNpadZL | kNpadZR | kNpadPlus | kNpadMinus;
++inline bool QuitCombo(u64 npad_held) { return (npad_held & kQuitCombo) == kQuitCombo; }
++
++struct Stick {
++    s16 x = 0;
++    s16 y = 0;
++    friend bool operator==(const Stick&, const Stick&) = default;
++};
++// A libnx stick (up is +y, as the circle pad's) to the circle pad's units, with the dead zone.
++Stick MapStick(s32 raw_x, s32 raw_y);
++
++struct Touch {
++    bool down = false;
++    u16 x = 0;  // pixels of the bottom screen, 0..319
++    u16 y = 0;  // 0..239
++    friend bool operator==(const Touch&, const Touch&) = default;
++};
++// A point of the Switch's touch screen (pixels, 0..1279 and 0..719; larger values are clamped) to the bottom
++// screen: x * 320 / 1280 and y * 240 / 720, integer arithmetic, rounded down.
++Touch MapTouch(u32 raw_x, u32 raw_y);
++
++// `live` with a second source on top (the scripted boot of a test): buttons and ZL/ZR are ORed, the pads are
++// summed and clamped to the circle pad's range, the touch is the live one when it is down, else the script's.
++InputState Overlay(const InputState& live, const InputState& script);
++
++// One line for the diagnostic dump: "buttons=A+X+L zl=0 zr=0 circle=(x,y) cstick=(x,y) touch=down(x,y)|up".
++std::string DescribeInput(const InputState& state);
++
++}  // namespace mh4n::horizon_devices
+diff --git a/native/src/horizon_devices/resampler.h b/native/src/horizon_devices/resampler.h
+new file mode 100755
+index 0000000..9bc4598
+--- /dev/null
++++ b/native/src/horizon_devices/resampler.h
+@@ -0,0 +1,116 @@
++// MH4 Genesis S6-11 (ADR-005): a cubic resampler for the Horizon audio sink. Pure: no libnx, no SDL.
++//
++// Why this one. The DSP makes 32 728.498 Hz stereo s16 (audio_out.h) and audout plays 48 000 Hz, a ratio of
++// 1.4665 that the drift controller nudges by +-0.5 %. Upstream's SDL feeder leaves the conversion to SDL, so
++// there is no resampler in native/ to reuse. A linear interpolator is the cheapest but attenuates the top of
++// the band and leaves strong images; the 4-point Catmull-Rom cubic below costs a few multiplies more per
++// sample, has unity gain at DC and passes the input samples through when the ratio is exactly 1 (the unit
++// test measures the level of a tone and of its image). A windowed-sinc would be cleaner still at 16 to 32
++// taps per sample; that is a stage-2 decision, not a first guess.
++//
++// The ratio changes per block (`step`: source frames consumed per output frame), so the same object serves
++// the drift controller's steering.
++#pragma once
++
++#include <algorithm>
++#include <cmath>
++#include <cstddef>
++
++#include "mh4n/types.h"
++
++namespace mh4n::horizon_devices {
++
++// The Catmull-Rom spline through p1 (t = 0) and p2 (t = 1), with p0 and p3 as the neighbours.
++inline float CatmullRom(float p0, float p1, float p2, float p3, float t) {
++    return p1 + 0.5f * t * (p2 - p0 + t * (2.0f * p0 - 5.0f * p1 + 4.0f * p2 - p3 + t * (3.0f * (p1 - p2) + p3 - p0)));
++}
++
++inline s16 ClampToS16(float v) {
++    const long r = std::lround(v);
++    return static_cast<s16>(std::clamp(r, -32768L, 32767L));
++}
++
++class CubicResampler {
++public:
++    // Source frames fetched from the callback at a time.
++    static constexpr std::size_t kChunkFrames = 256;
++
++    // Writes `out_frames` stereo frames to `out`. `pull(dst, n)` must fill exactly `n` stereo frames at `dst`
++    // (the stream's Pull does: what it lacks it makes up with the fade and silence). `step` is the number of
++    // source frames that go by per output frame (above 0; 1.0 hands the input through unchanged).
++    template <class Pull>
++    void Render(Pull&& pull, double step, s16* out, std::size_t out_frames) {
++        if (!primed_) {
++            // w_ = {0, f0, f1, f2}: the first output (pos 0) is f0 itself.
++            for (int i = 0; i < 3; ++i) {
++                Shift(Next(pull));
++            }
++            primed_ = true;
++        }
++        for (std::size_t i = 0; i < out_frames; ++i) {
++            const float t = static_cast<float>(pos_);
++            for (int c = 0; c < 2; ++c) {
++                out[i * 2 + static_cast<std::size_t>(c)] = ClampToS16(CatmullRom(w_[0][c], w_[1][c], w_[2][c], w_[3][c], t));
++            }
++            pos_ += step;
++            while (pos_ >= 1.0) {
++                pos_ -= 1.0;
++                Shift(Next(pull));
++            }
++        }
++    }
++
++    // Back to the start: the next Render primes again from whatever `pull` gives.
++    void Reset() {
++        primed_ = false;
++        pos_ = 0.0;
++        have_ = 0;
++        used_ = 0;
++        for (auto& frame : w_) {
++            frame[0] = frame[1] = 0.0f;
++        }
++    }
++
++    // Source frames taken from `pull` so far (a multiple of kChunkFrames), and how many of them are consumed.
++    u64 SourceFetched() const { return fetched_; }
++    u64 SourceConsumed() const { return consumed_; }
++
++private:
++    struct Frame {
++        float l, r;
++    };
++
++    template <class Pull>
++    Frame Next(Pull& pull) {
++        if (used_ == have_) {
++            pull(chunk_, kChunkFrames);
++            have_ = kChunkFrames;
++            used_ = 0;
++            fetched_ += kChunkFrames;
++        }
++        const Frame f{static_cast<float>(chunk_[used_ * 2]), static_cast<float>(chunk_[used_ * 2 + 1])};
++        ++used_;
++        ++consumed_;
++        return f;
++    }
++
++    void Shift(const Frame& f) {
++        for (int i = 0; i < 3; ++i) {
++            w_[i][0] = w_[i + 1][0];
++            w_[i][1] = w_[i + 1][1];
++        }
++        w_[3][0] = f.l;
++        w_[3][1] = f.r;
++    }
++
++    float w_[4][2] = {};
++    double pos_ = 0.0;
++    bool primed_ = false;
++    s16 chunk_[kChunkFrames * 2] = {};
++    std::size_t have_ = 0;
++    std::size_t used_ = 0;
++    u64 fetched_ = 0;
++    u64 consumed_ = 0;
++};
++
++}  // namespace mh4n::horizon_devices
+diff --git a/native/tests/horizon_devices_test.cpp b/native/tests/horizon_devices_test.cpp
+new file mode 100755
+index 0000000..e400175
+--- /dev/null
++++ b/native/tests/horizon_devices_test.cpp
+@@ -0,0 +1,438 @@
++// mh4n_horizon_devices (MH4 Genesis S6-11): the pure parts of the Horizon audio sink and input source, on the PC.
++// No console, no libnx, no game data: tones and ramps made here.
++//   - CubicResampler: unity at step 1, DC kept, how many source frames a block uses, the level of a tone and
++//     of its image, no click when the step changes.
++//   - AudioPump with a StreamSink on a simulated clock (the DSP's 160 frames every 1,310,720 ticks against a
++//     48 kHz device with its own crystal): the drift controller holds the fill, nothing underruns or overflows
++//     in two simulated minutes; an underrun counts once and ends in silence; an overflow is thrown away down
++//     to the target.
++//   - The pad, stick and touch mapping and the quit combo.
++#include <doctest/doctest.h>
++
++#include <algorithm>
++#include <cmath>
++#include <cstdint>
++#include <cstdlib>
++#include <string>
++#include <vector>
++
++#include "audio_out/audio_out.h"
++#include "horizon_devices/audio_pump.h"
++#include "horizon_devices/input_map.h"
++#include "horizon_devices/resampler.h"
++#include "mh4n/host.h"
++
++using namespace mh4n;
++using namespace mh4n::horizon_devices;
++
++namespace {
++
++constexpr double kPi = 3.14159265358979323846;
++const double kDspHz = audio_out::kDspRate.Value();  // 32 728.498...
++
++// A source that plays a sine of `hz` at `amplitude` on both channels, phase continuous across calls.
++struct SineSource {
++    double hz;
++    double amplitude;
++    double rate;
++    u64 n = 0;
++    void operator()(s16* dst, std::size_t frames) {
++        for (std::size_t i = 0; i < frames; ++i, ++n) {
++            const double v = amplitude * std::sin(2.0 * kPi * hz * static_cast<double>(n) / rate);
++            dst[i * 2] = dst[i * 2 + 1] = static_cast<s16>(std::lround(v));
++        }
++    }
++};
++
++// Goertzel: the amplitude of the component at `hz` in the left channel of interleaved stereo `x`.
++double AmplitudeAt(const std::vector<s16>& x, double hz, double rate) {
++    const std::size_t n = x.size() / 2;
++    const double w = 2.0 * kPi * hz / rate;
++    const double coeff = 2.0 * std::cos(w);
++    double s1 = 0, s2 = 0;
++    for (std::size_t i = 0; i < n; ++i) {
++        // a Hann window keeps the neighbours of a strong tone out of the bin
++        const double win = 0.5 - 0.5 * std::cos(2.0 * kPi * static_cast<double>(i) / static_cast<double>(n - 1));
++        const double s0 = x[i * 2] * win + coeff * s1 - s2;
++        s2 = s1;
++        s1 = s0;
++    }
++    const double power = s1 * s1 + s2 * s2 - coeff * s1 * s2;
++    return 2.0 * std::sqrt(std::max(power, 0.0)) / (0.5 * static_cast<double>(n));  // Hann's coherent gain is 0.5
++}
++
++double Db(double ratio) {
++    return 20.0 * std::log10(std::max(ratio, 1e-12));
++}
++
++}  // namespace
++
++// ---- the resampler -------------------------------------------------------------------------------------------
++
++TEST_CASE("resampler: step 1 hands the input through unchanged") {
++    CubicResampler r;
++    u32 next = 0;
++    auto pull = [&](s16* dst, std::size_t n) {
++        for (std::size_t i = 0; i < n; ++i, ++next) {
++            dst[i * 2] = static_cast<s16>(next % 20000);
++            dst[i * 2 + 1] = static_cast<s16>(-static_cast<int>(next % 20000));
++        }
++    };
++    std::vector<s16> out(1000 * 2);
++    r.Render(pull, 1.0, out.data(), 1000);
++    for (std::size_t i = 0; i < 1000; ++i) {
++        CHECK(out[i * 2] == static_cast<s16>(i % 20000));
++        CHECK(out[i * 2 + 1] == static_cast<s16>(-static_cast<int>(i % 20000)));
++    }
++}
++
++TEST_CASE("resampler: a constant stays constant at any ratio, extremes included") {
++    for (const double step : {0.5, 0.68185, 1.0, 1.4665, 1.99}) {
++        CubicResampler r;
++        auto pull = [](s16* dst, std::size_t n) {
++            for (std::size_t i = 0; i < n; ++i) {
++                dst[i * 2] = 32767;
++                dst[i * 2 + 1] = -32768;
++            }
++        };
++        std::vector<s16> out(5000 * 2);
++        r.Render(pull, step, out.data(), 5000);
++        // the first outputs come from a window that still holds the priming zero: skip two
++        for (std::size_t i = 2; i < 5000; ++i) {
++            REQUIRE(out[i * 2] == 32767);
++            REQUIRE(out[i * 2 + 1] == -32768);
++        }
++    }
++}
++
++TEST_CASE("resampler: 32 728.5 Hz in, 48 000 Hz out: the length of the block and the source it uses") {
++    CubicResampler r;
++    SineSource src{1000.0, 10000.0, kDspHz};
++    const double step = kDspHz / 48000.0;
++    std::vector<s16> out(48000 * 2);
++    r.Render([&](s16* d, std::size_t n) { src(d, n); }, step, out.data(), 48000);
++    // one second out uses one second of the source: 32 728.498 frames, plus the three of the priming window
++    CHECK(static_cast<double>(r.SourceConsumed()) == doctest::Approx(kDspHz + 3.0).epsilon(0.0001));
++    CHECK(r.SourceFetched() % CubicResampler::kChunkFrames == 0);
++    CHECK(r.SourceFetched() >= r.SourceConsumed());
++    CHECK(r.SourceFetched() - r.SourceConsumed() < CubicResampler::kChunkFrames);
++}
++
++TEST_CASE("resampler: a 1 kHz tone keeps its level, and its image is far below") {
++    CubicResampler r;
++    SineSource src{1000.0, 10000.0, kDspHz};
++    const double step = kDspHz / 48000.0;
++    std::vector<s16> out(48000 * 2);
++    r.Render([&](s16* d, std::size_t n) { src(d, n); }, step, out.data(), 48000);
++    const double level = AmplitudeAt(out, 1000.0, 48000.0);
++    INFO("1 kHz amplitude out: " << level << " of 10000");
++    CHECK(std::fabs(Db(level / 10000.0)) < 0.1);
++    // the image of the tone folds around the source's Nyquist (16 364 Hz): 32 728.5 - 1000 = 31 728 Hz is above the output's
++    // Nyquist, and what the cubic does not remove aliases to 48 000 - 31 728 = 16 272 Hz
++    const double image = AmplitudeAt(out, 48000.0 - (kDspHz - 1000.0), 48000.0);
++    INFO("image at 16 272 Hz: " << Db(image / level) << " dB");
++    CHECK(Db(image / level) < -40.0);
++}
++
++TEST_CASE("resampler: a 10 kHz tone loses little, its image at 22.7 kHz is below the tone") {
++    CubicResampler r;
++    SineSource src{10000.0, 10000.0, kDspHz};
++    const double step = kDspHz / 48000.0;
++    std::vector<s16> out(48000 * 2);
++    r.Render([&](s16* d, std::size_t n) { src(d, n); }, step, out.data(), 48000);
++    const double level = AmplitudeAt(out, 10000.0, 48000.0);
++    const double image = AmplitudeAt(out, kDspHz - 10000.0, 48000.0);
++    INFO("10 kHz: " << Db(level / 10000.0) << " dB, image " << Db(image / level) << " dB below");
++    CHECK(Db(level / 10000.0) > -3.0);
++    CHECK(Db(level / 10000.0) < 0.5);
++    CHECK(Db(image / level) < -15.0);  // measured: -17 dB (a tone at 0.6 of the source's Nyquist is where a cubic is weakest)
++}
++
++TEST_CASE("resampler: changing the step block by block makes no click") {
++    CubicResampler r;
++    SineSource src{440.0, 12000.0, kDspHz};
++    const double nominal = kDspHz / 48000.0;
++    std::vector<s16> all;
++    for (int block = 0; block < 200; ++block) {
++        const double factor = 1.0 + 0.005 * ((block % 2) != 0 ? 1.0 : -1.0);  // the controller's extremes, alternating
++        std::vector<s16> out(1024 * 2);
++        r.Render([&](s16* d, std::size_t n) { src(d, n); }, nominal * factor, out.data(), 1024);
++        all.insert(all.end(), out.begin(), out.end());
++    }
++    // a 440 Hz sine of 12000 has a second difference of at most 12000 * (2 pi 440 / 48000)^2 = 40
++    int worst = 0;
++    for (std::size_t i = 4; i < all.size() / 2; ++i) {
++        const int d2 = all[i * 2] - 2 * all[(i - 1) * 2] + all[(i - 2) * 2];
++        worst = std::max(worst, std::abs(d2));
++    }
++    INFO("worst second difference " << worst);
++    CHECK(worst < 60);
++}
++
++// ---- the pump, on a simulated clock --------------------------------------------------------------------------
++
++namespace {
++
++struct Run {
++    u64 underruns = 0, overflows = 0, dropped = 0;
++    std::size_t fill_min = 1u << 30, fill_max = 0, fill_end = 0;
++    PumpCounters counters;
++    int peak_out = 0;
++    int worst_d2 = 0;
++};
++
++// The producer queues 160 frames of a 440 Hz tone every 160 / kDspHz seconds until `stop_producer_at`; the consumer asks for
++// 1024 frames every 1024 / (48000 * (1 + ppm)) seconds from `start_consumer_at`. `seconds` of simulated time.
++Run Simulate(double seconds, double ppm, double stop_producer_at = 1e9, double start_consumer_at = 0.0,
++             std::shared_ptr<audio_out::StreamSink>* keep = nullptr) {
++    auto stream = std::make_shared<audio_out::StreamSink>(audio_out::MsToFrames(audio_out::kDefaultLatencyMs));
++    AudioPump pump(stream, 48000);
++    const double producer_dt = 160.0 / kDspHz;
++    const double consumer_dt = 1024.0 / (48000.0 * (1.0 + ppm * 1e-6));
++    double next_p = 0.0, next_c = start_consumer_at;
++    u64 n = 0;
++    std::vector<s16> frames(160 * 2), out(1024 * 2);
++    Run run;
++    int p1 = 0, p2 = 0;  // the two previous output samples, for the click check
++    bool have2 = false;
++    u64 blocks = 0;
++    while (std::min(next_p, next_c) < seconds) {
++        if (next_p <= next_c) {
++            if (next_p < stop_producer_at) {
++                for (std::size_t i = 0; i < 160; ++i, ++n) {
++                    frames[i * 2] = frames[i * 2 + 1] = static_cast<s16>(std::lround(8000.0 * std::sin(2.0 * kPi * 440.0 * static_cast<double>(n) / kDspHz)));
++                }
++                stream->Queue(frames.data(), 160);
++            }
++            next_p += producer_dt;
++        } else {
++            pump.Fill(out.data(), 1024, next_c);
++            ++blocks;
++            if (!stream->Priming() && blocks > 20) {
++                run.fill_min = std::min(run.fill_min, stream->Fill());
++                run.fill_max = std::max(run.fill_max, stream->Fill());
++            }
++            next_c += consumer_dt;
++            if (next_c < stop_producer_at) {  // the click check is for the steady part
++                for (std::size_t i = 0; i < 1024; ++i) {
++                    const int v = out[i * 2];
++                    run.peak_out = std::max(run.peak_out, std::abs(v));
++                    if (have2 && blocks > 20) {
++                        run.worst_d2 = std::max(run.worst_d2, std::abs(v - 2 * p1 + p2));
++                    }
++                    p2 = p1;
++                    p1 = v;
++                    have2 = true;
++                }
++            }
++        }
++    }
++    const audio_out::StreamStats stats = stream->Stats();
++    run.underruns = stats.underruns;
++    run.overflows = stats.overflows;
++    run.dropped = stats.dropped;
++    run.fill_end = stream->Fill();
++    run.counters = pump.Counters();
++    if (keep != nullptr) {
++        *keep = stream;
++    }
++    return run;
++}
++
++}  // namespace
++
++TEST_CASE("pump: two simulated minutes, the device's crystal off by +100 ppm, -300 ppm or exact: no underrun, no overflow") {
++    const std::size_t target = audio_out::MsToFrames(audio_out::kDefaultLatencyMs);
++    for (const double ppm : {0.0, 100.0, -300.0}) {
++        const Run run = Simulate(120.0, ppm);
++        INFO("ppm " << ppm << ": fill " << run.fill_min << ".." << run.fill_max << " (target " << target << "), factor "
++                    << run.counters.factor_min << ".." << run.counters.factor_max << ", worst d2 " << run.worst_d2);
++        CHECK(run.underruns == 0);
++        CHECK(run.overflows == 0);
++        CHECK(run.dropped == 0);
++        CHECK(run.fill_min > target / 2);
++        CHECK(run.fill_max < target * 2);
++        CHECK(run.counters.overflow_resets == 0);
++        CHECK(run.counters.factor_min >= audio_out::DriftController::kMinFactor);
++        CHECK(run.counters.factor_max <= audio_out::DriftController::kMaxFactor);
++        CHECK(run.counters.blocks > 5000);
++        CHECK(run.peak_out > 7900);
++        CHECK(run.peak_out <= 8100);
++        // a 440 Hz tone of 8000: its second difference is at most 8000 * (2 pi 440 / 48000)^2 = 27; the controller's steering and the
++        // fill's ripple stay under double that
++        CHECK(run.worst_d2 < 60);
++        CHECK(run.counters.source_nonzero > run.counters.source_real * 99 / 100);
++    }
++}
++
++TEST_CASE("pump: a device 0.2 % fast (far more than a crystal's error) still never underruns: the controller's limit is +-0.5 %") {
++    const Run fast = Simulate(120.0, 2000.0);
++    const Run slow = Simulate(120.0, -2000.0);
++    INFO("+2000 ppm: fill " << fast.fill_min << ".." << fast.fill_max << "; -2000 ppm: fill " << slow.fill_min << ".." << slow.fill_max);
++    CHECK(fast.underruns == 0);
++    CHECK(fast.overflows == 0);
++    CHECK(fast.fill_min > 300);  // the controller settles below the target when the device runs fast, and above when slow
++    CHECK(slow.underruns == 0);
++    CHECK(slow.overflows == 0);
++    CHECK(slow.fill_max < audio_out::kOverflowFrames - 500);
++}
++
++TEST_CASE("pump: the producer stops, one underrun is counted and the sound ends in silence") {
++    std::shared_ptr<audio_out::StreamSink> stream;
++    const Run run = Simulate(10.0, 0.0, 5.0, 0.0, &stream);
++    CHECK(run.underruns == 1);
++    // the last block of the run is silence (the fade is 64 source frames long)
++    AudioPump pump(stream, 48000);
++    std::vector<s16> out(1024 * 2, 1);
++    pump.Fill(out.data(), 1024, 20.0);
++    for (std::size_t i = 200; i < 1024; ++i) {
++        REQUIRE(out[i * 2] == 0);
++        REQUIRE(out[i * 2 + 1] == 0);
++    }
++}
++
++TEST_CASE("pump: a device that opens late throws the old audio away down to the target") {
++    // 500 ms of the DSP with nobody pulling: the ring overflows (kOverflowFrames = 200 ms)
++    const Run run = Simulate(2.0, 0.0, 1e9, 0.5);
++    const std::size_t target = audio_out::MsToFrames(audio_out::kDefaultLatencyMs);
++    INFO("overflows " << run.overflows << ", resets " << run.counters.overflow_resets << ", discarded " << run.counters.discarded_frames
++                     << ", fill " << run.fill_min << ".." << run.fill_max);
++    CHECK(run.overflows >= 1);
++    CHECK(run.counters.overflow_resets >= 1);
++    CHECK(run.counters.discarded_frames > 0);
++    CHECK(run.fill_max < target * 2);
++    CHECK(run.fill_min > target / 2);
++    // after the late start nothing underruns
++    CHECK(run.underruns == 0);
++}
++
++// ---- the controls --------------------------------------------------------------------------------------------
++
++TEST_CASE("pad: every Switch button reaches its 3DS button; + is Start and - is Select") {
++    struct Case {
++        u64 npad;
++        u32 pad;
++    };
++    const Case cases[] = {{kNpadA, kPadA},         {kNpadB, kPadB},       {kNpadX, kPadX},         {kNpadY, kPadY},
++                          {kNpadL, kPadL},         {kNpadR, kPadR},       {kNpadPlus, kPadStart},  {kNpadMinus, kPadSelect},
++                          {kNpadLeft, kPadLeft},   {kNpadUp, kPadUp},     {kNpadRight, kPadRight}, {kNpadDown, kPadDown}};
++    u32 all = 0;
++    for (const Case& c : cases) {
++        CHECK(MapButtons(c.npad) == c.pad);
++        all |= c.pad;
++    }
++    CHECK(all == 0xFFFu);  // the twelve bits of the PAD word
++    CHECK(MapButtons(kNpadA | kNpadX) == (kPadA | kPadX));
++    CHECK(MapButtons(0) == 0);
++    // the sticks' clicks and ZL/ZR are not 3DS buttons in the PAD word
++    CHECK(MapButtons(kNpadStickL | kNpadStickR | kNpadZL | kNpadZR) == 0);
++    CHECK(Zl(kNpadZL));
++    CHECK(!Zl(kNpadZR));
++    CHECK(Zr(kNpadZR));
++    CHECK(!Zr(0));
++}
++
++TEST_CASE("pad: the quit combo needs all six buttons") {
++    CHECK(QuitCombo(kQuitCombo));
++    CHECK(QuitCombo(kQuitCombo | kNpadA));
++    for (const u64 bit : {kNpadL, kNpadR, kNpadZL, kNpadZR, kNpadPlus, kNpadMinus}) {
++        CHECK(!QuitCombo(kQuitCombo & ~bit));
++    }
++    CHECK(!QuitCombo(0));
++}
++
++TEST_CASE("stick: dead zone, full range of 156, direction kept") {
++    CHECK(MapStick(0, 0) == Stick{0, 0});
++    CHECK(MapStick(3000, 3000) == Stick{0, 0});   // magnitude 0.129: inside
++    CHECK(MapStick(4000, -4000) == Stick{3, -3}); // magnitude 0.173: just out, 2 % of the range
++    CHECK(MapStick(32767, 0) == Stick{156, 0});
++    CHECK(MapStick(-32767, 0) == Stick{-156, 0});
++    CHECK(MapStick(0, 32767) == Stick{0, 156});
++    CHECK(MapStick(0, -32767) == Stick{0, -156});
++    CHECK(MapStick(-32768, 32767).x >= -156);
++    // half of the way past the dead zone: (0.15 + 0.85 / 2) = 0.575 of the travel -> 78
++    CHECK(MapStick(static_cast<s32>(0.575 * 32767), 0).x == 78);
++    // the diagonal at full deflection is the circle, not the square: magnitude 156
++    const Stick d = MapStick(32767, 32767);
++    CHECK(std::hypot(d.x, d.y) == doctest::Approx(156.0).epsilon(0.01));
++    CHECK(d.x == d.y);
++    // monotone along an axis
++    int last = -1;
++    for (s32 raw = 0; raw <= 32767; raw += 257) {
++        const int v = MapStick(raw, 0).x;
++        CHECK(v >= last);
++        last = v;
++    }
++}
++
++TEST_CASE("touch: the 1280 x 720 panel is the 320 x 240 bottom screen, 4 x 3 pixels per pixel") {
++    const auto at = [](u32 x, u32 y) { return MapTouch(x, y); };
++    CHECK(at(0, 0) == Touch{true, 0, 0});
++    CHECK(at(1279, 0) == Touch{true, 319, 0});
++    CHECK(at(0, 719) == Touch{true, 0, 239});
++    CHECK(at(1279, 719) == Touch{true, 319, 239});
++    CHECK(at(640, 360) == Touch{true, 160, 120});
++    CHECK(at(639, 359) == Touch{true, 159, 119});
++    CHECK(at(20, 20) == Touch{true, 5, 6});          // near the top left corner
++    CHECK(at(1260, 20) == Touch{true, 315, 6});      // near the top right
++    CHECK(at(20, 700) == Touch{true, 5, 233});       // near the bottom left
++    CHECK(at(1260, 700) == Touch{true, 315, 233});   // near the bottom right
++    CHECK(at(4, 3) == Touch{true, 1, 1});
++    CHECK(at(3, 2) == Touch{true, 0, 0});
++    // out of the panel: clamped to the last pixel
++    CHECK(at(1280, 720) == Touch{true, 319, 239});
++    CHECK(at(100000, 100000) == Touch{true, 319, 239});
++    // every output of the whole panel is inside the bottom screen, and every bottom pixel is reachable
++    std::vector<bool> seen_x(320, false), seen_y(240, false);
++    for (u32 x = 0; x < 1280; ++x) {
++        const Touch t = MapTouch(x, 0);
++        REQUIRE(t.x < 320);
++        seen_x[t.x] = true;
++    }
++    for (u32 y = 0; y < 720; ++y) {
++        const Touch t = MapTouch(0, y);
++        REQUIRE(t.y < 240);
++        seen_y[t.y] = true;
++    }
++    CHECK(std::count(seen_x.begin(), seen_x.end(), true) == 320);
++    CHECK(std::count(seen_y.begin(), seen_y.end(), true) == 240);
++}
++
++TEST_CASE("overlay: the script's presses ride on the live ones") {
++    InputState live;
++    live.buttons = kPadX;
++    live.circle_x = 100;
++    live.zl = true;
++    InputState script;
++    script.buttons = kPadA;
++    script.circle_x = 100;
++    script.zr = true;
++    script.touch_down = true;
++    script.touch_x = 12;
++    script.touch_y = 34;
++    const InputState both = Overlay(live, script);
++    CHECK(both.buttons == (kPadX | kPadA));
++    CHECK(both.circle_x == 156);  // summed and clamped
++    CHECK(both.zl);
++    CHECK(both.zr);
++    CHECK(both.touch_down);
++    CHECK(both.touch_x == 12);
++    live.touch_down = true;
++    live.touch_x = 200;
++    live.touch_y = 100;
++    const InputState touch = Overlay(live, script);
++    CHECK(touch.touch_x == 200);  // the live touch wins
++    CHECK(Overlay(InputState{}, InputState{}) == InputState{});
++}
++
++TEST_CASE("dump: the line names what is pressed") {
++    InputState s;
++    CHECK(DescribeInput(s) == "buttons=- zl=0 zr=0 circle=(0,0) cstick=(0,0) touch=up");
++    s.buttons = kPadA | kPadStart | kPadUp;
++    s.zr = true;
++    s.circle_x = -156;
++    s.touch_down = true;
++    s.touch_x = 319;
++    s.touch_y = 0;
++    CHECK(DescribeInput(s) == "buttons=A+Start+Up zl=0 zr=1 circle=(-156,0) cstick=(0,0) touch=down(319,0)");
++}

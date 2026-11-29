@@ -19,6 +19,15 @@
 #     -v "$W/runtime:/runtime:ro" $IMG bash /tools/s6_native.sh switch-modules
 #   MSYS_NO_PATHCONV=1 docker run --rm -v mh4g-s6:/work -v "$W/tools:/tools:ro" $IMG bash /tools/s6_native.sh link-check
 #
+#
+# S7-01: BASE=mh4n builds the same stages on 4u-native's mh4n/ folder (cd1b36ed, khorne-hub) with the series of
+# runtime/switch_native/patches-mh4n, in the volume mh4g-s7 (tree /work/mh4n-src, builds /work/build-mh4n-*). BASE=native (the default) is
+# stage 1, unchanged, in mh4g-s6. Every docker line below takes -e BASE=mh4n and the volume mh4g-s7 for the second; the tar of
+# `prepare` is `git -C upstream/4u-native -c core.autocrlf=false -c core.eol=lf archive --format=tar cd1b36ed mh4n`. See
+# docs/platform/native-switch-build-mh4n.md. Extra stage for mh4n:
+#   renderer-try    S7-01: builds with `ninja -k 0` every library of the tree that is not in the headless set (the renderer: gpu backends,
+#                   fragment, shader, texture, pipeline, native, present, swapchain, glslang, basisu...) and lists what compiled and the
+#                   distinct errors. Run it after switch-modules (it reuses that build directory).
 # Stages:
 #   prepare         the tree /work/native-src: the tar on stdin (first time, or FORCE=1) becomes a
 #                   git repository with one baseline commit (checks the commit id of the tar), then
@@ -77,11 +86,25 @@
 # unless asked for, and make nothing with --deterministic, so the traces of g1 do not change.
 set -euo pipefail
 
-EXPECTED_COMMIT=4115c4ec4746ea5649bdff7ce0d68ec1a2ea933f
+# BASE selects the tree. native (default): MH4UltimateDC `native` 4115c4e, the series of stage 1 (runtime/switch_native/patches),
+# volume mh4g-s6. mh4n (S7-01): the mh4n/ folder of 4u-native cd1b36ed (khorne-hub), the rebased series in
+# runtime/switch_native/patches-mh4n, volume mh4g-s7; the tree is its mh4n/ folder (tar --strip-components=1), so the
+# paths inside it (native/, port/, tools/) are the same as native's. Build directories carry the base in their name.
+BASE=${BASE:-native}
+case "$BASE" in
+    native)
+        EXPECTED_COMMIT=4115c4ec4746ea5649bdff7ce0d68ec1a2ea933f
+        TREE=/work/native-src; BP=/work/build; BASE_TAG=s6-base; STRIP=0
+        DEFAULT_PATCHES=/runtime/switch_native/patches ;;
+    mh4n)
+        EXPECTED_COMMIT=cd1b36ed502c4a457497ee457ab64ebeae220bb4
+        TREE=/work/mh4n-src; BP=/work/build-mh4n; BASE_TAG=s7-base; STRIP=1
+        DEFAULT_PATCHES=/runtime/switch_native/patches-mh4n ;;
+    *) echo "BASE: native or mh4n" >&2; exit 2 ;;
+esac
 JOBS=${JOBS:-8}
-TREE=/work/native-src
-BUILD=/work/build-switch
-PATCHES=${PATCHES:-/runtime/switch_native/patches}
+BUILD=$BP-switch
+PATCHES=${PATCHES:-$DEFAULT_PATCHES}
 # S6-07 owns 0001-0009, S6-08 0010-0019, S6-10 0020-0029, S6-09 0030-0039 and S6-11 0040-0049; S6-08's are
 # rebased on S6-07's and S6-10's on both, so the whole series applies in order (checked on 2026-11-28: the 52 modules build and link
 # with it, default options). PATCH_GLOB='000?-*.patch' applies only S6-07's range.
@@ -99,6 +122,12 @@ CORE_MODULES="common memory cpu loader kernel ipc runtime platform perf layeredf
  services_srv services_y2r"
 # Not needed to boot, but headless and cheap: replay and capture tools' modules, the null display.
 EXTRA_MODULES="cpu_interp dsp_replay ipc_replay shots screen_layout display_mem gpu_capture gpu_pica"
+# mh4n (4u-native) adds modules the headless set needs at link time (found by link-check, S7-01): net (rooms, hubs; platform needs it)
+# with its enet, mods (the fs service and the loader call it), cheats, the PNG/zlib of the HD packs (platform), and the renderer's
+# queue with the backend core and plume that display_mem links (the renderer proper, S7-02, is built by the renderer-try stage).
+if [ "$BASE" = mh4n ]; then
+    EXTRA_MODULES="$EXTRA_MODULES net enet mods cheats hdpack_lodepng gpu_queue gpu_backend_core rhi_plume gpu_backend_plume"
+fi
 MODULES=${MODULES:-"$CORE_MODULES $EXTRA_MODULES"}
 
 run() { echo "+ $*"; "$@"; }
@@ -124,10 +153,10 @@ stage_prepare() {
             echo "prepare: the tar is $got, expected $EXPECTED_COMMIT" >&2
             exit 2
         fi
-        run tar -xf /work/upstream.tar -C "$TREE"
+        run tar -xf /work/upstream.tar -C "$TREE" --strip-components="$STRIP"
         rm -f /work/upstream.tar
         (cd "$TREE" && git init -q && git add -A >/dev/null && git "${GIT_ID[@]}" commit -qm "upstream $EXPECTED_COMMIT" \
-            && git tag -f s6-base >/dev/null)
+            && git tag -f "$BASE_TAG" >/dev/null)
     fi
     cd "$TREE"
     local want
@@ -136,7 +165,7 @@ stage_prepare() {
         echo "prepare: the patches in $PATCHES are already applied (stamp $want); nothing to do"
         return
     fi
-    run git reset -q --hard s6-base
+    run git reset -q --hard "$BASE_TAG"
     run git clean -fdq
     local p
     for p in "$PATCHES"/$PATCH_GLOB; do
@@ -194,8 +223,33 @@ stage_link_check() {
     fi
 }
 
+
+# S7-01: what of the renderer (everything that is a static library of the tree and not in the headless set) compiles for Horizon
+# as it is, before S7-02 fixes it. `ninja -k 0` keeps going after a failure; the summary lists every library built or failed and the
+# distinct compiler errors with their file. Needs prepare and switch-modules (it reuses their build directory). BASE=mh4n only.
+stage_renderer_try() {
+    [ -d "$BUILD/lib" ] || { echo "renderer-try: run switch-modules first" >&2; exit 2; }
+    local all headless r log=$BUILD-renderer.log
+    all=$(cd "$BUILD" && ninja -t targets all | sed -n 's#^lib/lib\(mh4n_[A-Za-z0-9_]*\)\.a:.*#\1#p' | sort -u)
+    headless=$(targets | tr ' ' '\n' | sort -u)
+    r=$(comm -23 <(echo "$all") <(echo "$headless") | grep -v -x -E 'mh4n_(gpu_queue|gpu_backend_core|rhi_plume|gpu_backend_plume|hdpack_lodepng|net|enet|mods|cheats)' || true)
+    echo "renderer-try: $(echo "$r" | wc -w) libraries not in the headless set:"; echo $r
+    set +e
+    # shellcheck disable=SC2086
+    (cd "$BUILD" && ninja -k 0 -j "$JOBS" $r) > "$log" 2>&1
+    set -e
+    echo "--- libraries (OK / FAILED) ---"
+    local t
+    for t in $r; do
+        if [ -f "$BUILD/lib/lib$t.a" ]; then echo "OK      $t"; else echo "FAILED  $t"; fi
+    done
+    echo "--- failed objects: $(grep -c '^FAILED:' "$log" || true); distinct errors (file:line: message) ---"
+    grep -E ': (fatal )?error:' "$log" | sed -E 's#/work/mh4n-src/##' | sort | uniq -c | sort -rn | head -${ERRORS:-60} || true
+    echo "log: $log"
+}
+
 stage_vkprobe() {
-    local nxvk=${NXVK_ROOT:-/nxvk} out=${OUT:-/out} vk=/work/build-vkprobe
+    local nxvk=${NXVK_ROOT:-/nxvk} out=${OUT:-/out} vk=$BP-vkprobe
     [ -d "$TREE/native" ] || { echo "vkprobe: run prepare first" >&2; exit 2; }
     [ -f "$nxvk/switch/build/cross/src/nouveau/vulkan/libnvk.a" ] || {
         echo "vkprobe: $nxvk/switch/build/cross/src/nouveau/vulkan/libnvk.a not found (mount the nxvk folder of mh4g-g03 at /nxvk)" >&2
@@ -268,7 +322,7 @@ stage_code_switch() {
 
 stage_runner_nro() {
     variant_of "${1:-}"
-    local code=${CODE:-/code} out=${OUT:-/out} b=/work/build-nro-$V_NAME lib
+    local code=${CODE:-/code} out=${OUT:-/out} b=$BP-nro-$V_NAME lib
     lib=$code/$V_NAME/libcode.a
     [ -d "$TREE/native" ] || { echo "runner-nro: run prepare first" >&2; exit 2; }
     [ -f "$lib" ] || { echo "runner-nro: $lib not found (run code-switch $V_NAME first)" >&2; exit 2; }
@@ -374,9 +428,10 @@ case "${1:-}" in
     prepare) stage_prepare ;;
     switch-modules) stage_modules ;;
     link-check) stage_link_check ;;
+    renderer-try) stage_renderer_try ;;
     vkprobe) stage_vkprobe ;;
     code-switch) stage_code_switch "${2:-}" ;;
     runner-nro) stage_runner_nro "${2:-}" ;;
-    clean) run rm -rf "$BUILD" /work/build-vkprobe /work/build-nro-svc /work/build-nro-g1 /work/build-nro-g1rt ;;
+    clean) run rm -rf "$BUILD" "$BP-vkprobe" "$BP-nro-svc" "$BP-nro-g1" "$BP-nro-g1rt" ;;
     *) sed -n '2,/^set -euo/p' "$0"; exit 2 ;;
 esac

@@ -2,6 +2,12 @@
 
 El puerto del runtime `native` de MH4UltimateDC a Horizon ([ADR-005](../../docs/decisions/ADR-005-port-runtime-nativo-horizon.md), etapa 1: la plataforma sin imagen). Vive **fuera** de `native/`, como el resto de nuestros añadidos: el árbol de upstream (`upstream/MH4UltimateDC-native`, `4115c4e`) no se edita. Los cambios sobre él son parches.
 
+**Dos series** de parches:
+- **`patches/`, sobre `native` `4115c4e`:** es la de la etapa 1 (E87–E92), y se conserva como referencia.
+- **[`patches-mh4n/`](patches-mh4n/README.md), sobre el `mh4n/` de 4u-native `cd1b36ed`:** es la base de la etapa 2, desde S7-01 (N2, decisión del director). Es una **versión modificada** de material de khorne-hub, bajo los términos de la sección 7 de su `ADDITIONAL-TERMS`, copiado en esa carpeta. Su README lleva la lista de cumplimiento.
+
+`tools/s6_native.sh` elige la serie con `BASE=native` (la de siempre) o `BASE=mh4n`.
+
 ## Los parches
 
 `patches/NNNN-<tema>.patch`, para `git apply` sobre el árbol de upstream en `4115c4e`, en orden de número. Cada uno lleva al principio un comentario con qué cambia y por qué. Se generan con `git diff` dentro del árbol del volumen `mh4g-s6`.

@@ -1,0 +1,129 @@
+S7-01 (ADR-005, option N2): this is runtime/switch_native/patches/0005-fs-positioned-io-horizon.patch of stage 1 rebased onto the mh4n/ folder of
+4u-native cd1b36ed (khorne-hub), after the lower-numbered patches of this folder. Where the stage-1 text below says `native` 4115c4e,
+read that tree. Unchanged: it applies as it is (offsets only).
+Section 7: this patch changes files that khorne-hub changed in mh4n/ (native/src/services/fs/host_files.cpp, native/src/services/fs/positioned_file.cpp). The tree built from this folder is a MODIFIED
+version of his material, under GPL-3.0-or-later with the additional terms of section 7 (ADDITIONAL-TERMS in this folder): it is not the
+official version and it is not made or endorsed by khorne-hub. Checklist: README.md.
+
+S6-07 / 0005: positioned file I/O on Horizon (native/src/services/fs/).
+Applies to MH4UltimateDC `native` 4115c4e, after 0004.
+
+pread and pwrite are DECLARED by newlib (with _GNU_SOURCE, 0001) but libnx's libc does not DEFINE
+them: host_files.cpp:672,697 and positioned_file.cpp:140 compile and then fail to link
+("undefined reference to `pread'"). positioned_io.h wraps them: POSIX keeps ::pread/::pwrite; Horizon
+emulates them with lseek + read/write under one process-wide mutex. Correct for these callers (they
+never use the shared file offset) but it serialises all positioned I/O, including the two I/O threads
+(services/fs/io.cpp:23). Dekopon's emulation (common/file_util.cpp:1482-1523) has no lock.
+TODO(S6-09): a descriptor per thread (or per request) instead of the lock.
+
+diff --git a/native/src/services/fs/host_files.cpp b/native/src/services/fs/host_files.cpp
+index abbe076..3ff9fb5 100644
+--- a/native/src/services/fs/host_files.cpp
++++ b/native/src/services/fs/host_files.cpp
+@@ -32,6 +32,8 @@
+ #include <sys/stat.h>
+ #include <sys/types.h>
+ #include <unistd.h>
++
++#include "positioned_io.h"
+ #endif
+ 
+ namespace mh4n::fs {
+@@ -677,7 +679,7 @@ std::size_t WritableFile::ReadAt(u64 offset, void* buffer, std::size_t length, b
+     std::size_t done = 0;
+     auto* out = static_cast<u8*>(buffer);
+     while (!impl_->closed.load() && done < length) {
+-        const ssize_t got = ::pread(impl_->fd, out + done, length - done, static_cast<off_t>(offset + done));
++        const ssize_t got = fs::PosixPread(impl_->fd, out + done, length - done, static_cast<off_t>(offset + done));
+         if (got < 0) {
+             if (errno == EINTR) {
+                 continue;
+@@ -702,7 +704,7 @@ std::size_t WritableFile::WriteAt(u64 offset, const void* buffer, std::size_t le
+     std::size_t done = 0;
+     const auto* in = static_cast<const u8*>(buffer);
+     while (!impl_->closed.load() && done < length) {
+-        const ssize_t put = ::pwrite(impl_->fd, in + done, length - done, static_cast<off_t>(offset + done));
++        const ssize_t put = fs::PosixPwrite(impl_->fd, in + done, length - done, static_cast<off_t>(offset + done));
+         if (put < 0 && errno == EINTR) {
+             continue;
+         }
+diff --git a/native/src/services/fs/positioned_file.cpp b/native/src/services/fs/positioned_file.cpp
+index f7ef112..e3ceab6 100644
+--- a/native/src/services/fs/positioned_file.cpp
++++ b/native/src/services/fs/positioned_file.cpp
+@@ -22,6 +22,8 @@
+ #include <sys/stat.h>
+ #include <sys/types.h>
+ #include <unistd.h>
++
++#include "positioned_io.h"
+ #endif
+ 
+ namespace mh4n::fs {
+@@ -147,7 +149,7 @@ std::size_t PositionedFile::ReadAt(u64 offset, void* buffer, std::size_t length,
+     auto* out = static_cast<u8*>(buffer);
+     while (done < length) {
+         const ssize_t got =
+-            ::pread(impl_->fd, out + done, length - done, static_cast<off_t>(offset + done));
++            fs::PosixPread(impl_->fd, out + done, length - done, static_cast<off_t>(offset + done));
+         if (got < 0) {
+             if (errno == EINTR) {
+                 continue;
+diff --git a/native/src/services/fs/positioned_io.h b/native/src/services/fs/positioned_io.h
+new file mode 100755
+index 0000000..67dd353
+--- /dev/null
++++ b/native/src/services/fs/positioned_io.h
+@@ -0,0 +1,52 @@
++// pread/pwrite for the host files (N1-12), with Horizon's gap filled (S6-07).
++//
++// devkitA64's newlib declares pread and pwrite (with _GNU_SOURCE) but libnx's libc does not
++// define them: the programs compile and fail at the link step with "undefined reference to
++// `pread'". On Horizon they are emulated with lseek + read/write under ONE process-wide mutex,
++// which is correct for our callers (every access to these descriptors goes through them, so the
++// shared file offset is never relied on) but serialises all positioned I/O, including the two I/O
++// threads of services/fs/io.cpp. Dekopon's emulation (common/file_util.cpp:1482-1523) has no lock
++// and is not thread-safe.
++// TODO(S6-09): a descriptor per thread (or per request) instead of the lock, as the sprint says.
++#pragma once
++
++#if !defined(_WIN32)
++
++#include <sys/types.h>
++#include <unistd.h>
++
++#if defined(__SWITCH__)
++#include <mutex>
++#endif
++
++namespace mh4n::fs {
++
++inline ssize_t PosixPread(int fd, void* buffer, std::size_t length, off_t offset) {
++#if defined(__SWITCH__)
++    static std::mutex lock;
++    const std::lock_guard<std::mutex> guard(lock);
++    if (::lseek(fd, offset, SEEK_SET) < 0) {
++        return -1;
++    }
++    return ::read(fd, buffer, length);
++#else
++    return ::pread(fd, buffer, length, offset);
++#endif
++}
++
++inline ssize_t PosixPwrite(int fd, const void* buffer, std::size_t length, off_t offset) {
++#if defined(__SWITCH__)
++    static std::mutex lock;
++    const std::lock_guard<std::mutex> guard(lock);
++    if (::lseek(fd, offset, SEEK_SET) < 0) {
++        return -1;
++    }
++    return ::write(fd, buffer, length);
++#else
++    return ::pwrite(fd, buffer, length, offset);
++#endif
++}
++
++}  // namespace mh4n::fs
++
++#endif  // !_WIN32

@@ -1,0 +1,763 @@
+S7-01 (ADR-005, option N2): this is runtime/switch_native/patches/0022-vkprobe-horizon-dump-and-rhi.patch of stage 1 rebased onto the mh4n/ folder of
+4u-native cd1b36ed (khorne-hub), after the lower-numbered patches of this folder. Where the stage-1 text below says `native` 4115c4e,
+read that tree. Unchanged: it applies as it is (offsets only).
+Section 7: it touches no file that khorne-hub changed, but it applies to a tree that is a modified version of his work (README.md).
+
+MH4 Genesis S6-10 (ADR-005): what NXVK gives plume, measured on the console.
+
+Base: MH4UltimateDC `native` 4115c4e with 0001-0005, 0010-0015, 0020 and 0021. Files: native/src/vkprobe/
+{switch_probe.h,switch_probe.cpp,switch_rhi.cpp,CMakeLists.txt}. Compiled only with MH4N_SWITCH.
+What: RunSwitchDump prints, as `key: value` lines, the instance and device extensions, the API version, the
+features native requests, robustness2 nullDescriptor, the interlock, present_wait and present_id features,
+the limits, the memory, the depth-stencil and colour formats, the queue families with whether each can
+present to a VI surface (vkCreateViSurfaceNN on the libnx default window), the surface's capabilities, formats
+and present modes, and a `summary` block for the pending rows of docs/research/native-en-horizon.md.
+RunSwitchRhi makes plume's instance (with VK_KHR_surface and VK_NN_vi_surface), the VI surface and
+CreateBackend over it, and prints RenderRhiReport (the capability mask) with the driver's messages. The
+window is an opaque pointer: the module includes no libnx header. vulkan_vi.h is not vendored, so the
+VkViSurfaceCreateInfoNN layout (sType 1000062000) is declared in the two files.
+Why: the "Vulkan" row of the research table has four pending values (D24S8, nullDescriptor, queue
+families, present_wait) that only the console can give.
+diff --git a/native/src/vkprobe/CMakeLists.txt b/native/src/vkprobe/CMakeLists.txt
+index 07c0e39..2d9986e 100644
+--- a/native/src/vkprobe/CMakeLists.txt
++++ b/native/src/vkprobe/CMakeLists.txt
+@@ -24,3 +24,10 @@ mh4n_module(
+ target_include_directories(mh4n_vkprobe PUBLIC "${MH4N_SRC_DIR}")
+ target_include_directories(mh4n_vkprobe SYSTEM PRIVATE "${MH4N_ROOT}/third_party/vulkan/include")
+ target_compile_definitions(mh4n_vkprobe PRIVATE VK_NO_PROTOTYPES)
++
++# MH4 Genesis S6-10 (ADR-005): what NXVK gives plume, measured on the console. switch_probe.cpp is the
++# dump (the driver's own loader entry point, no backend header); switch_rhi.cpp makes the backend over a VI
++# surface. Both are called by native/tools/vkprobe/switch_main.cpp, the NRO's main.
++if (MH4N_SWITCH)
++    target_sources(mh4n_vkprobe PRIVATE switch_probe.cpp switch_rhi.cpp)
++endif()
+diff --git a/native/src/vkprobe/switch_probe.cpp b/native/src/vkprobe/switch_probe.cpp
+new file mode 100755
+index 0000000..8b185e6
+--- /dev/null
++++ b/native/src/vkprobe/switch_probe.cpp
+@@ -0,0 +1,582 @@
++// What NXVK gives plume, measured on the console (S6-10): the dump. See switch_probe.h.
++#include "vkprobe/switch_probe.h"
++
++#include <algorithm>
++#include <cstring>
++#include <ostream>
++#include <set>
++#include <string>
++#include <vector>
++
++#include <fmt/format.h>
++
++#include "mh4n/types.h"
++
++#ifndef VK_NO_PROTOTYPES
++#define VK_NO_PROTOTYPES
++#endif
++#include <vulkan/vulkan_core.h>
++
++// The driver, linked into the NRO (see tools/vkprobe/CMakeLists.txt).
++extern "C" VKAPI_ATTR PFN_vkVoidFunction VKAPI_CALL vk_icdGetInstanceProcAddr(VkInstance instance, const char* name);
++
++namespace mh4n::vkprobe {
++
++namespace {
++
++// VK_NN_vi_surface is in vulkan_vi.h, which is not vendored. The layout is the specification's
++// (VkViSurfaceCreateInfoNN, sType 1000062000); `window` is the libnx NWindow*.
++constexpr VkStructureType kViSurfaceCreateInfoNN = static_cast<VkStructureType>(1000062000);
++struct ViSurfaceCreateInfoNN {
++    VkStructureType sType = kViSurfaceCreateInfoNN;
++    const void* pNext = nullptr;
++    VkFlags flags = 0;
++    void* window = nullptr;
++};
++using PFN_CreateViSurfaceNN = VkResult(VKAPI_PTR*)(VkInstance, const ViSurfaceCreateInfoNN*,
++                                                   const VkAllocationCallbacks*, VkSurfaceKHR*);
++
++void Say(std::ostream& out, const std::string& line) {
++    out << line << std::endl;  // flushed: a crash further on must not eat what was learned
++}
++
++const char* YesNo(VkBool32 value) {
++    return value != VK_FALSE ? "yes" : "no";
++}
++
++std::string Version(u32 v) {
++    return fmt::format("{}.{}.{}", VK_API_VERSION_MAJOR(v), VK_API_VERSION_MINOR(v), VK_API_VERSION_PATCH(v));
++}
++
++template <typename T>
++T Make(VkStructureType type) {
++    T s;
++    std::memset(&s, 0, sizeof(s));
++    s.sType = type;
++    return s;
++}
++
++class Chain {
++public:
++    template <typename T>
++    void Add(T& s) {
++        auto* b = reinterpret_cast<VkBaseOutStructure*>(&s);
++        b->pNext = nullptr;
++        if (tail_ != nullptr) {
++            tail_->pNext = b;
++        }
++        tail_ = b;
++    }
++
++private:
++    VkBaseOutStructure* tail_ = nullptr;
++};
++
++std::string QueueFlagNames(VkQueueFlags f) {
++    std::string s;
++    const auto add = [&](VkQueueFlags bit, const char* name) {
++        if ((f & bit) != 0) s += (s.empty() ? "" : "|") + std::string(name);
++    };
++    add(VK_QUEUE_GRAPHICS_BIT, "GRAPHICS");
++    add(VK_QUEUE_COMPUTE_BIT, "COMPUTE");
++    add(VK_QUEUE_TRANSFER_BIT, "TRANSFER");
++    add(VK_QUEUE_SPARSE_BINDING_BIT, "SPARSE_BINDING");
++    add(VK_QUEUE_PROTECTED_BIT, "PROTECTED");
++    return s.empty() ? "none" : s;
++}
++
++std::string FormatFeatureNames(VkFormatFeatureFlags f) {
++    std::string s;
++    const auto add = [&](VkFormatFeatureFlags bit, const char* name) {
++        if ((f & bit) != 0) s += (s.empty() ? "" : "|") + std::string(name);
++    };
++    add(VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT, "SAMPLED");
++    add(VK_FORMAT_FEATURE_SAMPLED_IMAGE_FILTER_LINEAR_BIT, "FILTER_LINEAR");
++    add(VK_FORMAT_FEATURE_STORAGE_IMAGE_BIT, "STORAGE");
++    add(VK_FORMAT_FEATURE_COLOR_ATTACHMENT_BIT, "COLOR_ATT");
++    add(VK_FORMAT_FEATURE_COLOR_ATTACHMENT_BLEND_BIT, "BLEND");
++    add(VK_FORMAT_FEATURE_DEPTH_STENCIL_ATTACHMENT_BIT, "DEPTH_STENCIL_ATT");
++    add(VK_FORMAT_FEATURE_BLIT_SRC_BIT, "BLIT_SRC");
++    add(VK_FORMAT_FEATURE_BLIT_DST_BIT, "BLIT_DST");
++    add(VK_FORMAT_FEATURE_TRANSFER_SRC_BIT, "TRANSFER_SRC");
++    add(VK_FORMAT_FEATURE_TRANSFER_DST_BIT, "TRANSFER_DST");
++    return s.empty() ? "none" : s;
++}
++
++std::string MemoryPropertyNames(VkMemoryPropertyFlags f) {
++    std::string s;
++    const auto add = [&](VkMemoryPropertyFlags bit, const char* name) {
++        if ((f & bit) != 0) s += (s.empty() ? "" : "|") + std::string(name);
++    };
++    add(VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, "DEVICE_LOCAL");
++    add(VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT, "HOST_VISIBLE");
++    add(VK_MEMORY_PROPERTY_HOST_COHERENT_BIT, "HOST_COHERENT");
++    add(VK_MEMORY_PROPERTY_HOST_CACHED_BIT, "HOST_CACHED");
++    add(VK_MEMORY_PROPERTY_LAZILY_ALLOCATED_BIT, "LAZY");
++    return s.empty() ? "none" : s;
++}
++
++const char* PresentModeName(VkPresentModeKHR m) {
++    switch (m) {
++    case VK_PRESENT_MODE_IMMEDIATE_KHR: return "IMMEDIATE";
++    case VK_PRESENT_MODE_MAILBOX_KHR: return "MAILBOX";
++    case VK_PRESENT_MODE_FIFO_KHR: return "FIFO";
++    case VK_PRESENT_MODE_FIFO_RELAXED_KHR: return "FIFO_RELAXED";
++    default: return "other";
++    }
++}
++
++struct NamedFormat {
++    const char* name;
++    VkFormat format;
++};
++#define MH4N_FMT(x) {#x, VK_FORMAT_##x}
++const NamedFormat kFormats[] = {
++    MH4N_FMT(D24_UNORM_S8_UINT),
++    MH4N_FMT(D32_SFLOAT_S8_UINT),
++    MH4N_FMT(X8_D24_UNORM_PACK32),
++    MH4N_FMT(D32_SFLOAT),
++    MH4N_FMT(D16_UNORM),
++    MH4N_FMT(D16_UNORM_S8_UINT),
++    MH4N_FMT(S8_UINT),
++    MH4N_FMT(R8G8B8A8_UNORM),
++    MH4N_FMT(B8G8R8A8_UNORM),
++    MH4N_FMT(R5G6B5_UNORM_PACK16),
++    MH4N_FMT(R5G5B5A1_UNORM_PACK16),
++    MH4N_FMT(A1R5G5B5_UNORM_PACK16),
++    MH4N_FMT(R4G4B4A4_UNORM_PACK16),
++    MH4N_FMT(B4G4R4A4_UNORM_PACK16),
++    MH4N_FMT(A2B10G10R10_UNORM_PACK32),
++    MH4N_FMT(R16G16B16A16_SFLOAT),
++    MH4N_FMT(R32_SFLOAT),
++    MH4N_FMT(BC7_UNORM_BLOCK),
++    MH4N_FMT(ETC2_R8G8B8_UNORM_BLOCK),
++};
++#undef MH4N_FMT
++
++bool HasName(const std::vector<VkExtensionProperties>& list, const char* name) {
++    return std::any_of(list.begin(), list.end(),
++                       [&](const VkExtensionProperties& p) { return std::strcmp(p.extensionName, name) == 0; });
++}
++
++std::string ExtState(const std::vector<VkExtensionProperties>& list, const char* name) {
++    for (const VkExtensionProperties& p : list) {
++        if (std::strcmp(p.extensionName, name) == 0) {
++            return fmt::format("present (spec {})", p.specVersion);
++        }
++    }
++    return "ABSENT";
++}
++
++}  // namespace
++
++int RunSwitchDump(void* nwindow, std::ostream& out) {
++    const auto gipa = reinterpret_cast<PFN_vkGetInstanceProcAddr>(&vk_icdGetInstanceProcAddr);
++    const auto global = [&](const char* n) { return gipa(nullptr, n); };
++
++    Say(out, "dump: begin (the driver is NXVK, linked in; nothing was loaded from a library)");
++    const auto enum_version = reinterpret_cast<PFN_vkEnumerateInstanceVersion>(global("vkEnumerateInstanceVersion"));
++    const auto enum_inst_ext =
++        reinterpret_cast<PFN_vkEnumerateInstanceExtensionProperties>(global("vkEnumerateInstanceExtensionProperties"));
++    const auto create_instance = reinterpret_cast<PFN_vkCreateInstance>(global("vkCreateInstance"));
++    if (create_instance == nullptr || enum_inst_ext == nullptr) {
++        Say(out, "instance.error: vk_icdGetInstanceProcAddr gives no vkCreateInstance");
++        return 3;
++    }
++    u32 instance_version = VK_API_VERSION_1_0;
++    if (enum_version != nullptr) {
++        enum_version(&instance_version);
++    }
++    Say(out, fmt::format("instance.api_version: {}", Version(instance_version)));
++
++    std::vector<VkExtensionProperties> instance_ext;
++    u32 count = 0;
++    if (enum_inst_ext(nullptr, &count, nullptr) == VK_SUCCESS) {
++        instance_ext.resize(count);
++        enum_inst_ext(nullptr, &count, instance_ext.data());
++        instance_ext.resize(count);
++    }
++    for (const VkExtensionProperties& e : instance_ext) {
++        Say(out, fmt::format("instance.extension: {} (spec {})", e.extensionName, e.specVersion));
++    }
++
++    const u32 app_api = std::min<u32>(instance_version, VK_API_VERSION_1_3);
++    std::vector<const char*> enabled;
++    const bool have_surface = HasName(instance_ext, VK_KHR_SURFACE_EXTENSION_NAME);
++    const bool have_vi = HasName(instance_ext, "VK_NN_vi_surface");
++    if (have_surface) enabled.push_back(VK_KHR_SURFACE_EXTENSION_NAME);
++    if (have_vi) enabled.push_back("VK_NN_vi_surface");
++    if (app_api < VK_API_VERSION_1_1 && HasName(instance_ext, VK_KHR_GET_PHYSICAL_DEVICE_PROPERTIES_2_EXTENSION_NAME)) {
++        enabled.push_back(VK_KHR_GET_PHYSICAL_DEVICE_PROPERTIES_2_EXTENSION_NAME);
++    }
++    VkApplicationInfo app = Make<VkApplicationInfo>(VK_STRUCTURE_TYPE_APPLICATION_INFO);
++    app.pApplicationName = "mh4n_vkprobe";
++    app.apiVersion = app_api;
++    VkInstanceCreateInfo ici = Make<VkInstanceCreateInfo>(VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO);
++    ici.pApplicationInfo = &app;
++    ici.enabledExtensionCount = static_cast<u32>(enabled.size());
++    ici.ppEnabledExtensionNames = enabled.data();
++    VkInstance instance = nullptr;
++    const VkResult created = create_instance(&ici, nullptr, &instance);
++    Say(out, fmt::format("instance.create: VkResult {} (api {}, extensions: surface={} vi_surface={})",
++                         static_cast<int>(created), Version(app_api), have_surface, have_vi));
++    if (created != VK_SUCCESS || instance == nullptr) {
++        return 3;
++    }
++
++#define MH4N_I(T, n) const auto n = reinterpret_cast<T>(gipa(instance, "vk" #n))
++    MH4N_I(PFN_vkDestroyInstance, DestroyInstance);
++    MH4N_I(PFN_vkEnumeratePhysicalDevices, EnumeratePhysicalDevices);
++    MH4N_I(PFN_vkGetPhysicalDeviceProperties, GetPhysicalDeviceProperties);
++    MH4N_I(PFN_vkGetPhysicalDeviceFeatures, GetPhysicalDeviceFeatures);
++    MH4N_I(PFN_vkGetPhysicalDeviceFormatProperties, GetPhysicalDeviceFormatProperties);
++    MH4N_I(PFN_vkGetPhysicalDeviceMemoryProperties, GetPhysicalDeviceMemoryProperties);
++    MH4N_I(PFN_vkGetPhysicalDeviceQueueFamilyProperties, GetPhysicalDeviceQueueFamilyProperties);
++    MH4N_I(PFN_vkEnumerateDeviceExtensionProperties, EnumerateDeviceExtensionProperties);
++    MH4N_I(PFN_vkGetPhysicalDeviceProperties2, GetPhysicalDeviceProperties2);
++    MH4N_I(PFN_vkGetPhysicalDeviceFeatures2, GetPhysicalDeviceFeatures2);
++    MH4N_I(PFN_vkGetPhysicalDeviceSurfaceSupportKHR, GetPhysicalDeviceSurfaceSupportKHR);
++    MH4N_I(PFN_vkGetPhysicalDeviceSurfaceCapabilitiesKHR, GetPhysicalDeviceSurfaceCapabilitiesKHR);
++    MH4N_I(PFN_vkGetPhysicalDeviceSurfaceFormatsKHR, GetPhysicalDeviceSurfaceFormatsKHR);
++    MH4N_I(PFN_vkGetPhysicalDeviceSurfacePresentModesKHR, GetPhysicalDeviceSurfacePresentModesKHR);
++    MH4N_I(PFN_vkDestroySurfaceKHR, DestroySurfaceKHR);
++#undef MH4N_I
++    const auto create_vi = reinterpret_cast<PFN_CreateViSurfaceNN>(gipa(instance, "vkCreateViSurfaceNN"));
++    if (EnumeratePhysicalDevices == nullptr || GetPhysicalDeviceProperties == nullptr ||
++        GetPhysicalDeviceFeatures == nullptr || GetPhysicalDeviceFormatProperties == nullptr ||
++        GetPhysicalDeviceQueueFamilyProperties == nullptr || EnumerateDeviceExtensionProperties == nullptr ||
++        GetPhysicalDeviceFeatures2 == nullptr || GetPhysicalDeviceProperties2 == nullptr) {
++        Say(out, "instance.error: the driver lacks core instance functions");
++        if (DestroyInstance != nullptr) DestroyInstance(instance, nullptr);
++        return 3;
++    }
++
++    // The VI surface: the one the backend will be given (nwindowGetDefault, as Dekopon does).
++    VkSurfaceKHR surface = VK_NULL_HANDLE;
++    if (nwindow != nullptr && create_vi != nullptr && have_vi) {
++        ViSurfaceCreateInfoNN vci;
++        vci.window = nwindow;
++        const VkResult r = create_vi(instance, &vci, nullptr, &surface);
++        Say(out, fmt::format("surface.create_vi: VkResult {}", static_cast<int>(r)));
++        if (r != VK_SUCCESS) {
++            surface = VK_NULL_HANDLE;
++        }
++    } else {
++        Say(out, fmt::format("surface.create_vi: not tried (window={} vkCreateViSurfaceNN={} VK_NN_vi_surface={})",
++                             nwindow != nullptr, create_vi != nullptr, have_vi));
++    }
++
++    u32 device_count = 0;
++    EnumeratePhysicalDevices(instance, &device_count, nullptr);
++    std::vector<VkPhysicalDevice> devices(device_count);
++    EnumeratePhysicalDevices(instance, &device_count, devices.data());
++    devices.resize(device_count);
++    Say(out, fmt::format("instance.physical_devices: {}", device_count));
++
++    for (u32 d = 0; d < devices.size(); ++d) {
++        const VkPhysicalDevice device = devices[d];
++        const std::string p = fmt::format("device[{}].", d);
++        const auto line = [&](const std::string& key, const std::string& value) { Say(out, p + key + ": " + value); };
++
++        VkPhysicalDeviceProperties props{};
++        GetPhysicalDeviceProperties(device, &props);
++        line("name", props.deviceName);
++        line("type", std::to_string(static_cast<int>(props.deviceType)) + " (1 integrated, 2 discrete, 4 cpu)");
++        line("api_version", Version(props.apiVersion));
++        line("driver_version", fmt::format("0x{:08x}", props.driverVersion));
++        line("vendor_id", fmt::format("0x{:04x}", props.vendorID));
++        line("device_id", fmt::format("0x{:04x}", props.deviceID));
++        const u32 effective_api = std::min<u32>(props.apiVersion, app_api);
++
++        std::vector<VkExtensionProperties> ext;
++        count = 0;
++        if (EnumerateDeviceExtensionProperties(device, nullptr, &count, nullptr) == VK_SUCCESS) {
++            ext.resize(count);
++            EnumerateDeviceExtensionProperties(device, nullptr, &count, ext.data());
++            ext.resize(count);
++        }
++        line("extension_count", std::to_string(ext.size()));
++        for (const VkExtensionProperties& e : ext) {
++            line("extension", fmt::format("{} (spec {})", e.extensionName, e.specVersion));
++        }
++        const auto has = [&](const char* name) { return HasName(ext, name); };
++
++        if (effective_api >= VK_API_VERSION_1_2 || has(VK_KHR_DRIVER_PROPERTIES_EXTENSION_NAME)) {
++            VkPhysicalDeviceProperties2 props2 = Make<VkPhysicalDeviceProperties2>(VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2);
++            auto driver = Make<VkPhysicalDeviceDriverProperties>(VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DRIVER_PROPERTIES);
++            Chain c;
++            c.Add(props2);
++            c.Add(driver);
++            GetPhysicalDeviceProperties2(device, &props2);
++            line("driver_id", std::to_string(static_cast<int>(driver.driverID)));
++            line("driver_name", driver.driverName);
++            line("driver_info", driver.driverInfo);
++            line("conformance_version", fmt::format("{}.{}.{}.{}", driver.conformanceVersion.major,
++                                                    driver.conformanceVersion.minor, driver.conformanceVersion.subminor,
++                                                    driver.conformanceVersion.patch));
++        }
++
++        // ---- the features -----------------------------------------------------------------------
++        VkPhysicalDeviceFeatures2 f2 = Make<VkPhysicalDeviceFeatures2>(VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2);
++        auto v12 = Make<VkPhysicalDeviceVulkan12Features>(VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES);
++        auto v13 = Make<VkPhysicalDeviceVulkan13Features>(VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES);
++        auto rb2 = Make<VkPhysicalDeviceRobustness2FeaturesEXT>(VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ROBUSTNESS_2_FEATURES_EXT);
++        auto il = Make<VkPhysicalDeviceFragmentShaderInterlockFeaturesEXT>(
++            VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FRAGMENT_SHADER_INTERLOCK_FEATURES_EXT);
++        auto pid = Make<VkPhysicalDevicePresentIdFeaturesKHR>(VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PRESENT_ID_FEATURES_KHR);
++        auto pwait = Make<VkPhysicalDevicePresentWaitFeaturesKHR>(VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PRESENT_WAIT_FEATURES_KHR);
++        auto u8idx = Make<VkPhysicalDeviceIndexTypeUint8FeaturesEXT>(VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_INDEX_TYPE_UINT8_FEATURES_EXT);
++        auto border = Make<VkPhysicalDeviceCustomBorderColorFeaturesEXT>(
++            VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_CUSTOM_BORDER_COLOR_FEATURES_EXT);
++        auto eds1 = Make<VkPhysicalDeviceExtendedDynamicStateFeaturesEXT>(
++            VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_EXTENDED_DYNAMIC_STATE_FEATURES_EXT);
++        auto eds2 = Make<VkPhysicalDeviceExtendedDynamicState2FeaturesEXT>(
++            VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_EXTENDED_DYNAMIC_STATE_2_FEATURES_EXT);
++        auto eds3 = Make<VkPhysicalDeviceExtendedDynamicState3FeaturesEXT>(
++            VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_EXTENDED_DYNAMIC_STATE_3_FEATURES_EXT);
++        auto gpl = Make<VkPhysicalDeviceGraphicsPipelineLibraryFeaturesEXT>(
++            VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_GRAPHICS_PIPELINE_LIBRARY_FEATURES_EXT);
++        auto dyn = Make<VkPhysicalDeviceDynamicRenderingFeatures>(VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DYNAMIC_RENDERING_FEATURES);
++        auto tl = Make<VkPhysicalDeviceTimelineSemaphoreFeatures>(VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_TIMELINE_SEMAPHORE_FEATURES);
++        const bool use12 = effective_api >= VK_API_VERSION_1_2;
++        const bool use13 = effective_api >= VK_API_VERSION_1_3;
++        const bool use_rb2 = has(VK_EXT_ROBUSTNESS_2_EXTENSION_NAME);
++        const bool use_il = has(VK_EXT_FRAGMENT_SHADER_INTERLOCK_EXTENSION_NAME);
++        const bool use_pid = has(VK_KHR_PRESENT_ID_EXTENSION_NAME);
++        const bool use_pwait = has(VK_KHR_PRESENT_WAIT_EXTENSION_NAME);
++        const bool use_u8 = has(VK_EXT_INDEX_TYPE_UINT8_EXTENSION_NAME) || has("VK_KHR_index_type_uint8");
++        const bool use_border = has(VK_EXT_CUSTOM_BORDER_COLOR_EXTENSION_NAME);
++        const bool use_eds1 = has(VK_EXT_EXTENDED_DYNAMIC_STATE_EXTENSION_NAME);
++        const bool use_eds2 = has(VK_EXT_EXTENDED_DYNAMIC_STATE_2_EXTENSION_NAME);
++        const bool use_eds3 = has(VK_EXT_EXTENDED_DYNAMIC_STATE_3_EXTENSION_NAME);
++        const bool use_gpl = has(VK_EXT_GRAPHICS_PIPELINE_LIBRARY_EXTENSION_NAME);
++        const bool use_dyn = !use13 && has(VK_KHR_DYNAMIC_RENDERING_EXTENSION_NAME);
++        const bool use_tl = !use12 && has(VK_KHR_TIMELINE_SEMAPHORE_EXTENSION_NAME);
++        Chain chain;
++        chain.Add(f2);
++        if (use12) chain.Add(v12);
++        if (use13) chain.Add(v13);
++        if (use_rb2) chain.Add(rb2);
++        if (use_il) chain.Add(il);
++        if (use_pid) chain.Add(pid);
++        if (use_pwait) chain.Add(pwait);
++        if (use_u8) chain.Add(u8idx);
++        if (use_border) chain.Add(border);
++        if (use_eds1) chain.Add(eds1);
++        if (use_eds2) chain.Add(eds2);
++        if (use_eds3) chain.Add(eds3);
++        if (use_gpl) chain.Add(gpl);
++        if (use_dyn) chain.Add(dyn);
++        if (use_tl) chain.Add(tl);
++        GetPhysicalDeviceFeatures2(device, &f2);
++        const VkPhysicalDeviceFeatures& f = f2.features;
++
++        const auto feature = [&](const char* name, VkBool32 value) { line(std::string("feature.") + name, YesNo(value)); };
++        const auto ext_feature = [&](const char* name, bool chained, VkBool32 value) {
++            line(std::string("feature.") + name, chained ? YesNo(value) : "n/a (its extension is absent)");
++        };
++        feature("geometryShader", f.geometryShader);
++        feature("logicOp", f.logicOp);
++        feature("fragmentStoresAndAtomics", f.fragmentStoresAndAtomics);
++        feature("vertexPipelineStoresAndAtomics", f.vertexPipelineStoresAndAtomics);
++        feature("shaderClipDistance", f.shaderClipDistance);
++        feature("samplerAnisotropy", f.samplerAnisotropy);
++        feature("imageCubeArray", f.imageCubeArray);
++        feature("textureCompressionBC", f.textureCompressionBC);
++        feature("independentBlend", f.independentBlend);
++        feature("dualSrcBlend", f.dualSrcBlend);
++        feature("depthClamp", f.depthClamp);
++        feature("depthBiasClamp", f.depthBiasClamp);
++        feature("fillModeNonSolid", f.fillModeNonSolid);
++        feature("wideLines", f.wideLines);
++        feature("largePoints", f.largePoints);
++        feature("sampleRateShading", f.sampleRateShading);
++        feature("shaderStorageImageExtendedFormats", f.shaderStorageImageExtendedFormats);
++        feature("shaderInt64", f.shaderInt64);
++        feature("shaderFloat64", f.shaderFloat64);
++        feature("multiDrawIndirect", f.multiDrawIndirect);
++        feature("drawIndirectFirstInstance", f.drawIndirectFirstInstance);
++        feature("fullDrawIndexUint32", f.fullDrawIndexUint32);
++        feature("occlusionQueryPrecise", f.occlusionQueryPrecise);
++        ext_feature("robustness2.nullDescriptor", use_rb2, rb2.nullDescriptor);
++        ext_feature("robustness2.robustBufferAccess2", use_rb2, rb2.robustBufferAccess2);
++        ext_feature("robustness2.robustImageAccess2", use_rb2, rb2.robustImageAccess2);
++        ext_feature("fragmentShaderPixelInterlock", use_il, il.fragmentShaderPixelInterlock);
++        ext_feature("fragmentShaderSampleInterlock", use_il, il.fragmentShaderSampleInterlock);
++        ext_feature("presentId", use_pid, pid.presentId);
++        ext_feature("presentWait", use_pwait, pwait.presentWait);
++        ext_feature("indexTypeUint8", use_u8, u8idx.indexTypeUint8);
++        ext_feature("customBorderColors", use_border, border.customBorderColors);
++        ext_feature("extendedDynamicState", use_eds1, eds1.extendedDynamicState);
++        ext_feature("extendedDynamicState2", use_eds2, eds2.extendedDynamicState2);
++        ext_feature("extendedDynamicState3ColorBlendEnable", use_eds3, eds3.extendedDynamicState3ColorBlendEnable);
++        ext_feature("extendedDynamicState3ColorBlendEquation", use_eds3, eds3.extendedDynamicState3ColorBlendEquation);
++        ext_feature("graphicsPipelineLibrary", use_gpl, gpl.graphicsPipelineLibrary);
++        ext_feature("timelineSemaphore", use12 || use_tl, use12 ? v12.timelineSemaphore : tl.timelineSemaphore);
++        ext_feature("bufferDeviceAddress", use12, v12.bufferDeviceAddress);
++        ext_feature("descriptorIndexing", use12, v12.descriptorIndexing);
++        ext_feature("scalarBlockLayout", use12, v12.scalarBlockLayout);
++        ext_feature("samplerMirrorClampToEdge", use12, v12.samplerMirrorClampToEdge);
++        ext_feature("dynamicRendering", use13 || use_dyn, use13 ? v13.dynamicRendering : dyn.dynamicRendering);
++        ext_feature("synchronization2", use13, v13.synchronization2);
++
++        // ---- limits ----------------------------------------------------------------------------
++        const VkPhysicalDeviceLimits& l = props.limits;
++        line("limit.maxImageDimension2D", std::to_string(l.maxImageDimension2D));
++        line("limit.maxFramebufferWidth", std::to_string(l.maxFramebufferWidth));
++        line("limit.maxColorAttachments", std::to_string(l.maxColorAttachments));
++        line("limit.maxBoundDescriptorSets", std::to_string(l.maxBoundDescriptorSets));
++        line("limit.maxVertexInputBindings", std::to_string(l.maxVertexInputBindings));
++        line("limit.maxVertexInputBindingStride", std::to_string(l.maxVertexInputBindingStride));
++        line("limit.maxUniformBufferRange", std::to_string(l.maxUniformBufferRange));
++        line("limit.maxStorageBufferRange", std::to_string(l.maxStorageBufferRange));
++        line("limit.maxTexelBufferElements", std::to_string(l.maxTexelBufferElements));
++        line("limit.minUniformBufferOffsetAlignment", std::to_string(l.minUniformBufferOffsetAlignment));
++        line("limit.minStorageBufferOffsetAlignment", std::to_string(l.minStorageBufferOffsetAlignment));
++        line("limit.minTexelBufferOffsetAlignment", std::to_string(l.minTexelBufferOffsetAlignment));
++        line("limit.nonCoherentAtomSize", std::to_string(l.nonCoherentAtomSize));
++        line("limit.maxSamplerAnisotropy", fmt::format("{}", l.maxSamplerAnisotropy));
++        line("limit.timestampPeriod_ns", fmt::format("{}", l.timestampPeriod));
++        line("limit.timestampComputeAndGraphics", YesNo(l.timestampComputeAndGraphics));
++
++        // ---- memory ----------------------------------------------------------------------------
++        VkPhysicalDeviceMemoryProperties mem{};
++        GetPhysicalDeviceMemoryProperties(device, &mem);
++        for (u32 i = 0; i < mem.memoryHeapCount; ++i) {
++            line(fmt::format("memory.heap[{}]", i),
++                 fmt::format("{} MiB{}", mem.memoryHeaps[i].size >> 20,
++                             (mem.memoryHeaps[i].flags & VK_MEMORY_HEAP_DEVICE_LOCAL_BIT) != 0 ? " DEVICE_LOCAL" : ""));
++        }
++        for (u32 i = 0; i < mem.memoryTypeCount; ++i) {
++            line(fmt::format("memory.type[{}]", i), fmt::format("heap {} {}", mem.memoryTypes[i].heapIndex,
++                                                                MemoryPropertyNames(mem.memoryTypes[i].propertyFlags)));
++        }
++
++        // ---- the formats -----------------------------------------------------------------------
++        VkFormatFeatureFlags d24 = 0, d32 = 0;
++        for (const NamedFormat& nf : kFormats) {
++            VkFormatProperties fp{};
++            GetPhysicalDeviceFormatProperties(device, nf.format, &fp);
++            line(fmt::format("format.{}", nf.name),
++                 fmt::format("optimal=0x{:x} [{}] linear=0x{:x} buffer=0x{:x}", fp.optimalTilingFeatures,
++                             FormatFeatureNames(fp.optimalTilingFeatures), fp.linearTilingFeatures, fp.bufferFeatures));
++            if (nf.format == VK_FORMAT_D24_UNORM_S8_UINT) d24 = fp.optimalTilingFeatures;
++            if (nf.format == VK_FORMAT_D32_SFLOAT_S8_UINT) d32 = fp.optimalTilingFeatures;
++        }
++
++        // ---- the queue families, and which can present to the VI surface ----------------------------
++        u32 family_count = 0;
++        GetPhysicalDeviceQueueFamilyProperties(device, &family_count, nullptr);
++        std::vector<VkQueueFamilyProperties> families(family_count);
++        GetPhysicalDeviceQueueFamilyProperties(device, &family_count, families.data());
++        families.resize(family_count);
++        std::string gct_present;  // the families native's selector accepts (device.cpp: G|C|T and present)
++        std::string gct_all;
++        constexpr VkQueueFlags kGct = VK_QUEUE_GRAPHICS_BIT | VK_QUEUE_COMPUTE_BIT | VK_QUEUE_TRANSFER_BIT;
++        for (u32 i = 0; i < families.size(); ++i) {
++            std::string present = "not asked (no surface)";
++            bool can_present = false;
++            if (surface != VK_NULL_HANDLE && GetPhysicalDeviceSurfaceSupportKHR != nullptr) {
++                VkBool32 supported = VK_FALSE;
++                const VkResult r = GetPhysicalDeviceSurfaceSupportKHR(device, i, surface, &supported);
++                can_present = r == VK_SUCCESS && supported != VK_FALSE;
++                present = r == VK_SUCCESS ? YesNo(supported) : fmt::format("error {}", static_cast<int>(r));
++            }
++            const VkQueueFamilyProperties& q = families[i];
++            line(fmt::format("queue[{}]", i),
++                 fmt::format("flags=0x{:x} [{}] count={} timestampValidBits={} minImageTransferGranularity={}x{}x{} present_to_vi={}",
++                             q.queueFlags, QueueFlagNames(q.queueFlags), q.queueCount, q.timestampValidBits,
++                             q.minImageTransferGranularity.width, q.minImageTransferGranularity.height,
++                             q.minImageTransferGranularity.depth, present));
++            if ((q.queueFlags & kGct) == kGct) {
++                gct_all += (gct_all.empty() ? "" : ",") + std::to_string(i);
++                if (can_present) gct_present += (gct_present.empty() ? "" : ",") + std::to_string(i);
++            }
++        }
++
++        // ---- the surface ------------------------------------------------------------------------
++        std::string modes_text = "n/a";
++        if (surface != VK_NULL_HANDLE) {
++            VkSurfaceCapabilitiesKHR caps{};
++            if (GetPhysicalDeviceSurfaceCapabilitiesKHR != nullptr &&
++                GetPhysicalDeviceSurfaceCapabilitiesKHR(device, surface, &caps) == VK_SUCCESS) {
++                line("surface.capabilities",
++                     fmt::format("images {}..{} current {}x{} min {}x{} max {}x{} usage=0x{:x} transforms=0x{:x} composite_alpha=0x{:x}",
++                                 caps.minImageCount, caps.maxImageCount, caps.currentExtent.width, caps.currentExtent.height,
++                                 caps.minImageExtent.width, caps.minImageExtent.height, caps.maxImageExtent.width,
++                                 caps.maxImageExtent.height, caps.supportedUsageFlags, caps.supportedTransforms,
++                                 caps.supportedCompositeAlpha));
++            } else {
++                line("surface.capabilities", "query failed");
++            }
++            if (GetPhysicalDeviceSurfaceFormatsKHR != nullptr) {
++                u32 n = 0;
++                GetPhysicalDeviceSurfaceFormatsKHR(device, surface, &n, nullptr);
++                std::vector<VkSurfaceFormatKHR> fm(n);
++                GetPhysicalDeviceSurfaceFormatsKHR(device, surface, &n, fm.data());
++                fm.resize(n);
++                for (const VkSurfaceFormatKHR& s : fm) {
++                    line("surface.format", fmt::format("VkFormat {} colorspace {}", static_cast<int>(s.format),
++                                                       static_cast<int>(s.colorSpace)));
++                }
++            }
++            if (GetPhysicalDeviceSurfacePresentModesKHR != nullptr) {
++                u32 n = 0;
++                GetPhysicalDeviceSurfacePresentModesKHR(device, surface, &n, nullptr);
++                std::vector<VkPresentModeKHR> pm(n);
++                GetPhysicalDeviceSurfacePresentModesKHR(device, surface, &n, pm.data());
++                pm.resize(n);
++                modes_text.clear();
++                for (VkPresentModeKHR m : pm) {
++                    modes_text += (modes_text.empty() ? "" : ",") + std::string(PresentModeName(m));
++                }
++                line("surface.present_modes", modes_text);
++            }
++        }
++
++        // ---- the summary: the pending rows of docs/research/native-en-horizon.md -------------------
++        const auto dsa = [](VkFormatFeatureFlags v) {
++            return fmt::format("depth_stencil_attachment={} sampled={}",
++                               (v & VK_FORMAT_FEATURE_DEPTH_STENCIL_ATTACHMENT_BIT) != 0 ? "yes" : "no",
++                               (v & VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT) != 0 ? "yes" : "no");
++        };
++        line("summary.api_version", Version(props.apiVersion));
++        line("summary.D24_UNORM_S8_UINT", dsa(d24));
++        line("summary.D32_SFLOAT_S8_UINT", dsa(d32));
++        line("summary.required_by_native",
++             fmt::format("fragmentStoresAndAtomics={} vertexPipelineStoresAndAtomics={}", YesNo(f.fragmentStoresAndAtomics),
++                         YesNo(f.vertexPipelineStoresAndAtomics)));
++        line("summary.requested_by_native",
++             fmt::format("geometryShader={} logicOp={} shaderClipDistance={} samplerAnisotropy={} imageCubeArray={} "
++                         "textureCompressionBC={}",
++                         YesNo(f.geometryShader), YesNo(f.logicOp), YesNo(f.shaderClipDistance), YesNo(f.samplerAnisotropy),
++                         YesNo(f.imageCubeArray), YesNo(f.textureCompressionBC)));
++        line("summary.robustness2_nullDescriptor",
++             use_rb2 ? std::string(YesNo(rb2.nullDescriptor)) : "no (VK_EXT_robustness2 is ABSENT)");
++        line("summary.fragment_shader_interlock",
++             fmt::format("extension {}; pixel={} sample={}", ExtState(ext, VK_EXT_FRAGMENT_SHADER_INTERLOCK_EXTENSION_NAME),
++                         use_il ? YesNo(il.fragmentShaderPixelInterlock) : "n/a",
++                         use_il ? YesNo(il.fragmentShaderSampleInterlock) : "n/a"));
++        line("summary.queue_families_graphics_compute_transfer", gct_all.empty() ? "none" : gct_all);
++        line("summary.queue_families_graphics_compute_transfer_and_present_to_vi",
++             surface == VK_NULL_HANDLE ? "unknown (no surface)" : (gct_present.empty() ? "none" : gct_present));
++        line("summary.present_wait", fmt::format("extension {}; feature={}", ExtState(ext, VK_KHR_PRESENT_WAIT_EXTENSION_NAME),
++                                                 use_pwait ? YesNo(pwait.presentWait) : "n/a"));
++        line("summary.present_id", fmt::format("extension {}; feature={}", ExtState(ext, VK_KHR_PRESENT_ID_EXTENSION_NAME),
++                                               use_pid ? YesNo(pid.presentId) : "n/a"));
++        line("summary.google_display_timing", ExtState(ext, VK_GOOGLE_DISPLAY_TIMING_EXTENSION_NAME));
++        line("summary.swapchain", ExtState(ext, VK_KHR_SWAPCHAIN_EXTENSION_NAME));
++        line("summary.present_modes", modes_text);
++        line("summary.dynamic_rendering", use13 ? YesNo(v13.dynamicRendering) : (use_dyn ? YesNo(dyn.dynamicRendering) : "no"));
++        line("summary.timeline_semaphore", use12 ? YesNo(v12.timelineSemaphore) : (use_tl ? YesNo(tl.timelineSemaphore) : "no"));
++    }
++
++    if (surface != VK_NULL_HANDLE && DestroySurfaceKHR != nullptr) {
++        DestroySurfaceKHR(instance, surface, nullptr);
++    }
++    DestroyInstance(instance, nullptr);
++    Say(out, "dump: end (instance destroyed)");
++    return 0;
++}
++
++}  // namespace mh4n::vkprobe
+diff --git a/native/src/vkprobe/switch_probe.h b/native/src/vkprobe/switch_probe.h
+new file mode 100755
+index 0000000..f7bfce8
+--- /dev/null
++++ b/native/src/vkprobe/switch_probe.h
+@@ -0,0 +1,26 @@
++// What NXVK gives plume, measured on the console (S6-10, ADR-005). Horizon only (__SWITCH__): the NRO's
++// main (native/tools/vkprobe/switch_main.cpp) calls these with the libnx default window. Nothing here
++// includes libnx, so the window travels as an opaque pointer.
++#pragma once
++
++#include <iosfwd>
++
++namespace mh4n::vkprobe {
++
++// Dumps, as `key: value` lines, what the driver reports and native asks of it: the instance and device
++// extensions, the API version, the features native requests (and robustness2 nullDescriptor, the
++// fragment-shader-interlock, present_wait and present_id features), the depth-stencil formats, the queue
++// families with whether each can present to the VI surface made on `nwindow`, the surface's capabilities,
++// and a `summary` block that answers the pending rows of docs/research/native-en-horizon.md. Uses only the
++// linked-in driver (vk_icdGetInstanceProcAddr). 0 done; 3 no instance, no device or no surface (the lines
++// printed so far stay valid).
++int RunSwitchDump(void* nwindow, std::ostream& out);
++
++// The backend (plume) made on NXVK over a VI surface made on `nwindow`: the instance with the surface
++// extensions, the surface, CreateBackend with it, then the `rhi ...` lines of RenderRhiReport (the
++// capability mask the backend ends with, the enabled extensions, present_wait). The driver's warnings and
++// errors during device creation are printed as `rhi driver: ...`. 0 done; 3 the instance, the surface or
++// the backend could not be made (the message is on `err`).
++int RunSwitchRhi(void* nwindow, std::ostream& out, std::ostream& err);
++
++}  // namespace mh4n::vkprobe
+diff --git a/native/src/vkprobe/switch_rhi.cpp b/native/src/vkprobe/switch_rhi.cpp
+new file mode 100755
+index 0000000..e0d9226
+--- /dev/null
++++ b/native/src/vkprobe/switch_rhi.cpp
+@@ -0,0 +1,102 @@
++// What NXVK gives plume, measured on the console (S6-10): the backend over a VI surface. See switch_probe.h.
++//
++// Separate from switch_probe.cpp because vulkan_access.h includes volk.h, which declares the Vulkan
++// prototypes as function pointers: the dump's own loader code must not see them.
++#include "vkprobe/switch_probe.h"
++
++#include <memory>
++#include <mutex>
++#include <ostream>
++#include <string>
++#include <string_view>
++
++#include <fmt/format.h>
++
++#include "gpu/backend/rhi.h"
++#include "gpu/backend/vulkan_access.h"
++#include "vkprobe/rhi_report.h"
++
++extern "C" VKAPI_ATTR PFN_vkVoidFunction VKAPI_CALL vk_icdGetInstanceProcAddr(VkInstance instance, const char* name);
++
++namespace mh4n::vkprobe {
++
++namespace {
++
++namespace rhi = mh4n::gpu::rhi;
++
++// vulkan_vi.h is not vendored: the layout is the specification's (sType 1000062000).
++struct ViSurfaceCreateInfoNN {
++    VkStructureType sType = static_cast<VkStructureType>(1000062000);
++    const void* pNext = nullptr;
++    VkFlags flags = 0;
++    void* window = nullptr;
++};
++using PFN_CreateViSurfaceNN = VkResult(VKAPI_PTR*)(VkInstance, const ViSurfaceCreateInfoNN*,
++                                                   const VkAllocationCallbacks*, VkSurfaceKHR*);
++
++}  // namespace
++
++int RunSwitchRhi(void* nwindow, std::ostream& out, std::ostream& err) {
++    out << "rhi: begin (plume on NXVK, VI surface of the default window)" << std::endl;
++
++    // The driver's warnings and errors while the device is made (a feature the driver refuses shows here).
++    std::mutex out_mutex;
++    rhi::InstanceOptions options;
++    options.extensions = {"VK_KHR_surface", "VK_NN_vi_surface"};
++    options.debug_messages = [&](rhi::DebugSeverity severity, std::string_view message) {
++        std::lock_guard<std::mutex> lock(out_mutex);
++        out << "rhi driver: " << (severity == rhi::DebugSeverity::Error ? "error: " : "warning: ") << message << std::endl;
++    };
++
++    const rhi::Result<std::shared_ptr<rhi::Instance>> instance = rhi::CreateInstance(options);
++    if (!instance) {
++        err << "mh4n_vkprobe: --rhi: " << instance.error() << std::endl;
++        return 3;
++    }
++    out << "rhi: instance made; extensions:";
++    for (const std::string& name : (*instance)->EnabledExtensions()) {
++        out << " " << name;
++    }
++    out << std::endl;
++
++    const VkInstance vk_instance = rhi::NativeInstance(**instance);
++    const auto create_vi = reinterpret_cast<PFN_CreateViSurfaceNN>(vk_icdGetInstanceProcAddr(vk_instance, "vkCreateViSurfaceNN"));
++    if (create_vi == nullptr || nwindow == nullptr) {
++        err << "mh4n_vkprobe: --rhi: no vkCreateViSurfaceNN or no window" << std::endl;
++        return 3;
++    }
++    ViSurfaceCreateInfoNN vci;
++    vci.window = nwindow;
++    VkSurfaceKHR surface = VK_NULL_HANDLE;
++    const VkResult made = create_vi(vk_instance, &vci, nullptr, &surface);
++    out << "rhi: vkCreateViSurfaceNN -> " << static_cast<int>(made) << std::endl;
++    if (made != VK_SUCCESS) {
++        err << "mh4n_vkprobe: --rhi: the VI surface could not be made" << std::endl;
++        return 3;
++    }
++
++    int status = 0;
++    {
++        rhi::BackendOptions backend_options;
++        backend_options.surface = rhi::SurfaceFrom(surface);
++        const rhi::Result<std::shared_ptr<rhi::Backend>> backend = rhi::CreateBackend(*instance, backend_options);
++        if (!backend) {
++            err << "mh4n_vkprobe: --rhi: " << backend.error() << std::endl;
++            status = 3;
++        } else {
++            const rhi::VulkanHandles handles = rhi::Handles(**backend);
++            out << RenderRhiReport(**backend);
++            out << "rhi queue_family_index: " << handles.queue_family_index << std::endl;
++            out << "rhi: backend made on the VI surface (no swapchain was created)" << std::endl;
++        }
++    }
++    // The backend is gone (its device with it) when the surface is destroyed; volk loaded this entry
++    // point when the instance was made.
++    if (vkDestroySurfaceKHR != nullptr) {
++        vkDestroySurfaceKHR(vk_instance, surface, nullptr);
++    }
++    out << "rhi: end" << std::endl;
++    return status;
++}
++
++}  // namespace mh4n::vkprobe

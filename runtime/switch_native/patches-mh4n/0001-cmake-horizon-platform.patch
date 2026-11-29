@@ -1,0 +1,49 @@
+S7-01 (ADR-005, option N2): this is runtime/switch_native/patches/0001-cmake-horizon-platform.patch of stage 1 rebased onto the mh4n/ folder of
+4u-native cd1b36ed (khorne-hub), after the lower-numbered patches of this folder. Where the stage-1 text below says `native` 4115c4e,
+read that tree. Unchanged: it applies as it is (offsets only).
+Section 7: this patch changes files that khorne-hub changed in mh4n/ (native/CMakeLists.txt). The tree built from this folder is a MODIFIED
+version of his material, under GPL-3.0-or-later with the additional terms of section 7 (ADDITIONAL-TERMS in this folder): it is not the
+official version and it is not made or endorsed by khorne-hub. Checklist: README.md.
+
+S6-07 / 0001: the platform branch of native/CMakeLists.txt for Horizon (devkitA64, Switch.cmake).
+Applies to MH4UltimateDC `native` 4115c4e (tools/s6_native.sh prepare); files: native/CMakeLists.txt.
+
+Why, and what each line fixes (docs/platform/native-switch-build.md):
+- CMAKE_SYSTEM_NAME is "NintendoSwitch" with Switch.cmake. CMake defines the WHOLE_ARCHIVE link
+  feature (CMakeLists.txt:16 does it for MinGW) only for platforms it knows, so every
+  $<LINK_LIBRARY:WHOLE_ARCHIVE,...> in mh4n_module()/mh4n_program() failed at generate time.
+  GNU ld takes the Linux options.
+- _GNU_SOURCE: newlib hides strnlen, putc_unlocked, pread and pwrite behind it; g++ defines it by
+  itself on Linux and macOS but not for the bare-metal newlib target (loader/exheader.cpp:95,
+  services/err/err_f.cpp:220, services/soc/soc_u.cpp:417, fmt/format-inl.h:1576).
+- Position independence stays ON (the PIC flag of line 26): the NRO is a PIE and ld refuses non-PIC code
+  ("read-only segment has dynamic relocations").
+- MH4N_SWITCH is the flag the modules' CMakeLists test (0002, 0004).
+
+diff --git a/native/CMakeLists.txt b/native/CMakeLists.txt
+index 27a5bac..2ed0587 100644
+--- a/native/CMakeLists.txt
++++ b/native/CMakeLists.txt
+@@ -30,6 +30,22 @@ set(CMAKE_C_STANDARD_REQUIRED ON)
+ set(CMAKE_EXPORT_COMPILE_COMMANDS ON)
+ set(CMAKE_POSITION_INDEPENDENT_CODE ON)
+ 
++# Horizon (devkitA64, libnx; Switch.cmake). The modules are static libraries that the homebrew
++# NRO links in, as a PIE: the code must stay position independent (the PIC flag above does it;
++# without it ld stops with "read-only segment has dynamic relocations").
++# Newlib hides strnlen, putc_unlocked, pread and friends unless _GNU_SOURCE is defined, which
++# g++ defines itself on Linux and macOS but not for the bare-metal newlib target.
++if (CMAKE_SYSTEM_NAME STREQUAL "NintendoSwitch")
++    set(MH4N_SWITCH ON)
++    add_compile_definitions(_GNU_SOURCE)
++    # CMake has no WHOLE_ARCHIVE link feature for the NintendoSwitch platform (it defines it only
++    # for the platforms its Modules/Platform/ knows); GNU ld takes the same options as on Linux.
++    set(CMAKE_LINK_LIBRARY_USING_WHOLE_ARCHIVE "LINKER:--push-state,--whole-archive" "<LINK_ITEM>" "LINKER:--pop-state")
++    set(CMAKE_LINK_LIBRARY_USING_WHOLE_ARCHIVE_SUPPORTED TRUE)
++else()
++    set(MH4N_SWITCH OFF)
++endif()
++
+ if (NOT CMAKE_BUILD_TYPE AND NOT CMAKE_CONFIGURATION_TYPES)
+     set(CMAKE_BUILD_TYPE RelWithDebInfo CACHE STRING "Build type" FORCE)
+ endif()

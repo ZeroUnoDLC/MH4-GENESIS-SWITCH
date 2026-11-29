@@ -1,0 +1,176 @@
+S7-01 (ADR-005, option N2): this is runtime/switch_native/patches/0033-fs-per-thread-descriptors.patch of stage 1 rebased onto the mh4n/ folder of
+4u-native cd1b36ed (khorne-hub), after the lower-numbered patches of this folder. Where the stage-1 text below says `native` 4115c4e,
+read that tree. Adapted: khorne-hub's PositionedFile::ReadAt adds the window base (offset += base_, for OpenWindow); the Horizon read path keeps that line before the per-thread descriptor.
+Section 7: this patch changes files that khorne-hub changed in mh4n/ (native/src/services/fs/positioned_file.cpp). The tree built from this folder is a MODIFIED
+version of his material, under GPL-3.0-or-later with the additional terms of section 7 (ADDITIONAL-TERMS in this folder): it is not the
+official version and it is not made or endorsed by khorne-hub. Checklist: README.md.
+
+MH4 Genesis S6-09 (ADR-005): no process-wide lock for positioned reads on Horizon.
+
+Base: MH4UltimateDC `native` 4115c4e with 0001-0005, 0010-0015, 0020-0023 and 0030-0032. Files:
+native/src/services/fs/{positioned_file.cpp,positioned_io.h}.
+What: replaces 0005's single mutex. PositionedFile (romfs.bin, read concurrently by the two I/O threads and the
+scheduler) keeps one read-only descriptor per thread, opened on that thread's first read: lseek + read on a descriptor
+nobody else uses, no lock, so the threads read the SD card in parallel. WritableFile (saves, extdata) keeps the shared
+descriptor and PosixPread/PosixPwrite lock per descriptor number (64 locks), not per process. Other platforms are
+upstream's.
+
+diff --git a/native/src/services/fs/positioned_file.cpp b/native/src/services/fs/positioned_file.cpp
+index e3ceab6..412ef88 100644
+--- a/native/src/services/fs/positioned_file.cpp
++++ b/native/src/services/fs/positioned_file.cpp
+@@ -4,6 +4,12 @@
+ #include <cerrno>
+ #include <cstring>
+ #include <filesystem>
++#if defined(__SWITCH__)
++#include <mutex>
++#include <thread>
++#include <utility>
++#include <vector>
++#endif
+ 
+ #include <fmt/format.h>
+ 
+@@ -102,11 +108,41 @@ std::size_t PositionedFile::ReadAt(u64 offset, void* buffer, std::size_t length,
+ 
+ struct PositionedFile::Impl {
+     int fd = -1;
++#if defined(__SWITCH__)
++    // Horizon (S6-09): newlib has no pread, so a read is lseek + read on a descriptor, and the offset
++    // lives in the descriptor. Each thread gets its own, opened on its first read (the I/O threads are
++    // two, the scheduler one): no lock, and the threads read the card in parallel. `fd` is the one
++    // Open made, for the thread that opened the file.
++    std::string path;
++    std::mutex mutex;
++    std::vector<std::pair<std::thread::id, int>> thread_fds;
++
++    int DescriptorForThisThread() {
++        const std::thread::id me = std::this_thread::get_id();
++        std::lock_guard<std::mutex> lock(mutex);
++        for (const auto& entry : thread_fds) {
++            if (entry.first == me) {
++                return entry.second;
++            }
++        }
++        const int own = ::open(path.c_str(), O_RDONLY);
++        if (own >= 0) {
++            thread_fds.emplace_back(me, own);
++        }
++        return own;
++    }
++    ~Impl() {
++        for (const auto& entry : thread_fds) {
++            ::close(entry.second);
++        }
++    }
++#else
+     ~Impl() {
+         if (fd >= 0) {
+             ::close(fd);
+         }
+     }
++#endif
+ };
+ 
+ std::shared_ptr<PositionedFile> PositionedFile::Open(const std::string& path, std::string* error) {
+@@ -132,6 +168,10 @@ std::shared_ptr<PositionedFile> PositionedFile::Open(const std::string& path, st
+     std::shared_ptr<PositionedFile> file(new PositionedFile());
+     file->impl_ = std::make_unique<Impl>();
+     file->impl_->fd = fd;
++#if defined(__SWITCH__)
++    file->impl_->path = path;
++    file->impl_->thread_fds.emplace_back(std::this_thread::get_id(), fd);
++#endif
+     file->size_ = static_cast<u64>(info.st_size);
+     return file;
+ }
+@@ -147,9 +187,29 @@ std::size_t PositionedFile::ReadAt(u64 offset, void* buffer, std::size_t length,
+     offset += base_;
+     std::size_t done = 0;
+     auto* out = static_cast<u8*>(buffer);
++#if defined(__SWITCH__)
++    // This thread's own descriptor: its offset is nobody else's (see Impl).
++    const int fd = impl_->DescriptorForThisThread();
++    if (fd < 0) {
++        if (failed != nullptr) {
++            *failed = true;
++        }
++        return 0;
++    }
++#endif
+     while (done < length) {
++#if defined(__SWITCH__)
++        if (::lseek(fd, static_cast<off_t>(offset + done), SEEK_SET) < 0) {
++            if (failed != nullptr) {
++                *failed = true;
++            }
++            break;
++        }
++        const ssize_t got = ::read(fd, out + done, length - done);
++#else
+         const ssize_t got =
+-            fs::PosixPread(impl_->fd, out + done, length - done, static_cast<off_t>(offset + done));
++            ::pread(impl_->fd, out + done, length - done, static_cast<off_t>(offset + done));
++#endif
+         if (got < 0) {
+             if (errno == EINTR) {
+                 continue;
+diff --git a/native/src/services/fs/positioned_io.h b/native/src/services/fs/positioned_io.h
+index 67dd353..689d06e 100755
+--- a/native/src/services/fs/positioned_io.h
++++ b/native/src/services/fs/positioned_io.h
+@@ -1,13 +1,16 @@
+-// pread/pwrite for the host files (N1-12), with Horizon's gap filled (S6-07).
++// pread/pwrite for the host files (N1-12), with Horizon's gap filled (S6-07, S6-09).
+ //
+ // devkitA64's newlib declares pread and pwrite (with _GNU_SOURCE) but libnx's libc does not
+ // define them: the programs compile and fail at the link step with "undefined reference to
+-// `pread'". On Horizon they are emulated with lseek + read/write under ONE process-wide mutex,
+-// which is correct for our callers (every access to these descriptors goes through them, so the
+-// shared file offset is never relied on) but serialises all positioned I/O, including the two I/O
+-// threads of services/fs/io.cpp. Dekopon's emulation (common/file_util.cpp:1482-1523) has no lock
+-// and is not thread-safe.
+-// TODO(S6-09): a descriptor per thread (or per request) instead of the lock, as the sprint says.
++// `pread'". On Horizon they are emulated with lseek + read/write, which two threads must not do on
++// ONE descriptor: the offset lives in the descriptor.
++//   - PositionedFile (positioned_file.cpp), the read-only files the I/O threads read concurrently
++//     (romfs.bin), keeps one descriptor per thread, opened on first use: no lock, and two threads
++//     read the SD card in parallel.
++//   - These two functions serve WritableFile (saves, extdata), whose descriptor is shared: they take
++//     a lock chosen by the descriptor number, so a file's accesses are serialised and two different
++//     files are not (S6-07's single lock for the whole process is gone).
++// Dekopon's emulation (common/file_util.cpp:1482-1523) has no lock and is not thread-safe.
+ #pragma once
+ 
+ #if !defined(_WIN32)
+@@ -21,10 +24,17 @@
+ 
+ namespace mh4n::fs {
+ 
++#if defined(__SWITCH__)
++inline std::mutex& DescriptorLock(int fd) {
++    // newlib hands out small descriptor numbers; two descriptors sharing a lock only wait for each other.
++    static std::mutex locks[64];
++    return locks[static_cast<unsigned>(fd) % 64u];
++}
++#endif
++
+ inline ssize_t PosixPread(int fd, void* buffer, std::size_t length, off_t offset) {
+ #if defined(__SWITCH__)
+-    static std::mutex lock;
+-    const std::lock_guard<std::mutex> guard(lock);
++    const std::lock_guard<std::mutex> guard(DescriptorLock(fd));
+     if (::lseek(fd, offset, SEEK_SET) < 0) {
+         return -1;
+     }
+@@ -36,8 +46,7 @@ inline ssize_t PosixPread(int fd, void* buffer, std::size_t length, off_t offset
+ 
+ inline ssize_t PosixPwrite(int fd, const void* buffer, std::size_t length, off_t offset) {
+ #if defined(__SWITCH__)
+-    static std::mutex lock;
+-    const std::lock_guard<std::mutex> guard(lock);
++    const std::lock_guard<std::mutex> guard(DescriptorLock(fd));
+     if (::lseek(fd, offset, SEEK_SET) < 0) {
+         return -1;
+     }

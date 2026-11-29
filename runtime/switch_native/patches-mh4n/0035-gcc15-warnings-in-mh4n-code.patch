@@ -1,0 +1,77 @@
+S7-01 / 0035 (new in this folder; no stage-1 counterpart): the three warnings that khorne-hub's code gave under devkitA64's GCC 15.2
+(-Wall -Wextra, the Horizon build of the headless set), so that it builds with 0 warnings. No behaviour changes.
+- native/src/cpu/code_host.cpp: HostThreadState::~HostThreadState is [[maybe_unused]]. devkitA64's GCC registers no destructor for a
+  thread_local (the object file has no __cxa_thread_atexit reference), so the destructor is never called here: the scheduler thread
+  ends with the process, and a host fiber that is not destroyed at thread end is released with it. On Android it is called.
+- native/src/net/room_server.cpp (Server::Members) and port/src/swkbd_bridge.cpp (Frame): -Wmaybe-uninitialized false positives in the
+  inlined std::string assign and std::optional move; silenced with a local push/pop of the diagnostic, only with GCC on Horizon.
+Section 7: these are files that khorne-hub changed or added in mh4n/ (code_host.cpp, room_server.cpp, swkbd_bridge.cpp). The tree built from
+this folder is a MODIFIED version of his material, under GPL-3.0-or-later with the additional terms of section 7 (ADDITIONAL-TERMS in this
+folder): it is not the official version and it is not made or endorsed by khorne-hub. Checklist: README.md.
+
+diff --git a/native/src/cpu/code_host.cpp b/native/src/cpu/code_host.cpp
+index 1491d52..7d493e3 100644
+--- a/native/src/cpu/code_host.cpp
++++ b/native/src/cpu/code_host.cpp
+@@ -62,7 +62,7 @@ void RegisterMainThread() {
+     }
+ }
+ 
+-HostThreadState::~HostThreadState() {
++[[maybe_unused]] HostThreadState::~HostThreadState() {
+     // (the thread ends: its thread pointer may be another thread's next)
+     if (g_main_tp.load(std::memory_order_relaxed) == __builtin_thread_pointer()) {
+         std::lock_guard lock(g_main_mutex);
+diff --git a/native/src/net/room_server.cpp b/native/src/net/room_server.cpp
+index 15824ae..c35344c 100644
+--- a/native/src/net/room_server.cpp
++++ b/native/src/net/room_server.cpp
+@@ -691,6 +691,12 @@ RoomInformation Server::Information() const {
+     return impl_->room_information;
+ }
+ 
++#if defined(__SWITCH__) && defined(__GNUC__) && !defined(__clang__)
++// devkitA64's GCC 15.2 reports a possibly uninitialized member in the inlined std::string / std::optional code of the
++// next function (a known false positive: every field is assigned or initialized above). Local to it.
++#pragma GCC diagnostic push
++#pragma GCC diagnostic ignored "-Wmaybe-uninitialized"
++#endif
+ std::vector<Member> Server::Members() const {
+     std::vector<Member> list;
+     std::lock_guard lock(impl_->member_mutex);
+@@ -706,6 +712,9 @@ std::vector<Member> Server::Members() const {
+     }
+     return list;
+ }
++#if defined(__SWITCH__) && defined(__GNUC__) && !defined(__clang__)
++#pragma GCC diagnostic pop
++#endif
+ 
+ std::pair<std::vector<std::string>, std::vector<std::string>> Server::BanList() const {
+     std::lock_guard lock(impl_->ban_list_mutex);
+diff --git a/port/src/swkbd_bridge.cpp b/port/src/swkbd_bridge.cpp
+index 86b32ef..99db632 100644
+--- a/port/src/swkbd_bridge.cpp
++++ b/port/src/swkbd_bridge.cpp
+@@ -135,6 +135,12 @@ void Cancel(std::uint32_t serial) {
+     pending = Command{Kind::Cancel, serial, {}};
+ }
+ 
++#if defined(__SWITCH__) && defined(__GNUC__) && !defined(__clang__)
++// devkitA64's GCC 15.2 reports a possibly uninitialized member in the inlined std::string / std::optional code of the
++// next function (a known false positive: every field is assigned or initialized above). Local to it.
++#pragma GCC diagnostic push
++#pragma GCC diagnostic ignored "-Wmaybe-uninitialized"
++#endif
+ std::string Frame(RCtx* ctx) {
+     if (!test_read) {
+         test_read = true;
+@@ -212,5 +218,8 @@ std::string Frame(RCtx* ctx) {
+     }
+     return line;
+ }
++#if defined(__SWITCH__) && defined(__GNUC__) && !defined(__clang__)
++#pragma GCC diagnostic pop
++#endif
+ 
+ }  // namespace Port::Keyboard

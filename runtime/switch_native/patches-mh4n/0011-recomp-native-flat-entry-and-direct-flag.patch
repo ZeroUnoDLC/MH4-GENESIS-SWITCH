@@ -1,0 +1,120 @@
+S7-01 (ADR-005, option N2): this is runtime/switch_native/patches/0011-recomp-native-flat-entry-and-direct-flag.patch of stage 1 rebased onto the mh4n/ folder of
+4u-native cd1b36ed (khorne-hub), after the lower-numbered patches of this folder. Where the stage-1 text below says `native` 4115c4e,
+read that tree. Unchanged: it applies as it is (offsets only).
+Section 7: it touches no file that khorne-hub changed, but it applies to a tree that is a modified version of his work (README.md).
+
+MH4 Genesis S6-08 (ADR-005), patch 2 of 3 on the code's runtime header (after 0010).
+
+Base: MH4UltimateDC `native` 4115c4e with 0010. File: tools/recomp/runtime/recomp.h.
+What, for builds with RC_NATIVE (flat memory), which is what Horizon runs:
+  - RC_ENTRY copies ctx->mem into the local `rc_pages` (the name that the game's C already
+    defines RC_PAGES as, through emit.py's LOCALS_PREAMBLE), so a store to guest memory does not
+    make the compiler load ctx->mem again, and an access is `base + (u32)a`: one
+    `ldr w, [xBase, wAddr, uxtw]` where the paged runtime needs 7 instructions (ADR-003, E21-E26).
+    -DRC_NO_LOCAL_BASE keeps 0010's behaviour (rc_pages is a macro for ctx->mem), only to measure
+    what the copy buys;
+  - RC_PREEMPT_DIRECT: the preemption flag as a word of the code (rc_preempt_word) read with
+    adrp+ldr+cbnz, instead of the pointer RHost.preempt_flag (adrp+ldr, ldr, cbnz). Only for a
+    build that links the code into the host (rc_dll.c, patch 0012, and the scheduler, 0014);
+    without the define, the pointer of RC_HOST_VERSION 6 stays as upstream has it.
+  - RC_STATIC_CODE: the callbacks of the generated code (rc_call, rc_svc, ...) are renamed rc_code_*,
+    because native's host defines an rc_call of its own (platform_native.cpp) and the code is
+    linked into it.
+RHost, RC_HOST_VERSION (6) and the layout of RCtx do not change.
+diff --git a/tools/recomp/runtime/recomp.h b/tools/recomp/runtime/recomp.h
+index efafb63..eabdaf7 100644
+--- a/tools/recomp/runtime/recomp.h
++++ b/tools/recomp/runtime/recomp.h
+@@ -101,6 +101,22 @@ typedef struct {
+ #define RC_UNLIKELY(x) (x)
+ #endif
+ 
++/* MH4 Genesis S6-08: with RC_STATIC_CODE the code is linked into the host, which has an rc_call
++ * of its own (native/src/platform/platform_native.cpp: the hooks call guest functions through it),
++ * so the callbacks of the generated code get names of their own, in the game's C and in rc_dll.c
++ * alike; the hybrid did the same with its mh4g_host_rc_* (patch 0002). A loaded library keeps
++ * these names hidden and needs none of this. */
++#ifdef RC_STATIC_CODE
++#define rc_call rc_code_call
++#define rc_call_ic rc_code_call_ic
++#define rc_svc rc_code_svc
++#define rc_trap rc_code_trap
++#define rc_bad_return rc_code_bad_return
++#define rc_budget rc_code_budget
++#define rc_slow_read rc_code_slow_read
++#define rc_slow_write rc_code_slow_write
++#endif
++
+ void rc_call(RCtx *ctx, u32 target);
+ /* rc_call for a call site with an inline cache: on success also stores the target and its
+  * function in *ic_target / *ic_fn so the site can call it directly next time. */
+@@ -112,8 +128,24 @@ RC_COLD void rc_budget(RCtx *ctx);
+ 
+ /* The preemption flag of RC_NATIVE builds (RC_TICK reads it). A code library points it at
+  * RHost.preempt_flag in rc_code_init (or at a word that is always 0); the test harness
+- * defines its own. */
++ * defines its own.
++ *
++ * MH4 Genesis S6-08: with RC_PREEMPT_DIRECT (a build that links the code into the host, so that
++ * the host and the code share one symbol) the flag is a word of the code, rc_preempt_word, that
++ * the host's scheduler uses as its own flag (MH4N_PREEMPT_DIRECT); RC_TICK then reads it with
++ * one adrp, one ldr and a cbnz, where the pointer costs a dependent load more at each of the
++ * 440 000 yield points. RHost.preempt_flag must be &rc_preempt_word then (rc_code_init checks).
++ * The contract of RHost (RC_HOST_VERSION 6) and the layout of RCtx do not change. */
++#if defined(RC_PREEMPT_DIRECT)
++#if !defined(RC_NATIVE) || defined(RC_NATIVE_DETERMINISTIC)
++#error "RC_PREEMPT_DIRECT is for RC_NATIVE builds that read the preemption flag (not RC_NATIVE_DETERMINISTIC)"
++#endif
++extern volatile u32 rc_preempt_word;
++#define RC_PREEMPT_POLL() (rc_preempt_word)
++#else
+ extern volatile u32 *rc_preempt_flag;
++#define RC_PREEMPT_POLL() (*rc_preempt_flag)
++#endif
+ 
+ enum { RC_TRAP_UNDEF = 1, RC_TRAP_UNSUPPORTED = 2, RC_TRAP_BKPT = 3, RC_TRAP_BAD_JUMP = 4 };
+ 
+@@ -240,9 +272,11 @@ RC_INLINE void rc_wr8p(RCtx *ctx, u8 **p, u32 a, u32 v) {
+ #define RC_PAGES (ctx->mem)
+ #endif
+ #define MEMP(a) (ctx->mem + (u32)(a))
+-/* generated functions name their copy of the base rc_pages (LOCALS_PREAMBLE's RC_PAGES): here it
+- * is ctx->mem itself, so that the same C compiles in every build mode (patch 0011 takes the copy) */
++#ifdef RC_NO_LOCAL_BASE
++/* only to measure what the copy in RC_ENTRY buys (S6-08's size table): the function's rc_pages
++ * is ctx->mem itself, read where it is used */
+ #define rc_pages (ctx->mem)
++#endif
+ RC_INLINE u32 rc_rd32p(RCtx *ctx, u8 *m, u32 a) { u32 v; (void)ctx; memcpy(&v, m + a, 4); return v; }
+ RC_INLINE u32 rc_rd16p(RCtx *ctx, u8 *m, u32 a) { u16 v; (void)ctx; memcpy(&v, m + a, 2); return v; }
+ RC_INLINE u32 rc_rd8p(RCtx *ctx, u8 *m, u32 a) { (void)ctx; return m[a]; }
+@@ -688,9 +722,17 @@ RC_INLINE double rc_d2d(u32 fpscr, u64 a) { return u2d(RC_IN64(fpscr, a)); }
+ /* rc_pages: the function's copy of the page table pointer (see RC_PAGES) */
+ #define RC_ENTRY() u8 **const rc_pages = ctx->pages; (void)rc_pages; u32 rc_entry_lr = ctx->r[14]; \
+     if (ctx->expect_next) { rc_entry_lr = ctx->expect_next; ctx->expect_next = 0; }
+-#else
++#elif defined(RC_NO_LOCAL_BASE)
+ #define RC_ENTRY() u32 rc_entry_lr = ctx->r[14]; \
+     if (ctx->expect_next) { rc_entry_lr = ctx->expect_next; ctx->expect_next = 0; }
++#else
++/* Flat memory (MH4 Genesis S6-08): rc_pages is the function's copy of ctx->mem. A store to
++ * guest memory (a u8 or a u32 through -fno-strict-aliasing) may alias ctx->mem as far as the
++ * compiler knows, so without the copy it loads ctx->mem again after every store; with it, an
++ * access is one add (ldr w0, [xBase, wAddr, uxtw]). The base does not change while a function
++ * runs (the host reserves the 4 GiB once). */
++#define RC_ENTRY() u8 *const rc_pages = ctx->mem; (void)rc_pages; u32 rc_entry_lr = ctx->r[14]; \
++    if (ctx->expect_next) { rc_entry_lr = ctx->expect_next; ctx->expect_next = 0; }
+ #endif
+ #define RC_FALL_EXPECT() (ctx->expect_next = rc_entry_lr)
+ 
+@@ -725,8 +767,8 @@ void rc_count_first(RCallCount *c);
+ #define RC_TICK(n) ((void)0)
+ #define RC_TICKF(n, store, load) ((void)0)
+ #elif defined(RC_NATIVE) && !defined(RC_NATIVE_DETERMINISTIC)
+-#define RC_TICK(n) do { if (RC_UNLIKELY(*rc_preempt_flag)) { RC_FLUSH(); rc_budget(ctx); RC_RELOAD(); } } while (0)
+-#define RC_TICKF(n, store, load) do { if (RC_UNLIKELY(*rc_preempt_flag)) { \
++#define RC_TICK(n) do { if (RC_UNLIKELY(RC_PREEMPT_POLL())) { RC_FLUSH(); rc_budget(ctx); RC_RELOAD(); } } while (0)
++#define RC_TICKF(n, store, load) do { if (RC_UNLIKELY(RC_PREEMPT_POLL())) { \
+         RC_FLUSH(); store; rc_budget(ctx); RC_RELOAD(); load; } } while (0)
+ #else
+ #define RC_TICK(n) do { if (RC_UNLIKELY((ctx->budget -= (n)) < 0)) { RC_FLUSH(); rc_budget(ctx); RC_RELOAD(); } } while (0)

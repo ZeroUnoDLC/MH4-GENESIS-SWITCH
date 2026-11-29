@@ -1,0 +1,113 @@
+S7-01 (ADR-005, option N2): this is runtime/switch_native/patches/0013-cpu-static-code-library.patch of stage 1 rebased onto the mh4n/ folder of
+4u-native cd1b36ed (khorne-hub), after the lower-numbered patches of this folder. Where the stage-1 text below says `native` 4115c4e,
+read that tree. Adapted: the same ReadLibraryIdFile case for MH4N_STATIC_CODE (ResolvePath is not defined there either). The rest is unchanged.
+Section 7: this patch changes files that khorne-hub changed in mh4n/ (native/src/cpu/code_library.cpp). The tree built from this folder is a MODIFIED
+version of his material, under GPL-3.0-or-later with the additional terms of section 7 (ADDITIONAL-TERMS in this folder): it is not the
+official version and it is not made or endorsed by khorne-hub. Checklist: README.md.
+
+MH4 Genesis S6-08 (ADR-005): the code library linked into the program.
+
+Base: MH4UltimateDC `native` 4115c4e with S6-07's 0001-0005 (after 0003, whose Horizon stub with TODO(S6-08) it supersedes).
+File: native/src/cpu/code_library.cpp.
+What: with MH4N_STATIC_CODE (set by native/CMakeLists.txt when MH4N_STATIC_CODE_LIBRARY names a
+static library, patch 0015) CodeLibrary::Load does not call dlopen/dlsym (Horizon has neither):
+the "loader" hands out the symbols rc_code_init and rc_build_mode of the code linked into the
+program, and `path` (the --code option, still required by Runtime::Boot) names nothing.
+What does NOT change, because it is the same code after the symbols are found: the refusal of a
+build for another runtime (rc_build_mode 0 or above 2, deterministic against not), the version
+and context-size check inside rc_code_init (RC_HOST_VERSION 6, sizeof(RCtx)), and the CRC of
+.text in CodeLibrary::Matches (called by Runtime::Boot against the loaded program).
+diff --git a/native/src/cpu/code_library.cpp b/native/src/cpu/code_library.cpp
+index 0f659a7..a71c069 100644
+--- a/native/src/cpu/code_library.cpp
++++ b/native/src/cpu/code_library.cpp
+@@ -15,15 +15,29 @@
+ #define NOMINMAX
+ #include <windows.h>
+ #undef Yield  // winbase.h defines it as an empty macro; GuestThread::Yield (mh4n/cpu.h) is a method
+-#elif !defined(__SWITCH__)
++#elif !defined(__SWITCH__) && !defined(MH4N_STATIC_CODE)
+ #include <dlfcn.h>
+ #endif
+ 
++#include <cstring>
++
+ #include "callbacks.h"
+ #include "mh4n/cpu.h"
+ #include "mh4n/crc32.h"
+ #include "recomp_c.h"  // last: it defines macros
+ 
++#if defined(MH4N_STATIC_CODE)
++// MH4 Genesis S6-08 (ADR-005): the code library linked into the program. Horizon has no dlopen,
++// so the recompiled code (its functions, its table and rc_dll.c's glue, built with
++// RC_STATIC_CODE) is part of the executable and CodeLibrary::Load finds these two symbols by
++// name where the dynamic build asks the loader. Everything after that is the same code path:
++// the mode and host version checks, rc_code_init's context-size check and Matches' CRC of .text.
++extern "C" {
++extern const u32 rc_build_mode;
++int rc_code_init(const RHost* host, RCodeInfo* info);
++}
++#endif
++
+ namespace mh4n {
+ 
+ namespace {
+@@ -32,7 +46,7 @@ namespace {
+ // the current directory is what `--code lib.so` means, so it gets an absolute path; any other
+ // name is left to the loader's search (a system library). The altered search path of Windows needs
+ // an absolute path too.
+-#if !defined(__SWITCH__)  // only the dlopen paths resolve names
++#if !defined(__SWITCH__) && !defined(MH4N_STATIC_CODE)  // only the dlopen paths resolve names
+ std::filesystem::path ResolvePath(const std::filesystem::path& path) {
+     if (path.has_parent_path() || std::filesystem::exists(path)) {
+         return std::filesystem::absolute(path);
+@@ -43,7 +57,28 @@ std::filesystem::path ResolvePath(const std::filesystem::path& path) {
+ 
+ // ---- the platform's dynamic loader ------------------------------------------------------------
+ 
+-#if defined(_WIN32)
++#if defined(MH4N_STATIC_CODE)
++
++// `path` (the --code option, still required by the runtime) names nothing: there is one code
++// library, the one linked in. Any non-null value is a handle. This replaces the Horizon stub
++// of 0003 (TODO(S6-08)) and also serves the PC build that tests the static code.
++void* OpenLibrary(const std::string&, std::string*) {
++    return const_cast<u32*>(&rc_build_mode);
++}
++
++void* FindSymbol(void*, const char* name) {
++    if (std::strcmp(name, RC_CODE_INIT_SYMBOL) == 0) {
++        return reinterpret_cast<void*>(&rc_code_init);
++    }
++    if (std::strcmp(name, "rc_build_mode") == 0) {
++        return const_cast<u32*>(&rc_build_mode);
++    }
++    return nullptr;
++}
++
++void CloseLibrary(void*) {}
++
++#elif defined(_WIN32)
+ 
+ std::wstring ToWide(const std::string& utf8) {
+     const int n = MultiByteToWideChar(CP_UTF8, 0, utf8.data(), static_cast<int>(utf8.size()), nullptr, 0);
+@@ -87,7 +122,7 @@ void CloseLibrary(void* handle) {
+ // Horizon has no dlopen: the code of the game is linked into the NRO. S6-07 only needs this to
+ // compile; the static registration (rc_code_init of the linked code, as the hybrid's
+ // InitStaticCode does) belongs to S6-08 (RC_NATIVE build) and S6-09 (the host).
+-// TODO(S6-08): replace the refusal with a lookup of the statically linked code.
++// (S6-08: a build with MH4N_STATIC_CODE takes the branch above instead of this refusal.)
+ void* OpenLibrary(const std::string& path, std::string* error) {
+     (void)path;
+     *error = "no dlopen on Horizon: the code library must be linked into the NRO (S6-08)";
+@@ -250,8 +285,8 @@ u32 GameAddress(u32 usa_address) {
+ std::string ReadLibraryIdFile(const std::string& library_path) {
+ #if defined(_WIN32)
+     std::filesystem::path id = ResolvePath(std::filesystem::path(ToWide(library_path)));
+-#elif defined(__SWITCH__)
+-    // Horizon (0003): there is no dlopen, so no search path to resolve against
++#elif defined(__SWITCH__) || defined(MH4N_STATIC_CODE)
++    // Horizon (0003) and the linked-in code (0013): there is no dlopen, so no search path to resolve against
+     std::filesystem::path id{library_path};
+ #else
+     std::filesystem::path id = ResolvePath(std::filesystem::path(library_path));

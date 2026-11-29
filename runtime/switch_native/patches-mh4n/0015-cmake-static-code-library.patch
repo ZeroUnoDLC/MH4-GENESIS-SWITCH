@@ -1,0 +1,58 @@
+S7-01 (ADR-005, option N2): this is runtime/switch_native/patches/0015-cmake-static-code-library.patch of stage 1 rebased onto the mh4n/ folder of
+4u-native cd1b36ed (khorne-hub), after the lower-numbered patches of this folder. Where the stage-1 text below says `native` 4115c4e,
+read that tree. Unchanged: it applies as it is (offsets only).
+Section 7: this patch changes files that khorne-hub changed in mh4n/ (native/CMakeLists.txt, native/src/cpu/CMakeLists.txt). The tree built from this folder is a MODIFIED
+version of his material, under GPL-3.0-or-later with the additional terms of section 7 (ADDITIONAL-TERMS in this folder): it is not the
+official version and it is not made or endorsed by khorne-hub. Checklist: README.md.
+
+MH4 Genesis S6-08 (ADR-005): build options for the linked-in code.
+
+Base: MH4UltimateDC `native` 4115c4e with 0001-0005. Files: native/CMakeLists.txt, native/src/cpu/CMakeLists.txt.
+What: -DMH4N_STATIC_CODE_LIBRARY=<libcode.a> defines MH4N_STATIC_CODE for every target (patch
+0013) and links the archive into the cpu module; -DMH4N_PREEMPT_DIRECT=ON also defines
+MH4N_PREEMPT_DIRECT (patch 0014). Without them the build is upstream's.
+diff --git a/native/CMakeLists.txt b/native/CMakeLists.txt
+index 2ed0587..15733e0 100644
+--- a/native/CMakeLists.txt
++++ b/native/CMakeLists.txt
+@@ -56,6 +56,23 @@ option(MH4N_ASAN "Build with AddressSanitizer" OFF)
+ option(MH4N_DEBUG_GUARD "Guest memory debug guard (N1-02)" OFF)
+ option(MH4N_APP "Build the app tree native/app (SDL3, Dear ImGui: mh4u-native, N2b-03)" OFF)
+ 
++# MH4 Genesis S6-08 (ADR-005): the recompiled code linked into the program instead of loaded with
++# dlopen, which Horizon does not have. MH4N_STATIC_CODE_LIBRARY is a static library with the
++# game's functions, its table and tools/recomp/runtime/rc_dll.c (built with RC_STATIC_CODE and
++# no -fvisibility=hidden); CodeLibrary::Load then finds rc_code_init in it and `--code` names
++# nothing. MH4N_PREEMPT_DIRECT makes the scheduler's preemption flag the code's own word
++# (rc_preempt_word; build the code with -DRC_PREEMPT_DIRECT).
++set(MH4N_STATIC_CODE_LIBRARY "" CACHE FILEPATH "A static code library to link instead of loading one")
++option(MH4N_PREEMPT_DIRECT "With a static code library: the preemption flag is rc_preempt_word" OFF)
++if (MH4N_STATIC_CODE_LIBRARY)
++    add_compile_definitions(MH4N_STATIC_CODE=1)
++    if (MH4N_PREEMPT_DIRECT)
++        add_compile_definitions(MH4N_PREEMPT_DIRECT=1)
++    endif()
++elseif (MH4N_PREEMPT_DIRECT)
++    message(FATAL_ERROR "MH4N_PREEMPT_DIRECT needs MH4N_STATIC_CODE_LIBRARY")
++endif()
++
+ # Programs go to <build>/bin.
+ set(CMAKE_RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/bin")
+ set(CMAKE_ARCHIVE_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/lib")
+diff --git a/native/src/cpu/CMakeLists.txt b/native/src/cpu/CMakeLists.txt
+index c03981e..4855dde 100644
+--- a/native/src/cpu/CMakeLists.txt
++++ b/native/src/cpu/CMakeLists.txt
+@@ -35,6 +35,12 @@ mh4n_module(
+         mh4n_fmt
+         ${CMAKE_DL_LIBS}  # empty on Horizon, which has no dlopen
+ )
++# MH4 Genesis S6-08: the linked-in code (native/CMakeLists.txt, MH4N_STATIC_CODE_LIBRARY). It goes
++# after this module's objects in the link, and the whole archive is not needed: the table
++# references every function.
++if (MH4N_STATIC_CODE_LIBRARY)
++    target_link_libraries(mh4n_cpu PUBLIC "${MH4N_STATIC_CODE_LIBRARY}")
++endif()
+ # fiber.h, and recomp.h also for the files that call the host: tests and the interpreter.
+ get_filename_component(MH4N_FIBER_DIR "${MH4N_FIBER_SOURCE}" DIRECTORY)
+ target_include_directories(mh4n_cpu PRIVATE "${MH4N_FIBER_DIR}")

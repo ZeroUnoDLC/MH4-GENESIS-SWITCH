@@ -1,0 +1,196 @@
+S7-01 (ADR-005, option N2): this is runtime/switch_native/patches/0010-recomp-native-0004-contract.patch of stage 1 rebased onto the mh4n/ folder of
+4u-native cd1b36ed (khorne-hub), after the lower-numbered patches of this folder. Where the stage-1 text below says `native` 4115c4e,
+read that tree. Unchanged: it applies as it is (offsets only).
+Section 7: it touches no file that khorne-hub changed, but it applies to a tree that is a modified version of his work (README.md).
+
+MH4 Genesis S6-08 (ADR-005), patch 1 of 3 on the code's runtime header.
+
+Base: MH4UltimateDC `native`, 4115c4e (tools/recomp/runtime/recomp.h).
+What: the contract of runtime/dekopon/patches/0004-recomp-nzcv-liveness.patch (S2-14), ported
+from the main branch's recomp.h to native's, so that the game's C, which was emitted by the main
+branch's translator with 0004 and is not emitted again, compiles against native's runtime:
+  - RC_COLD / RC_LIKELY / RC_UNLIKELY and the cold runtime calls;
+  - rd/wr/rds as macros over RC_PAGES (the name LOCALS_PREAMBLE gives the function's copy of
+    the page table), in the paged branch (identical to 0004) and in the flat one, where the
+    base is ctx->mem and the access is base + (u32)a;
+  - RC_TICKF(n, store, load), for every build mode (0004 keeps the flags in locals);
+  - RC_ENTRY's rc_pages copy for RC_PAGED (identical to 0004).
+Behaviour of an RC_NATIVE build does not change here: in the flat branch `rc_pages` is a macro
+for ctx->mem, so RC_ENTRY takes no copy (patch 0011 does) and the preemption flag is still read
+through the pointer (0011 too).
+Not carried over: 0003's RC_STAT counters (diagnostic builds) and 0008/0009 (arena, probe), which
+are paged-build mechanisms.
+Apply with: git apply (from the root of the native checkout).
+
+diff --git a/tools/recomp/runtime/recomp.h b/tools/recomp/runtime/recomp.h
+index 567fbc5..efafb63 100644
+--- a/tools/recomp/runtime/recomp.h
++++ b/tools/recomp/runtime/recomp.h
+@@ -88,14 +88,27 @@ typedef struct {
+     RFunc fn;
+ } RFuncEntry;
+ 
++/* MH4 Genesis S2-14 (patches/0004), carried over to native by S6-08: the runtime's rare paths
++ * are cold and the fast paths likely, so the compiler keeps the slow calls out of line and away
++ * from the registers of the fast path. */
++#if defined(__GNUC__) || defined(__clang__)
++#define RC_COLD __attribute__((cold))
++#define RC_LIKELY(x) __builtin_expect(!!(x), 1)
++#define RC_UNLIKELY(x) __builtin_expect(!!(x), 0)
++#else
++#define RC_COLD
++#define RC_LIKELY(x) (x)
++#define RC_UNLIKELY(x) (x)
++#endif
++
+ void rc_call(RCtx *ctx, u32 target);
+ /* rc_call for a call site with an inline cache: on success also stores the target and its
+  * function in *ic_target / *ic_fn so the site can call it directly next time. */
+ void rc_call_ic(RCtx *ctx, u32 target, u32 *ic_target, void (**ic_fn)(RCtx *));
+ void rc_svc(RCtx *ctx, u32 imm, u32 next_pc);
+-void rc_trap(RCtx *ctx, u32 pc, u32 kind);
+-void rc_bad_return(RCtx *ctx, u32 got, u32 expected);
+-void rc_budget(RCtx *ctx);
++RC_COLD void rc_trap(RCtx *ctx, u32 pc, u32 kind);
++RC_COLD void rc_bad_return(RCtx *ctx, u32 got, u32 expected);
++RC_COLD void rc_budget(RCtx *ctx);
+ 
+ /* The preemption flag of RC_NATIVE builds (RC_TICK reads it). A code library points it at
+  * RHost.preempt_flag in rc_code_init (or at a word that is always 0); the test harness
+@@ -180,46 +193,72 @@ RC_INLINE void rc_hook_return(RCtx *ctx) {
+ /* Guest memory through a page table (e.g. Azahar's PageTable::pointers.raw). Pages that
+  * are NULL (unmapped, or watched by the GPU cache) and accesses crossing a page go
+  * through the runtime's slow path. */
+-u32 rc_slow_read(RCtx *ctx, u32 a, u32 size);
+-void rc_slow_write(RCtx *ctx, u32 a, u32 v, u32 size);
+-#define RC_PAGE(a) (ctx->pages[(u32)(a) >> 12])
+-#define RC_FAST(a, n) (RC_PAGE(a) && ((u32)(a) & 0xFFF) <= 0x1000u - (n))
+-RC_INLINE u32 rd32(RCtx *ctx, u32 a) {
+-    if (RC_FAST(a, 4)) { u32 v; memcpy(&v, RC_PAGE(a) + (a & 0xFFF), 4); return v; }
++RC_COLD u32 rc_slow_read(RCtx *ctx, u32 a, u32 size);
++RC_COLD void rc_slow_write(RCtx *ctx, u32 a, u32 v, u32 size);
++/* The page table: ctx->pages, or the copy that generated functions take on entry (RC_ENTRY,
++ * emit.py's LOCALS_PREAMBLE). It doesn't change while a function runs, but a store to guest
++ * memory may alias ctx->pages as far as the compiler knows, so without the copy it reloads the
++ * pointer after every store and each access walks ctx -> table -> page (MH4 Genesis S2-14). */
++#ifndef RC_PAGES
++#define RC_PAGES (ctx->pages)
++#endif
++#define RC_PAGE_P(p, a) ((p)[(u32)(a) >> 12])
++#define RC_FAST_P(p, a, n) RC_LIKELY(RC_PAGE_P(p, a) && ((u32)(a) & 0xFFF) <= 0x1000u - (n))
++#define RC_PAGE(a) RC_PAGE_P(RC_PAGES, a)
++#define RC_FAST(a, n) RC_FAST_P(RC_PAGES, a, n)
++RC_INLINE u32 rc_rd32p(RCtx *ctx, u8 **p, u32 a) {
++    if (RC_FAST_P(p, a, 4)) { u32 v; memcpy(&v, RC_PAGE_P(p, a) + (a & 0xFFF), 4); return v; }
+     return rc_slow_read(ctx, a, 4);
+ }
+-RC_INLINE u32 rd16(RCtx *ctx, u32 a) {
+-    if (RC_FAST(a, 2)) { u16 v; memcpy(&v, RC_PAGE(a) + (a & 0xFFF), 2); return v; }
++RC_INLINE u32 rc_rd16p(RCtx *ctx, u8 **p, u32 a) {
++    if (RC_FAST_P(p, a, 2)) { u16 v; memcpy(&v, RC_PAGE_P(p, a) + (a & 0xFFF), 2); return v; }
+     return rc_slow_read(ctx, a, 2);
+ }
+-RC_INLINE u32 rd8(RCtx *ctx, u32 a) {
+-    if (RC_PAGE(a)) return RC_PAGE(a)[a & 0xFFF];
++RC_INLINE u32 rc_rd8p(RCtx *ctx, u8 **p, u32 a) {
++    if (RC_LIKELY(RC_PAGE_P(p, a) != 0)) return RC_PAGE_P(p, a)[a & 0xFFF];
+     return rc_slow_read(ctx, a, 1);
+ }
+-RC_INLINE void wr32(RCtx *ctx, u32 a, u32 v) {
+-    if (RC_FAST(a, 4)) { memcpy(RC_PAGE(a) + (a & 0xFFF), &v, 4); return; }
++RC_INLINE void rc_wr32p(RCtx *ctx, u8 **p, u32 a, u32 v) {
++    if (RC_FAST_P(p, a, 4)) { memcpy(RC_PAGE_P(p, a) + (a & 0xFFF), &v, 4); return; }
+     rc_slow_write(ctx, a, v, 4);
+ }
+-RC_INLINE void wr16(RCtx *ctx, u32 a, u32 v) {
+-    if (RC_FAST(a, 2)) { u16 h = (u16)v; memcpy(RC_PAGE(a) + (a & 0xFFF), &h, 2); return; }
++RC_INLINE void rc_wr16p(RCtx *ctx, u8 **p, u32 a, u32 v) {
++    if (RC_FAST_P(p, a, 2)) { u16 h = (u16)v; memcpy(RC_PAGE_P(p, a) + (a & 0xFFF), &h, 2); return; }
+     rc_slow_write(ctx, a, v, 2);
+ }
+-RC_INLINE void wr8(RCtx *ctx, u32 a, u32 v) {
+-    if (RC_PAGE(a)) { RC_PAGE(a)[a & 0xFFF] = (u8)v; return; }
++RC_INLINE void rc_wr8p(RCtx *ctx, u8 **p, u32 a, u32 v) {
++    if (RC_LIKELY(RC_PAGE_P(p, a) != 0)) { RC_PAGE_P(p, a)[a & 0xFFF] = (u8)v; return; }
+     rc_slow_write(ctx, a, v, 1);
+ }
+ #else
+-/* Flat mode: guest address A lives at ctx->mem + A (4 GiB host reservation). */
++/* Flat mode: guest address A lives at base + A, where base is ctx->mem (4 GiB host
++ * reservation) or the copy of it that generated functions take on entry (RC_ENTRY, emit.py's
++ * LOCALS_PREAMBLE defines RC_PAGES as that copy). The access functions take the base as an
++ * argument so that the generated code, which only calls the rd/wr macros below, chooses
++ * where it comes from: the same C source as the paged build, with no re-emission (S6-08). */
++#ifndef RC_PAGES
++#define RC_PAGES (ctx->mem)
++#endif
+ #define MEMP(a) (ctx->mem + (u32)(a))
+-RC_INLINE u32 rd32(RCtx *ctx, u32 a) { u32 v; memcpy(&v, MEMP(a), 4); return v; }
+-RC_INLINE u32 rd16(RCtx *ctx, u32 a) { u16 v; memcpy(&v, MEMP(a), 2); return v; }
+-RC_INLINE u32 rd8(RCtx *ctx, u32 a) { return *MEMP(a); }
+-RC_INLINE void wr32(RCtx *ctx, u32 a, u32 v) { memcpy(MEMP(a), &v, 4); }
+-RC_INLINE void wr16(RCtx *ctx, u32 a, u32 v) { u16 h = (u16)v; memcpy(MEMP(a), &h, 2); }
+-RC_INLINE void wr8(RCtx *ctx, u32 a, u32 v) { *MEMP(a) = (u8)v; }
++/* generated functions name their copy of the base rc_pages (LOCALS_PREAMBLE's RC_PAGES): here it
++ * is ctx->mem itself, so that the same C compiles in every build mode (patch 0011 takes the copy) */
++#define rc_pages (ctx->mem)
++RC_INLINE u32 rc_rd32p(RCtx *ctx, u8 *m, u32 a) { u32 v; (void)ctx; memcpy(&v, m + a, 4); return v; }
++RC_INLINE u32 rc_rd16p(RCtx *ctx, u8 *m, u32 a) { u16 v; (void)ctx; memcpy(&v, m + a, 2); return v; }
++RC_INLINE u32 rc_rd8p(RCtx *ctx, u8 *m, u32 a) { (void)ctx; return m[a]; }
++RC_INLINE void rc_wr32p(RCtx *ctx, u8 *m, u32 a, u32 v) { (void)ctx; memcpy(m + a, &v, 4); }
++RC_INLINE void rc_wr16p(RCtx *ctx, u8 *m, u32 a, u32 v) { u16 h = (u16)v; (void)ctx; memcpy(m + a, &h, 2); }
++RC_INLINE void rc_wr8p(RCtx *ctx, u8 *m, u32 a, u32 v) { (void)ctx; m[a] = (u8)v; }
+ #endif
+-RC_INLINE u32 rds16(RCtx *ctx, u32 a) { return (u32)(s32)(s16)(u16)rd16(ctx, a); }
+-RC_INLINE u32 rds8(RCtx *ctx, u32 a) { return (u32)(s32)(s8)(u8)rd8(ctx, a); }
++#define rd32(ctx, a) rc_rd32p((ctx), RC_PAGES, (a))
++#define rd16(ctx, a) rc_rd16p((ctx), RC_PAGES, (a))
++#define rd8(ctx, a) rc_rd8p((ctx), RC_PAGES, (a))
++#define wr32(ctx, a, v) rc_wr32p((ctx), RC_PAGES, (a), (v))
++#define wr16(ctx, a, v) rc_wr16p((ctx), RC_PAGES, (a), (v))
++#define wr8(ctx, a, v) rc_wr8p((ctx), RC_PAGES, (a), (v))
++/* macros, so that they read through the caller's RC_PAGES */
++#define rds16(ctx, a) ((u32)(s32)(s16)(u16)rd16((ctx), (a)))
++#define rds8(ctx, a) ((u32)(s32)(s8)(u8)rd8((ctx), (a)))
+ 
+ /* ── conditions ────────────────────────────────────────────────────────── */
+ /* Where flags live. Generated functions may keep registers and flags in local variables
+@@ -645,8 +684,14 @@ RC_INLINE double rc_d2d(u32 fpscr, u64 a) { return u2d(RC_IN64(fpscr, a)); }
+  * previous function runs into without a call, that function's own return address. Returns
+  * leave their target in r15, so whoever made the outermost call can check where the guest
+  * really went (tail calls return through their callee). */
++#ifdef RC_PAGED
++/* rc_pages: the function's copy of the page table pointer (see RC_PAGES) */
++#define RC_ENTRY() u8 **const rc_pages = ctx->pages; (void)rc_pages; u32 rc_entry_lr = ctx->r[14]; \
++    if (ctx->expect_next) { rc_entry_lr = ctx->expect_next; ctx->expect_next = 0; }
++#else
+ #define RC_ENTRY() u32 rc_entry_lr = ctx->r[14]; \
+     if (ctx->expect_next) { rc_entry_lr = ctx->expect_next; ctx->expect_next = 0; }
++#endif
+ #define RC_FALL_EXPECT() (ctx->expect_next = rc_entry_lr)
+ 
+ /* Call counts, for a diagnostic build only (-DRC_CALL_COUNTS): each function counts its
+@@ -673,13 +718,20 @@ void rc_count_first(RCallCount *c);
+  *  - RC_NO_BUDGET (fuzzing): none;
+  *  - RC_NATIVE without RC_NATIVE_DETERMINISTIC: a load of the preemption flag, no cycle
+  *    count; the host asks for a yield by setting the flag and rc_budget() clears it;
+- *  - otherwise: charge n cycles to ctx->budget and call rc_budget() when it runs out. */
++ *  - otherwise: charge n cycles to ctx->budget and call rc_budget() when it runs out.
++ * RC_TICKF (MH4 Genesis S2-14, patches/0004) is RC_TICK where the given N, Z, C and V stores
++ * and reloads go with RC_FLUSH and RC_RELOAD, because the function keeps the flags out of them. */
+ #if defined(RC_NO_BUDGET)
+ #define RC_TICK(n) ((void)0)
++#define RC_TICKF(n, store, load) ((void)0)
+ #elif defined(RC_NATIVE) && !defined(RC_NATIVE_DETERMINISTIC)
+-#define RC_TICK(n) do { if (__builtin_expect(*rc_preempt_flag, 0)) { RC_FLUSH(); rc_budget(ctx); RC_RELOAD(); } } while (0)
++#define RC_TICK(n) do { if (RC_UNLIKELY(*rc_preempt_flag)) { RC_FLUSH(); rc_budget(ctx); RC_RELOAD(); } } while (0)
++#define RC_TICKF(n, store, load) do { if (RC_UNLIKELY(*rc_preempt_flag)) { \
++        RC_FLUSH(); store; rc_budget(ctx); RC_RELOAD(); load; } } while (0)
+ #else
+-#define RC_TICK(n) do { if ((ctx->budget -= (n)) < 0) { RC_FLUSH(); rc_budget(ctx); RC_RELOAD(); } } while (0)
++#define RC_TICK(n) do { if (RC_UNLIKELY((ctx->budget -= (n)) < 0)) { RC_FLUSH(); rc_budget(ctx); RC_RELOAD(); } } while (0)
++#define RC_TICKF(n, store, load) do { if (RC_UNLIKELY((ctx->budget -= (n)) < 0)) { \
++        RC_FLUSH(); store; rc_budget(ctx); RC_RELOAD(); load; } } while (0)
+ #endif
+ 
+ #endif /* RECOMP_H */

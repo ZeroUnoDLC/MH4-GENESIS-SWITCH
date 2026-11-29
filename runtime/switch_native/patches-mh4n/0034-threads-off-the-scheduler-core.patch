@@ -1,0 +1,111 @@
+S7-01 (ADR-005, option N2): this is runtime/switch_native/patches/0034-threads-off-the-scheduler-core.patch of stage 1 rebased onto the mh4n/ folder of
+4u-native cd1b36ed (khorne-hub), after the lower-numbered patches of this folder. Where the stage-1 text below says `native` 4115c4e,
+read that tree. Adapted: khorne-hub's preemption_timer.cpp and io.cpp name their host threads (SetHostThreadName); the hunks' context moved. The include of horizon_affinity.h stays before mh4n/scheduler.h.
+Section 7: this patch changes files that khorne-hub changed in mh4n/ (native/src/kernel/preemption_timer.cpp, native/src/services/fs/io.cpp). The tree built from this folder is a MODIFIED
+version of his material, under GPL-3.0-or-later with the additional terms of section 7 (ADDITIONAL-TERMS in this folder): it is not the
+official version and it is not made or endorsed by khorne-hub. Checklist: README.md.
+
+MH4 Genesis S6-09 (ADR-005): the host threads other than the scheduler stay off core 2.
+
+Base: MH4UltimateDC `native` 4115c4e with 0001-0005, 0010-0015, 0020-0023 and 0030-0033. Files:
+native/src/common/horizon_affinity.h, native/src/kernel/preemption_timer.cpp, native/src/services/fs/io.cpp.
+What: the scheduler thread (the main one, pinned to core 2 by the entry of 0030) multiplexes both virtual cores and
+every guest thread; the preemption timer thread and the file system's I/O threads take core 2 out of their affinity at
+the top of their loops (libnx starts them at priority 59 with every core of the process allowed). Without __SWITCH__
+the helper does nothing.
+
+diff --git a/native/src/common/horizon_affinity.h b/native/src/common/horizon_affinity.h
+new file mode 100755
+index 0000000..ba7e6f3
+--- /dev/null
++++ b/native/src/common/horizon_affinity.h
+@@ -0,0 +1,49 @@
++// Which Horizon core a host thread runs on (MH4 Genesis S6-09; ADR-005).
++//
++// The scheduler thread (the main thread: it multiplexes both virtual cores and every guest thread
++// as fibers) is pinned to core 2 by the Horizon entry of the runner, as Dekopon pins its CPU thread
++// (common/horizon_thread.cpp). Every other host thread (the preemption timer, the file system's I/O
++// threads, later the renderer and the audio) is kept off that core, so that nothing steals time
++// from the code that must run alone on it. On any other platform both functions do nothing.
++//
++// libnx's pthread_create starts a thread at priority 59 (the main thread is at 44) with an
++// affinity of every core of the process; the mask below only takes core 2 out of it.
++#pragma once
++
++#if defined(__SWITCH__)
++#include <switch.h>
++#endif
++
++namespace mh4n {
++
++inline constexpr int kHorizonSchedulerCore = 2;
++
++// Pins the calling thread to the scheduler core. False if the process may not use it.
++inline bool PinThisThreadToSchedulerCore() {
++#if defined(__SWITCH__)
++    u64 allowed = 0;
++    const u64 mask = 1ull << kHorizonSchedulerCore;
++    if (R_FAILED(svcGetInfo(&allowed, InfoType_CoreMask, CUR_PROCESS_HANDLE, 0)) || (allowed & mask) == 0) {
++        return false;
++    }
++    return R_SUCCEEDED(svcSetThreadCoreMask(CUR_THREAD_HANDLE, kHorizonSchedulerCore, mask));
++#else
++    return false;
++#endif
++}
++
++// Keeps the calling thread off the scheduler core (cores 0 and 1 of the process, whichever it has).
++inline void KeepThisThreadOffSchedulerCore() {
++#if defined(__SWITCH__)
++    u64 allowed = 0;
++    if (R_FAILED(svcGetInfo(&allowed, InfoType_CoreMask, CUR_PROCESS_HANDLE, 0))) {
++        return;
++    }
++    const u64 mask = allowed & ~(1ull << kHorizonSchedulerCore);
++    if (mask != 0) {
++        svcSetThreadCoreMask(CUR_THREAD_HANDLE, -1, mask);
++    }
++#endif
++}
++
++}  // namespace mh4n
+diff --git a/native/src/kernel/preemption_timer.cpp b/native/src/kernel/preemption_timer.cpp
+index 3d1ea5f..861352d 100644
+--- a/native/src/kernel/preemption_timer.cpp
++++ b/native/src/kernel/preemption_timer.cpp
+@@ -3,6 +3,7 @@
+ // trap of the spec): all it calls is the `raise` function it was given.
+ #include <thread>
+ 
++#include "../common/horizon_affinity.h"
+ #include "mh4n/scheduler.h"
+ #include "mh4n/host_thread_name.h"
+ 
+@@ -61,6 +62,7 @@ public:
+ 
+ private:
+     void Loop() {
++        KeepThisThreadOffSchedulerCore();  // Horizon: core 2 is the scheduler's (S6-09); nothing elsewhere
+         std::unique_lock lock(mutex_);
+         while (!stop_) {
+             const u64 generation = generation_;
+diff --git a/native/src/services/fs/io.cpp b/native/src/services/fs/io.cpp
+index 1e752e8..dc58637 100644
+--- a/native/src/services/fs/io.cpp
++++ b/native/src/services/fs/io.cpp
+@@ -12,6 +12,7 @@
+ #include <thread>
+ #include <vector>
+ 
++#include "../../common/horizon_affinity.h"
+ #include "fs_state.h"
+ #include "mh4n/clock.h"
+ #include "mh4n/log.h"
+@@ -82,6 +83,7 @@ public:
+ 
+ private:
+     void Loop() {
++        KeepThisThreadOffSchedulerCore();  // Horizon: core 2 is the scheduler's (S6-09); nothing elsewhere
+         std::unique_lock lock(mutex_);
+         for (;;) {
+             wake_.wait(lock, [this] { return closed_ || !queue_.empty(); });

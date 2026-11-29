@@ -1,0 +1,51 @@
+# patches-mh4n: la serie sobre el `mh4n/` de 4u-native
+
+Tarea S7-01 de [ADR-005](../../../docs/decisions/ADR-005-port-runtime-nativo-horizon.md), opción N2 (revisión del 29 de noviembre de 2026): la serie de la etapa 1 (`../patches/`, sobre MH4UltimateDC `native` `4115c4e`, que se conserva sin tocar como referencia) rebasada sobre la carpeta `mh4n/` de **4u-native `cd1b36ed502c4a457497ee457ab64ebeae220bb4`** (v1.0.2, khorne-hub). Los números se conservan. La receta y lo que cambió en cada parche: [native-switch-build-mh4n](../../../docs/platform/native-switch-build-mh4n.md).
+
+## Aviso (sección 7)
+
+**El árbol que sale de aplicar estos parches es una versión MODIFICADA de material de khorne-hub** ([4u-native](https://github.com/khorne-hub/4u-native), `cd1b36ed`), licenciado bajo la GPL-3.0-o-posterior **con los términos adicionales de su sección 7** ([`ADDITIONAL-TERMS`](ADDITIONAL-TERMS), copiado tal cual en esta carpeta), que se aplican al material de khorne-hub: la app (`app_native/`, `android/`) y los cambios hechos al runtime en `mh4n/` para su port. **No es la versión oficial y no está hecha ni respaldada por khorne-hub.** Nuestra versión se llama **«MH4 Genesis (versión modificada)»**. Lo que no es de khorne-hub (el código que trae de `native` de MH4UltimateDC, de Azahar y de terceros) conserva su licencia ([`THIRD_PARTY_NOTICES`](https://github.com/khorne-hub/4u-native/blob/cd1b36ed502c4a457497ee457ab64ebeae220bb4/THIRD_PARTY_NOTICES) y `native/THIRD_PARTY.md` de su árbol). Nuestros parches se ofrecen bajo la misma licencia (GPL-3.0-o-posterior).
+
+Cada parche que modifica un fichero que khorne-hub cambió lo dice en su cabecera (línea «Section 7»); los demás dicen que no tocan ninguno, pero que se aplican a una versión modificada de su obra.
+
+## Los parches
+
+Aplican en orden sobre el árbol `mh4n/` exportado de `cd1b36ed` (`git archive … cd1b36ed mh4n`, extraído con `--strip-components=1`: las rutas son `native/`, `port/`, `tools/`, `config/`). Se generaron con `git diff` en el árbol del volumen `mh4g-s7`, parche a parche.
+
+| Parche | En el árbol de khorne-hub | Qué pasó con él |
+|---|---|---|
+| `0001` cmake-horizon-platform | `native/CMakeLists.txt` cambió (`WHOLE_ARCHIVE` por lenguaje en MinGW, `MH4N_RENDERER_FLAGS`) | Aplica igual (desplazamientos). |
+| `0002` cpu-fiber-horizon | `cpu/CMakeLists.txt` ya agrega `fiber_arm64.S` si `ANDROID` | **Se encoge:** el trozo de CMake pasa a ensanchar esa condición (`ANDROID OR MH4N_SWITCH`). `fiber.cpp` es idéntico: el trozo no cambia. |
+| `0003` cpu-code-library-no-dlopen | `code_library.cpp` +`ReadGameVersion`, `ReadLibraryIdFile`, `GameAddress`… | **Adaptado:** `ReadLibraryIdFile` llama a `ResolvePath`, que el parche deja fuera en Horizon; allí toma la ruta tal cual. |
+| `0004` memory-host-horizon | sin cambios en esos ficheros | Igual. |
+| `0005` fs-positioned-io-horizon | `positioned_file.cpp` +ventana (`OpenWindow`, `base_`); `host_files.cpp` cambió | Aplica igual. |
+| `0010`–`0012` recomp (contrato 0004, entrada plana, `rc_dll`) | `recomp.h` y `rc_dll.c` **idénticos** a `native` | Igual. |
+| `0013` cpu-static-code-library | `code_library.cpp` (ver `0003`) | **Adaptado:** el mismo caso de `ReadLibraryIdFile` con `MH4N_STATIC_CODE`. |
+| `0014` scheduler-direct-preempt-word | `scheduler.h` +guardia de bloqueo (`stall_pause_us`, apagada por defecto) | Contexto del segundo trozo desplazado; el flag sigue siendo `rc_preempt_word`. |
+| `0015` cmake-static-code-library | sin cambios relevantes | Igual. |
+| `0020`–`0023` volk, vkprobe | sin cambios en esos ficheros | Aplican; **no se compilaron aquí** (la sonda necesita NXVK; el *renderer* es S7-02). |
+| `0030` runner-horizon-entry-nro | `runner/main.cpp` +`--from-dump` | **Ampliado:** `switch_entry.cpp` imprime los **créditos** de la sección 7 al arrancar (stdout y `run.txt`); el NACP se llama «MH4 Genesis (modified)», versión `S7-01`; el *runner* enlaza además los módulos nuevos (`net`, `mods`, `cheats`, `gpu_queue`, `gpu_backend_core`, `rhi_plume`, `gpu_backend_plume`) y las bibliotecas `enet` y `hdpack_lodepng`. |
+| `0031` memory-arena-commit-decommit | sin cambios | Igual. |
+| `0032` memory-horizon-exception-hook | sin cambios | Igual. |
+| `0033` fs-per-thread-descriptors | `positioned_file.cpp` suma `base_` al desplazamiento | **Adaptado:** el camino de Horizon conserva esa línea antes del `lseek` del descriptor del hilo. |
+| `0034` threads-off-the-scheduler-core | `preemption_timer.cpp` e `io.cpp` nombran sus hilos | Contexto desplazado; `horizon_affinity.h` se incluye antes de `mh4n/scheduler.h`. |
+| `0035` gcc15-warnings-in-mh4n-code | `code_host.cpp`, `net/room_server.cpp`, `swkbd_bridge.cpp` | **Nuevo:** tres avisos de GCC 15.2 en código de khorne-hub (un destructor de `thread_local` que devkitA64 no registra; dos falsos positivos de `-Wmaybe-uninitialized`). Sin cambio de comportamiento. |
+| `0040`–`0043` audio y entrada de la consola | `runner/CMakeLists.txt` sin cambios en ese punto | Aplican igual. |
+
+## Lista de cumplimiento (`ADDITIONAL-TERMS`, texto en inglés de `cd1b36ed`)
+
+| Cláusula | Qué pide | Hecho | Pendiente |
+|---|---|---|---|
+| **a)** Atribución (§7 b) | Conservar tal cual: los créditos que la app muestra al abrirse y su página «Credits & Licenses», con el nombre «khorne-hub» y la página oficial `https://github.com/khorne-hub/4u-native`. | **Al abrirse:** el NRO imprime (`PrintCredits`, parche `0030`) el nombre khorne-hub, la página oficial y que es una versión modificada, por stdout y a `run.txt`, antes de cualquier otra línea. | La **página «Créditos y licencias»**: el NRO no tiene interfaz. Se hace con la primera interfaz (S7-03) o con la pantalla de ajustes que haya. |
+| **a)** | Conservar `ADDITIONAL-TERMS`. | Copiado tal cual en esta carpeta (SHA-256 `5dddee87…`, el blob de `cd1b36ed`). | Ponerlo también en la raíz de todo paquete o fuente que se entregue. |
+| **a)** | Conservar las secciones «Credits» y «License» de `README.md` y `README.es.md`. | Se citan y enlazan aquí (`README.md` de 4u-native, líneas «Credits» y «License»). | Copiarlas tal cual en el README del paquete que se entregue (hoy no se entrega nada). |
+| **b)** Origen (§7 c) | Marcar la versión modificada en su nombre, en sus créditos y donde se ofrezca; no presentarla como oficial ni como hecha o respaldada por khorne-hub. | Nombre «MH4 Genesis (versión modificada)» (este README) y «MH4 Genesis (modified)» (NACP y créditos del NRO); los créditos dicen que no es oficial ni respaldada. | Cuando se ofrezca (nota de versión, página, paquete), repetir el nombre y el aviso. |
+| **c)** Nombres (§7 e) | No usar «4u-native» ni el nombre del autor para nombrar o promocionar la versión modificada, salvo para indicar su origen. | Ningún nombre nuestro (NRO, NACP, créditos) usa «4u-native» ni «MH4U for Android»; sólo se cita como origen, con el nombre del autor, en los créditos y en estos documentos. | Revisar cada texto nuevo (notas de versión, interfaz). |
+| **GPL** (cierre) | Dar la licencia, estos términos y el **código fuente completo correspondiente**, o una oferta escrita (§6). | Hoy no se distribuye ningún binario. La fuente completa es: `cd1b36ed` de 4u-native + esta carpeta (`tools/s6_native.sh`, `BASE=mh4n`) + el código del juego generado, que **no** se entrega (PLAN §18). Los créditos del NRO ya ofrecen la fuente. | Al entregar un NRO a un tercero: incluir la fuente (el árbol `mh4n/` exportado, esta carpeta y el script) y la licencia; un NRO sin la fuente termina los derechos (§8). |
+| **GPL §5** | Avisar de los cambios y su fecha. | Cada parche lleva su cabecera; el commit y el CHANGELOG dan la fecha. | — |
+
+Sin revisión legal: es nuestra lectura del texto, igual que la de la [auditoría](../../../docs/research/4u-native-fuente.md).
+
+## Privacidad (PLAN §18)
+
+Nada de aquí lleva datos del juego. `port/src/onescreen_table.h` es un fichero generado a partir de los *layouts* del juego del jugador que 4u-native versiona; **no se regenera ni se commitea uno nuestro**: el que trae el árbol es el de `cd1b36ed` (de khorne-hub, con la disposición de Heavenfall).

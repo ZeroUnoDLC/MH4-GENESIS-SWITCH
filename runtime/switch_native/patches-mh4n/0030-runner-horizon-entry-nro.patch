@@ -1,0 +1,469 @@
+S7-01 (ADR-005, option N2): this is runtime/switch_native/patches/0030-runner-horizon-entry-nro.patch of stage 1 rebased onto the mh4n/ folder of
+4u-native cd1b36ed (khorne-hub), after the lower-numbered patches of this folder. Where the stage-1 text below says `native` 4115c4e,
+read that tree. Adapted: switch_entry.cpp prints the credits that section 7 asks for (PrintCredits: khorne-hub, the official page, the build marked as modified; over stdout and run.txt); the NACP name is "MH4 Genesis (modified)"; the runner links the modules net, mods, cheats, gpu_queue, gpu_backend_core, rhi_plume and gpu_backend_plume, and the third-party libraries enet and hdpack_lodepng, which the mh4n set needs (tools/s6_native.sh, BASE=mh4n).
+Section 7: this patch changes files that khorne-hub changed in mh4n/ (native/runner/main.cpp). The tree built from this folder is a MODIFIED
+version of his material, under GPL-3.0-or-later with the additional terms of section 7 (ADDITIONAL-TERMS in this folder): it is not the
+official version and it is not made or endorsed by khorne-hub. Checklist: README.md.
+
+MH4 Genesis S6-09 (ADR-005): the runner as an NRO, with a Horizon entry.
+
+Base: MH4UltimateDC `native` 4115c4e with 0001-0005, 0010-0015 and 0020-0023. Files: native/runner/{main.cpp,
+CMakeLists.txt,switch_entry.cpp}.
+What: native's own mh4u_native_runner becomes the program the console runs, so the command line is the PC's.
+- main.cpp: on Horizon the runner's main is mh4u_runner_main (unchanged body); elsewhere nothing changes.
+- switch_entry.cpp (__SWITCH__ only) is `main`: nxlink stdio first, cwd sdmc:/ (paths are given as
+  switch/mh4g/native/...), logs/ made, TZ=UTC0 as golden.py runs the reference, the scheduler (this) thread pinned to
+  core 2, a 100 ms probe of the host timer the preemption thread waits with, the entry-only option
+  `--fresh-user SRC DST` (a fresh copy of the user folder for every cold boot), and after the run: the size, lines
+  and SHA-256 (of everything after the first line, which holds the date) of each --trace-svc / --trace-ipc /
+  --state-trace file, the arena's counters, the CPU time of the scheduler thread per frame, the wall time, EXIT.
+- CMakeLists.txt: with MH4N_SWITCH the target mh4u_native_runner_nx links the headless modules whole (the list of
+  tools/s6_native.sh; the PC's mh4u_native_runner links mh4n::all, which needs the renderer) plus the static code
+  (-DMH4N_STATIC_CODE_LIBRARY, 0015) and makes bin/mh4u_native_runner.nro. Without MH4N_SWITCH the file is upstream's.
+
+diff --git a/native/runner/CMakeLists.txt b/native/runner/CMakeLists.txt
+index 29e33b4..af72b43 100644
+--- a/native/runner/CMakeLists.txt
++++ b/native/runner/CMakeLists.txt
+@@ -1,4 +1,58 @@
+ # mh4u_native_runner: only main and its glue; the runtime is the module native/src/runtime.
++if (MH4N_SWITCH)
++    # MH4 Genesis S6-09 (ADR-005): the runner as a homebrew NRO. It links only the headless modules (the
++    # same set tools/s6_native.sh builds: no renderer, no SDL), every one whole so that the static
++    # registrations (options, services, boot steps) survive, plus the game's code when
++    # -DMH4N_STATIC_CODE_LIBRARY names it (native/CMakeLists.txt). switch_entry.cpp is its `main`.
++    set(MH4N_SWITCH_RUNNER_MODULES
++        common memory cpu loader kernel ipc runtime platform perf layeredfs code_patch
++        audio dsp_hle audio_out input_live input_script applets gpu_gx gpu_null ir_device
++        services_ac services_act services_am services_apt services_boss services_cam services_cecd
++        services_cfg services_dsp services_err services_frd services_fs services_gsp services_hid
++        services_http services_ir services_ndm services_nim services_nwm services_ptm services_soc
++        net mods cheats gpu_queue gpu_backend_core rhi_plume gpu_backend_plume
++        services_srv services_y2r
++        cpu_interp dsp_replay ipc_replay shots screen_layout display_mem gpu_capture gpu_pica
++        CACHE STRING "The modules the Horizon runner links")
++    add_executable(mh4u_native_runner_nx main.cpp switch_entry.cpp)
++    target_include_directories(mh4u_native_runner_nx PRIVATE "${CMAKE_BINARY_DIR}/generated")
++    add_dependencies(mh4u_native_runner_nx mh4n_version)
++    target_link_libraries(mh4u_native_runner_nx PRIVATE mh4n_warnings mh4n_headers mh4n_fmt)
++    # The modules go on the link line by hand, in one --whole-archive block, each once. Through CMake's
++    # $<LINK_LIBRARY:WHOLE_ARCHIVE,...> the modules' own dependencies (static libraries that need each other)
++    # make it repeat libraries inside the block; lld ignores that (the PC build), GNU ld stops with "multiple
++    # definition". The order is the registration order of the modules (mh4n_all's).
++    get_property(all_modules GLOBAL PROPERTY MH4N_MODULES)
++    set(nx_whole_archives "")
++    foreach (module IN LISTS all_modules)
++        string(REGEX REPLACE "^mh4n_" "" short_name "${module}")
++        if (short_name IN_LIST MH4N_SWITCH_RUNNER_MODULES)
++            add_dependencies(mh4u_native_runner_nx ${module})
++            list(APPEND nx_whole_archives "$<TARGET_FILE:${module}>")
++        endif()
++    endforeach()
++    # The third-party libraries of net (enet) and of the platform module (hdpack_lodepng: monster_names.cpp inflates with it) are
++    # not mh4n modules: whole as they are, so that the order stays one block
++    foreach (extra mh4n_enet mh4n_hdpack_lodepng)
++        if (TARGET ${extra})
++            add_dependencies(mh4u_native_runner_nx ${extra})
++            list(APPEND nx_whole_archives "$<TARGET_FILE:${extra}>")
++        endif()
++    endforeach()
++    # The linked-in code (native/CMakeLists.txt) is not whole: the table references every function, and the
++    # modules above reference its entry points; it goes after the objects, where ld resolves what they leave open.
++    if (MH4N_STATIC_CODE_LIBRARY)
++        target_link_libraries(mh4u_native_runner_nx PRIVATE "${MH4N_STATIC_CODE_LIBRARY}")
++    endif()
++    # -fPIE also at the link: without it GCC picks the non-PIC multilib and ld stops (S6-07, link-check).
++    target_link_options(mh4u_native_runner_nx PRIVATE -fPIE
++        "-Wl,--whole-archive" ${nx_whole_archives} "-Wl,--no-whole-archive"
++        "-Wl,--start-group" -lnx -lc -lm -lstdc++ -pthread "-Wl,--end-group")
++    nx_generate_nacp(OUTPUT mh4u_native_runner.nacp NAME "MH4 Genesis (modified)" AUTHOR "MH4 Genesis" VERSION "S7-01")
++    nx_create_nro(mh4u_native_runner_nx
++        OUTPUT "${CMAKE_BINARY_DIR}/bin/mh4u_native_runner.nro"
++        NACP "${CMAKE_CURRENT_BINARY_DIR}/mh4u_native_runner.nacp")
++else()
+ mh4n_program(mh4u_native_runner SOURCES main.cpp)
+ target_include_directories(mh4u_native_runner PRIVATE "${CMAKE_BINARY_DIR}/generated")
+ add_dependencies(mh4u_native_runner mh4n_version)
+@@ -20,3 +74,4 @@ if (MH4N_TESTS)
+     add_test(NAME runner_missing_program COMMAND mh4u_native_runner no-such-program.elf)
+     set_tests_properties(runner_missing_program PROPERTIES WILL_FAIL TRUE)
+ endif()
++endif()
+diff --git a/native/runner/main.cpp b/native/runner/main.cpp
+index 1c80742..a7d3637 100644
+--- a/native/runner/main.cpp
++++ b/native/runner/main.cpp
+@@ -91,7 +91,12 @@ std::vector<std::string> Utf8CommandLine() {
+ 
+ }  // namespace
+ 
++#if defined(__SWITCH__)
++// Horizon (S6-09): switch_entry.cpp owns `main` (nxlink stdio, sdmc, thread pinning) and calls this.
++int mh4u_runner_main(int argc, char** argv) {
++#else
+ int main(int argc, char** argv) {
++#endif
+     const char* const* arguments = argv;
+ #if defined(_WIN32)
+     const std::vector<std::string> utf8_args = Utf8CommandLine();
+diff --git a/native/runner/switch_entry.cpp b/native/runner/switch_entry.cpp
+new file mode 100755
+index 0000000..db5cd89
+--- /dev/null
++++ b/native/runner/switch_entry.cpp
+@@ -0,0 +1,355 @@
++// The Horizon entry of mh4u_native_runner (MH4 Genesis S6-09; ADR-005): `main` of the NRO. The
++// runner's own main (main.cpp) is compiled as mh4u_runner_main and keeps the PC's command line, so
++// the console takes the same options as the PC.
++//
++// What this adds around it, and nothing else:
++//   - nxlink stdio first (stdout and stderr go to the PC; `nxlink -s`), line buffered, flushed at the end;
++//   - the current directory is sdmc:/ (give the paths as switch/mh4g/native/..., or sdmc:/switch/... as
++//     libnx's own paths; std::filesystem does not take the device prefix as a root) and logs/ exists;
++//   - TZ=UTC0, as golden.py runs the reference runner;
++//   - the scheduler thread (this one) pinned to core 2, the other threads off it;
++//   - a 100 ms probe of the host timer the preemption thread uses (what slice it really gets);
++//   - `--fresh-user SRC DST` (entry only, removed before the runner sees it): DST is replaced by a copy
++//     of SRC, so that every cold boot starts from the same user folder;
++//   - after the run: for each --trace-svc/--trace-ipc/--state-trace file, its size, lines and the
++//     SHA-256 of everything after its first line (the header carries the date; the PC's side hashes
++//     the same way), the arena's counters, the CPU time of the scheduler thread per frame, the wall
++//     time, and one EXIT line.
++// A crash is the exception hook of native/src/memory/horizon_exception.cpp (crash.txt on the SD card).
++#if defined(__SWITCH__)
++
++#include <switch.h>
++
++#include <dirent.h>
++#include <sys/stat.h>
++#include <unistd.h>
++
++#include <cerrno>
++#include <chrono>
++#include <cstdarg>
++#include <condition_variable>
++#include <cstdint>
++#include <cstdio>
++#include <cstdlib>
++#include <cstring>
++#include <filesystem>
++#include <mutex>
++#include <string>
++#include <system_error>
++#include <thread>
++#include <vector>
++
++#include "../src/common/horizon_affinity.h"
++
++extern "C" void mh4n_horizon_arena_report(char* out, std::size_t capacity);
++extern "C" bool mh4n_horizon_arena_shutdown();
++int mh4u_runner_main(int argc, char** argv);
++
++namespace {
++
++constexpr const char* kLogDir = "switch/mh4g/native/logs";
++constexpr const char* kRunLog = "switch/mh4g/native/logs/run.txt";
++
++// The entry's own lines go to stdout (nxlink) and to run.txt, overwritten on every run, so that they
++// survive a network that drops. The runner's own output (its log lines, the program's debug strings) is
++// stdout and stderr only.
++FILE* g_run_log = nullptr;
++
++__attribute__((format(printf, 1, 2))) void Say(const char* format, ...) {
++    va_list args;
++    va_start(args, format);
++    if (g_run_log != nullptr) {
++        va_list copy;
++        va_copy(copy, args);
++        std::vfprintf(g_run_log, format, copy);
++        std::fflush(g_run_log);
++        va_end(copy);
++    }
++    std::vprintf(format, args);
++    va_end(args);
++}
++
++u64 InfoOf(InfoType type) {
++    u64 value = 0;
++    return R_SUCCEEDED(svcGetInfo(&value, type, CUR_PROCESS_HANDLE, 0)) ? value : 0;
++}
++
++void MakeDirs(const std::string& path) {
++    std::string partial;
++    std::size_t at = 0;
++    while (at <= path.size()) {
++        const std::size_t slash = path.find('/', at);
++        const std::size_t end = slash == std::string::npos ? path.size() : slash;
++        partial = path.substr(0, end);
++        if (!partial.empty()) {
++            ::mkdir(partial.c_str(), 0777);  // EEXIST is fine
++        }
++        at = end + 1;
++    }
++}
++
++// What the preemption thread of the runtime waits with: a condition variable timed in microseconds.
++void ProbeTimer() {
++    using clock = std::chrono::steady_clock;
++    std::mutex mutex;
++    std::condition_variable cv;
++    std::unique_lock<std::mutex> lock(mutex);
++    constexpr int kRounds = 50;
++    for (int variant = 0; variant < 2; ++variant) {
++        long long total = 0, worst = 0, best = 1LL << 40;
++        for (int i = 0; i < kRounds; ++i) {
++            const auto t0 = clock::now();
++            if (variant == 0) {
++                cv.wait_until(lock, t0 + std::chrono::microseconds(1000));
++            } else {
++                lock.unlock();
++                std::this_thread::sleep_for(std::chrono::microseconds(1000));
++                lock.lock();
++            }
++            const long long us = std::chrono::duration_cast<std::chrono::microseconds>(clock::now() - t0).count();
++            total += us;
++            worst = us > worst ? us : worst;
++            best = us < best ? us : best;
++        }
++        Say("mh4n-switch: timer probe, %s of 1000 us x%d: min %lld us, mean %lld us, max %lld us\n",
++                    variant == 0 ? "condition_variable wait_until" : "sleep_for", kRounds, best, total / kRounds,
++                    worst);
++    }
++}
++
++// SHA-256 of a file after its first line (the header holds the date), and its lines and bytes.
++void HashTrace(const char* option, const std::string& path) {
++    FILE* file = std::fopen(path.c_str(), "rb");
++    if (file == nullptr) {
++        Say("TRACE %s %s: cannot open\n", option, path.c_str());
++        return;
++    }
++    Sha256Context context;
++    sha256ContextCreate(&context);
++    std::vector<unsigned char> chunk(1 << 20);
++    unsigned long long bytes = 0, lines = 0, entries = 0;
++    bool line_start = true;
++    bool in_first_line = true;
++    for (;;) {
++        const std::size_t got = std::fread(chunk.data(), 1, chunk.size(), file);
++        if (got == 0) {
++            break;
++        }
++        bytes += got;
++        std::size_t from = 0;
++        if (in_first_line) {
++            const void* newline = std::memchr(chunk.data(), '\n', got);
++            if (newline == nullptr) {
++                continue;
++            }
++            from = static_cast<std::size_t>(static_cast<const unsigned char*>(newline) - chunk.data()) + 1;
++            in_first_line = false;
++        }
++        sha256ContextUpdate(&context, chunk.data() + from, got - from);
++        for (std::size_t i = from; i < got; ++i) {
++            const unsigned char c = chunk[i];
++            entries += line_start && c != '#' && c != '\n';  // a call / a record, not a header or thread line
++            line_start = c == '\n';
++            lines += c == '\n';
++        }
++    }
++    std::fclose(file);
++    unsigned char hash[SHA256_HASH_SIZE];
++    sha256ContextGetHash(&context, hash);
++    char hex[2 * SHA256_HASH_SIZE + 1];
++    for (int i = 0; i < SHA256_HASH_SIZE; ++i) {
++        std::snprintf(hex + 2 * i, 3, "%02x", hash[i]);
++    }
++    Say("TRACE %s %s: bytes=%llu lines_after_header=%llu entries_not_#=%llu sha256_after_first_line=%s\n", option,
++                path.c_str(), bytes, lines, entries, hex);
++}
++
++bool IsTraceOption(const std::string& arg) {
++    return arg == "--trace-svc" || arg == "--trace-ipc" || arg == "--state-trace";
++}
++
++// std::filesystem::copy and remove_all fail on libnx's fsdev: the console run of 2026-11-29 got "File exists"
++// even for a destination that did not exist. The tree is removed and copied with dirent and stdio instead.
++bool RemoveTree(const std::string& path) {
++    DIR* dir = opendir(path.c_str());
++    if (dir == nullptr) {
++        return ::unlink(path.c_str()) == 0 || errno == ENOENT;
++    }
++    bool ok = true;
++    while (dirent* e = readdir(dir)) {
++        if (std::strcmp(e->d_name, ".") != 0 && std::strcmp(e->d_name, "..") != 0) {
++            ok = RemoveTree(path + "/" + e->d_name) && ok;
++        }
++    }
++    closedir(dir);
++    return ::rmdir(path.c_str()) == 0 && ok;
++}
++
++bool CopyFileBytes(const std::string& from, const std::string& to) {
++    std::FILE* in = std::fopen(from.c_str(), "rb");
++    if (in == nullptr) {
++        return false;
++    }
++    std::FILE* out = std::fopen(to.c_str(), "wb");
++    if (out == nullptr) {
++        std::fclose(in);
++        return false;
++    }
++    static char buffer[64 * 1024];
++    bool ok = true;
++    std::size_t n = 0;
++    while ((n = std::fread(buffer, 1, sizeof buffer, in)) > 0) {
++        ok = std::fwrite(buffer, 1, n, out) == n && ok;
++    }
++    ok = !std::ferror(in) && ok;
++    std::fclose(in);
++    return std::fclose(out) == 0 && ok;
++}
++
++bool CopyTreeC(const std::string& from, const std::string& to) {
++    DIR* dir = opendir(from.c_str());
++    if (dir == nullptr) {
++        return CopyFileBytes(from, to);
++    }
++    if (::mkdir(to.c_str(), 0777) != 0 && errno != EEXIST) {
++        closedir(dir);
++        return false;
++    }
++    bool ok = true;
++    while (dirent* e = readdir(dir)) {
++        if (std::strcmp(e->d_name, ".") != 0 && std::strcmp(e->d_name, "..") != 0) {
++            ok = CopyTreeC(from + "/" + e->d_name, to + "/" + e->d_name) && ok;
++        }
++    }
++    closedir(dir);
++    return ok;
++}
++
++bool CopyTree(const std::filesystem::path& from, const std::filesystem::path& to, std::error_code& ec) {
++    RemoveTree(to.string());  // a missing folder is fine
++    errno = 0;
++    const bool ok = CopyTreeC(from.string(), to.string());
++    ec = ok ? std::error_code() : std::error_code(errno != 0 ? errno : EIO, std::generic_category());
++    return ok;
++}
++
++
++// The credits that section 7 of 4u-native's ADDITIONAL-TERMS (a: attribution, b: origin) asks for when the program starts. They
++// go over stdout and run.txt, like every line of the entry. This is a modified version of khorne-hub's work: it says so, it does not
++// call itself by the original's name, and it names the author and the official page. Keep these lines as they are
++// (runtime/switch_native/patches-mh4n/README.md has the checklist).
++void PrintCredits() {
++    Say("MH4 Genesis (modified version): the runner of the MH4 Genesis project for the Nintendo Switch\n");
++    Say("credits: based on the work of khorne-hub (GPL-3.0-or-later with the additional terms of section 7), official page https://github.com/khorne-hub/4u-native\n");
++    Say("credits: this is a MODIFIED version (ported to Horizon by MH4 Genesis): it is not the official version and it was not made or endorsed by khorne-hub\n");
++    Say("credits: also derived from MH4UltimateDC's native runtime and the Azahar emulator; licenses and terms: LICENSE, ADDITIONAL-TERMS and THIRD_PARTY_NOTICES of the source\n");
++    Say("credits: the complete corresponding source of this build is offered with every copy (runtime/switch_native/patches-mh4n/README.md)\n");
++}
++}  // namespace
++
++int main(int argc, char** argv) {
++    ::chdir("sdmc:/");
++    MakeDirs(kLogDir);
++    g_run_log = std::fopen(kRunLog, "w");
++    const bool have_socket = R_SUCCEEDED(socketInitializeDefault());
++    const int nxlink_fd = have_socket ? nxlinkStdio() : -1;
++    std::setvbuf(stdout, nullptr, _IOLBF, 1 << 14);
++    PrintCredits();
++    Say("mh4n-switch: S6-09 entry; nxlink stdio %s\n", nxlink_fd >= 0 ? "connected" : "NOT connected (output is lost)");
++    const u64 total = InfoOf(InfoType_TotalMemorySize);
++    Say("mh4n-switch: applet type %d (0 = application), memory total %llu MiB, used %llu MiB\n",
++                static_cast<int>(appletGetAppletType()), static_cast<unsigned long long>(total >> 20),
++                static_cast<unsigned long long>(InfoOf(InfoType_UsedMemorySize) >> 20));
++    if (total < (1ull << 30)) {
++        Say("mh4n-switch: not enough memory for the arena: start hbmenu in APPLICATION mode (hold R while opening a game)\n");
++        std::fflush(stdout);
++        return 2;
++    }
++
++    ::setenv("TZ", "UTC0", 1);
++    ::tzset();
++
++    // Entry-only option, removed from the runner's command line.
++    std::vector<char*> args;
++    for (int i = 0; i < argc; ++i) {
++        if (std::strcmp(argv[i], "--fresh-user") == 0 && i + 2 < argc) {
++            const auto t0 = std::chrono::steady_clock::now();
++            std::error_code ec;
++            const bool ok = CopyTree(argv[i + 1], argv[i + 2], ec);
++            const long long ms = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - t0).count();
++            Say("mh4n-switch: --fresh-user %s -> %s: %s (%lld ms)%s%s\n", argv[i + 1], argv[i + 2], ok ? "ok" : "FAILED", ms,
++                        ok ? "" : " ", ok ? "" : ec.message().c_str());
++            if (!ok) {
++                std::fflush(stdout);
++                return 2;
++            }
++            i += 2;
++            continue;
++        }
++        args.push_back(argv[i]);
++    }
++    if (args.size() < 2) {
++        Say("mh4n-switch: no arguments: send the runner's command line with nxlink --args \"PROGRAM --code static ...\"\n");
++        std::fflush(stdout);
++        return 2;
++    }
++    std::string line;
++    for (std::size_t i = 1; i < args.size(); ++i) {
++        line += (i > 1 ? " " : "") + std::string(args[i]);
++    }
++    Say("mh4n-switch: args: %s\n", line.c_str());
++
++    Say("mh4n-switch: scheduler thread pinned to core %d: %s\n", mh4n::kHorizonSchedulerCore,
++                mh4n::PinThisThreadToSchedulerCore() ? "yes" : "NO (the process may not use it)");
++    ProbeTimer();
++    std::fflush(stdout);
++
++    u64 ticks_before = 0;
++    const bool have_ticks_before = R_SUCCEEDED(svcGetInfo(&ticks_before, InfoType_ThreadTickCount, envGetMainThreadHandle(), TickCountInfo_Total));
++    const auto t0 = std::chrono::steady_clock::now();
++    args.push_back(nullptr);
++    const int status = mh4u_runner_main(static_cast<int>(args.size()) - 1, args.data());
++    const double wall_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
++    u64 ticks_after = 0;  // before the hashes below, which are CPU of this thread too
++    const bool have_ticks_after = R_SUCCEEDED(svcGetInfo(&ticks_after, InfoType_ThreadTickCount, envGetMainThreadHandle(), TickCountInfo_Total));
++    std::fflush(stdout);
++    std::fflush(stderr);
++
++    const std::size_t count = args.size() - 1;  // without the terminating null
++    for (std::size_t i = 1; i + 1 < count; ++i) {
++        if (IsTraceOption(args[i])) {
++            HashTrace(args[i], args[i + 1]);
++        }
++    }
++    char arena_line[256];
++    mh4n_horizon_arena_report(arena_line, sizeof arena_line);
++    Say("mh4n-switch: %s\n", arena_line);
++
++
++    double frames = 0;
++    for (std::size_t i = 1; i + 1 < count; ++i) {
++        if (std::strcmp(args[i], "--frames") == 0) {
++            frames = std::atof(args[i + 1]);
++        }
++    }
++    if (have_ticks_before && have_ticks_after) {
++        const u64 ticks = ticks_after - ticks_before;  // the run only: not the timer probe, the copy of the user folder or the hashes
++        const double cpu_ms = static_cast<double>(armTicksToNs(ticks)) / 1e6;
++        Say("mh4n-switch: scheduler thread CPU %.1f ms, wall %.1f ms", cpu_ms, wall_ms);
++        if (frames > 0) {
++            Say(", per frame (%.0f frames): CPU %.3f ms, wall %.3f ms", frames, cpu_ms / frames, wall_ms / frames);
++        }
++        Say("\n");
++    } else {
++        Say("mh4n-switch: wall %.1f ms (thread tick count unavailable)\n", wall_ms);
++    }
++    Say("mh4n-switch: arena backing returned: %s\n", mh4n_horizon_arena_shutdown() ? "yes" : "NO");
++    Say("EXIT status=%d\n", status);
++    std::fflush(stdout);
++    if (have_socket) {
++        socketExit();
++    }
++    return status;
++}
++
++#endif  // __SWITCH__

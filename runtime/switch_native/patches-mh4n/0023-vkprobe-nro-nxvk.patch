@@ -1,0 +1,196 @@
+S7-01 (ADR-005, option N2): this is runtime/switch_native/patches/0023-vkprobe-nro-nxvk.patch of stage 1 rebased onto the mh4n/ folder of
+4u-native cd1b36ed (khorne-hub), after the lower-numbered patches of this folder. Where the stage-1 text below says `native` 4115c4e,
+read that tree. Unchanged: it applies as it is (offsets only).
+Section 7: it touches no file that khorne-hub changed, but it applies to a tree that is a modified version of his work (README.md).
+
+MH4 Genesis S6-10 (ADR-005): mh4n_vkprobe as an NRO that links NXVK statically.
+
+Base: MH4UltimateDC `native` 4115c4e with 0001-0005, 0010-0015 and 0020-0022. Files: native/tools/vkprobe/
+{CMakeLists.txt,switch_main.cpp}.
+What: with MH4N_SWITCH and -DMH4N_NXVK_ROOT=<NXVK checkout with its driver built>, the target
+mh4n_vkprobe_nx (and mh4n_vkprobe_nx_nro, which makes bin/mh4n_vkprobe.nro) links the probe module, libnvk.a
+whole, the 17 support archives, zlib, expat and nvk_compat.c in Dekopon's order (its externals/CMakeLists.txt).
+switch_main.cpp sets NVK_I_WANT_A_BROKEN_VULKAN_DRIVER=1, connects nxlink stdio, and runs the dump, native's
+own table and the backend one after the other, flushing every line, also to sdmc:/switch/dekopon/mh4g-vkprobe.log. Without
+MH4N_NXVK_ROOT nothing changes. The programs of native/tools still configure but do not build in the
+headless modules' build.
+diff --git a/native/tools/vkprobe/CMakeLists.txt b/native/tools/vkprobe/CMakeLists.txt
+index 5335b7c..98bbf73 100644
+--- a/native/tools/vkprobe/CMakeLists.txt
++++ b/native/tools/vkprobe/CMakeLists.txt
+@@ -6,3 +6,57 @@ if (MH4N_TESTS)
+     add_test(NAME vkprobe_help COMMAND mh4n_vkprobe_tool --help)
+     set_tests_properties(vkprobe_help PROPERTIES PASS_REGULAR_EXPRESSION "usage: mh4n_vkprobe")
+ endif()
++
++# MH4 Genesis S6-10 (ADR-005): the probe as a homebrew NRO that links the NXVK driver statically, to
++# measure on the console what the driver gives plume. -DMH4N_NXVK_ROOT=<an NXVK checkout with its build in
++# switch/build/cross>. The archives and the link order are Dekopon's (externals/CMakeLists.txt, "NXVK is
++# consumed as a set of prebuilt static archives"); nvk_compat.c fills the newlib gaps the driver needs.
++# Only the probe's own module is linked (plus common): the NRO needs none of the runtime's modules.
++set(MH4N_NXVK_ROOT "" CACHE PATH "NXVK checkout with its driver built (switch/build/cross): builds mh4n_vkprobe.nro")
++if (MH4N_SWITCH AND MH4N_NXVK_ROOT)
++    set(nxvk_cross "${MH4N_NXVK_ROOT}/switch/build/cross")
++    if (NOT EXISTS "${nxvk_cross}/src/nouveau/vulkan/libnvk.a")
++        message(FATAL_ERROR "MH4N_NXVK_ROOT: ${nxvk_cross}/src/nouveau/vulkan/libnvk.a not found")
++    endif()
++    set(nxvk_support
++        "${nxvk_cross}/src/util/libmesa_util.a"
++        "${nxvk_cross}/src/util/libmesa_util_simd.a"
++        "${nxvk_cross}/src/util/blake3/libblake3.a"
++        "${nxvk_cross}/src/c11/impl/libmesa_util_c11.a"
++        "${nxvk_cross}/src/nouveau/compiler/libnak.a"
++        "${nxvk_cross}/src/nouveau/compiler/libnak_rs.a"
++        "${nxvk_cross}/src/compiler/rust/libcompiler_c_helpers.a"
++        "${nxvk_cross}/src/nouveau/headers/libnvidia_headers_c.a"
++        "${nxvk_cross}/src/nouveau/nil/libnil.a"
++        "${nxvk_cross}/src/nouveau/nil/liblibnil_format_table.a"
++        "${nxvk_cross}/src/compiler/nir/libnir.a"
++        "${nxvk_cross}/src/compiler/libcompiler.a"
++        "${nxvk_cross}/src/nouveau/mme/libnouveau_mme.a"
++        "${nxvk_cross}/src/nouveau/winsys/libnouveau_ws.a"
++        "${nxvk_cross}/src/vulkan/util/libvulkan_util.a"
++        "${nxvk_cross}/src/compiler/spirv/libvtn.a"
++        "${nxvk_cross}/src/util/libxmlconfig.a"
++        "${DEVKITPRO}/portlibs/switch/lib/libz.a"
++        "${DEVKITPRO}/portlibs/switch/lib/libexpat.a")
++
++    add_library(mh4n_vkprobe_nxvk_compat OBJECT "${MH4N_NXVK_ROOT}/switch/smoke/nvk_compat.c")
++    set_target_properties(mh4n_vkprobe_nxvk_compat PROPERTIES C_EXTENSIONS ON)  # native asks for strict C11
++    target_include_directories(mh4n_vkprobe_nxvk_compat PRIVATE "${DEVKITPRO}/libnx/include")
++    target_compile_definitions(mh4n_vkprobe_nxvk_compat PRIVATE __SWITCH__ _GNU_SOURCE _DEFAULT_SOURCE)
++    target_compile_options(mh4n_vkprobe_nxvk_compat PRIVATE -w)
++
++    add_executable(mh4n_vkprobe_nx switch_main.cpp $<TARGET_OBJECTS:mh4n_vkprobe_nxvk_compat>)
++    target_link_libraries(mh4n_vkprobe_nx PRIVATE mh4n_warnings "$<LINK_LIBRARY:WHOLE_ARCHIVE,mh4n_vkprobe>")
++    # -fPIE also at the link: without it GCC picks the non-PIC multilib and ld stops (S6-07, link-check).
++    target_link_options(mh4n_vkprobe_nx PRIVATE
++        -fPIE
++        "-Wl,-u,vk_icdGetInstanceProcAddr"
++        "-Wl,--gc-sections"
++        "-Wl,--whole-archive" "${nxvk_cross}/src/nouveau/vulkan/libnvk.a" "-Wl,--no-whole-archive"
++        "-Wl,--start-group" ${nxvk_support} -lnx -lc -lm -lstdc++ -pthread "-Wl,--end-group")
++
++    nx_generate_nacp(OUTPUT mh4n_vkprobe.nacp NAME "MH4G vkprobe" AUTHOR "MH4 Genesis" VERSION "S6-10")
++    nx_create_nro(mh4n_vkprobe_nx
++        OUTPUT "${CMAKE_BINARY_DIR}/bin/mh4n_vkprobe.nro"
++        NACP "${CMAKE_CURRENT_BINARY_DIR}/mh4n_vkprobe.nacp")
++endif()
+diff --git a/native/tools/vkprobe/switch_main.cpp b/native/tools/vkprobe/switch_main.cpp
+new file mode 100755
+index 0000000..77d1698
+--- /dev/null
++++ b/native/tools/vkprobe/switch_main.cpp
+@@ -0,0 +1,112 @@
++// mh4n_vkprobe as an NRO (S6-10, ADR-005): what NXVK gives plume, measured on the console.
++//
++// The driver (NXVK) is linked in; nothing is loaded from a library. Three parts, in this order, each
++// one flushed line by line over nxlink stdio (and to sdmc:/switch/dekopon/mh4g-vkprobe.log, overwritten on every run), so
++// that a crash in a later part leaves the earlier ones:
++//   1. the dump       the extensions, features, formats, queue families and the VI surface (switch_probe.h)
++//   2. the table      native's own `mh4n_vkprobe` judgement of that device (native/src/vkprobe/report.h)
++//   3. the backend    plume's device over the VI surface and the capability mask it ends with
++// The screen stays black: nothing is presented. The program ends by itself after the three parts.
++#include <switch.h>
++
++#include <netinet/in.h>
++
++#include <cstdio>
++#include <cstdlib>
++#include <exception>
++#include <iostream>
++#include <ostream>
++#include <streambuf>
++#include <string>
++#include <vector>
++
++#include "vkprobe/switch_probe.h"
++#include "vkprobe/tool.h"
++
++extern "C" {
++// As the NXVK smoke apps: the GPU needs the application's resource limit.
++u32 __nx_applet_type = AppletType_Application;
++size_t __nx_heap_size = 0;
++}
++
++namespace {
++
++// Writes everything to two places: the nxlink socket (std::cout) and the log file.
++class TeeBuf : public std::streambuf {
++public:
++    TeeBuf(std::streambuf* a, FILE* file) : a_(a), file_(file) {}
++
++protected:
++    int_type overflow(int_type c) override {
++        if (c == traits_type::eof()) {
++            return traits_type::not_eof(c);
++        }
++        const char ch = static_cast<char>(c);
++        return xsputn(&ch, 1) == 1 ? c : traits_type::eof();
++    }
++    std::streamsize xsputn(const char* s, std::streamsize n) override {
++        if (file_ != nullptr) {
++            std::fwrite(s, 1, static_cast<size_t>(n), file_);
++        }
++        return a_->sputn(s, n);
++    }
++    int sync() override {
++        if (file_ != nullptr) {
++            std::fflush(file_);
++        }
++        return a_->pubsync();
++    }
++
++private:
++    std::streambuf* a_;
++    FILE* file_;
++};
++
++template <typename F>
++int Part(const char* name, std::ostream& out, F&& run) {
++    out << "==== " << name << " ====" << std::endl;
++    int status = -1;
++    try {
++        status = run();
++    } catch (const std::exception& e) {
++        out << name << ": exception: " << e.what() << std::endl;
++    } catch (...) {
++        out << name << ": unknown exception" << std::endl;
++    }
++    out << "==== " << name << " exit status " << status << " ====" << std::endl;
++    return status;
++}
++
++}  // namespace
++
++int main(int, char**) {
++    // NVK refuses to make a device unless this is set (Dekopon does the same, vk_platform.cpp).
++    setenv("NVK_I_WANT_A_BROKEN_VULKAN_DRIVER", "1", 1);
++
++    const bool socket_up = R_SUCCEEDED(socketInitializeDefault());
++    const bool linked = socket_up && nxlinkStdio() >= 0;
++    FILE* log = std::fopen("sdmc:/switch/dekopon/mh4g-vkprobe.log", "w");
++    TeeBuf tee_out(std::cout.rdbuf(), log);
++    TeeBuf tee_err(std::cerr.rdbuf(), log);
++    std::ostream out(&tee_out);
++    std::ostream err(&tee_err);
++
++    out << "mh4n_vkprobe NRO (S6-10): native 4115c4e + MH4 Genesis patches, NXVK linked in" << std::endl;
++    out << "nxlink stdio: " << (linked ? "connected" : "NOT connected (read sdmc:/switch/dekopon/mh4g-vkprobe.log)") << std::endl;
++
++    void* window = nwindowGetDefault();
++    out << "window: " << (window != nullptr ? "default window" : "none") << std::endl;
++
++    Part("dump", out, [&] { return mh4n::vkprobe::RunSwitchDump(window, out); });
++    Part("table", out, [&] { return mh4n::vkprobe::RunVkProbe({}, out, err); });
++    Part("rhi", out, [&] { return mh4n::vkprobe::RunSwitchRhi(window, out, err); });
++
++    out << "all parts done; the program ends" << std::endl;
++    if (log != nullptr) {
++        std::fclose(log);
++    }
++    if (socket_up) {
++        socketExit();
++    }
++    return 0;
++}

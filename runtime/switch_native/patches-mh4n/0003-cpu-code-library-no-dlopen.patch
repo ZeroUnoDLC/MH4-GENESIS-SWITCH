@@ -1,0 +1,84 @@
+S7-01 (ADR-005, option N2): this is runtime/switch_native/patches/0003-cpu-code-library-no-dlopen.patch of stage 1 rebased onto the mh4n/ folder of
+4u-native cd1b36ed (khorne-hub), after the lower-numbered patches of this folder. Where the stage-1 text below says `native` 4115c4e,
+read that tree. Adapted: khorne-hub's ReadLibraryIdFile (code_library.cpp) calls ResolvePath, which this patch compiles out on Horizon; there it takes the path as given. The rest is unchanged.
+Section 7: this patch changes files that khorne-hub changed in mh4n/ (native/src/cpu/code_library.cpp). The tree built from this folder is a MODIFIED
+version of his material, under GPL-3.0-or-later with the additional terms of section 7 (ADDITIONAL-TERMS in this folder): it is not the
+official version and it is not made or endorsed by khorne-hub. Checklist: README.md.
+
+S6-07 / 0003: the code library on Horizon (native/src/cpu/code_library.cpp).
+Applies to MH4UltimateDC `native` 4115c4e, after 0002.
+
+Horizon has no dlfcn.h (dlopen). The Switch branch compiles: OpenLibrary refuses with an explicit
+error, FindSymbol returns null. The game's code is linked into the NRO instead, as the hybrid does
+(InitStaticCode -> rc_code_init, G06). The static registration is S6-08 (the game's C built with
+RC_NATIVE) and S6-09 (the host).
+TODO(S6-08): replace the refusal with a lookup of the statically linked rc_code_init.
+ResolvePath is only used by the dlopen paths, so it is left out on Horizon (-Wunused-function).
+
+diff --git a/native/src/cpu/code_library.cpp b/native/src/cpu/code_library.cpp
+index 3c8fe4e..0f659a7 100644
+--- a/native/src/cpu/code_library.cpp
++++ b/native/src/cpu/code_library.cpp
+@@ -15,7 +15,7 @@
+ #define NOMINMAX
+ #include <windows.h>
+ #undef Yield  // winbase.h defines it as an empty macro; GuestThread::Yield (mh4n/cpu.h) is a method
+-#else
++#elif !defined(__SWITCH__)
+ #include <dlfcn.h>
+ #endif
+ 
+@@ -32,12 +32,14 @@ namespace {
+ // the current directory is what `--code lib.so` means, so it gets an absolute path; any other
+ // name is left to the loader's search (a system library). The altered search path of Windows needs
+ // an absolute path too.
++#if !defined(__SWITCH__)  // only the dlopen paths resolve names
+ std::filesystem::path ResolvePath(const std::filesystem::path& path) {
+     if (path.has_parent_path() || std::filesystem::exists(path)) {
+         return std::filesystem::absolute(path);
+     }
+     return path;
+ }
++#endif
+ 
+ // ---- the platform's dynamic loader ------------------------------------------------------------
+ 
+@@ -80,6 +82,28 @@ void CloseLibrary(void* handle) {
+     FreeLibrary(static_cast<HMODULE>(handle));
+ }
+ 
++#elif defined(__SWITCH__)
++
++// Horizon has no dlopen: the code of the game is linked into the NRO. S6-07 only needs this to
++// compile; the static registration (rc_code_init of the linked code, as the hybrid's
++// InitStaticCode does) belongs to S6-08 (RC_NATIVE build) and S6-09 (the host).
++// TODO(S6-08): replace the refusal with a lookup of the statically linked code.
++void* OpenLibrary(const std::string& path, std::string* error) {
++    (void)path;
++    *error = "no dlopen on Horizon: the code library must be linked into the NRO (S6-08)";
++    return nullptr;
++}
++
++void* FindSymbol(void* handle, const char* name) {
++    (void)handle;
++    (void)name;
++    return nullptr;
++}
++
++void CloseLibrary(void* handle) {
++    (void)handle;
++}
++
+ #else
+ 
+ void* OpenLibrary(const std::string& path, std::string* error) {
+@@ -226,6 +250,9 @@ u32 GameAddress(u32 usa_address) {
+ std::string ReadLibraryIdFile(const std::string& library_path) {
+ #if defined(_WIN32)
+     std::filesystem::path id = ResolvePath(std::filesystem::path(ToWide(library_path)));
++#elif defined(__SWITCH__)
++    // Horizon (0003): there is no dlopen, so no search path to resolve against
++    std::filesystem::path id{library_path};
+ #else
+     std::filesystem::path id = ResolvePath(std::filesystem::path(library_path));
+ #endif
