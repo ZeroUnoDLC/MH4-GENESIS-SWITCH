@@ -97,7 +97,10 @@ Mientras tanto, el híbrido sigue siendo la referencia jugable y el NRO de produ
 **Lo que eso deja abierto.**
 - La condición 1 de ADR-004 y la condición de revisión 1 de este ADR quedan sin evaluar: no se sabe cuánta GPU por cuadro ahorraría un *renderer* nativo frente al híbrido.
 - La etapa 2 (N1, N2 o N3) se elegirá sin ese dato. El [protocolo](../testing/s6-prueba-b-reloj-fijo.md) queda escrito por si el director lo quiere correr antes.
-- La auditoría de la fuente de 4u-native (S6-04) sigue pendiente para antes de la etapa 2, y necesita el OK del director para clonarla.
+- La auditoría de la fuente de 4u-native (S6-04) sigue pendiente para antes de la etapa 2, y necesita el OK del director para clonarla. *Hecha el 29 de noviembre* ([4u-native-fuente](../research/4u-native-fuente.md)):
+  - el *renderer* jugable de 4u-native es trabajo de khorne-hub, presente desde su primer commit y bajo su sección 7, así que la **condición de revisión 3 no se cumple**;
+  - no trae una caché de superficies ni nuestras mejoras de GPU;
+  - N2 se estima en L (semanas) y N1 en XL (meses).
 
 **El orden de la etapa 1** ([sprint 6](../roadmap/SPRINT-06.md)):
 1. primero lo que se hace en la PC: la cadena de herramientas (S6-07) y el código en `RC_NATIVE` (S6-08);
