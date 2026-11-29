@@ -67,3 +67,18 @@ nxlink -a <IP> -s --args "--fresh-user switch/mh4g/native/playbase switch/mh4g/n
 | B2 cerca o por debajo de 33,85 ms | El nativo ya está a la par del híbrido sin sus mejoras: S7-05 empieza por la mejora que más rinde según el mapa |
 | B2 muy por encima | Primero se busca adónde va la GPU a 3×. El candidato es la copia de las pantallas por la CPU ([mapa](../research/s7-05-mejoras-gpu-nativo.md)), antes que las mejoras del híbrido |
 | Falla en B1 o B2 (memoria, `dropped` alto, cierre) | Se arregla antes de cualquier A/B |
+
+## Resultados (29 de noviembre)
+
+Se corrieron A1–A3 y B1–B3 ([E101](../EXPERIMENTOS.md) y E102). B4 no hizo falta. Todas terminan con `EXIT status=0`.
+
+**Un cambio respecto del guion:** en la consola, `g2/G2.txt` no estaba en la ruta esperada y B1 salió con `EXIT status=2`. Desde entonces **G2 va en la misma línea**, con `--input f300:A:f6,f450:A:f6,…,f2100:A:f6`: las mismas 13 pulsaciones, sin archivo en la SD.
+
+| | Resultado |
+|---|---|
+| A1 / A2 / A3 | 12 / 8 / **0** *underruns*. Con 80 ms de colchón, el audio no corta |
+| B1, aldea 1× | GPU 5,1 ms; juego a 20,9/s; núcleo 2 a 39,2 ms por cuadro |
+| B2, aldea 3× | **GPU 19,9 ms**, contra 33,85 del híbrido; juego a 14,9/s; núcleo 2 a 51,4 ms |
+| B3, 3× con el *renderer* en su hilo | GPU 18,9 ms; juego a 17,8/s; **núcleo 2 a 14,0 ms**: el juego espera al *renderer* |
+
+**Conclusión:** el límite es la CPU del *renderer*, no la GPU. Son ~25 ms por cuadro a 1×, y ~12 más a 3× por la copia de las pantallas. Lo siguiente es pasarle las pantallas al presentador como imágenes de la GPU.

@@ -23,7 +23,15 @@ El híbrido sigue siendo la versión jugable y el NRO de producción, hasta que 
 > - **Hecho en la PC:**
 >   - el [mapa de las mejoras](../research/s7-05-mejoras-gpu-nativo.md), con un orden propuesto: E85, E56, E73–E75, E59, E81. Agrega la copia de las pantallas por la CPU como candidato propio del nativo;
 >   - **G2**, del encendido a la aldea con el cazador quieto, automático (E100).
-> - **Director, en la consola:** la [sesión 1 de S7-05](../testing/s7-05-consola-1.md). Tiene dos partes: el momento de los *underruns* (A1–A3), y la aldea a 1×, 3× y opcionalmente 2× con la GPU a 460,8 MHz, contra los 33,85 ms de E82 (B1–B4). Antes copia `g2/G2.txt` a la SD.
+> - **La sesión 1 se hizo (E101, E102).**
+>   - **El audio no corta con 80 ms de colchón.**
+>   - **En la aldea a 3× el nativo gasta un 41 % menos de GPU que el híbrido** (19,9 contra 33,85 ms), pero el juego va a 15–18 cuadros/s.
+>   - **El límite es la CPU del *renderer*:** ~25 ms por cuadro a 1×, y ~12 más a 3× por la copia de las pantallas.
+> - **Agente, en la PC (el director eligió A):**
+>   1. pasarle las pantallas al presentador como imágenes de la GPU, sin la copia por la CPU;
+>   2. `--audio-latency 80` por defecto en Horizon.
+>
+>   Después vienen el desglose de los ~25 ms base del *renderer* y, al final, las mejoras de GPU del híbrido.
 
 ## Cola de ejecución
 
