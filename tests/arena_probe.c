@@ -187,6 +187,12 @@ static bool setup(Ctx *x, u64 backing_mib)
     verdict(x->heap != NULL, "setup.backing_alloc mib=%" PRIu64 " ms=%u", backing_mib, (unsigned)((now_ns() - t) / 1000000));
     if (!x->heap)
         return false;
+    /* aligned_alloc does not zero, and hbloader keeps one heap across NROs: the first console run
+     * (2026-11-29) read what earlier programs left in the backing on fresh Commits. native's contract
+     * is that a fresh Commit reads zero, so the backing is zeroed once, while it is still accessible. */
+    t = now_ns();
+    memset(x->heap, 0, x->backing_size);
+    say("INFO setup.backing_zero mib=%" PRIu64 " ms=%u\n", backing_mib, (unsigned)((now_ns() - t) / 1000000));
 
     virtmemLock();
     x->canonical = virtmemFindCodeMemory(x->backing_size, ARENA_PAGE);

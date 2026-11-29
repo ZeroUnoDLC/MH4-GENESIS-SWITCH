@@ -256,7 +256,7 @@ diff --git a/native/src/memory/host_horizon.cpp b/native/src/memory/host_horizon
 index 695defc..c87819d 100755
 --- a/native/src/memory/host_horizon.cpp
 +++ b/native/src/memory/host_horizon.cpp
-@@ -1,35 +1,131 @@
+@@ -1,35 +1,135 @@
 -// The Horizon side of the guest memory (S6-07; ADR-005 stage 1): Switch, devkitA64 and libnx.
 +// The Horizon side of the guest memory (MH4 Genesis S6-07 and S6-09; ADR-005): Switch, devkitA64 and libnx.
  //
@@ -378,6 +378,10 @@ index 695defc..c87819d 100755
 +                     kBackingBytes / kMiB);
 +        return false;
 +    }
++    // aligned_alloc does not zero, and hbloader keeps one heap across NROs, so the backing starts with what
++    // earlier programs left there (the S6-06 probe read it on the console, 2026-11-29). native's contract is
++    // that a fresh Commit reads zero: zero the whole backing once, while the heap block is still accessible.
++    std::memset(g.heap, 0, kBackingBytes);
 +    virtmemLock();
 +    b.canonical = static_cast<std::uint8_t*>(virtmemFindCodeMemory(kBackingBytes, arena::kPage));
 +    g.canonical_reservation = b.canonical != nullptr ? virtmemAddReservation(b.canonical, kBackingBytes) : nullptr;
@@ -409,7 +413,7 @@ index 695defc..c87819d 100755
  
  }  // namespace
  
-@@ -38,60 +134,72 @@ std::size_t PageSize() {
+@@ -38,60 +138,72 @@ std::size_t PageSize() {
  }
  
  void* Reserve(std::size_t size) {
@@ -519,7 +523,7 @@ index 695defc..c87819d 100755
  }
  
  void InstallThreadFaultStack() {
-@@ -100,4 +208,44 @@ void InstallThreadFaultStack() {
+@@ -100,4 +212,44 @@ void InstallThreadFaultStack() {
  
  }  // namespace mh4n::host
  

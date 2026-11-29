@@ -95,7 +95,7 @@ new file mode 100755
 index 0000000..9bac277
 --- /dev/null
 +++ b/native/runner/switch_entry.cpp
-@@ -0,0 +1,286 @@
+@@ -0,0 +1,342 @@
 +// The Horizon entry of mh4u_native_runner (MH4 Genesis S6-09; ADR-005): `main` of the NRO. The
 +// runner's own main (main.cpp) is compiled as mh4u_runner_main and keeps the PC's command line, so
 +// the console takes the same options as the PC.
@@ -118,9 +118,11 @@ index 0000000..9bac277
 +
 +#include <switch.h>
 +
++#include <dirent.h>
 +#include <sys/stat.h>
 +#include <unistd.h>
 +
++#include <cerrno>
 +#include <chrono>
 +#include <cstdarg>
 +#include <condition_variable>
@@ -264,15 +266,69 @@ index 0000000..9bac277
 +    return arg == "--trace-svc" || arg == "--trace-ipc" || arg == "--state-trace";
 +}
 +
-+bool CopyTree(const std::filesystem::path& from, const std::filesystem::path& to, std::error_code& ec) {
-+    std::filesystem::remove_all(to, ec);
-+    ec.clear();
-+    std::filesystem::create_directories(to, ec);
-+    if (ec) {
++// std::filesystem::copy and remove_all fail on libnx's fsdev: the console run of 2026-11-29 got "File exists"
++// even for a destination that did not exist. The tree is removed and copied with dirent and stdio instead.
++bool RemoveTree(const std::string& path) {
++    DIR* dir = opendir(path.c_str());
++    if (dir == nullptr) {
++        return ::unlink(path.c_str()) == 0 || errno == ENOENT;
++    }
++    bool ok = true;
++    while (dirent* e = readdir(dir)) {
++        if (std::strcmp(e->d_name, ".") != 0 && std::strcmp(e->d_name, "..") != 0) {
++            ok = RemoveTree(path + "/" + e->d_name) && ok;
++        }
++    }
++    closedir(dir);
++    return ::rmdir(path.c_str()) == 0 && ok;
++}
++
++bool CopyFileBytes(const std::string& from, const std::string& to) {
++    std::FILE* in = std::fopen(from.c_str(), "rb");
++    if (in == nullptr) {
 +        return false;
 +    }
-+    std::filesystem::copy(from, to, std::filesystem::copy_options::recursive | std::filesystem::copy_options::overwrite_existing, ec);
-+    return !ec;
++    std::FILE* out = std::fopen(to.c_str(), "wb");
++    if (out == nullptr) {
++        std::fclose(in);
++        return false;
++    }
++    static char buffer[64 * 1024];
++    bool ok = true;
++    std::size_t n = 0;
++    while ((n = std::fread(buffer, 1, sizeof buffer, in)) > 0) {
++        ok = std::fwrite(buffer, 1, n, out) == n && ok;
++    }
++    ok = !std::ferror(in) && ok;
++    std::fclose(in);
++    return std::fclose(out) == 0 && ok;
++}
++
++bool CopyTreeC(const std::string& from, const std::string& to) {
++    DIR* dir = opendir(from.c_str());
++    if (dir == nullptr) {
++        return CopyFileBytes(from, to);
++    }
++    if (::mkdir(to.c_str(), 0777) != 0 && errno != EEXIST) {
++        closedir(dir);
++        return false;
++    }
++    bool ok = true;
++    while (dirent* e = readdir(dir)) {
++        if (std::strcmp(e->d_name, ".") != 0 && std::strcmp(e->d_name, "..") != 0) {
++            ok = CopyTreeC(from + "/" + e->d_name, to + "/" + e->d_name) && ok;
++        }
++    }
++    closedir(dir);
++    return ok;
++}
++
++bool CopyTree(const std::filesystem::path& from, const std::filesystem::path& to, std::error_code& ec) {
++    RemoveTree(to.string());  // a missing folder is fine
++    errno = 0;
++    const bool ok = CopyTreeC(from.string(), to.string());
++    ec = ok ? std::error_code() : std::error_code(errno != 0 ? errno : EIO, std::generic_category());
++    return ok;
 +}
 +
 +}  // namespace
