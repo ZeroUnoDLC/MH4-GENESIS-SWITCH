@@ -1,0 +1,80 @@
+S7-02 (ADR-005, option N2): screen_layout gets Azahar's large screen layout at its own proportion, for the console's first image.
+Section 7: this patch changes files that khorne-hub changed in mh4n/ (native/src/screen_layout/screen_layout.h and screen_layout.cpp). The tree
+built from this folder is a MODIFIED version of his material, under GPL-3.0-or-later with the additional terms of section 7
+(ADDITIONAL-TERMS in this folder): it is not the official version and it is not made or endorsed by khorne-hub. Checklist: README.md.
+
+MH4 Genesis S7-02 (ADR-005): `Mode::Large` (the setting name `large`) and Inputs::large_ratio (default 4).
+Base: the mh4n/ folder of 4u-native cd1b36ed with 0001-0005, 0010-0015, 0020-0023, 0030-0035, 0040-0043 and 0050-0052. Files:
+native/src/screen_layout/{screen_layout.h,screen_layout.cpp}.
+What: the top screen large and the bottom one small beside it, which is what the director's "Large top" setting is (top 2.67x, bottom 0.67x).
+screen_layout's own LargeFrameLayout already does it, with the small screen at the middle right; `side` calls it with the ratio 1 and
+`stacked` with the small screen below. `large` calls it with Inputs::large_ratio (Azahar's "large screen proportion", 4 by default):
+the emulation is (400 + 320 / 4) x 240 = 480 x 240, in 1280x720 it is scaled 2.667x to 1280x640, so the top screen is 1066x640 and the
+bottom 213x160, both whole, none over the other (the overlay layout puts the bottom screen over the top one's corner). MinimumSize for
+`large` is the same emulation's size. Nothing else changes: the other modes' arithmetic is untouched.
+diff --git a/native/src/screen_layout/screen_layout.cpp b/native/src/screen_layout/screen_layout.cpp
+index 81d64fa..c0f9780 100644
+--- a/native/src/screen_layout/screen_layout.cpp
++++ b/native/src/screen_layout/screen_layout.cpp
+@@ -246,6 +246,8 @@ Mode ParseMode(std::string_view name, bool* known) {
+         mode = Mode::Single;
+     } else if (name == "side") {
+         mode = Mode::Side;
++    } else if (name == "large") {
++        mode = Mode::Large;
+     } else {
+         ok = false;
+     }
+@@ -261,6 +263,7 @@ const char* ModeName(Mode mode) {
+     case Mode::Stacked: return "stacked";
+     case Mode::Single: return "single";
+     case Mode::Side: return "side";
++    case Mode::Large: return "large";
+     }
+     return "overlay";
+ }
+@@ -300,6 +303,9 @@ std::pair<u32, u32> MinimumSize(const Inputs& in) {
+         return {top_width, kBottomHeight};
+     case Mode::Side:
+         return {top_width + kBottomWidth, kBottomHeight};
++    case Mode::Large:
++        // (S7-02) the large screen and the small one beside it: the emulation's own size at this ratio
++        return {top_width + static_cast<u32>(kBottomWidth / std::max(in.large_ratio, 1.0f)), kTopHeight};
+     case Mode::Stacked:
+         break;
+     }
+@@ -322,6 +328,8 @@ Layout Compute(const Inputs& in) {
+         return LargeFrameLayout(in, width, height, 1.0f, SmallPosition::MiddleRight);
+     case Mode::Stacked:
+         return LargeFrameLayout(in, width, height, 1.0f, SmallPosition::BelowLarge);
++    case Mode::Large:  // (S7-02) the same function at Azahar's large-screen proportion (4: 2.67x and 0.67x in 1280x720)
++        return LargeFrameLayout(in, width, height, std::max(in.large_ratio, 1.0f), SmallPosition::MiddleRight);
+     case Mode::Overlay:
+         break;
+     }
+diff --git a/native/src/screen_layout/screen_layout.h b/native/src/screen_layout/screen_layout.h
+index c73f429..7ac962a 100644
+--- a/native/src/screen_layout/screen_layout.h
++++ b/native/src/screen_layout/screen_layout.h
+@@ -28,8 +28,11 @@
+ 
+ namespace mh4n::screen_layout {
+ 
+-/// The app's layouts (the settings names `overlay`, `stacked`, `single` and `side`).
+-enum class Mode { Overlay, Stacked, Single, Side };
++/// The app's layouts (the settings names `overlay`, `stacked`, `single` and `side`), and (MH4 Genesis S7-02) `large`: Azahar's large
++/// screen layout, the top screen large and the bottom one small beside it, with the bottom screen `large_ratio` times smaller than
++/// at `side`'s scale (Azahar's "large screen proportion", default 4): in 1280x720 the top screen is 2.67x (1066x640) and the bottom
++/// 0.67x (213x160), both whole, none over the other.
++enum class Mode { Overlay, Stacked, Single, Side, Large };
+ 
+ /// The mode a settings name stands for: `overlay`, `stacked`, `single`, `side`. Any other name
+ /// (`windows`, a typo) is Overlay (D62: separate windows fall back to the overlay until N3-15), and
+@@ -46,6 +49,7 @@ struct Inputs {
+     /// any other name reads as default).
+     std::string aspect_ratio = "default";
+     Port::ScreenOverlay overlay;  ///< Overlay mode only; a height of 0 is off (the custom layout's own places)
++    float large_ratio = 4.0f;     ///< Large mode only: the bottom screen's size is its own divided by this (at least 1)
+ };
+ 
+ /// A rectangle in window pixels: left and top inside, right and bottom outside.

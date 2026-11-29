@@ -79,6 +79,16 @@
 #                     MSYS_NO_PATHCONV=1 docker run --rm -v mh4g-s6:/work -v "$W/tools:/tools:ro" \
 #                       opensauce04/azahar-build-environment@sha256:b62af13c7c6bf17bb530aa56ce67458f1cfba44379055865af0d12fbd060e2cd \
 #                       bash /tools/s6_native.sh devices-test
+#   runner-nro view S7-02 (BASE=mh4n): the runner of the real-time game (the code of g1rt, -DMH4N_PREEMPT_DIRECT) in the NRO that has the
+#                   renderer of 4u-native, native's swapchain and present modules, the Horizon display module and the Vulkan driver
+#                   NXVK linked in (patches 0050-0054; `--view`, or `--gpu native-display --display`, shows the game on the console's
+#                   screen). Same mounts as `vkprobe` for the driver (the nxvk folder of mh4g-g03 at /nxvk) and as `runner-nro g1rt` for the
+#                   code. Build directory /work/build-mh4n-nro-view. Prints the warnings and checks that the driver's entry point, the
+#                   presenter and the renderer are in the program.
+#                     A=artifacts/S7-02-20261129/view; mkdir -p "$A"
+#                     MSYS_NO_PATHCONV=1 docker run --rm -e BASE=mh4n -e JOBS=14 -v mh4g-s7:/work -v mh4g-s609a:/code:ro -v "$W/tools:/tools:ro" \
+#                       -v "$W/runtime:/runtime:ro" --mount type=volume,src=mh4g-g03,dst=/nxvk,volume-subpath=nxvk,readonly \
+#                       -v "$W/$A:/out" $IMG bash /tools/s6_native.sh runner-nro view
 #   clean           removes /work/build-switch, /work/build-vkprobe and /work/build-nro-*.
 #
 # S6-11 (patches 0040-0043): the NROs of the three variants carry `--audio horizon` (audout, 48 kHz, the stream of native with the
@@ -275,19 +285,25 @@ stage_vkprobe() {
     echo "NRO: $(stat -c %s "$out/mh4n_vkprobe.nro") bytes; ELF: $(stat -c %s "$vk/bin/mh4n_vkprobe_nx.elf") bytes"
 }
 
-# The three variants of the code for the console (see the usage at the top). Sets V_SRC, V_DEFS, V_DIRECT, V_NAME.
+# The variants of the code for the console (see the usage at the top). Sets V_SRC, V_DEFS, V_DIRECT, V_NAME, V_CODE (the folder of
+# /code whose libcode.a it links) and V_RENDERER (ON: the NRO with the renderer and NXVK, S7-02).
 variant_of() {
+    V_RENDERER=OFF
+    V_CODE=$1
     case "$1" in
         svc)  V_SRC=/s608/svc/emit/src; V_DEFS="-DRC_NATIVE -DRC_STATIC_CODE -DRC_PREEMPT_DIRECT"; V_DIRECT=ON ;;
         g1)   V_SRC=/g04/s1/new/src;    V_DEFS="-DRC_NATIVE -DRC_NATIVE_DETERMINISTIC -DRC_STATIC_CODE"; V_DIRECT=OFF ;;
         g1rt) V_SRC=/g04/s1/new/src;    V_DEFS="-DRC_NATIVE -DRC_STATIC_CODE -DRC_PREEMPT_DIRECT"; V_DIRECT=ON ;;
-        *) echo "variant: svc, g1 or g1rt" >&2; exit 2 ;;
+        # S7-02: the game in real-time mode (the code of g1rt) in the NRO that has the renderer and the Vulkan driver (needs BASE=mh4n and /nxvk)
+        view) V_SRC=/g04/s1/new/src;    V_DEFS="-DRC_NATIVE -DRC_STATIC_CODE -DRC_PREEMPT_DIRECT"; V_DIRECT=ON; V_RENDERER=ON; V_CODE=g1rt ;;
+        *) echo "variant: svc, g1, g1rt or view" >&2; exit 2 ;;
     esac
     V_NAME=$1
 }
 
 stage_code_switch() {
     variant_of "${1:-}"
+    [ "$V_RENDERER" = OFF ] || { echo "code-switch: view has no code of its own: it links the one of g1rt" >&2; exit 2; }
     local code=${CODE:-/code} rt=$TREE/tools/recomp/runtime dk=/opt/devkitpro/devkitA64/bin
     local cc=$dk/aarch64-none-elf-gcc ar=$dk/aarch64-none-elf-ar size=$dk/aarch64-none-elf-size
     [ -d "$rt" ] || { echo "code-switch: run prepare first" >&2; exit 2; }
@@ -323,15 +339,23 @@ stage_code_switch() {
 stage_runner_nro() {
     variant_of "${1:-}"
     local code=${CODE:-/code} out=${OUT:-/out} b=$BP-nro-$V_NAME lib
-    lib=$code/$V_NAME/libcode.a
+    lib=$code/$V_CODE/libcode.a
     [ -d "$TREE/native" ] || { echo "runner-nro: run prepare first" >&2; exit 2; }
-    [ -f "$lib" ] || { echo "runner-nro: $lib not found (run code-switch $V_NAME first)" >&2; exit 2; }
+    [ -f "$lib" ] || { echo "runner-nro: $lib not found (run code-switch $V_CODE first)" >&2; exit 2; }
     [ -d "$out" ] || { echo "runner-nro: $out is not mounted (the artifacts folder)" >&2; exit 2; }
-    local start=$SECONDS direct=()
+    local start=$SECONDS direct=() nxvk=()
     [ "$V_DIRECT" = ON ] && direct=(-DMH4N_PREEMPT_DIRECT=ON)
+    if [ "$V_RENDERER" = ON ]; then
+        # S7-02: the Vulkan driver (NXVK, mounted as for `vkprobe`) and the renderer are linked into this NRO
+        [ "$BASE" = mh4n ] || { echo "runner-nro view: needs BASE=mh4n (the renderer of 4u-native)" >&2; exit 2; }
+        local nxroot=${NXVK_ROOT:-/nxvk}
+        [ -f "$nxroot/switch/build/cross/src/nouveau/vulkan/libnvk.a" ] || {
+            echo "runner-nro view: $nxroot/switch/build/cross/src/nouveau/vulkan/libnvk.a not found (mount the nxvk folder of mh4g-g03 at /nxvk)" >&2; exit 2; }
+        nxvk=(-DMH4N_NXVK_ROOT="$nxroot")
+    fi
     run cmake -S "$TREE/native" -B "$b" -G Ninja -DCMAKE_TOOLCHAIN_FILE="$TOOLCHAIN" \
         -DCMAKE_BUILD_TYPE=Release -DMH4N_APP=OFF -DMH4N_TESTS=OFF -DMH4N_WERROR=OFF \
-        -DMH4N_STATIC_CODE_LIBRARY="$lib" "${direct[@]}"
+        -DMH4N_STATIC_CODE_LIBRARY="$lib" "${direct[@]}" "${nxvk[@]}"
     run ninja -C "$b" -j "$JOBS" mh4u_native_runner_nx_nro 2>&1 | tee "$b.log"
     echo "build time: $((SECONDS - start)) s"
     local warnings
@@ -343,6 +367,15 @@ stage_runner_nro() {
         echo "runner-nro: the program defines dlopen" >&2; exit 1
     fi
     /opt/devkitpro/devkitA64/bin/aarch64-none-elf-nm "$elf" | grep -E ' [TtDdBb] (rc_code_init|rc_build_mode|rc_preempt_word)$' || true
+    if [ "$V_RENDERER" = ON ]; then
+        # the driver and the renderer are in the program: the loader's entry point, the GPU's registration (a static initialiser, so
+        # checked by what it needs: the presenter and the renderer's entry), no sysconf left undefined
+        local nmout
+        nmout=$(/opt/devkitpro/devkitA64/bin/aarch64-none-elf-nm -C "$elf")
+        echo "$nmout" | grep -E ' [TtWw] vk_icdGetInstanceProcAddr$' || { echo "runner-nro view: vk_icdGetInstanceProcAddr is not defined" >&2; exit 1; }
+        echo "$nmout" | grep -E ' [TtWw] mh4n::swapchain::Presenter::Create' | head -1 || { echo "runner-nro view: the presenter is not linked" >&2; exit 1; }
+        echo "$nmout" | grep -E ' [TtWw] mh4n::gpu::native::MakeNativeGpu' | head -1 || { echo "runner-nro view: the renderer is not linked" >&2; exit 1; }
+    fi
     mkdir -p "$out/send"
     cp "$b/bin/mh4u_native_runner.nro" "$out/mh4u_native_runner.nro"
     cp "$b/bin/mh4u_native_runner.nro" "$out/send/dekopon-game.nro"
@@ -432,6 +465,6 @@ case "${1:-}" in
     vkprobe) stage_vkprobe ;;
     code-switch) stage_code_switch "${2:-}" ;;
     runner-nro) stage_runner_nro "${2:-}" ;;
-    clean) run rm -rf "$BUILD" "$BP-vkprobe" "$BP-nro-svc" "$BP-nro-g1" "$BP-nro-g1rt" ;;
+    clean) run rm -rf "$BUILD" "$BP-vkprobe" "$BP-nro-svc" "$BP-nro-g1" "$BP-nro-g1rt" "$BP-nro-view" ;;
     *) sed -n '2,/^set -euo/p' "$0"; exit 2 ;;
 esac

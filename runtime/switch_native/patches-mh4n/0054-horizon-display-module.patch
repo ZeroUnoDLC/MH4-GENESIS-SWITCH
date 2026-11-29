@@ -1,0 +1,641 @@
+S7-02 (ADR-005, option N2): the Horizon display module, the renderer's picture on the console's screen through native's presenter.
+Section 7: this patch adds files and changes none that khorne-hub changed (native/src/horizon_display/ is new), but it applies to a
+tree that is a modified version of his work (README.md). It uses khorne-hub's renderer (gpu/native, display_mem) through their
+contracts (present.h, registry.h) and native's swapchain/, present/ and screen_layout/ modules. The tree built from this folder is
+a MODIFIED version of his material, under GPL-3.0-or-later with the additional terms of section 7 (ADDITIONAL-TERMS in this folder):
+it is not the official version and it is not made or endorsed by khorne-hub.
+
+MH4 Genesis S7-02 (ADR-005): native/src/horizon_display/, a module of its own (CMakeLists.txt, horizon_display.cpp, vi_surface.{h,cpp}: Horizon
+only; the other platforms build horizon_display.cpp without the VI surface).
+What: `--gpu native-display --display` shows the renderer on the Switch's screen. The hand-off is native's (docs/native/presentation.md),
+not 4u-native's (its app shows the renderer's shared pictures through OpenGL/EGL on Android and GL_EXT_memory_object_win32 on Windows):
+1. boot step horizon_display.backend (Phase::Devices, before runtime.devices makes the GPU): NVK's switch, the Vulkan instance with
+   VK_KHR_surface and VK_NN_vi_surface, the VI surface of nwindowGetDefault() (vkCreateViSurfaceNN) and the one backend over it
+   (the device vkprobe measured in S6-10), then present::SetSharedBackend(backend), which 0052 makes the renderer use.
+2. boot step horizon_display.present (Phase::Tracing, once the GPU exists): swapchain::Presenter::Create(backend,
+   Target::Window(surface, 1280, 720), layout, Options{vsync}) and display->AddScreenSink(presenter). The layout source returns
+   screen_layout::Inputs for --layout (`large` by default, 0053: the top screen 2.67x and the bottom one 0.67x beside it in 1280x720;
+   `overlay` puts the bottom screen over the top one's corner at --bottom-height) with the top screen's width from the hooks, and
+   ComposeOptions{--filter}. FIFO unless --vsync off. The screens reach the presenter as the CPU pixels display_mem publishes (the sink does
+   not ask for shared pictures): the renderer's scaled screens read back at its --scale.
+3. a thread (--stats, default every second) prints one line to stdout and to switch/mh4g/native/logs/view.txt: the game's frame
+   counter and rate, the presenter's presented, published, dropped and redraws, its swapchain size and present mode, the GPU's time per
+   frame (pacing::g_gpu_total_ns, "n/a" when the device gives no timestamps), pipelines pending and the list's progress
+   (pipeline_progress, 0052), the memory left (gpu/native/process_memory.cpp, 0050) and the process's map entries (svcQueryMemory).
+4. teardown (Runtime::OnFinish, before the GPU is destroyed): remove the sink, the end line (published, composed, presented, dropped...),
+   stop and destroy the presenter, destroy the surface, empty the shared slot.
+Options (scope runner): --display, --layout large|overlay|stacked|side|single, --large-ratio F, --bottom-height F, --bottom-corner
+tl|tr|bl|br, --filter nearest|linear, --vsync on|off, --stats SECONDS, --present-log FILE. --scale N and the screenshots
+(--shots DIR --shot-every fN) are the renderer's and the runner's own. The touch screen's mapping (horizon_devices/input_map.h) still
+takes the whole panel: it does not follow this layout yet.
+Not Horizon (how the PC checks this wiring, tools/s7_view_pc.sh): the same file builds without libnx. `--display` then makes the device
+as the renderer would (no surface) and the presenter's target is Target::Offscreen(1280, 720) with the same layout; `--display-dump DIR`
+(and --display-dump-every N) has the presenter write the composed pictures as presented_<sequence>.ppm (Presenter::DumpTo), last.ppm at the end.
+diff --git a/native/src/horizon_display/CMakeLists.txt b/native/src/horizon_display/CMakeLists.txt
+new file mode 100644
+index 0000000..df6eb0e
+--- /dev/null
++++ b/native/src/horizon_display/CMakeLists.txt
+@@ -0,0 +1,26 @@
++# mh4n_horizon_display (MH4 Genesis S7-02, ADR-005): the renderer's picture on the Switch's screen. `--display` makes the one Vulkan
++# device over the VI surface of the NRO's window (NXVK, linked into the NRO), gives it to the renderer (present::SetSharedBackend,
++# N2b rule 4) and shows what `--gpu native-display` publishes through native's own swapchain/ and present/ (swapchain::Presenter:
++# the compositor and the layout of screen_layout/), never through OpenGL (4u-native's app does, with SDL and EGL: left out).
++# The VI surface (vi_surface.cpp, libnx) builds only for Horizon; elsewhere `--display` has no window and shows into an offscreen
++# target dumped as PPM files (`--display-dump DIR`), which is how the PC checks the same wiring (the shared device, the presenter, the
++# layout) with a software Vulkan driver. The Vulkan part of the surface is a file of its own because vulkan_access.h includes volk.h,
++# whose global function pointers must not meet libnx's names in one translation unit (the same split as vkprobe's switch_rhi.cpp).
++set(horizon_display_sources horizon_display.cpp)
++if (MH4N_SWITCH)
++    list(APPEND horizon_display_sources vi_surface.cpp)
++endif()
++mh4n_module(
++    SOURCES ${horizon_display_sources}
++    DEPENDS
++        mh4n_runtime
++        mh4n_swapchain
++        mh4n_present
++        mh4n_screen_layout
++        mh4n_gpu_backend_core
++        mh4n_gpu_native
++        mh4n_platform
++    THIRD_PARTY
++        mh4n_fmt
++)
++target_include_directories(mh4n_horizon_display PUBLIC "${MH4N_SRC_DIR}")
+diff --git a/native/src/horizon_display/horizon_display.cpp b/native/src/horizon_display/horizon_display.cpp
+new file mode 100644
+index 0000000..3b4488d
+--- /dev/null
++++ b/native/src/horizon_display/horizon_display.cpp
+@@ -0,0 +1,423 @@
++// MH4 Genesis S7-02 (ADR-005): the renderer's picture on the Switch's screen (and, for the PC's check of the wiring, in an offscreen target).
++//
++// `--gpu native-display --display`: the renderer of 4u-native (gpu/native, registered as the GPU `native-display` by display_mem) draws
++// the game; this file shows what it publishes. 4u-native's own app shows it through OpenGL (EGLImage on Android, an NT handle on
++// Windows: shared_screens.cpp, pc_screens.cpp); that path is not used here. The hand-off is native's own, the one
++// docs/native/presentation.md describes and the headers of present.h and swapchain/presenter.h are written for:
++//
++//   1. boot step `horizon_display.backend` (before `runtime.devices`, which makes the GPU): the Vulkan device over the VI surface of
++//      the NRO's window (vi_surface.cpp) is made and given to the renderer through present::SetSharedBackend (N2b rule 4: one
++//      device in the process; gpu/native's EnsureRenderer takes it, 0052). The renderer and the presenter share its queue under
++//      rhi::QueueLock.
++//   2. boot step `horizon_display.present` (Phase::Tracing, after the GPU exists): swapchain::Presenter::Create(backend,
++//      Target::Window(surface, 1280, 720), layout) and display->AddScreenSink(presenter). At each VBlank the display publishes both
++//      screens (CPU pixels at the renderer's scale: present.h ScreenImage); the presenter keeps the newest in a one-slot mailbox and, on its own
++//      thread, composes it with screen_layout's rectangles into a swapchain image and presents it (FIFO unless --vsync off).
++//   3. a thread prints one line a second (--stats): the frames the game made, the presenter's presented, published and dropped,
++//      the GPU's time per frame when the device has timestamps, the pipelines still compiling, the memory left and the process's
++//      map entries; it goes to stdout (nxlink) and to switch/mh4g/native/logs/view.txt. The screenshots of the displayed screens
++//      are the runner's own `--shots DIR --shot-every fN` (shots module): the same display, so they show what the presenter shows.
++//
++// Layout for the first image (--layout, default `large`): Azahar's large screen layout at its proportion 4 (--large-ratio), which is the
++// director's "Large top": in 1280x720 the top screen is 2.67x (1066x640) and the bottom screen 0.67x (213x160) beside it, both whole,
++// 40 pixels of black above and below. `overlay` (the top screen 3x, 1200x720, and the bottom one over it in a corner at --bottom-height of
++// the window: it hides that corner of the top screen), `stacked`, `side` and `single` are screen_layout's other modes.
++//
++// Teardown (Runtime::OnFinish, before the GPU is destroyed): the sink is removed, the presenter stopped and destroyed (it waits for the
++// device), the surface destroyed, the shared slot emptied.
++//
++// Not Horizon (the PC, to check this wiring with a software Vulkan driver): `--display` has no window. The device is made without a
++// surface and the presenter's target is offscreen, 1280x720 with the same layout; `--display-dump DIR` writes every
++// --display-dump-every'th composed picture there as presented_<sequence>.ppm (swapchain::Presenter::DumpTo), and last.ppm at the end.
++#if defined(__SWITCH__)
++#include <switch.h>
++#endif
++
++#include <algorithm>
++#include <atomic>
++#include <chrono>
++#include <cstdio>
++#include <memory>
++#include <string>
++#include <thread>
++
++#include "../common/horizon_affinity.h"
++#if defined(__SWITCH__)
++#include "horizon_display/vi_surface.h"
++#endif
++#include "mh4n/host_thread_name.h"
++#include "mh4n/log.h"
++#include "mh4n/options.h"
++#include "mh4n/pacing_trace.h"
++#include "mh4n/pipeline_progress.h"
++#include "mh4n/present.h"
++#include "mh4n/registry.h"
++#include "mh4n/runtime.h"
++#include "platform/platform_native.h"
++#include "screen_layout/screen_layout.h"
++#include "swapchain/presenter.h"
++
++namespace mh4n::gpu::native {
++long AvailableMemoryKb();  // process_memory.cpp: on Horizon newlib's heap minus what is allocated
++}
++
++namespace mh4n::horizon_display {
++
++namespace {
++
++namespace rhi = mh4n::gpu::rhi;
++
++constexpr const char* kLog = "HorizonDisplay";
++constexpr const char* kStatsFile = "switch/mh4g/native/logs/view.txt";
++
++struct Config {
++    screen_layout::Mode mode = screen_layout::Mode::Large;
++    float large_ratio = 4.0f;
++    Port::ScreenOverlay overlay;
++    bool linear = false;
++    bool vsync = true;
++    double stats_seconds = 1.0;
++    std::string present_log;
++    std::string dump_dir;  // (not Horizon) the offscreen target's PPM files
++    u32 dump_every = 60;
++};
++
++struct Shared {
++#if defined(__SWITCH__)
++    std::unique_ptr<ViSurface> surface;
++#endif
++    std::shared_ptr<rhi::Backend> backend;
++    std::unique_ptr<swapchain::Presenter> presenter;
++    present::Display* display = nullptr;
++    Config config;
++    std::thread stats_thread;
++    std::atomic<bool> stop{false};
++    std::atomic<u32> game_frame{0};
++    std::atomic<u64> game_frames{0};  // changes of the game's frame counter seen so far
++    std::FILE* stats_file = nullptr;
++};
++
++Shared& State() {
++    static Shared* shared = new Shared;  // (never destroyed: the finisher empties it, the process ends after)
++    return *shared;
++}
++
++void Fail(Runtime& rt, const std::string& message) {
++    MH4N_LOG(Error, kLog, "{}", message);
++    std::fprintf(stderr, "horizon_display: %s\n", message.c_str());
++    rt.RequestExit(2, message);
++}
++
++// The process's memory map entries, as /proc/self/maps would count them: the walk of svcQueryMemory over the address space.
++// Cheap (a few thousand calls at most) and read on the stats thread only.
++long MapEntries() {
++#if !defined(__SWITCH__)
++    return -1;
++#else
++    long entries = 0;
++    u64 address = 0;
++    for (;;) {
++        ::MemoryInfo info{};  // (libnx's: mh4n has a MemoryInfo of its own)
++        u32 page = 0;
++        if (R_FAILED(svcQueryMemory(&info, &page, address))) {
++            break;
++        }
++        ++entries;
++        const u64 next = info.addr + info.size;
++        if (info.size == 0 || next <= address) {
++            break;
++        }
++        address = next;
++    }
++    return entries;
++#endif
++}
++
++void StatsLoop(Runtime* rt, double period_seconds) {
++    SetHostThreadName("mh4n-stats");
++    KeepThisThreadOffSchedulerCore();
++    Shared& s = State();
++    using clock = std::chrono::steady_clock;
++    const auto start = clock::now();
++    auto last = start;
++    u64 last_frames = 0, last_gpu_ns = 0;
++    swapchain::Stats last_stats{};
++    while (!s.stop.load()) {
++        std::this_thread::sleep_for(std::chrono::milliseconds(50));
++        const auto now = clock::now();
++        if (std::chrono::duration<double>(now - last).count() < period_seconds) {
++            continue;
++        }
++        const double span = std::chrono::duration<double>(now - last).count();
++        last = now;
++        const swapchain::Stats st = s.presenter != nullptr ? s.presenter->GetStats() : swapchain::Stats{};
++        const u64 frames = s.game_frames.load();
++        const u64 gpu_ns = pacing::g_gpu_total_ns.load(std::memory_order_relaxed);
++        const u64 dframes = frames - last_frames;
++        char gpu_text[48];
++        if (gpu_ns != 0 && dframes > 0 && gpu_ns >= last_gpu_ns) {
++            std::snprintf(gpu_text, sizeof gpu_text, "%.2f ms/frame", static_cast<double>(gpu_ns - last_gpu_ns) / 1e6 / static_cast<double>(dframes));
++        } else {
++            std::snprintf(gpu_text, sizeof gpu_text, "n/a");
++        }
++        const pipeline_progress::State pipes = pipeline_progress::Get();
++        char text[512];
++        std::snprintf(text, sizeof text,
++                      "view: t=%.0f s game frame %u (+%llu, %.1f/s), presented +%llu (%llu), published +%llu, dropped +%llu, redraws %llu, "
++                      "swapchain %ux%u mode %d, GPU %s, pipelines pending %u (list %u/%u%s), free %ld MiB, maps %ld\n",
++                      std::chrono::duration<double>(now - start).count(), s.game_frame.load(),
++                      static_cast<unsigned long long>(dframes), static_cast<double>(dframes) / span,
++                      static_cast<unsigned long long>(st.presented - last_stats.presented), static_cast<unsigned long long>(st.presented),
++                      static_cast<unsigned long long>(st.published - last_stats.published),
++                      static_cast<unsigned long long>(st.dropped - last_stats.dropped), static_cast<unsigned long long>(st.redraws),
++                      st.extent_width, st.extent_height, static_cast<int>(st.present_mode), gpu_text, pipes.pending, pipes.done, pipes.total,
++                      pipes.compiling ? ", compiling" : "", gpu::native::AvailableMemoryKb() / 1024, MapEntries());
++        std::fputs(text, stdout);
++        if (s.stats_file != nullptr) {
++            std::fputs(text, s.stats_file);
++            std::fflush(s.stats_file);
++        }
++        last_stats = st;
++        last_frames = frames;
++        last_gpu_ns = gpu_ns;
++    }
++    (void)rt;
++}
++
++// ---- the options -----------------------------------------------------------------------------
++
++MH4N_OPTION("runner", "--display", "",
++            "Horizon: show the screens of --gpu native-display on the console's own screen, through native's swapchain and present "
++            "modules over a Vulkan VI surface (NXVK)");
++MH4N_OPTION("runner", "--layout", "large|overlay|stacked|side|single",
++            "--display: where the screens go in the window (default large: the top screen 2.67x and the bottom one 0.67x beside it in "
++            "1280x720; overlay: the top screen as large as the window allows, the bottom one over it in a corner)");
++MH4N_OPTION("runner", "--large-ratio", "F",
++            "--display --layout large: how many times smaller than the top screen's scale the bottom screen is (default 4: Azahar's large "
++            "screen proportion)");
++MH4N_OPTION("runner", "--bottom-height", "F",
++            "--display --layout overlay: the bottom screen's height as a fraction of the window's (default 0.2222: 160 of 720 pixels)");
++MH4N_OPTION("runner", "--bottom-corner", "tl|tr|bl|br", "--display --layout overlay: the bottom screen's corner (default br)");
++MH4N_OPTION("runner", "--filter", "nearest|linear", "--display: how the screens are sampled into the window (default nearest)");
++MH4N_OPTION("runner", "--vsync", "on|off", "--display: FIFO (on, the default) or MAILBOX/IMMEDIATE (off)");
++MH4N_OPTION("runner", "--stats", "SECONDS", "--display: one status line every SECONDS (default 1; 0 none)");
++MH4N_OPTION("runner", "--present-log", "FILE", "--display: native's present log (when each frame was shown) into FILE");
++MH4N_OPTION("runner", "--display-dump", "DIR",
++            "--display, not Horizon: the presenter shows into an offscreen 1280x720 target and writes the composed pictures into DIR as PPM files");
++MH4N_OPTION("runner", "--display-dump-every", "N", "--display-dump: every N-th composed picture (default 60)");
++
++bool ParseConfig(const Options& options, Config* config, std::string* error) {
++    const std::string layout = options.GetString("--layout", "large");
++    bool known = true;
++    config->mode = screen_layout::ParseMode(layout, &known);
++    if (!known) {
++        *error = "--layout " + layout + ": large, overlay, stacked, side or single";
++        return false;
++    }
++    try {
++        config->overlay.height = static_cast<float>(options.GetDouble("--bottom-height", 160.0 / 720.0));
++        config->large_ratio = std::max(1.0f, static_cast<float>(options.GetDouble("--large-ratio", 4.0)));
++        config->stats_seconds = options.GetDouble("--stats", 1.0);
++    } catch (const OptionError& e) {
++        *error = e.what();
++        return false;
++    }
++    config->overlay.opacity = 1.0f;
++    if (config->mode == screen_layout::Mode::Overlay && config->overlay.height <= 0.0f) {
++        *error = "--bottom-height must be above 0 for --layout overlay (0 is Azahar's plain custom layout, which is not a window layout)";
++        return false;
++    }
++    const std::string corner = options.GetString("--bottom-corner", "br");
++    using Corner = Port::ScreenOverlay::Corner;
++    if (corner == "tl") {
++        config->overlay.corner = Corner::TopLeft;
++    } else if (corner == "tr") {
++        config->overlay.corner = Corner::TopRight;
++    } else if (corner == "bl") {
++        config->overlay.corner = Corner::BottomLeft;
++    } else if (corner == "br") {
++        config->overlay.corner = Corner::BottomRight;
++    } else {
++        *error = "--bottom-corner " + corner + ": tl, tr, bl or br";
++        return false;
++    }
++    config->overlay = screen_layout::ClampOverlay(config->overlay);
++    const std::string filter = options.GetString("--filter", "nearest");
++    if (filter != "nearest" && filter != "linear") {
++        *error = "--filter " + filter + ": nearest or linear";
++        return false;
++    }
++    config->linear = filter == "linear";
++    const std::string vsync = options.GetString("--vsync", "on");
++    if (vsync != "on" && vsync != "off") {
++        *error = "--vsync " + vsync + ": on or off";
++        return false;
++    }
++    config->vsync = vsync == "on";
++    config->present_log = options.GetString("--present-log", "");
++    config->dump_dir = options.GetString("--display-dump", "");
++    try {
++        config->dump_every = static_cast<u32>(std::max<u64>(1, options.GetUInt("--display-dump-every", 60)));
++    } catch (const OptionError& e) {
++        *error = e.what();
++        return false;
++    }
++    return true;
++}
++
++// ---- boot steps --------------------------------------------------------------------------------
++
++// Before `runtime.devices` (steps of a phase run in name order): the one Vulkan device of the process, given to the renderer.
++void MakeBackend(Runtime& rt) {
++    const Options& options = rt.GetOptions();
++    if (!options.Has("--display")) {
++        return;
++    }
++    if (options.GetString("--gpu", "null") != "native-display") {
++        return Fail(rt, "--display shows the screens of the renderer: it needs --gpu native-display");
++    }
++    Shared& s = State();
++    std::string error;
++    if (!ParseConfig(options, &s.config, &error)) {
++        return Fail(rt, error);
++    }
++    const auto t0 = std::chrono::steady_clock::now();
++#if defined(__SWITCH__)
++    // NVK refuses to make a device unless this is set (Dekopon does the same, vk_platform.cpp; the entry sets it too).
++    ::setenv("NVK_I_WANT_A_BROKEN_VULKAN_DRIVER", "1", 1);
++    s.surface = ViSurface::Create(nwindowGetDefault(), &s.backend, &error);
++    if (s.surface == nullptr) {
++        return Fail(rt, error);
++    }
++#else
++    // no window: the device is made as the renderer would make its own, without a surface (the offscreen target needs none)
++    const rhi::Result<std::shared_ptr<rhi::Instance>> instance = rhi::CreateInstance();
++    if (!instance) {
++        return Fail(rt, "no Vulkan instance: " + instance.error());
++    }
++    const rhi::Result<std::shared_ptr<rhi::Backend>> backend = rhi::CreateBackend(*instance);
++    if (!backend) {
++        return Fail(rt, "no Vulkan device: " + backend.error());
++    }
++    s.backend = *backend;  // (the backend holds the instance)
++#endif
++    const rhi::Capabilities& caps = s.backend->Caps();
++#if defined(__SWITCH__)
++    const char* where = " over the VI surface";
++#else
++    const char* where = " (offscreen target, no surface)";
++#endif
++    MH4N_LOG(Info, kLog, "Vulkan device{}: {} ({}), made in {:.0f} ms; it is the renderer's and the presenter's", where, caps.device_name,
++             caps.driver_name, std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count());
++    present::SetSharedBackend(s.backend);
++}
++
++// The presenter and its sink, once the GPU exists.
++void StartPresenter(Runtime& rt) {
++    Shared& s = State();
++    if (s.backend == nullptr) {
++        return;
++    }
++    s.display = present::FindDisplay(rt.Interfaces().gpu);
++    if (s.display == nullptr) {
++        return Fail(rt, "--display: the GPU shows no screens (--gpu native-display)");
++    }
++    const Config config = s.config;
++    Runtime* runtime = &rt;
++    swapchain::LayoutSource layout = [config, runtime]() {
++        swapchain::LayoutRequest request;
++        request.inputs.mode = config.mode;
++        request.inputs.aspect_ratio = "default";
++        request.inputs.overlay = config.overlay;
++        request.inputs.large_ratio = config.large_ratio;
++        if (const auto platform = platform::NativePlatform::Find(*runtime)) {
++            request.inputs.top_width = platform->TopScreenWidth();  // (0: 400; the hooks widen it for the wide-screen option)
++        }
++        request.options.linear_filter = config.linear;
++        return request;
++    };
++    swapchain::Options presenter_options;
++    presenter_options.vsync = config.vsync;
++    const auto t0 = std::chrono::steady_clock::now();
++#if defined(__SWITCH__)
++    const swapchain::Target target = swapchain::Target::Window(s.surface->Handle(), 1280, 720);
++#else
++    const swapchain::Target target = swapchain::Target::Offscreen(1280, 720);
++#endif
++    rhi::Result<std::unique_ptr<swapchain::Presenter>> made = swapchain::Presenter::Create(s.backend, target, layout, presenter_options);
++    if (!made) {
++        return Fail(rt, "the presenter could not be made: " + made.error());
++    }
++    s.presenter = std::move(*made);
++#if !defined(__SWITCH__)
++    if (!config.dump_dir.empty()) {
++        const rhi::Result<void> dumping = s.presenter->DumpTo(config.dump_dir, config.dump_every);
++        if (!dumping) {
++            return Fail(rt, "--display-dump " + config.dump_dir + ": " + dumping.error());
++        }
++    }
++#endif
++    const swapchain::Stats st = s.presenter->GetStats();
++    MH4N_LOG(Info, kLog, "presenter: swapchain {}x{}, present mode {}, made in {:.0f} ms; layout {}", st.extent_width, st.extent_height,
++             st.present_mode, std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count(),
++             screen_layout::ModeName(config.mode));
++    if (!config.present_log.empty()) {
++        const rhi::Result<void> opened = s.presenter->SetPresentLog(config.present_log);
++        if (!opened) {
++            MH4N_LOG(Warning, kLog, "--present-log {}: {}", config.present_log, opened.error());
++        }
++    }
++    s.display->AddScreenSink(s.presenter.get());
++
++    rt.OnFrame([](u32 frame, u64) {
++        State().game_frame.store(frame, std::memory_order_relaxed);
++        State().game_frames.fetch_add(1, std::memory_order_relaxed);
++    });
++    if (config.stats_seconds > 0.0) {
++        s.stats_file = std::fopen(kStatsFile, "w");
++        s.stats_thread = std::thread(StatsLoop, runtime, config.stats_seconds);
++    }
++    rt.OnFinish([] {
++        Shared& state = State();
++        state.stop.store(true);
++        if (state.stats_thread.joinable()) {
++            state.stats_thread.join();
++        }
++        if (state.display != nullptr && state.presenter != nullptr) {
++            state.display->RemoveScreenSink(state.presenter.get());
++        }
++        if (state.presenter != nullptr) {
++            const swapchain::Stats st = state.presenter->GetStats();
++            state.presenter->Stop();
++            char text[320];
++            std::snprintf(text, sizeof text,
++                          "view: end: published %llu, composed %llu, presented %llu, dropped %llu, redraws %llu, swapchain made %u times, "
++                          "out of date %u, suboptimal %u, last %ux%u present mode %d, display time %s\n",
++                          static_cast<unsigned long long>(st.published), static_cast<unsigned long long>(st.composed),
++                          static_cast<unsigned long long>(st.presented), static_cast<unsigned long long>(st.dropped),
++                          static_cast<unsigned long long>(st.redraws), st.swapchain_creations, st.out_of_date, st.suboptimal,
++                          st.extent_width, st.extent_height, static_cast<int>(st.present_mode), st.display_time.c_str());
++            std::fputs(text, stdout);
++            if (state.stats_file != nullptr) {
++                std::fputs(text, state.stats_file);
++            }
++        }
++        if (state.stats_file != nullptr) {
++            std::fclose(state.stats_file);
++            state.stats_file = nullptr;
++        }
++        state.presenter.reset();  // (waits for the device)
++#if defined(__SWITCH__)
++        state.surface.reset();  // (after the swapchain)
++#endif
++        present::SetSharedBackend({});
++        state.backend.reset();  // (the renderer still holds its own reference until the GPU is destroyed)
++    });
++}
++
++MH4N_REGISTER(BootStep, "horizon_display.backend", BootStep{Phase::Devices, MakeBackend});
++MH4N_REGISTER(BootStep, "horizon_display.present", BootStep{Phase::Tracing, StartPresenter});
++
++}  // namespace
++
++}  // namespace mh4n::horizon_display
+diff --git a/native/src/horizon_display/vi_surface.cpp b/native/src/horizon_display/vi_surface.cpp
+new file mode 100644
+index 0000000..5421fd6
+--- /dev/null
++++ b/native/src/horizon_display/vi_surface.cpp
+@@ -0,0 +1,101 @@
++// The Vulkan device over the VI surface (S7-02): what vkprobe's switch_rhi.cpp did to measure it (S6-10, E91: plume's device
++// over VI, queue family 0 with graphics, compute, transfer and present, masked none), kept for the renderer's life.
++#if defined(__SWITCH__)
++
++#include "horizon_display/vi_surface.h"
++
++#include <cstdlib>
++#include <string_view>
++
++#include "gpu/backend/vulkan_access.h"
++#include "mh4n/log.h"
++
++extern "C" VKAPI_ATTR PFN_vkVoidFunction VKAPI_CALL vk_icdGetInstanceProcAddr(VkInstance instance, const char* name);
++
++namespace mh4n::horizon_display {
++
++namespace {
++
++namespace rhi = mh4n::gpu::rhi;
++
++constexpr const char* kLog = "HorizonDisplay";
++
++// vulkan_vi.h is not vendored: the layout is the specification's (VkViSurfaceCreateInfoNN, sType 1000062000).
++struct ViSurfaceCreateInfoNN {
++    VkStructureType sType = static_cast<VkStructureType>(1000062000);
++    const void* pNext = nullptr;
++    VkFlags flags = 0;
++    void* window = nullptr;
++};
++using PFN_CreateViSurfaceNN = VkResult(VKAPI_PTR*)(VkInstance, const ViSurfaceCreateInfoNN*, const VkAllocationCallbacks*,
++                                                  VkSurfaceKHR*);
++
++}  // namespace
++
++struct ViSurface::State {
++    std::shared_ptr<rhi::Instance> instance;  // (the backend holds it too; this one outlives the surface's destruction)
++    VkInstance vk_instance = VK_NULL_HANDLE;
++    VkSurfaceKHR surface = VK_NULL_HANDLE;
++};
++
++ViSurface::~ViSurface() {
++    if (state_ != nullptr && state_->surface != VK_NULL_HANDLE && vkDestroySurfaceKHR != nullptr) {
++        vkDestroySurfaceKHR(state_->vk_instance, state_->surface, nullptr);
++    }
++}
++
++std::unique_ptr<ViSurface> ViSurface::Create(void* nwindow, std::shared_ptr<rhi::Backend>* backend, std::string* error) {
++    // the driver says what it refuses while the device is made (a feature it lacks shows here, as in vkprobe's rhi part)
++    rhi::InstanceOptions options;
++    options.extensions = {"VK_KHR_surface", "VK_NN_vi_surface"};
++    options.debug_messages = [](rhi::DebugSeverity severity, std::string_view message) {
++        if (severity == rhi::DebugSeverity::Error) {
++            MH4N_LOG(Error, kLog, "driver: {}", message);
++        } else {
++            MH4N_LOG(Warning, kLog, "driver: {}", message);
++        }
++    };
++    const rhi::Result<std::shared_ptr<rhi::Instance>> instance = rhi::CreateInstance(options);
++    if (!instance) {
++        *error = "no Vulkan instance over NXVK: " + instance.error();
++        return nullptr;
++    }
++    std::unique_ptr<ViSurface> out(new ViSurface);
++    out->state_ = std::make_unique<State>();
++    State& s = *out->state_;
++    s.instance = *instance;
++    s.vk_instance = rhi::NativeInstance(**instance);
++
++    const auto create_vi =
++        reinterpret_cast<PFN_CreateViSurfaceNN>(vk_icdGetInstanceProcAddr(s.vk_instance, "vkCreateViSurfaceNN"));
++    if (create_vi == nullptr || nwindow == nullptr) {
++        *error = create_vi == nullptr ? "the driver has no vkCreateViSurfaceNN" : "the NRO has no default window";
++        return nullptr;
++    }
++    ViSurfaceCreateInfoNN info;
++    info.window = nwindow;
++    const VkResult made = create_vi(s.vk_instance, &info, nullptr, &s.surface);
++    if (made != VK_SUCCESS) {
++        s.surface = VK_NULL_HANDLE;
++        *error = "vkCreateViSurfaceNN failed with " + std::to_string(static_cast<int>(made));
++        return nullptr;
++    }
++
++    rhi::BackendOptions backend_options;
++    backend_options.surface = rhi::SurfaceFrom(s.surface);
++    const rhi::Result<std::shared_ptr<rhi::Backend>> made_backend = rhi::CreateBackend(*instance, backend_options);
++    if (!made_backend) {
++        *error = "no Vulkan device that presents to the VI surface: " + made_backend.error();
++        return nullptr;  // (the destructor destroys the surface)
++    }
++    *backend = *made_backend;
++    return out;
++}
++
++rhi::SurfaceHandle ViSurface::Handle() const {
++    return rhi::SurfaceFrom(state_->surface);
++}
++
++}  // namespace mh4n::horizon_display
++
++#endif  // __SWITCH__
+diff --git a/native/src/horizon_display/vi_surface.h b/native/src/horizon_display/vi_surface.h
+new file mode 100644
+index 0000000..a402efa
+--- /dev/null
++++ b/native/src/horizon_display/vi_surface.h
+@@ -0,0 +1,34 @@
++// MH4 Genesis S7-02 (ADR-005): the Vulkan device over the VI surface of the NRO's window. Horizon only.
++//
++// A file pair of its own: vi_surface.cpp includes gpu/backend/vulkan_access.h (volk's function pointers), which must not
++// share a translation unit with libnx's headers (horizon_display.cpp includes <switch.h>).
++#pragma once
++
++#include <memory>
++#include <string>
++
++#include "gpu/backend/rhi.h"
++
++namespace mh4n::horizon_display {
++
++// The instance with VK_KHR_surface and VK_NN_vi_surface, the VI surface of `nwindow` (nwindowGetDefault()), and the one backend
++// over it: the device that can present to the surface, which the renderer and the presenter share. NXVK is linked into the
++// NRO (volk's volkInitialize takes vk_icdGetInstanceProcAddr, 0020); NVK_I_WANT_A_BROKEN_VULKAN_DRIVER must be set before.
++class ViSurface {
++public:
++    ~ViSurface();  // vkDestroySurfaceKHR: after the swapchain (the presenter) is gone
++    ViSurface(const ViSurface&) = delete;
++    ViSurface& operator=(const ViSurface&) = delete;
++
++    // nullptr with `error` set when the instance, the surface or the device cannot be made.
++    static std::unique_ptr<ViSurface> Create(void* nwindow, std::shared_ptr<gpu::rhi::Backend>* backend, std::string* error);
++
++    gpu::rhi::SurfaceHandle Handle() const;
++
++private:
++    ViSurface() = default;
++    struct State;
++    std::unique_ptr<State> state_;
++};
++
++}  // namespace mh4n::horizon_display

@@ -1,0 +1,136 @@
+S7-02 (ADR-005, option N2): the renderer takes the host's Vulkan device when there is one, and says how many pipelines are pending.
+Section 7: this patch changes files that khorne-hub added or changed in mh4n/ (native/src/gpu/native/native_gpu.cpp,
+native/src/gpu/pipeline/caching_provider.cpp, native/include/mh4n/pipeline_progress.h). The tree built from this folder is a MODIFIED
+version of his material, under GPL-3.0-or-later with the additional terms of section 7 (ADDITIONAL-TERMS in this folder): it is not the
+official version and it is not made or endorsed by khorne-hub. Checklist: README.md.
+
+MH4 Genesis S7-02 (ADR-005): how 4u-native's renderer is wired to native's presenter instead of to OpenGL.
+
+Base: the mh4n/ folder of 4u-native cd1b36ed with 0001-0005, 0010-0015, 0020-0023, 0030-0035, 0040-0043 and 0050-0051. Files:
+native/src/gpu/native/native_gpu.cpp, native/src/gpu/pipeline/caching_provider.cpp, native/include/mh4n/pipeline_progress.h.
+- native_gpu.cpp, Impl::EnsureRenderer: when present::SharedBackend() holds a backend (the slot of N2b rule 4, present.h: "the renderer's
+  factory will use it when it is set and make its own when it is not"; 4u-native's tree has the slot and nobody reads it, its app shows
+  the screens through OpenGL and imports shared pictures instead), the renderer uses that device instead of making its own instance
+  and device. The Horizon display module (0054) makes the device over the VI surface and fills the slot, so that the renderer that
+  draws and the swapchain::Presenter that shows share one device and one queue (under rhi::QueueLock). With the slot empty
+  (every PC run, the headless runner) nothing changes.
+- pipeline_progress.h / caching_provider.cpp: State gains `pending` (the pipelines queued for a worker plus the ones being built, of
+  the start's list or asked for by a draw), kept by the provider under its lock (NotePending, where the queues and the build count
+  change). Read by the Horizon display module's one-line-a-second report (0054). The header is new in the renderer's tree (khorne-hub's), the
+  field is ours.
+diff --git a/native/include/mh4n/pipeline_progress.h b/native/include/mh4n/pipeline_progress.h
+index 35e47a5..8723e87 100644
+--- a/native/include/mh4n/pipeline_progress.h
++++ b/native/include/mh4n/pipeline_progress.h
+@@ -12,6 +12,9 @@ struct State {
+     uint32_t done = 0;       // keys of the list built (or refused by the driver) so far
+     uint32_t total = 0;      // keys in the list
+     bool compiling = false;  // the list is still being compiled
++    // (S7-02) pipelines waiting for a worker or being built right now, of the list or asked for by a draw: what a first run
++    // on a cold cache shows while it draws without them
++    uint32_t pending = 0;
+ };
+ 
+ // Any thread.
+diff --git a/native/src/gpu/native/native_gpu.cpp b/native/src/gpu/native/native_gpu.cpp
+index d8270c7..05f9d2d 100644
+--- a/native/src/gpu/native/native_gpu.cpp
++++ b/native/src/gpu/native/native_gpu.cpp
+@@ -1778,18 +1778,26 @@ private:
+             return false;
+         }
+         renderer_failed_ = true;
+-        rhi::Result<std::shared_ptr<rhi::Instance>> instance = rhi::CreateInstance();
+-        if (!instance.ok()) {
+-            MH4N_LOG(Error, kLog, "no Vulkan instance: {}", instance.error());
+-            return false;
+-        }
+-        instance_ = *instance;
+-        rhi::Result<std::shared_ptr<rhi::Backend>> backend = rhi::CreateBackend(instance_);
+-        if (!backend.ok()) {
+-            MH4N_LOG(Error, kLog, "no Vulkan device: {}", backend.error());
+-            return false;
++        if (std::shared_ptr<void> shared = present::SharedBackend()) {
++            // (S7-02) The process's one Vulkan device (N2b rule 4, present.h): the host made it, with the surface its presenter
++            // shows the screens on (the Horizon display module: over the VI surface), and the swapchain and this renderer
++            // share its queue under rhi::QueueLock. The host keeps the instance alive.
++            backend_ = std::static_pointer_cast<rhi::Backend>(std::move(shared));
++            MH4N_LOG(Info, kLog, "the host's Vulkan device is used (shared with the presenter)");
++        } else {
++            rhi::Result<std::shared_ptr<rhi::Instance>> instance = rhi::CreateInstance();
++            if (!instance.ok()) {
++                MH4N_LOG(Error, kLog, "no Vulkan instance: {}", instance.error());
++                return false;
++            }
++            instance_ = *instance;
++            rhi::Result<std::shared_ptr<rhi::Backend>> backend = rhi::CreateBackend(instance_);
++            if (!backend.ok()) {
++                MH4N_LOG(Error, kLog, "no Vulkan device: {}", backend.error());
++                return false;
++            }
++            backend_ = *backend;
+         }
+-        backend_ = *backend;
+         const rhi::Capabilities& caps = backend_->Caps();
+         MH4N_LOG(Info, kLog, "device: {} ({})", caps.device_name, caps.driver_name);
+         owing_allowed_ = OwingFor(caps);
+diff --git a/native/src/gpu/pipeline/caching_provider.cpp b/native/src/gpu/pipeline/caching_provider.cpp
+index 7764b22..6be1a0f 100644
+--- a/native/src/gpu/pipeline/caching_provider.cpp
++++ b/native/src/gpu/pipeline/caching_provider.cpp
+@@ -43,12 +43,12 @@
+ 
+ namespace mh4n::pipeline_progress {
+ namespace {
+-std::atomic<uint32_t> g_done{0}, g_total{0};
++std::atomic<uint32_t> g_done{0}, g_total{0}, g_pending{0};
+ std::atomic<bool> g_compiling{false};
+ }  // namespace
+ State Get() {
+     return State{g_done.load(std::memory_order_relaxed), g_total.load(std::memory_order_relaxed),
+-                 g_compiling.load(std::memory_order_relaxed)};
++                 g_compiling.load(std::memory_order_relaxed), g_pending.load(std::memory_order_relaxed)};
+ }
+ }  // namespace mh4n::pipeline_progress
+ 
+@@ -294,6 +294,7 @@ private:
+     void MarkFallbackBuild(bool building);  // the marker file (kFallbackMarker), outside the lock
+     void CheckMapEntries(std::unique_lock<std::mutex>& lock);  // (T27) the list stops near the map entries' limit
+ 
++    void NotePending();  // (S7-02) mutex_ held: the queued and running builds, for pipeline_progress
+     void Worker();
+     void Saver();
+     void ReportProgress();  // (mutex_ held: the saver's turn)
+@@ -426,9 +427,16 @@ void CachingProvider::Enqueue(const PipelineKey& key, Entry& entry, bool urgent)
+     } else {
+         background_.push_back(key);
+     }
++    NotePending();
+     work_cv_.notify_one();
+ }
+ 
++// (S7-02) mutex_ held: what pipeline_progress::Get().pending reports.
++void CachingProvider::NotePending() {
++    pipeline_progress::g_pending.store(static_cast<uint32_t>(urgent_.size() + background_.size() + building_),
++                                       std::memory_order_relaxed);
++}
++
+ void CachingProvider::NoteWanted(const PipelineKey& key) {
+     const auto it = table_.find(key);
+     if (it == table_.end()) {
+@@ -884,6 +892,7 @@ void CachingProvider::Worker() {
+         background_building_ += from_list ? 1 : 0;
+         const bool fallback = key.IsFallback();
+         fallback_building_ += fallback ? 1 : 0;
++        NotePending();
+         lock.unlock();
+         if (fallback) MarkFallbackBuild(true);
+         const auto t0 = Clock::now();
+@@ -893,6 +902,7 @@ void CachingProvider::Worker() {
+         lock.lock();
+         --building_;
+         background_building_ -= from_list ? 1 : 0;
++        NotePending();
+         if (fallback) {
+             --fallback_building_;
+             work_cv_.notify_all();  // (a fallback another worker left for later may go now)

@@ -31,6 +31,12 @@ Aplican en orden sobre el árbol `mh4n/` exportado de `cd1b36ed` (`git archive �
 | `0034` threads-off-the-scheduler-core | `preemption_timer.cpp` e `io.cpp` nombran sus hilos | Contexto desplazado; `horizon_affinity.h` se incluye antes de `mh4n/scheduler.h`. |
 | `0035` gcc15-warnings-in-mh4n-code | `code_host.cpp`, `net/room_server.cpp`, `swkbd_bridge.cpp` | **Nuevo:** tres avisos de GCC 15.2 en código de khorne-hub (un destructor de `thread_local` que devkitA64 no registra; dos falsos positivos de `-Wmaybe-uninitialized`). Sin cambio de comportamiento. |
 | `0040`–`0043` audio y entrada de la consola | `runner/CMakeLists.txt` sin cambios en ese punto | Aplican igual. |
+| `0050` renderer-horizon-memory-and-cores | `gpu/native/process_memory.cpp`, los *pools* de *pipelines*, texturas y decodificación | **Nuevo (S7-02):** Horizon en vez de `sysconf`; los *pools* dimensionados para 3 núcleos y fuera del núcleo 2; `DecodePool` no se destruye (sus hilos esperaban una variable de condición ya destruida). |
+| `0051` renderer-gcc15-warnings | `swapchain/presenter.cpp`, `shader/vertex_shader.cpp`, `fragment/state.cpp`, `native/native_gpu.cpp` | **Nuevo (S7-02):** los 9 avisos de GCC 15.2, corregidos en el código, sin *pragmas*. |
+| `0052` renderer-takes-the-host-device | `EnsureRenderer`, `pipeline_progress` | **Nuevo (S7-02):** el *renderer* toma el dispositivo del anfitrión (`present::SharedBackend()`), el mismo que usa el presentador. |
+| `0053` screen-layout-large-mode | `screen_layout` (de `native`) | **Nuevo (S7-02):** `Mode::Large`, la disposición «Large top» de Azahar: arriba a 2,67× y abajo a 0,67× en 1280×720. |
+| `0054` horizon-display-module | ninguno: módulo nuevo | **Nuevo (S7-02):** `horizon_display`, que crea la superficie VI, el dispositivo y el presentador de `native`, y muestra una línea por segundo. |
+| `0055` runner-renderer-nxvk-link-and-entry | `runner/CMakeLists.txt` y la entrada | **Nuevo (S7-02):** enlaza NXVK; agrega `--view` y las carpetas de capturas y de la caché de *pipelines* en la SD. |
 
 ## Lista de cumplimiento (`ADDITIONAL-TERMS`, texto en inglés de `cd1b36ed`)
 

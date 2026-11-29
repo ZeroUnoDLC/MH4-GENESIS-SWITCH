@@ -1,0 +1,76 @@
+S7-02 (ADR-005, option N2): the nine compiler warnings of the renderer under GCC 15.2 (S7-01's renderer-try list).
+Section 7: this patch changes files that khorne-hub changed in mh4n/ (native/src/gpu/shader/vertex_shader.cpp,
+native/src/gpu/fragment/state.cpp, native/src/gpu/native/native_gpu.cpp, native/src/swapchain/presenter.cpp). The tree built from
+this folder is a MODIFIED version of his material, under GPL-3.0-or-later with the additional terms of section 7 (ADDITIONAL-TERMS
+in this folder): it is not the official version and it is not made or endorsed by khorne-hub. Checklist: README.md.
+
+MH4 Genesis S7-02 (ADR-005): no warnings in the renderer, by changing the code and not with a pragma (no behaviour change).
+
+Base: the mh4n/ folder of 4u-native cd1b36ed with 0001-0005, 0010-0015, 0020-0023, 0030-0035, 0040-0043 and 0050. Files:
+native/src/gpu/shader/vertex_shader.cpp, native/src/gpu/fragment/state.cpp, native/src/gpu/native/native_gpu.cpp,
+native/src/swapchain/presenter.cpp.
+- vertex_shader.cpp:146 and fragment/state.cpp:27 (-Wclass-memaccess): the memcpy into a PicaUniformData and the memset of a
+  FragmentBlock take the pointer as void*. Both types are trivially copyable, with default member initialisers.
+- native_gpu.cpp:5318 (-Wmissing-field-initializers): PingPong{found, *pingpong_box, {}} names `lazy`.
+- presenter.cpp:323 (-Wmaybe-uninitialized, 7 lines): `FrameMailbox::Entry entry = *mailbox.Take()` copied a temporary
+  optional's Entry (a DisplayFrame with two optional ScreenImage, each with shared_ptr members) and GCC 15.2 took the bottom
+  screen's inner members for uninitialised. The optional is kept and its frame is moved from. Same behaviour: the mailbox's Take
+  already moved the entry out.
+diff --git a/native/src/gpu/fragment/state.cpp b/native/src/gpu/fragment/state.cpp
+index ce70783..6ebc523 100644
+--- a/native/src/gpu/fragment/state.cpp
++++ b/native/src/gpu/fragment/state.cpp
+@@ -24,7 +24,7 @@ FragmentState::FragmentState(const DeviceProfile& profile) : FragmentState(profi
+ 
+ FragmentState::FragmentState(const DeviceProfile& profile, const FeatureRegistry& features)
+     : profile_(profile), features_(features) {
+-    std::memset(&block_, 0, sizeof(block_));
++    std::memset(static_cast<void*>(&block_), 0, sizeof(block_));  // (S7-02: FragmentBlock is trivially copyable, not trivially constructible: GCC 15's -Wclass-memaccess)
+ }
+ 
+ rhi::Result<FragmentState::Prepared> FragmentState::Prepare(const pica::PicaState& state, const UniformContext& context,
+diff --git a/native/src/gpu/native/native_gpu.cpp b/native/src/gpu/native/native_gpu.cpp
+index 489f351..d8270c7 100644
+--- a/native/src/gpu/native/native_gpu.cpp
++++ b/native/src/gpu/native/native_gpu.cpp
+@@ -5315,7 +5315,7 @@ private:
+         // into the twin, which then becomes the target (CommitPingPong, once the draw is recorded): only what the twin
+         // lacks outside that box is copied, not the rows that changed.
+         if (pingpong_box) {
+-            pingpong_ = PingPong{found, *pingpong_box};
++            pingpong_ = PingPong{found, *pingpong_box, {}};  // (S7-02: `lazy` named, GCC 15's -Wmissing-field-initializers)
+             return found->image.get();
+         }
+         if (!found->twin_rows.empty()) {
+diff --git a/native/src/gpu/shader/vertex_shader.cpp b/native/src/gpu/shader/vertex_shader.cpp
+index 60d1f09..57f6def 100644
+--- a/native/src/gpu/shader/vertex_shader.cpp
++++ b/native/src/gpu/shader/vertex_shader.cpp
+@@ -143,7 +143,7 @@ void WritePicaUniformData(const pica::ShaderSetup& setup, PicaUniformData* out)
+     }
+     static_assert(offsetof(PicaUniformData, f) == sizeof(head) && sizeof(pica::Vec4f) == 16 &&
+                   sizeof(PicaUniformData::f) == sizeof(setup.uniform_f));
+-    std::memcpy(out, head, sizeof(head));
++    std::memcpy(static_cast<void*>(out), head, sizeof(head));  // (S7-02: PicaUniformData has default member initialisers, GCC 15's -Wclass-memaccess)
+     std::memcpy(reinterpret_cast<u8*>(out) + offsetof(PicaUniformData, f), setup.uniform_f.data(), sizeof(PicaUniformData::f));
+ }
+ 
+diff --git a/native/src/swapchain/presenter.cpp b/native/src/swapchain/presenter.cpp
+index 081356e..028f628 100644
+--- a/native/src/swapchain/presenter.cpp
++++ b/native/src/swapchain/presenter.cpp
+@@ -320,9 +320,11 @@ struct Presenter::Impl {
+             return Wake::Stop;
+         }
+         if (mailbox.Has()) {
+-            FrameMailbox::Entry entry = *mailbox.Take();
+-            work.frame = std::move(entry.frame);
+-            work.published_us = entry.published_us;
++            // (S7-02: the optional is moved out whole and its Entry moved from, not copied from a temporary: GCC 15.2's
++            // -Wmaybe-uninitialized read the copy of the bottom screen's shared_ptr as an uninitialised member, 7 times)
++            std::optional<FrameMailbox::Entry> taken = mailbox.Take();
++            work.frame = std::move(taken->frame);
++            work.published_us = taken->published_us;
+             work.redraw = false;
+             redraw = false;
+             have_last = true;

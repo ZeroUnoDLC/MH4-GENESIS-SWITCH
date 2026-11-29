@@ -1,0 +1,247 @@
+S7-02 (ADR-005, option N2): the renderer's memory reading and thread pools for Horizon.
+Section 7: this patch changes files that khorne-hub added or changed in mh4n/ (native/src/gpu/native/process_memory.cpp,
+native/src/gpu/pipeline/caching_provider.cpp, native/src/gpu/texture/async_decode.cpp, native/src/gpu/texture/decode.cpp,
+native/src/platform/monster_names.cpp, native/src/platform/weapon_names.cpp). The tree built from this folder is a MODIFIED
+version of his material, under GPL-3.0-or-later with the additional terms of section 7 (ADDITIONAL-TERMS in this folder): it is not the
+official version and it is not made or endorsed by khorne-hub. Checklist: README.md.
+
+MH4 Genesis S7-02 (ADR-005): what S7-01's link of the whole renderer left undefined (`sysconf`, process_memory.cpp:91) and the
+renderer's threads on three cores.
+
+Base: the mh4n/ folder of 4u-native cd1b36ed with 0001-0005, 0010-0015, 0020-0023, 0030-0035 and 0040-0043. Files:
+native/src/gpu/native/process_memory.cpp, native/src/common/host_cores.h (new), native/src/gpu/pipeline/caching_provider.cpp,
+native/src/gpu/texture/{async_decode.cpp,decode.cpp}, native/src/platform/{monster_names.cpp,weapon_names.cpp}.
+- process_memory.cpp, a __SWITCH__ branch (the Linux one reads /proc and calls sysconf, neither of which exists in newlib):
+  DeviceMemoryMb is svcGetInfo(InfoType_TotalMemorySize) (3189 MiB in application mode); AvailableMemoryKb and ReadProcessMemory are
+  newlib's heap (libsysbase's fake_heap_start/fake_heap_end, which libnx sizes to the whole pool) minus mallinfo's allocated bytes,
+  NOT svcGetInfo's used memory: the kernel counts the whole heap as used from the start. Everything the budgets, the low-memory trim
+  and the renderer's memory line read comes out of that. file_kb stays -1.
+- host_cores.h: HostCoreCount() is 3 on Horizon, std::thread::hardware_concurrency() elsewhere (devkitA64's is 0: the pools would
+  read it as one core). caching_provider.cpp (pipeline workers: clamp(3/2, 2, 5) - 1 = 1), async_decode.cpp (texture loaders:
+  clamp(3/4, 1, 2) = 1) and decode.cpp (the decode pool: min(3, 3 - 2) = 1) use it. A header of its own, without <switch.h>: the
+  renderer's files include it and libnx's global names (Result, Event, Thread...) must stay out of them.
+- monster_names.cpp / weapon_names.cpp: their two detached name-reading threads call SetHostThreadName like every other host thread
+  (the entry makes the name call also take core 2 out of the thread's affinity, 0055).
+- The /proc and AHardwareBuffer paths of the renderer (caching_provider's MapEntries/MapEntriesMost, shared_images.cpp, hd_textures
+  and the worker priority calls) are all under __linux__ / __ANDROID__ / _WIN32 and none is compiled for Horizon (checked with rg).
+  The only use of the mapping limit is the guard that stops the start's pipeline list near 60 % of vm.max_map_count; with no entries
+  to count (MapEntries is -1) it is off, which is the Horizon behaviour.
+- decode.cpp, DecodePool::Get: the pool is made with `new` and never destroyed. Its detached threads wait on its condition variable for the
+  life of the process, and the static destructor destroyed the variable under them: glibc's pthread_cond_destroy waits for them, so the
+  PC runner never returned from main after `--gpu native-display` had decoded a big texture (observed in S7-02 with and without
+  --display; MH4N_DECODE_THREADS=0 exits in 15 s). The console's newlib does not wait; the change is for the PC build and costs nothing.
+diff --git a/native/src/common/host_cores.h b/native/src/common/host_cores.h
+new file mode 100644
+index 0000000..81b406f
+--- /dev/null
++++ b/native/src/common/host_cores.h
+@@ -0,0 +1,21 @@
++// How many cores the renderer's thread pools size themselves for (MH4 Genesis S7-02; ADR-005).
++//
++// On Horizon an application has three cores (0, 1 and 2). Core 2 is the scheduler's (horizon_affinity.h) and every other host
++// thread lives on the other two, so the pools are sized for 3 whatever newlib's std::thread::hardware_concurrency says (devkitA64
++// has no sysconf behind it: it answers 0, which the pools read as one core). Elsewhere it is the standard library's answer.
++// A header of its own, without <switch.h>: the renderer's files include it, and libnx's global names must stay out of them.
++#pragma once
++
++#include <thread>
++
++namespace mh4n {
++
++inline unsigned HostCoreCount() {
++#if defined(__SWITCH__)
++    return 3;
++#else
++    return std::thread::hardware_concurrency();
++#endif
++}
++
++}  // namespace mh4n
+diff --git a/native/src/gpu/native/process_memory.cpp b/native/src/gpu/native/process_memory.cpp
+index d6e6b10..196268c 100644
+--- a/native/src/gpu/native/process_memory.cpp
++++ b/native/src/gpu/native/process_memory.cpp
+@@ -9,6 +9,9 @@
+ #endif
+ #include <windows.h>
+ #include <psapi.h>
++#elif defined(__SWITCH__)
++#include <malloc.h>
++#include <switch.h>
+ #else
+ #include <fcntl.h>
+ #include <unistd.h>
+@@ -42,6 +45,56 @@ u64 DeviceMemoryMb() {
+     return GlobalMemoryStatusEx(&status) ? status.ullTotalPhys >> 20 : 0;
+ }
+ 
++#elif defined(__SWITCH__)
++
++// Horizon (MH4 Genesis S7-02): no /proc, no sysconf in newlib (the one undefined symbol of S7-01's link). The device's memory is
++// what the kernel gives the process: svcGetInfo(InfoType_TotalMemorySize), the application's pool (~3.2 GB in application mode,
++// ~450 MB as an applet). Pages are 4 KiB.
++// "Available" is NOT total minus svcGetInfo's used memory: libnx's startup takes (nearly) all the pool as the newlib heap
++// (__nx_heap_size 0), so the kernel counts it as used from the first instruction, and the arena's backing, the Vulkan driver's
++// allocations and the renderer's own all come out of that heap. The headroom of the process is the heap newlib has not handed
++// out: its size (fake_heap_end - fake_heap_start, libsysbase's) minus mallinfo's allocated bytes. That is what the budgets and
++// the low-memory trim (TrimForMemory) read. There is no file-backed memory to report (file_kb stays -1).
++extern "C" {
++extern char* fake_heap_start;
++extern char* fake_heap_end;
++}
++
++namespace {
++
++u64 PoolBytes() {
++    u64 value = 0;
++    return R_SUCCEEDED(svcGetInfo(&value, InfoType_TotalMemorySize, CUR_PROCESS_HANDLE, 0)) ? value : 0;
++}
++
++u64 HeapBytes() {
++    return fake_heap_end > fake_heap_start ? static_cast<u64>(fake_heap_end - fake_heap_start) : 0;
++}
++
++u64 AllocatedBytes() {
++    const struct mallinfo info = mallinfo();
++    return static_cast<u64>(info.uordblks) + static_cast<u64>(info.hblkhd);
++}
++
++}  // namespace
++
++ProcessMemory ReadProcessMemory() {
++    ProcessMemory m;
++    m.resident_kb = static_cast<long>(AllocatedBytes() / 1024);
++    m.anon_kb = m.resident_kb;
++    m.available_kb = AvailableMemoryKb();
++    return m;
++}
++
++long AvailableMemoryKb() {
++    const u64 heap = HeapBytes(), used = AllocatedBytes();
++    return heap > 0 ? static_cast<long>((heap > used ? heap - used : 0) / 1024) : -1;
++}
++
++u64 DeviceMemoryMb() {
++    return PoolBytes() >> 20;
++}
++
+ #else
+ 
+ namespace {
+diff --git a/native/src/gpu/pipeline/caching_provider.cpp b/native/src/gpu/pipeline/caching_provider.cpp
+index ce05a64..7764b22 100644
+--- a/native/src/gpu/pipeline/caching_provider.cpp
++++ b/native/src/gpu/pipeline/caching_provider.cpp
+@@ -17,6 +17,7 @@
+ 
+ #include <fmt/format.h>
+ 
++#include "../../common/host_cores.h"
+ #include "../../common/utf8.h"
+ #include "gpu/pipeline/files.h"
+ #include "gpu/pipeline/key_codec.h"
+@@ -353,7 +354,7 @@ CachingProvider::CachingProvider(const native::ProviderHost& host, const Caching
+     Load();
+     u32 workers = options_.workers;
+     if (workers == 0) {
+-        const u32 cores = std::max(1u, std::thread::hardware_concurrency());
++        const u32 cores = std::max(1u, HostCoreCount());  // (S7-02: 3 on Horizon, so one worker; core 2 is the scheduler's)
+         workers = std::clamp(cores / 2, 2u, 5u) - 1;
+     }
+     background_limit_ = std::max(1u, workers - 1);
+diff --git a/native/src/gpu/texture/async_decode.cpp b/native/src/gpu/texture/async_decode.cpp
+index 5f85b1c..3c98ddb 100644
+--- a/native/src/gpu/texture/async_decode.cpp
++++ b/native/src/gpu/texture/async_decode.cpp
+@@ -3,6 +3,7 @@
+ #include <algorithm>
+ #include <utility>
+ 
++#include "../../common/host_cores.h"
+ #include "gpu/texture/decode.h"
+ #include "mh4n/host_thread_name.h"
+ 
+@@ -10,7 +11,7 @@ namespace mh4n::gpu::texture {
+ 
+ AsyncDecoder::AsyncDecoder() {
+     // two threads: a load's textures in parallel with the renderer and with each other, a phone's cores to spare
+-    const unsigned n = std::clamp(std::thread::hardware_concurrency() / 4, 1u, 2u);
++    const unsigned n = std::clamp(HostCoreCount() / 4, 1u, 2u);  // (S7-02: HostCoreCount is 3 on Horizon, so one)
+     for (unsigned i = 0; i < n; ++i) {
+         threads_.emplace_back([this] {
+             SetHostThreadName("mh4n-texload");
+diff --git a/native/src/gpu/texture/decode.cpp b/native/src/gpu/texture/decode.cpp
+index ec3bb45..5d8d49f 100644
+--- a/native/src/gpu/texture/decode.cpp
++++ b/native/src/gpu/texture/decode.cpp
+@@ -13,6 +13,8 @@
+ // Copyright 2017-2024 Citra Emulator Project / Azahar Emulator Project (regs_texturing.h)
+ #include "gpu/texture/decode.h"
+ 
++#include "../../common/host_cores.h"
++
+ #include <algorithm>
+ #include <condition_variable>
+ #include <cstdlib>
+@@ -34,8 +36,10 @@ namespace {
+ class DecodePool {
+ public:
+     static DecodePool& Get() {
+-        static DecodePool pool;
+-        return pool;
++        // (S7-02) never destroyed: its detached threads wait on its condition variable for the life of the process, and a destructor that
++        // destroys the variable under them blocks at exit on glibc (observed: the PC runner with --gpu native-display never returned)
++        static DecodePool* const pool = new DecodePool;
++        return *pool;
+     }
+     // fn(begin, end) over [0, count), split in up to threads + 1 parts
+     void For(u32 count, const std::function<void(u32, u32)>& fn) {
+@@ -70,7 +74,7 @@ public:
+ private:
+     DecodePool() {
+         const char* v = std::getenv("MH4N_DECODE_THREADS");
+-        const unsigned cores = std::thread::hardware_concurrency();
++        const unsigned cores = HostCoreCount();  // (S7-02: 3 on Horizon: one helper thread, off the scheduler's core)
+         threads_ = v != nullptr ? static_cast<unsigned>(std::max(0, std::atoi(v))) : std::min(3u, cores > 2 ? cores - 2 : 0u);
+         for (unsigned i = 0; i < threads_; ++i) {
+             std::thread([this] {
+diff --git a/native/src/platform/monster_names.cpp b/native/src/platform/monster_names.cpp
+index b98161c..c3645da 100644
+--- a/native/src/platform/monster_names.cpp
++++ b/native/src/platform/monster_names.cpp
+@@ -10,6 +10,7 @@
+ 
+ #include "hunt_aids.h"
+ #include "lodepng.h"  // (its zlib inflate: the archives' files are zlib streams)
++#include "mh4n/host_thread_name.h"
+ #include "mh4n/log.h"
+ #include "mh4n/registry.h"
+ #include "mh4n/runtime.h"
+@@ -125,6 +126,7 @@ void Prepare(int language) {
+         g_started[language] = true;
+     }
+     std::thread([language]() {
++        SetHostThreadName("mh4n-names");  // (S7-02: off the scheduler core on Horizon)
+         std::vector<std::string> names;
+         std::string why;
+         const auto t0 = std::chrono::steady_clock::now();
+diff --git a/native/src/platform/weapon_names.cpp b/native/src/platform/weapon_names.cpp
+index 87e3450..44b351a 100644
+--- a/native/src/platform/weapon_names.cpp
++++ b/native/src/platform/weapon_names.cpp
+@@ -8,6 +8,7 @@
+ #include <mutex>
+ #include <thread>
+ 
++#include "mh4n/host_thread_name.h"
+ #include "mh4n/log.h"
+ #include "mh4n/registry.h"
+ #include "mh4n/runtime.h"
+@@ -114,6 +115,7 @@ void Prepare(int language) {
+         g_started[language] = true;
+     }
+     std::thread([language]() {
++        SetHostThreadName("mh4n-names");  // (S7-02: off the scheduler core on Horizon)
+         std::vector<std::vector<std::string>> names;
+         std::vector<std::string> items;
+         std::vector<std::uint8_t> icons;

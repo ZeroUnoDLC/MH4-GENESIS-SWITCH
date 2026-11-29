@@ -94,3 +94,75 @@ Enlazar **todas las 82 bibliotecas enteras** en un ELF de prueba (`artifacts/...
 - Probar `g1` y `g1rt` en la consola (no se envió nada). G1 en la consola con esta base es la prueba que falta; el criterio de S7-01 sólo pide la PC.
 - La página «Créditos y licencias» de la sección 7 (no hay interfaz todavía): README de los parches.
 - S7-02: `process_memory.cpp` y los avisos de arriba; el enlace con NXVK.
+
+## S7-02: la primera imagen (compilación cruzada y pruebas en la PC; no se ejecutó nada en la consola)
+
+Tarea S7-02 de [ADR-005](../decisions/ADR-005-port-runtime-nativo-horizon.md) (rama `sp7/s7-01-renderer`). El *renderer* de 4u-native (`gpu/`, `display_mem`) enlazado en el NRO y mostrado en el panel por el `swapchain/` y el `present/` de `native` sobre una superficie de VI con NXVK, **sin OpenGL**. Los parches son `0050`–`0055` de [`runtime/switch_native/patches-mh4n/`](../../runtime/switch_native/patches-mh4n/README.md) (cada cabecera dice qué ficheros de khorne-hub toca, línea «Section 7»). El guion de la consola es [s7-04-consola](../testing/s7-04-consola.md).
+
+### Comandos
+
+```bash
+# prepare / switch-modules / link-check / renderer-try: como arriba (BASE=mh4n); las dos últimas dan ahora 0 avisos y 0 errores
+# el NRO de la imagen: el código de g1rt, NXVK (el mismo volumen que vkprobe) y el renderer
+A=artifacts/S7-02-20261129/view; mkdir -p "$A"
+MSYS_NO_PATHCONV=1 docker run --rm -e BASE=mh4n -e JOBS=14 -v mh4g-s7:/work -v mh4g-s609a:/code:ro -v "$W/tools:/tools:ro" \
+    -v "$W/runtime:/runtime:ro" --mount type=volume,src=mh4g-g03,dst=/nxvk,volume-subpath=nxvk,readonly \
+    -v "$W/$A:/out" $IMG bash /tools/s6_native.sh runner-nro view          # y runner-nro g1 / g1rt como en S7-01
+# G1 determinista en la PC (hashes de E92), y el renderer en la PC con Vulkan por software
+JOBS=14 PC_STDLIB=libc++ tools/s7_g1_pc.sh build ; tools/s7_g1_pc.sh run ; tools/s7_g1_pc.sh compare
+tools/s7_view_pc.sh run 1750 ; tools/s7_view_pc.sh png                       # artifacts/S7-02-20261129/pc-view/ (privado)
+```
+
+`tools/s6_native.sh` gana la variante `view` de `runner-nro` (BASE=mh4n, necesita `/nxvk`): el mismo código de `g1rt`, `-DMH4N_NXVK_ROOT=/nxvk`, y comprueba que quedaron en el programa `vk_icdGetInstanceProcAddr`, el presentador y el *renderer*. Las demás etapas siguen igual para los dos `BASE` (`BASE=native`: `prepare`, `switch-modules` (0 avisos), `link-check` y `runner-nro g1rt` reproducen el NRO de S6-11, SHA-256 `57fc3d4a…`).
+
+### Los parches
+
+| Parche | Qué hace |
+|---|---|
+| `0050` renderer-horizon-memory-and-cores | `process_memory.cpp` en Horizon: lo único que quedaba sin definir (`sysconf`). `DeviceMemoryMb` es `svcGetInfo(TotalMemorySize)` (3189 MiB); lo disponible es el *heap* de newlib (`fake_heap_end - fake_heap_start`, que libnx dimensiona con todo el *pool*) menos lo que `mallinfo` da por asignado, **no** `svcGetInfo(UsedMemorySize)`: el kernel cuenta todo el *heap* como usado desde el arranque. `common/host_cores.h`: `HostCoreCount()` es 3 en Horizon (newlib da 0) y dimensiona los hilos de *pipelines* (1), de carga de texturas (1) y el pozo de decodificación (1); los dos hilos de nombres de `platform` se nombran para salir del núcleo 2. `DecodePool` nunca se destruye (ver «Hallazgos»). |
+| `0051` renderer-gcc15-warnings | Los 9 avisos de S7-01, corregidos en el código, sin `#pragma`: dos `memcpy`/`memset` como `void*`, un inicializador `{}` y el `Take()` del presentador sin copiar el temporal. 0 avisos en el renderer y en los tres NRO. |
+| `0052` renderer-takes-the-host-device | `Impl::EnsureRenderer` usa `present::SharedBackend()` cuando hay uno (la ranura de la regla 4 de N2b: el árbol de 4u-native la tiene y nadie la lee; su app muestra por OpenGL). `pipeline_progress::State::pending`. |
+| `0053` screen-layout-large-mode | `Mode::Large` + `Inputs::large_ratio` en `screen_layout`: `LargeFrameLayout` (la de `side` y `stacked`) con la proporción 4 de Azahar. |
+| `0054` horizon-display-module | El módulo nuevo `native/src/horizon_display/`: la superficie de VI y el dispositivo, el presentador, el diseño, la línea por segundo y el desmontaje. En la PC compila sin la superficie y muestra a un destino fuera de pantalla (`--display-dump`). |
+| `0055` runner-renderer-nxvk-link-and-entry | El *runner* con `-DMH4N_NXVK_ROOT`: enlaza el *renderer*, `present`, `swapchain`, `horizon_display`, plume, glslang, basisu y bc7enc enteros, y NXVK (el orden de Dekopon, como `vkprobe`). La entrada: `__nx_applet_type`, la variable de NVK, `--view`, las carpetas de `--shots`/`--pipeline-dir` con `mkdir`, y que todo hilo que se nombra salga del núcleo 2 (`g_host_thread_namer`). |
+
+### Cómo el *renderer* llega al presentador
+
+En 4u-native el *renderer* se registra como la GPU `native-display` (`display_mem`: la GPU `native` con sus pantallas publicadas al final de cada VBlank como `present::ScreenImage`, en píxeles de CPU a la escala de `--scale`, o como «imágenes compartidas» si el receptor las pide) y su app las muestra por OpenGL. Aquí es el camino de `native` (`docs/native/presentation.md`):
+
+1. Paso de arranque `horizon_display.backend` (fase `Devices`, antes de `runtime.devices`, que hace la GPU): `NVK_I_WANT_A_BROKEN_VULKAN_DRIVER=1`, la instancia con `VK_KHR_surface` y `VK_NN_vi_surface`, `vkCreateViSurfaceNN(nwindowGetDefault())` y **un solo** dispositivo sobre esa superficie (el que midió S6-10), puesto en `present::SetSharedBackend`. El *renderer*, al dibujar su primer cuadro, lo toma (`0052`).
+2. Paso `horizon_display.present` (fase `Tracing`): `swapchain::Presenter::Create(backend, Target::Window(surface, 1280, 720), layout)` y `display->AddScreenSink(presenter)`. El presentador guarda el cuadro más nuevo en un buzón de un lugar y, en un hilo propio (fuera del núcleo 2), lo compone con el `Compositor` en la imagen del *swapchain* y lo presenta en FIFO. El *renderer* y el presentador comparten cola con `rhi::QueueLock`. Como el receptor no pide imágenes compartidas, las pantallas llegan como píxeles de CPU (400×240 y 320×240 a 1×: la lectura que `display_mem` ya hace).
+3. Un hilo imprime cada segundo `view: ...` (cuadros del juego, `presented`/`published`/`dropped`, tamaño y modo del *swapchain*, ms de GPU por cuadro si hay *timestamps*, *pipelines* pendientes, memoria libre y entradas de mapeo) a stdout y a `logs/view.txt`.
+4. En `Runtime::OnFinish` (antes de destruir la GPU): se quita el receptor, se imprime el resumen, se destruye el presentador (espera al dispositivo), la superficie, y se vacía la ranura.
+
+Las capturas de respaldo son las del *runner* (`--shots DIR --shot-every fN`): salen del mismo `Display`, a la escala del *renderer*. Se comprobó con el *renderer* real en la PC: 17 capturas de cada pantalla en 1750 cuadros (`f0000100_top.ppm`, ...).
+
+### El diseño
+
+`--layout large` (por defecto): la proporción 4 de Azahar con la de abajo a la derecha. En 1280×720, emulación de (400 + 320/4) × 240 = 480×240 a 2,667×: la de arriba **1066×640 (2,67×)** y la de abajo **213×160 (0,67×)**, 40 píxeles de negro arriba y abajo. Es el «Large top» del director. `overlay` (arriba 1200×720 y abajo sobre su esquina, que tapa «ver 1.1» del título), `stacked`, `side` y `single` siguen disponibles. Resolución interna 1× (`--scale`), FIFO (`--vsync off` da MAILBOX o IMMEDIATE). La pantalla táctil sigue tomando todo el panel (S6-11): no sigue el diseño todavía.
+
+### Resultados en la PC (no son la consola)
+
+| Qué | Resultado |
+|---|---|
+| `switch-modules`, `link-check`, `renderer-try` (BASE=mh4n) | 62 bibliotecas, **0 avisos**; los 61 módulos enteros enlazan; las 21 bibliotecas del *renderer* (con `horizon_display`) compilan, **0 avisos, 0 errores** |
+| NRO `view` | **0 avisos**; 140 306 629 B; `vk_icdGetInstanceProcAddr`, `Presenter::Create` y `MakeNativeGpu` presentes; sin `dlopen` |
+| NRO `g1` y `g1rt` | 0 avisos; 121 673 925 B y 121 227 461 B (los mismos tamaños de S7-01 con otro contenido: la versión «S7-02», los hilos, el módulo `screen_layout`) |
+| G1 determinista en la PC | los de E92 en las dos corridas: `083bb72d` / `221f8e01` / `3263684a`, 1 082 146 SVC, 18 933 IPC, 1701 líneas de estado; iguales byte a byte a `b-det-1` de S6-09b |
+| *Renderer* en la PC con Vulkan por software | la imagen de la PC trae **lavapipe** (`/usr/share/vulkan/icd.d/lvp_icd.json`, llvmpipe, LLVM 19.1.7). G1 hasta 1750 cuadros con `--deterministic --gpu native-display --display --display-dump --shots`: 80 s, salida 0, **el título «Monster Hunter 4 Ultimate» dibujado** (capturas de las dos pantallas cada 100 cuadros y la composición de 1280×720 con el diseño de arriba, en `artifacts/S7-02-20261129/pc-view/`, privadas), 27 *pipelines* (12 en hilos de fondo, 15 en el del *renderer*, 0 fallos), el dispositivo compartido usado por el *renderer* («the host's Vulkan device is used») y `GPU 10 ms/frame` con *timestamps* |
+
+### Hallazgos
+
+- **`sysconf` no era el único problema de memoria:** el «disponible» de `svcGetInfo` no sirve (libnx toma todo el *pool* como *heap*); por eso se mide el *heap*.
+- **`std::thread::hardware_concurrency()` da 0 en devkitA64:** los pozos de hilos del *renderer* lo leían como un núcleo, y el de decodificación como ninguno. Ahora son 1 hilo de *pipelines* (de 1 a 4 en teléfonos), 1 de carga de texturas y 1 de decodificación, todos fuera del núcleo 2 (`SetHostThreadName` ya tomaba el nombre de cada hilo del *renderer*: ahora también lo saca del núcleo).
+- **Un cuelgue al salir en la PC, propio de 4u-native y no de nuestros parches:** con `--gpu native-display` el proceso no volvía de `main` (glibc: `pthread_cond_destroy` espera a los hilos de `DecodePool`, que viven para siempre). Se vio con y sin `--display`; con `MH4N_DECODE_THREADS=0` sale en 15 s. `0050` no destruye el pozo.
+- **El límite de mapeos de memoria** (`caching_provider`, `MapEntries`) sólo sirve para parar la compilación de la lista al llegar al 60 % de `vm.max_map_count`; en Horizon no hay qué contar y queda apagado. La línea por segundo muestra las entradas del proceso (`svcQueryMemory`) para saber si hace falta un límite propio.
+- Todos los accesos a `/proc`, `AHardwareBuffer` y memoria compartida de Windows están bajo `__linux__`/`__ANDROID__`/`_WIN32`: ninguno se compila para Horizon (se comprobó con `rg`).
+
+### Lo que sigue sin saberse (sólo la consola lo dirá)
+
+Que NXVK sostenga los parches 13–24 de plume y las capacidades que el *renderer* pide; el tiempo de glslang y de la compilación de *pipelines* con un hilo en el A57; que el *swapchain* sobre VI funcione con el presentador de `native` (NXVK lo hizo en sus programas de prueba con un bucle propio, desde el hilo principal; aquí el presente va desde un hilo); la corrección de la sombra sin *interlock*; el costo del camino de CPU de vértices; si 192 MB de texturas (el escalón de un dispositivo de 3189 MiB) alcanzan; el toque sobre el diseño nuevo.
+
+### NRO (privados)
+
+`artifacts/S7-02-20261129/{g1,g1rt,view}/send/dekopon-game.nro` y `SHA256SUMS`: `g1` 121 673 925 B `e7ebf890…`, `g1rt` 121 227 461 B `a662f9b3…`, `view` 140 306 629 B `f79136ab…` (los hashes completos, en la carpeta y en [el guion](../testing/s7-04-consola.md)). **No se enviaron a la consola.**

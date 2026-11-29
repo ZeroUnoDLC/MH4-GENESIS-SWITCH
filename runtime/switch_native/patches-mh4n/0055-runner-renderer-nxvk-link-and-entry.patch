@@ -1,0 +1,203 @@
+S7-02 (ADR-005, option N2): the runner NRO with the renderer and the Vulkan driver (NXVK) linked in; the entry's additions.
+Section 7: this patch changes no file that khorne-hub changed (native/runner/CMakeLists.txt is native's, native/runner/switch_entry.cpp is
+ours from 0030), but it applies to a tree that is a modified version of his work (README.md). The NRO it builds contains khorne-hub's
+renderer: it prints the credits of 0030 first, as every build of this folder does.
+
+MH4 Genesis S7-02 (ADR-005). Files: native/runner/{CMakeLists.txt,switch_entry.cpp}.
+- CMakeLists.txt: with -DMH4N_NXVK_ROOT=<NXVK checkout with its driver built> (the same variable as vkprobe's, 0023) the NRO links, whole and
+  in the same block, the renderer (gpu_native, gpu_pipeline, gpu_fragment, gpu_shader, gpu_texture, gpu_vertex, gpu_cpuvertex, gpu_fbops,
+  gpu_backend_{readback,shared,state,sync,targets}, hdpack), present, swapchain, horizon_display (0054) and the third-party libraries
+  rhi_plume (plume: a library of the tree, not a module, which the headless NROs never needed), glslang, basisu and bc7enc, then libnvk.a; the 17 support archives, zlib and expat (Dekopon's order, as 0023) go in the group with libnx;
+  nvk_compat.c (the newlib gaps of the driver) is compiled in; `-Wl,-u,vk_icdGetInstanceProcAddr` keeps the entry point volk calls (0020).
+  The target gets -DMH4N_NXVK=1. Without MH4N_NXVK_ROOT the link is the headless one of 0030/0043, unchanged. The NACP version is S7-02.
+- switch_entry.cpp: with MH4N_NXVK, __nx_applet_type = AppletType_Application and __nx_heap_size = 0 (as NXVK's smoke programs and 0023) and
+  NVK_I_WANT_A_BROKEN_VULKAN_DRIVER=1; in every NRO, mh4n::g_host_thread_namer makes each host thread that names itself leave core 2
+  (host_thread_name.h: the renderer's, the presenter's, the pipeline workers', the texture decoders'); `--view` (entry only) is
+  `--gpu native-display --display`; the folders of --shots, --pipeline-dir and --present-log are made with mkdir before the run.
+diff --git a/native/runner/CMakeLists.txt b/native/runner/CMakeLists.txt
+index 2c942e6..e96bbfe 100644
+--- a/native/runner/CMakeLists.txt
++++ b/native/runner/CMakeLists.txt
+@@ -17,8 +17,57 @@ if (MH4N_SWITCH)
+     # S6-11: the audio and input devices of the console. Appended here, not in the list above, because a build directory
+     # that already has the cached list would keep its old value (a CACHE STRING is set only once).
+     list(APPEND MH4N_SWITCH_RUNNER_MODULES horizon_devices)
++    # S7-02 (ADR-005): with -DMH4N_NXVK_ROOT=<an NXVK checkout with its driver built> the NRO is the one that shows an image: the
++    # renderer (gpu/ and everything it needs: the pipeline cache, glslang, the HD texture code), native's swapchain and present
++    # modules, the Horizon display module, and the Vulkan driver itself linked in (as vkprobe does, 0023). Without it nothing here
++    # changes: the headless NROs of S6-09 and S6-11. The cache variable is declared here too (tools/vkprobe declares it, but the
++    # tools are configured after the runner).
++    set(MH4N_NXVK_ROOT "" CACHE PATH "NXVK checkout with its driver built (switch/build/cross): links the driver and the renderer into the NRO")
++    set(mh4n_renderer_third_party "")
++    set(nxvk_link_items "")
++    if (MH4N_NXVK_ROOT)
++        set(nxvk_cross "${MH4N_NXVK_ROOT}/switch/build/cross")
++        if (NOT EXISTS "${nxvk_cross}/src/nouveau/vulkan/libnvk.a")
++            message(FATAL_ERROR "MH4N_NXVK_ROOT: ${nxvk_cross}/src/nouveau/vulkan/libnvk.a not found")
++        endif()
++        list(APPEND MH4N_SWITCH_RUNNER_MODULES
++            gpu_native gpu_pipeline gpu_fragment gpu_shader gpu_texture gpu_vertex gpu_cpuvertex gpu_fbops
++            gpu_backend_readback gpu_backend_shared gpu_backend_state gpu_backend_sync gpu_backend_targets
++            hdpack present swapchain horizon_display)
++        set(mh4n_renderer_third_party mh4n_rhi_plume mh4n_glslang mh4n_basisu mh4n_hdpack_bc7enc)  # (plume is a library of the tree, not a module: the headless NROs never needed it)
++        # The archives and the order are Dekopon's (externals/CMakeLists.txt), as in tools/vkprobe (0023).
++        set(nxvk_support
++            "${nxvk_cross}/src/util/libmesa_util.a"
++            "${nxvk_cross}/src/util/libmesa_util_simd.a"
++            "${nxvk_cross}/src/util/blake3/libblake3.a"
++            "${nxvk_cross}/src/c11/impl/libmesa_util_c11.a"
++            "${nxvk_cross}/src/nouveau/compiler/libnak.a"
++            "${nxvk_cross}/src/nouveau/compiler/libnak_rs.a"
++            "${nxvk_cross}/src/compiler/rust/libcompiler_c_helpers.a"
++            "${nxvk_cross}/src/nouveau/headers/libnvidia_headers_c.a"
++            "${nxvk_cross}/src/nouveau/nil/libnil.a"
++            "${nxvk_cross}/src/nouveau/nil/liblibnil_format_table.a"
++            "${nxvk_cross}/src/compiler/nir/libnir.a"
++            "${nxvk_cross}/src/compiler/libcompiler.a"
++            "${nxvk_cross}/src/nouveau/mme/libnouveau_mme.a"
++            "${nxvk_cross}/src/nouveau/winsys/libnouveau_ws.a"
++            "${nxvk_cross}/src/vulkan/util/libvulkan_util.a"
++            "${nxvk_cross}/src/compiler/spirv/libvtn.a"
++            "${nxvk_cross}/src/util/libxmlconfig.a"
++            "${DEVKITPRO}/portlibs/switch/lib/libz.a"
++            "${DEVKITPRO}/portlibs/switch/lib/libexpat.a")
++        add_library(mh4n_runner_nxvk_compat OBJECT "${MH4N_NXVK_ROOT}/switch/smoke/nvk_compat.c")
++        set_target_properties(mh4n_runner_nxvk_compat PROPERTIES C_EXTENSIONS ON)  # native asks for strict C11
++        target_include_directories(mh4n_runner_nxvk_compat PRIVATE "${DEVKITPRO}/libnx/include")
++        target_compile_definitions(mh4n_runner_nxvk_compat PRIVATE __SWITCH__ _GNU_SOURCE _DEFAULT_SOURCE)
++        target_compile_options(mh4n_runner_nxvk_compat PRIVATE -w)
++    endif()
+     list(REMOVE_DUPLICATES MH4N_SWITCH_RUNNER_MODULES)
+     add_executable(mh4u_native_runner_nx main.cpp switch_entry.cpp)
++    if (MH4N_NXVK_ROOT)
++        target_sources(mh4u_native_runner_nx PRIVATE $<TARGET_OBJECTS:mh4n_runner_nxvk_compat>)
++        target_compile_definitions(mh4u_native_runner_nx PRIVATE MH4N_NXVK=1)  # (switch_entry.cpp: the applet type, the driver's switch)
++    endif()
+     target_include_directories(mh4u_native_runner_nx PRIVATE "${CMAKE_BINARY_DIR}/generated")
+     add_dependencies(mh4u_native_runner_nx mh4n_version)
+     target_link_libraries(mh4u_native_runner_nx PRIVATE mh4n_warnings mh4n_headers mh4n_fmt)
+@@ -37,22 +86,33 @@ if (MH4N_SWITCH)
+     endforeach()
+     # The third-party libraries of net (enet) and of the platform module (hdpack_lodepng: monster_names.cpp inflates with it) are
+     # not mh4n modules: whole as they are, so that the order stays one block
+-    foreach (extra mh4n_enet mh4n_hdpack_lodepng)
++    foreach (extra mh4n_enet mh4n_hdpack_lodepng ${mh4n_renderer_third_party})
+         if (TARGET ${extra})
+             add_dependencies(mh4u_native_runner_nx ${extra})
+             list(APPEND nx_whole_archives "$<TARGET_FILE:${extra}>")
+         endif()
+     endforeach()
++    if (MH4N_NXVK_ROOT)
++        # The driver is whole (the loader finds its entry points by name) and goes in the same block, last; its support
++        # archives are in the group below with libnx. vk_icdGetInstanceProcAddr is what volk's volkInitialize calls (0020).
++        list(APPEND nx_whole_archives "${nxvk_cross}/src/nouveau/vulkan/libnvk.a")
++    endif()
+     # The linked-in code (native/CMakeLists.txt) is not whole: the table references every function, and the
+     # modules above reference its entry points; it goes after the objects, where ld resolves what they leave open.
+     if (MH4N_STATIC_CODE_LIBRARY)
+         target_link_libraries(mh4u_native_runner_nx PRIVATE "${MH4N_STATIC_CODE_LIBRARY}")
+     endif()
+     # -fPIE also at the link: without it GCC picks the non-PIC multilib and ld stops (S6-07, link-check).
++    if (MH4N_NXVK_ROOT)
++        target_link_options(mh4u_native_runner_nx PRIVATE -fPIE "-Wl,-u,vk_icdGetInstanceProcAddr"
++            "-Wl,--whole-archive" ${nx_whole_archives} "-Wl,--no-whole-archive"
++            "-Wl,--start-group" ${nxvk_support} -lnx -lc -lm -lstdc++ -pthread "-Wl,--end-group")
++    else()
+     target_link_options(mh4u_native_runner_nx PRIVATE -fPIE
+         "-Wl,--whole-archive" ${nx_whole_archives} "-Wl,--no-whole-archive"
+         "-Wl,--start-group" -lnx -lc -lm -lstdc++ -pthread "-Wl,--end-group")
+-    nx_generate_nacp(OUTPUT mh4u_native_runner.nacp NAME "MH4 Genesis (modified)" AUTHOR "MH4 Genesis" VERSION "S7-01")
++    endif()
++    nx_generate_nacp(OUTPUT mh4u_native_runner.nacp NAME "MH4 Genesis (modified)" AUTHOR "MH4 Genesis" VERSION "S7-02")
+     nx_create_nro(mh4u_native_runner_nx
+         OUTPUT "${CMAKE_BINARY_DIR}/bin/mh4u_native_runner.nro"
+         NACP "${CMAKE_CURRENT_BINARY_DIR}/mh4u_native_runner.nacp")
+diff --git a/native/runner/switch_entry.cpp b/native/runner/switch_entry.cpp
+index 7a6ac8f..f02e345 100644
+--- a/native/runner/switch_entry.cpp
++++ b/native/runner/switch_entry.cpp
+@@ -13,6 +13,11 @@
+ //     of SRC, so that every cold boot starts from the same user folder;
+ //   - `--play` (entry only, S6-11): shorthand for `--audio horizon --input-source horizon`, the Switch's audio
+ //     device and controls (native/src/horizon_devices); without it the runner's defaults (null audio, script input) stand;
++//   - `--view` (entry only, S7-02): shorthand for `--gpu native-display --display`, the renderer on the console's screen
++//     (native/src/horizon_display; only in an NRO built with the Vulkan driver, MH4N_NXVK);
++//   - the folders of --shots, --pipeline-dir and --present-log are made with mkdir (S7-02), the cache of pipelines and the
++//     screenshots being the first files of the runner that std::filesystem would have to create on libnx's fsdev;
++//   - every host thread that names itself (SetHostThreadName: the renderer's, the presenter's, the timers') also leaves core 2;
+ //   - after the run: for each --trace-svc/--trace-ipc/--state-trace file, its size, lines and the
+ //     SHA-256 of everything after its first line (the header carries the date; the PC's side hashes
+ //     the same way), the arena's counters, the audio and input counters (S6-11), the CPU time of the scheduler thread per frame, the wall
+@@ -22,6 +27,15 @@
+ 
+ #include <switch.h>
+ 
++#if defined(MH4N_NXVK)
++// S7-02: as NXVK's own smoke programs (nvk_harness.h) and the vkprobe NRO (0023) declare them: the GPU needs the application's
++// resource limit, and the heap is libnx's default (all the pool that is left).
++extern "C" {
++u32 __nx_applet_type = AppletType_Application;
++size_t __nx_heap_size = 0;
++}
++#endif
++
+ #include <dirent.h>
+ #include <sys/stat.h>
+ #include <unistd.h>
+@@ -42,6 +56,7 @@
+ #include <vector>
+ 
+ #include "../src/common/horizon_affinity.h"
++#include "mh4n/host_thread_name.h"
+ 
+ extern "C" void mh4n_horizon_arena_report(char* out, std::size_t capacity);
+ extern "C" bool mh4n_horizon_arena_shutdown();
+@@ -251,6 +266,11 @@ void PrintCredits() {
+ }  // namespace
+ 
+ int main(int argc, char** argv) {
++    // Before any thread: a host thread that names itself also leaves the scheduler's core (host_thread_name.h, S7-02).
++    mh4n::g_host_thread_namer = [](const char*) { mh4n::KeepThisThreadOffSchedulerCore(); };
++#if defined(MH4N_NXVK)
++    ::setenv("NVK_I_WANT_A_BROKEN_VULKAN_DRIVER", "1", 1);  // NVK refuses to make a device without it (NXVK's smoke programs do the same)
++#endif
+     ::chdir("sdmc:/");
+     MakeDirs(kLogDir);
+     g_run_log = std::fopen(kRunLog, "w");
+@@ -275,11 +295,16 @@ int main(int argc, char** argv) {
+     // Entry-only option, removed from the runner's command line.
+     std::vector<char*> args;
+     static char kOptAudio[] = "--audio", kHorizon[] = "horizon", kOptInput[] = "--input-source";
++    static char kOptGpu[] = "--gpu", kNativeDisplay[] = "native-display", kOptDisplay[] = "--display";
+     for (int i = 0; i < argc; ++i) {
+         if (std::strcmp(argv[i], "--play") == 0) {
+             args.insert(args.end(), {kOptAudio, kHorizon, kOptInput, kHorizon});
+             continue;
+         }
++        if (std::strcmp(argv[i], "--view") == 0) {
++            args.insert(args.end(), {kOptGpu, kNativeDisplay, kOptDisplay});
++            continue;
++        }
+         if (std::strcmp(argv[i], "--fresh-user") == 0 && i + 2 < argc) {
+             const auto t0 = std::chrono::steady_clock::now();
+             std::error_code ec;
+@@ -306,6 +331,19 @@ int main(int argc, char** argv) {
+         line += (i > 1 ? " " : "") + std::string(args[i]);
+     }
+     Say("mh4n-switch: args: %s\n", line.c_str());
++    // S7-02: the folders the renderer writes into (screenshots, the cache of pipelines and of SPIR-V, the present log), made here
++    // with mkdir: a value is a path relative to sdmc:/ as every other path of the entry.
++    for (std::size_t i = 1; i + 1 < args.size(); ++i) {
++        const bool folder = std::strcmp(args[i], "--shots") == 0 || std::strcmp(args[i], "--pipeline-dir") == 0;
++        const bool file = std::strcmp(args[i], "--present-log") == 0;
++        if (folder || file) {
++            std::string path = args[i + 1];
++            if (file) {
++                path = path.substr(0, path.find_last_of('/') == std::string::npos ? 0 : path.find_last_of('/'));
++            }
++            MakeDirs(path);
++        }
++    }
+ 
+     Say("mh4n-switch: scheduler thread pinned to core %d: %s\n", mh4n::kHorizonSchedulerCore,
+                 mh4n::PinThisThreadToSchedulerCore() ? "yes" : "NO (the process may not use it)");
