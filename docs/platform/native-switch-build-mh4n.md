@@ -193,3 +193,7 @@ Hicieron falta cuatro parches nuevos, por fallas que sólo da la consola ([troub
 - `view/send/dekopon-game.nro`: `9637cffb…`, con `0036` y `0056`–`0058`.
 
 `g1` sigue siendo el de S7-02. Los tres hay que recompilarlos con la serie completa (pendiente de S7-04).
+
+**Después de la sesión (E99):** `0059` arregla la cuenta de la lista de *pipelines*, con su prueba en `tests/gpu_pipeline_test.cpp`. Esa prueba se compila y corre en la imagen de la PC con `MH4N_TESTS=ON`, clang 19 y libc++, en `mh4g-s7pc:/w/build-tests` (objetivo `gpu_pipeline_test`; `VK_ICD_FILENAMES=/usr/share/vulkan/icd.d/lvp_icd.json` para los casos con Vulkan). El caso `a_forced_miss…` falla con lavapipe aun sin la serie nueva: la caché del *driver* no deja archivo.
+
+Los NRO con la serie completa (`0001`–`0059`, 36 parches) están en `artifacts/S7-04b-20261129/`: `g1` es `ce13a324…`, `g1rt` es `a5ea1c54…` y `view` es `6f196995…`, todos con 0 avisos.

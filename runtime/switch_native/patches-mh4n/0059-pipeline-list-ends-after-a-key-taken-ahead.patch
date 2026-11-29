@@ -1,0 +1,131 @@
+S7-04 / 0059 (new in this folder): the pipeline list ends, and WaitIdle wakes, when its last keys were taken ahead by a draw.
+A key of the start-up list that a draw asks for before a worker reaches it (NoteWanted, QueueUrgent) is queued again in the urgent
+queue, and its copy stays in the list's queue. The worker that later takes that copy finds the key built and goes on (`continue`),
+and that path did not update the pending count (NotePending), check whether the list was done, or wake WaitIdle (done_cv_). When
+such copies were the last keys taken, the list never ended: pipeline_progress said pending N and compiling for good (the app's plate,
+and our status line: on the console with --render-thread on, "pipelines pending 4 (list 17/21, compiling)" for the whole run, E98),
+the line "the list is compiled" never came, and a WaitIdle waiting then (--warm at start, the tests) would have slept until the next
+build. The skip path now does what a build's end does: NotePending, the list's end (ReportListIfDone, the old inline check made a
+function), done_cv_. tests/gpu_pipeline_test.cpp gets the case "pipeline/a_listed_key_a_draw_takes_ahead_still_lets_the_list_end",
+which failed before the change (pending 1, compiling, no line) and passes after it. The rest of gpu_pipeline_test on the PC image
+with lavapipe: 13 of 14 pass; "a_forced_miss_draws_the_same_image_through_the_ubershader_and_the_cache_round_trips" fails with and
+without this change (the driver's blob file on lavapipe), a separate matter.
+Section 7: caching_provider.cpp and gpu_pipeline_test.cpp are files of khorne-hub's mh4n/ tree. The tree built from this folder is a
+MODIFIED version of his material, under GPL-3.0-or-later with the additional terms of section 7 (ADDITIONAL-TERMS in this folder): it
+is not the official version and it is not made or endorsed by khorne-hub. Checklist: README.md.
+
+--- a/native/src/gpu/pipeline/caching_provider.cpp
++++ b/native/src/gpu/pipeline/caching_provider.cpp
+@@ -284,6 +284,8 @@
+     // background_limit_ list builds run); a fallback only while no other fallback is being built (the ubershader is by
+     // far the largest build, and some drivers take a gigabyte or more for one). False: nothing a worker may take now.
+     bool TakeNext(PipelineKey& key, bool& from_list);
++    // (MH4 Genesis S7-04) mutex_ held: once nothing is queued or being built, the list is done (said once).
++    void ReportListIfDone();
+     bool HasWork() const;
+     // (1.0.2) Whether fallbacks are built before a draw needs one: only when draws are drawn with them (--pipeline-wait,
+     // --deterministic, MH4N_PIPELINE_FALLBACK, --force-ubershader). By default a draw without its own pipeline is left
+@@ -884,6 +886,12 @@
+         }
+         const auto it = table_.find(key);
+         if (it == table_.end() || it->second.state != State::Queued) {
++            // (MH4 Genesis S7-04) A key a draw asked for ahead was built from the urgent queue and left its copy in the list's
++            // queue: taking that copy is the last step for it, so the count, the list's end and WaitIdle are seen to as after a
++            // build. Without this a list whose last keys were taken ahead said pending and compiling for good (E98).
++            NotePending();
++            ReportListIfDone();
++            done_cv_.notify_all();
+             continue;  // built meanwhile (the renderer took it over, or it was queued twice)
+         }
+         Entry& e = it->second;
+@@ -921,16 +929,20 @@
+             work_cv_.notify_one();  // the background queue may go on
+             CheckMapEntries(lock);
+         }
+-        if (!precompile_reported_ && urgent_.empty() && background_.empty() && building_ == 0) {
+-            precompile_reported_ = true;
+-            pipeline_progress::g_compiling.store(false, std::memory_order_relaxed);
+-            MH4N_LOG(Info, kLog, "the list is compiled ({} keys built on workers, {} failed, {:.0f} ms after the start)",
+-                     stats_.precompiled, precompile_failures_, MsSince(start_));
+-        }
++        ReportListIfDone();
+         done_cv_.notify_all();
+     }
+ }
+ 
++void CachingProvider::ReportListIfDone() {
++    if (!precompile_reported_ && urgent_.empty() && background_.empty() && building_ == 0) {
++        precompile_reported_ = true;
++        pipeline_progress::g_compiling.store(false, std::memory_order_relaxed);
++        MH4N_LOG(Info, kLog, "the list is compiled ({} keys built on workers, {} failed, {:.0f} ms after the start)",
++                 stats_.precompiled, precompile_failures_, MsSince(start_));
++    }
++}
++
+ void CachingProvider::Saver() {
+     std::unique_lock lock(mutex_);
+     while (!stop_) {
+--- a/native/tests/gpu_pipeline_test.cpp
++++ b/native/tests/gpu_pipeline_test.cpp
+@@ -35,6 +35,7 @@
+ #include "gpu/pipeline/files.h"
+ #include "gpu/pipeline/key_codec.h"
+ #include "mh4n/log.h"
++#include "mh4n/pipeline_progress.h"
+ #include "support/vulkan_device.h"
+ 
+ using namespace mh4n;
+@@ -599,6 +600,53 @@
+     CHECK(last_progress->find("the list not compiled yet") != std::string::npos);
+ }
+ 
++// (MH4 Genesis S7-04) A key of the list that a draw asks for before a worker reaches it goes to the urgent queue, and its copy
++// stays in the list's queue; the worker that later takes that copy finds the key built and goes on. The list still ends then:
++// nothing is left pending, "compiling" goes off, and the line "the list is compiled" is there. On the console (E98, with
++// --render-thread on) such copies were the last keys taken, and the status line said 4 pending, compiling, for the whole run.
++TEST_CASE("pipeline/a_listed_key_a_draw_takes_ahead_still_lets_the_list_end") {
++    TempDir dir;
++    {
++        FakeHost fake;
++        pipeline::CachingOptions options = NoFiles();
++        options.folder = dir.path;
++        options.driver_cache = false;
++        auto provider = pipeline::MakeCachingProvider(fake.Host(), options);
++        for (int use = 0; use < 3; ++use) {
++            for (u32 k = 1; k <= 3; ++k) REQUIRE(provider->Lookup(SpecialisedKey(k)).ok());
++            pipeline::WaitIdle(*provider);
++        }
++        REQUIRE(provider->Lookup(SpecialisedKey(4)).ok());  // drawn once: the list's last key
++        pipeline::WaitIdle(*provider);
++    }  // (the list written as the provider goes)
++    std::vector<std::string> lines;
++    std::mutex lines_mutex;
++    SetLogSink([&](const LogRecord& r) {
++        std::lock_guard lock(lines_mutex);
++        lines.emplace_back(r.message);
++    });
++    {
++        FakeHost fake;
++        fake.specialised_ms = 200;  // (the worker is on the list's first keys when the draw comes)
++        pipeline::CachingOptions options = NoFiles(1);  // (one worker: the list's keys in their order)
++        options.folder = dir.path;
++        options.driver_cache = false;
++        auto provider = pipeline::MakeCachingProvider(fake.Host(), options);
++        std::this_thread::sleep_for(std::chrono::milliseconds(50));
++        REQUIRE(provider->Lookup(SpecialisedKey(4)).ok());  // to the urgent queue; its copy stays in the list's
++        pipeline::WaitIdle(*provider);
++        CHECK(fake.CountOf(SpecialisedKey(4)) == 1);
++        const pipeline_progress::State progress = pipeline_progress::Get();
++        CHECK(progress.pending == 0);
++        CHECK_FALSE(progress.compiling);
++    }
++    SetLogSink({});
++    std::lock_guard lock(lines_mutex);
++    CHECK(std::count_if(lines.begin(), lines.end(), [](const std::string& l) {
++              return l.find("the list is compiled (") != std::string::npos;
++          }) == 1);
++}
++
+ TEST_CASE("pipeline/the_spirv_store_round_trips_and_is_offered_to_the_builder") {
+     TempDir dir;
+     const native::ShaderTextHash h1 = native::HashShaderText("void main() {}", native::ShaderStage::Fragment);

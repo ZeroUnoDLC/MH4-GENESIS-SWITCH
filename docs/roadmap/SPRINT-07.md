@@ -12,13 +12,14 @@ El híbrido sigue siendo la versión jugable y el NRO de producción, hasta que 
 
 ## Encargo para copiar ahora
 
-> **Agente, en la PC: S7-05**, salvo que el director elija otro orden. Antes de la primera A/B quedan cuatro pendientes de S7-04:
-> 1. recompilar `g1` y `g1rt` con la serie completa (`0036`–`0058`);
-> 2. revisar las 11 capturas de la SD;
-> 3. los *underruns* del audio en el título con el *renderer* (12 en el núcleo 2, 6 con `--render-thread on`);
-> 4. la lista de *pipelines* que se atasca con `--render-thread on`.
+> **Agente, en la PC: S7-05** (el director eligió A el 29 de noviembre: primero cerrar los pendientes de S7-04 y después S7-05). Los pendientes, según E99:
+> - **cerrados:**
+>   - los NRO recompilados con la serie completa (`artifacts/S7-04b-20261129/`);
+>   - las capturas revisadas;
+>   - la lista atascada, arreglada en `0059`, con su prueba;
+> - **los *underruns***: se miden en la próxima sesión de consola, sin recompilar. Es `view` con `--audio-print 300`, con y sin `--render-thread on`, y con `--audio-latency 80`.
 >
-> La próxima sesión de consola junta la primera A/B de S7-05 con lo que haga falta de estos puntos.
+> La próxima sesión de consola junta esa medida con la primera A/B de S7-05.
 
 ## Cola de ejecución
 

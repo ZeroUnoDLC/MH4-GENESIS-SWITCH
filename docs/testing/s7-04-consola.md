@@ -186,7 +186,7 @@ Una sola sesión, del paso 0 al 7, con la consola de E06 en portátil y conectad
 
 **Criterio de S7-04: se cumple.** Los hashes de E92 en el control, los contadores de audio sin cortes en el título, el volcado de entrada con cada botón, y el título en el panel y en las capturas.
 
-**Pendiente:**
-- los *underruns* del título con el *renderer* en el núcleo 2;
-- la lista atascada con `--render-thread on`;
-- recompilar `g1` y `g1rt` con la serie completa.
+**Pendientes**, revisados en la PC el mismo día (E99):
+- **los *underruns*:** no se sabe en qué momento caen, porque las corridas de la imagen no llevaban `--audio-print`. Se miden en la próxima sesión;
+- **la lista atascada con `--render-thread on`:** era un error de cuenta, ya arreglado en `0059`;
+- **los NRO:** recompilados con la serie completa, en `artifacts/S7-04b-20261129/`. `g1` es `ce13a324…`, `g1rt` es `a5ea1c54…` y `view` es `6f196995…`.
