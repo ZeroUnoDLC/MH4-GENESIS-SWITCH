@@ -43,7 +43,12 @@ cp build/switch-s606/arena_probe.nro artifacts/S6-06-20261128/send/dekopon-game.
 sha256sum artifacts/S6-06-20261128/arena_probe.nro
 ```
 
-Resultado: 0 avisos con `-Wall -Wextra -Wpedantic`. `arena_probe.nro` mide 243 909 bytes, con SHA-256 `ba9e69082f190f4809a0d7b13e02cc6ce08565081cdbbc9d9a5c30266c59c0bb`; es el NRO con el tope de T2 en 4000. La copia que se envía es `artifacts/S6-06-20261128/send/dekopon-game.nro`, con el mismo hash (todo NRO que llega a la consola se llama así para pisar el anterior en la SD).
+Resultado: 0 avisos con `-Wall -Wextra -Wpedantic`. `arena_probe.nro` mide 243 909 bytes, con SHA-256 `1ed55b987a8ad143c98590a6cc5c6a1016db5e9477cb8b5e4d8863db15be5953`. Es el NRO con el tope de T2 en 4000 y con el respaldo puesto en cero al crearlo, el que pasó en la consola (E90).
+
+**Lo que encontró la primera corrida en la consola** (NRO `ba9e6908`, 29 de noviembre). T1 falló, con 10 580 páginas que no leían cero después de un `Commit` y 335 sin limpiar después de un `Decommit`; las demás pruebas pasaron.
+- **La causa:** `aligned_alloc` no pone la memoria en cero, y hbloader reutiliza el mismo *heap* entre un NRO y otro, así que el respaldo arrancaba con restos de hbmenu. `Decommit` sólo limpia lo que llegó a estar comprometido.
+- **Por qué la PC no lo vio:** la prueba de la lógica usaba un respaldo de `calloc`.
+- **El arreglo:** un `memset` del respaldo entero al crearlo, que tarda 66 ms para 384 MiB, en la sonda y en el anfitrión de S6-09 (`0031`). La copia que se envía es `artifacts/S6-06-20261128/send/dekopon-game.nro`, con el mismo hash (todo NRO que llega a la consola se llama así para pisar el anterior en la SD).
 
 La lógica pura (mapa de desplazamientos, tramos, secuencia aleatoria, estadísticas y `Commit`/`Decommit` contra un respaldo falso que aplica las reglas del kernel) se prueba en la PC, sin Horizon:
 

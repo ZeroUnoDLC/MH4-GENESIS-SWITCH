@@ -18,9 +18,15 @@ SHA-256 (los de `SHA256SUMS` de cada carpeta; el NRO y su copia `send/` son el m
 
 | NRO | Tamaño | SHA-256 |
 |---|---|---|
-| `svc` | 4 393 157 B | `615c616eb6a19e2630ad514fe0f6131b8acfde69e355104d9cd595eff1986d9b` |
-| `g1` (determinista) | 120 629 445 B | `ee6b6b51fe06b9f356ef686d4c2fb9da0404876d25238801efa575ce62b51c4c` |
-| `g1-rt` (tiempo real) | 120 182 981 B | `4d19c323690ce57b5438b6d1f40f131770b07d8e65e3779d10e11715af2262f6` |
+| `svc` | 4 393 157 B | `74a3bd43a1d43df5c58165f6f79d702f322e07cbd3e00876ee01d08b72388903` |
+| `g1` (determinista) | 120 617 157 B | `698b6271bda0c80622d8b4c3d9170c29d7528e8022feaf662ef3f88b298da228` |
+| `g1-rt` (tiempo real) | 120 174 789 B | `161a403dbba8ad3a919d8dd7be20c0d9e76acd50d3a88c29662632f8847f45fa` |
+
+Son los NRO que corrieron en la sesión del 29 de noviembre (E92), con los dos arreglos que salieron de ella:
+- **El respaldo de la arena se pone en cero al crearlo** (`0031`). `aligned_alloc` no pone la memoria en cero, y hbloader reutiliza el mismo *heap* entre NRO, así que un `Commit` nuevo leía restos de programas anteriores.
+- **`--fresh-user` copia con `dirent` y `stdio`** (`0030`). `std::filesystem::copy` fallaba en la SD con `File exists`, aun con un destino que no existía.
+
+En la sesión, cada corrida usó una carpeta de usuario propia (`user-a`, `user-b`, `user-c`, `user-d`); el borrado de una carpeta existente con `RemoveTree` todavía no se probó en la consola.
 
 `.text` del ELF: 2,3 MB (`svc`), 115,8 MB (`g1`), 115,3 MB (`g1-rt`); el código del juego solo son 113,5 MB y 113,0 MB. Compilar el C del juego con devkitA64 tardó 374 s (`g1`) y 264 s (`g1-rt`) con 14 trabajos; enlazar cada NRO, 50 a 90 s. 0 avisos en todo.
 
