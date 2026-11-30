@@ -22,7 +22,8 @@
 # whose sequence is a multiple of DUMP_KEEP are kept: with DUMP_EVERY=1, two runs dump the same frames), STATS_FROM (the
 # game frame from which the closing line takes its medians) and MH4N_SCREEN_WAIT (=1: the display waits for the GPU's
 # picture of each screen instead of showing the last one again, so that the pictures do not depend on the GPU's timing)
-# for run and png; and
+# and MH4N_GPU_COUNTERS (=N: every N top-screen VBlanks, 4u-native's renderer logs its frame counters, and it times its parts
+# only then: display_mem.cpp) for run and png; and
 #   VIEW=a tools/s7_view_pc.sh compare b   # the shots and the composed dumps of /w/a and /w/b of the same name: pixels that
 #                                          # differ per file (counts only), into /out/compare-a-b.txt
 set -euo pipefail
@@ -34,7 +35,7 @@ if [ -z "${INSIDE:-}" ]; then
     case "$stage" in
         probe|run|png|compare) ;;
         all) for s in probe run png; do "$0" "$s" "${2:-}"; done; exit 0 ;;
-        *) sed -n '2,27p' "$0"; exit 2 ;;
+        *) sed -n '2,28p' "$0"; exit 2 ;;
     esac
     out=${OUT:-artifacts/S7-02-20261129/pc-view}
     mkdir -p "$out"
@@ -42,7 +43,7 @@ if [ -z "${INSIDE:-}" ]; then
         -e INPUT_FILE="${INPUT_FILE:-/s609/g1-inputs/G1.txt}" -e SHOT_EVERY="${SHOT_EVERY:-f100}" \
         -e SCALE="${SCALE:-}" -e EXTRA_ARGS="${EXTRA_ARGS:-}" -e VIEW="${VIEW:-view}" -e OTHER="${2:-}" \
         -e DUMP_EVERY="${DUMP_EVERY:-30}" -e DUMP_KEEP="${DUMP_KEEP:-}" -e STATS_FROM="${STATS_FROM:-0}" \
-        -e MH4N_SCREEN_WAIT="${MH4N_SCREEN_WAIT:-}" \
+        -e MH4N_SCREEN_WAIT="${MH4N_SCREEN_WAIT:-}" -e MH4N_GPU_COUNTERS="${MH4N_GPU_COUNTERS:-}" \
         -v mh4g-s7pc:/w -v mh4g-s7:/s7:ro -v mh4g-s609:/s609:ro \
         -v "$PWD":/mh4g:ro -v "$PWD/$out":/out "$IMG_PC" bash /mh4g/tools/s7_view_pc.sh "$stage"
     exit 0
