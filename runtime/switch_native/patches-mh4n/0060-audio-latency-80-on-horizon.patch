@@ -3,7 +3,7 @@ On the console, with the 40 ms default, G1 to the title gave 12 underruns (the s
 fits audio that comes in bursts, not proven), each a cut until the stream fills to the target again; --render-thread on took
 them to 8, and --audio-latency 80 to 0 over 2.5 minutes, one run of each (E101). In the village at 3x, 80 ms did NOT help:
 5 underruns between frames 2400 and 5400 with 40 ms (B2) and 5 with 80 (C1, E104). 80 ms adds 40 ms of audio latency; whether
-it can be noticed was not judged (the comment in the code, "which this game does not show", is an unverified claim).
+it can be noticed was not judged (the comment in the code says so; its first text claimed the game does not show it, unverified).
 --audio-latency still chooses; its help text (stream_factory.cpp) still
 says "default 40", the default of every other build. The overflow mark (kOverflowFrames, 200 ms) stays above it.
 Section 7: audio_out.h is a file of khorne-hub's mh4n/ tree. The tree built from this folder is a MODIFIED version of his
@@ -17,9 +17,9 @@ official version and it is not made or endorsed by khorne-hub. Checklist: README
  
  inline constexpr std::size_t kRingFrames = 8192;     // about 250 ms; a power of two
 +#if defined(__SWITCH__)
-+// (MH4 Genesis S7-05, E101) On the Switch the game's audio reaches the stream in bursts, and 40 ms ran dry between them:
-+// 12 underruns in G1 to the title, each a cut until the stream filled again. 80 ms gave none (and 40 ms more of latency,
-+// which this game does not show). --audio-latency still chooses.
++// (MH4 Genesis S7-05, E101, E104) On the Switch, G1 to the title gave 12 underruns with 40 ms and none with 80, one run of each:
++// it fits audio that comes in bursts, not proven. In the village at 3x, 80 ms did not help (5 underruns with each). It adds
++// 40 ms of latency; whether it can be noticed was never judged. --audio-latency still chooses.
 +inline constexpr u32 kDefaultLatencyMs = 80;
 +#else
  inline constexpr u32 kDefaultLatencyMs = 40;         // the target fill: first guess

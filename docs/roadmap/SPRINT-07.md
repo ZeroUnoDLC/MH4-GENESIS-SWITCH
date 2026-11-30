@@ -39,10 +39,10 @@ El híbrido sigue siendo la versión jugable y el NRO de producción, hasta que 
 >   - **la mejor:** `--screens-zero-copy on` con `--render-thread on` y sin capturas: 23,1 cuadros/s. El director vio bien la imagen y oyó bien el audio. La misma configuración con `off` dio 17,8;
 >   - **`0061` sigue apagado por defecto:** con el *renderer* en el hilo principal, el director vio fallas de imagen que no están explicadas;
 >   - **el audio:** los cortes con repeticiones también ocurren sin `0061`, y los contadores no los detectan.
-> - **Agente, en la PC, lo próximo:**
->   1. la falla de imagen de `0061` sin el hilo del *renderer*, y los ~20 cuadros presentados por segundo;
->   2. los cortes y las repeticiones del audio, con una medida que los detecte;
->   3. corregir el período de la GPU en el nativo, y registrar los relojes y la CPU por tramo, para no volver a comparar unidades distintas;
+> - **Agente, en la PC (el 30 de noviembre, el director eligió arreglar primero las mediciones):**
+>   1. **hecho en la PC (E105), falta la consola:** `0062` corrige y mide en cada corrida el período de la GPU, y registra los relojes y la CPU por segundo. `0063` graba el audio en dos puntos, cuenta eventos del DSP y trae un detector. `tools/s7_console_summary.sh` resume los registros y avisa cuando dos corridas no miden un solo cambio;
+>   2. **director, en la consola:** la [sesión 3](../testing/s7-05-consola-3.md), ~15 min. Mide el reloj de la GPU, graba las repeticiones del audio, describe la falla de imagen de `0061` y repite C3;
+>   3. después, la falla de imagen de `0061` sin el hilo del *renderer*, y los ~20 cuadros presentados por segundo;
 >   4. con esos datos, volver a ordenar las mejoras de S7-05.
 > - **Regla de medición:** el audio y el ritmo se miden sin `--shots`.
 

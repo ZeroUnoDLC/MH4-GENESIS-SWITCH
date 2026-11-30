@@ -1,0 +1,187 @@
+#!/usr/bin/env bash
+# S7-05: a summary of the native runner's console logs (nxlink -s), from their `view:` and `AUDIO` lines, over a window of game frames.
+# bash and awk only (Git Bash on Windows). It only reads the logs, which are private (artifacts/): do not copy its output of a
+# log's own lines into the repository.
+#
+#   tools/s7_console_summary.sh [--from FRAME] [--to FRAME] LOG...     # default: from game frame 2400 to the end (the village of G2)
+#
+# What it gives for each log, and how (the formulas of E104):
+#   - the options that change what is measured (--shots, --screens-zero-copy, --render-thread, --scale), from the `args:` line, and
+#     the audio's target (from its own line: its default changed in patch 0060). After the logs, for each pair: what differs among
+#     those and "other" (the rest of the `args:` line, such as the route or --pipeline-wait). A pair that differs in more than one
+#     does not compare one change. The NRO is NOT in the logs, nor is how warm the pipeline cache was: check both by hand;
+#   - the game's frames a second: the frames between the window's first and last `view:` lines over their time, and the p5, p50
+#     and p95 of the lines' own rates (of each second);
+#   - the GPU's milliseconds a frame, p50 and p95. NROs before patch 0062 have no gpu_ns_per_tick field and take NVK's tick as 1 ns:
+#     their times are RAW, and here also come multiplied by 1.6276 (614.4 MHz, E51 and E104; not measured in those runs). With the
+#     field they are already in the period it says and are never multiplied;
+#   - presented and dropped pictures a second, and the CPU of each thread and the clocks when the lines have them;
+#   - the audio's underruns, overflows and dropped frames INSIDE the window: between the last AUDIO line at or before its start and
+#     the last one in it (it says which). Nothing when no AUDIO line is there before it;
+#   - the end lines of the run, labelled WHOLE RUN: they include the boot and the loads, so they are not the window's.
+# A run with --shots disturbs its own timing and audio (E104): it is said, and such logs are not for measuring.
+set -euo pipefail
+
+from=2400 to=999999999 logs=()
+while [ $# -gt 0 ]; do
+    case "$1" in
+        --from) from=${2:?--from FRAME}; shift 2 ;;
+        --to) to=${2:?--to FRAME}; shift 2 ;;
+        -h|--help) sed -n '2,24p' "$0"; exit 0 ;;
+        -*) echo "unknown option $1" >&2; exit 2 ;;
+        *) logs+=("$1"); shift ;;
+    esac
+done
+[ ${#logs[@]} -gt 0 ] || { sed -n '2,24p' "$0"; exit 2; }
+for f in "${logs[@]}"; do [ -r "$f" ] || { echo "cannot read $f" >&2; exit 2; }; done
+case "$from$to" in *[!0-9]*) echo "--from and --to take game frame numbers" >&2; exit 2 ;; esac
+
+awk -v from="$from" -v to="$to" '
+function name_of(path,  n, parts) { gsub(/\\/, "/", path); n = split(path, parts, "/"); sub(/\.(log|txt)$/, "", parts[n]); return parts[n] }
+
+# the number after "key=" in the line, or "" (n/a, or no such key)
+function field(line, key,  at, rest) {
+    at = index(line, key "=")
+    if (!at) return ""
+    rest = substr(line, at + length(key) + 1)
+    return match(rest, /^[+-]?[0-9]+(\.[0-9]+)?/) ? substr(rest, RSTART, RLENGTH) + 0 : ""
+}
+
+# adds a value to a list of this log (list names: fps gpu sched render)
+function add(list, value) { count[f, list]++; values[f, list, count[f, list]] = value }
+
+# sorts the list of log i into s[1..n] and returns n
+function sorted(i, list,  n, j, k, v) {
+    n = count[i, list] + 0
+    for (j = 1; j <= n; j++) {
+        v = values[i, list, j]
+        for (k = j - 1; k >= 1 && s[k] > v; k--) s[k + 1] = s[k]
+        s[k + 1] = v
+    }
+    return n
+}
+function p5(n) { return s[int(n * 0.05) + 1] }
+function p50(n) { return s[int((n + 1) / 2)] }
+function p95(n,  k) { k = int(n * 0.95); return s[k < 1 ? 1 : k] }
+
+function option_of(i, key) { return (i SUBSEP key) in option ? option[i, key] : "?" }
+function range(i, key) { return (i SUBSEP key "_min") in clock ? sprintf("%.1f to %.1f", clock[i, key "_min"], clock[i, key "_max"]) : "n/a" }
+function span(i, key, value) {
+    if (!((i SUBSEP key "_min") in clock) || value < clock[i, key "_min"]) clock[i, key "_min"] = value
+    if (!((i SUBSEP key "_max") in clock) || value > clock[i, key "_max"]) clock[i, key "_max"] = value
+}
+
+FNR == 1 { f++; name[f] = name_of(FILENAME) }
+{ sub(/\r$/, "") }
+
+/mh4n-switch: args: / {
+    args = " " substr($0, index($0, "args: ") + 6) " "
+    option[f, "shots"] = index(args, " --shots ") ? "yes" : "no"
+    option[f, "zero-copy"] = match(args, / --screens-zero-copy [a-z]+ /) ? substr(args, RSTART + 21, RLENGTH - 22) : "off"
+    option[f, "render-thread"] = match(args, / --render-thread [a-z]+ /) ? substr(args, RSTART + 17, RLENGTH - 18) : "off"
+    option[f, "scale"] = match(args, / --scale [0-9]+ /) ? substr(args, RSTART + 9, RLENGTH - 10) : "1"
+    other = args
+    gsub(/ --(shots|shot-every|screens-zero-copy|render-thread|render-queue|scale|audio-latency|audio-record) [^ ]+/, "", other)
+    option[f, "other"] = other
+}
+
+/stream sink: target [0-9]+ ms/ { match($0, /target [0-9]+ ms/); option[f, "audio-target"] = substr($0, RSTART + 7, RLENGTH - 7) }
+
+/^view: t=/ {
+    frame = $6 + 0
+    if (frame < from || frame > to) next
+    t = substr($2, 3) + 0
+    if (!(f in lines)) { t_first[f] = t; frame_first[f] = frame }
+    lines[f]++; t_last[f] = t; frame_last[f] = frame
+    add("fps", $8 + 0)
+    presented[f] += substr($10, 2) + 0
+    for (i = 11; i <= NF; i++) {
+        if ($i == "dropped") dropped[f] += substr($(i + 1), 2) + 0
+        if ($i == "GPU" && $(i + 2) == "ms/frame,") add("gpu", $(i + 1) + 0)
+    }
+    if (index($0, "gpu_ns_per_tick=")) {
+        with_period[f]++
+        period = field($0, "gpu_ns_per_tick")
+        if (period != "") { if (!((f SUBSEP "p") in used)) used[f, "p"] = period; else if (used[f, "p"] != period) mixed[f] = 1 }
+    }
+    v = field($0, "sched_cpu"); if (v != "") add("sched", v)
+    v = field($0, "render_cpu"); if (v != "") add("render", v)
+    if (match($0, /clk=[0-9.]+\/[0-9.]+\/[0-9.]+ MHz/)) {
+        split(substr($0, RSTART + 4, RLENGTH - 8), mhz, "/")
+        span(f, "cpu", mhz[1] + 0); span(f, "gpu", mhz[2] + 0); span(f, "mem", mhz[3] + 0)
+    }
+    dsp_lines = split("dry refill loop again", dsp_names, " ")
+    for (i = 1; i <= dsp_lines; i++) { v = field($0, "dsp_" dsp_names[i]); if (v != "") { dsp[f, dsp_names[i]] += v; has_dsp[f] = 1 } }
+    next
+}
+
+/^AUDIO f=[0-9]+ / {
+    frame = field($0, "f")
+    if (frame <= from) { base_frame[f] = frame; base_line[f] = $0 }
+    if (frame >= from && frame <= to) { end_frame[f] = frame; end_line[f] = $0 }
+}
+
+/GPU clock check:/ { clock_check[f] = clock_check[f] "\n      " substr($0, index($0, "GPU clock check:")); if (/MORE THAN 1 %/) clock_bad[f] = 1 }
+/scheduler thread CPU / || /^view: end:/ || /mh4n-switch: audio: stream queued/ || /mh4n-switch: audio: .*device late/ ||
+/events of the sources, whole run/ || /^EXIT status=/ || /--audio-record: .*\.(wav|txt):/ { whole[f] = whole[f] "\n      " $0 }
+
+END {
+    for (i = 1; i <= f; i++) {
+        printf "== %s\n", name[i]
+        printf "   options: shots=%s, screens-zero-copy=%s, render-thread=%s, scale=%s, audio target=%s%s\n", option_of(i, "shots"),
+            option_of(i, "zero-copy"), option_of(i, "render-thread"), option_of(i, "scale"), option_of(i, "audio-target"),
+            (option_of(i, "shots") == "?" ? " (no args: line in this log)" : "")
+        if (option_of(i, "shots") == "yes") print "   WARNING: this run took screenshots: they disturb its timing and its audio (E104)"
+        if (!(i in lines)) { printf "   no view: line from game frame %d on: nothing in the window\n", from; continue }
+        seconds = t_last[i] - t_first[i]
+        printf "   window: game frames %d to %d, %d s, %d lines\n", frame_first[i], frame_last[i], seconds, lines[i]
+        n = sorted(i, "fps")
+        rate = seconds > 0 ? sprintf("%.1f", (frame_last[i] - frame_first[i]) / seconds) : "n/a (one line)"
+        printf "   game: %s frames/s (frames over time); of each second p5 %.1f, p50 %.1f, p95 %.1f\n", rate, p5(n), p50(n), p95(n)
+
+        n = sorted(i, "gpu")
+        if (!n) print "   GPU: not in these lines"
+        else if (!(i in with_period)) {
+            printf "   GPU: RAW p50 %.1f ms, p95 %.1f ms a frame (no gpu_ns_per_tick: NVK counted as 1 ns a tick); x 1.6276: p50 %.1f ms, p95 %.1f ms\n",
+                p50(n), p95(n), p50(n) * 1.6276, p95(n) * 1.6276
+        } else if (with_period[i] != lines[i] || (i in mixed)) {
+            printf "   GPU: p50 %.1f ms, p95 %.1f ms, but the lines of this log do NOT all have one period: the unit is not known\n", p50(n), p95(n)
+        } else if (!((i SUBSEP "p") in used)) {
+            printf "   GPU: p50 %.1f ms, p95 %.1f ms, but gpu_ns_per_tick is n/a: the unit is not known\n", p50(n), p95(n)
+        } else {
+            printf "   GPU: p50 %.1f ms, p95 %.1f ms a frame (already in the %.4f ns a tick the log says; not multiplied)\n", p50(n), p95(n), used[i, "p"]
+        }
+        if (i in clock_check) {
+            printf "   GPU clock check:%s%s\n", clock_check[i], (i in clock_bad) ? "\n      WARNING: the period used is more than 1 % off the measured one: the GPU times above have the wrong unit" : ""
+        }
+        printf "   screen: %.1f presented/s, %.1f dropped/s\n", presented[i] / lines[i], dropped[i] / lines[i]
+        n = sorted(i, "sched")
+        if (n) printf "   CPU of the scheduler thread, ms a game frame: p50 %.1f, p95 %.1f", p50(n), p95(n)
+        else printf "   CPU per second: not in these lines (the end line below is of the whole run)"
+        n = sorted(i, "render")
+        if (n) printf "; of the renderer thread: p50 %.1f, p95 %.1f\n", p50(n), p95(n)
+        else print ""
+        if ((i SUBSEP "gpu_min") in clock) printf "   clocks, MHz (least to most): CPU %s, GPU %s, memory %s\n", range(i, "cpu"), range(i, "gpu"), range(i, "mem")
+        else print "   clocks: not in these lines"
+
+        if ((i in base_line) && (i in end_line) && end_frame[i] > base_frame[i]) {
+            printf "   audio in the window (AUDIO lines of frames %d to %d): underruns %d, overflows %d, dropped frames %d\n", base_frame[i], end_frame[i],
+                field(end_line[i], "underruns") - field(base_line[i], "underruns"), field(end_line[i], "overflows") - field(base_line[i], "overflows"),
+                field(end_line[i], "dropped") - field(base_line[i], "dropped")
+        } else print "   audio in the window: n/a (it needs an AUDIO line at or before its start and one after: --audio-print)"
+        if (i in has_dsp) printf "   DSP sources in the window: ran dry %d, refilled a frame late %d, loops again %d, same buffer again %d (what they mean: mh4n/dsp_counters.h)\n",
+            dsp[i, "dry"], dsp[i, "refill"], dsp[i, "loop"], dsp[i, "again"]
+        printf "   WHOLE RUN (the boot and the loads too, not the window):%s\n", (i in whole) ? whole[i] : " no end lines in this log"
+    }
+    if (f > 1) print "NOTE: the logs do not say which NRO ran nor how warm the pipeline cache was: check both before comparing"
+    n_keys = split("shots zero-copy render-thread scale audio-target other", keys, " ")
+    for (i = 1; i <= f; i++) for (j = i + 1; j <= f; j++) {
+        differ = 0; which = ""
+        for (k = 1; k <= n_keys; k++) if (option_of(i, keys[k]) != option_of(j, keys[k])) { differ++; which = which (which == "" ? "" : ", ") keys[k] }
+        if (differ > 1) printf "WARNING: %s and %s differ in %d of these options (%s): their difference is not the effect of one of them\n", name[i], name[j], differ, which
+        else printf "NOTE: %s and %s differ in %s\n", name[i], name[j], differ == 1 ? "only one of these options: " which : "none of these options (a repeat, if the NRO is the same)"
+        if (((i in with_period) ? 1 : 0) != ((j in with_period) ? 1 : 0) && (i in lines) && (j in lines))
+            printf "WARNING: %s and %s give the GPU in different units (RAW and corrected): compare only the corrected values\n", name[i], name[j]
+    }
+}
+' "${logs[@]}"

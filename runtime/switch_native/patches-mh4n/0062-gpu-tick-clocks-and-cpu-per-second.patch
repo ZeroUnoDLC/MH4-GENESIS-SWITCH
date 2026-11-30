@@ -1,0 +1,1366 @@
+S7-05 / 0062 (new in this folder): the GPU times in the right unit, that unit measured on every run, and the clocks and the CPU
+of each second.
+Why (E104). NXVK (NVK on the Switch's Tegra X1) reports timestampPeriod = 1 ns, but its timestamps count at 614.4 MHz, 1.6276 ns a
+tick (E51; the hybrid corrects it in its patch 0005). The native renderer used the driver's value, so every GPU time it gave on
+the console since E97 was 1.628 times too short, and a false comparison with the hybrid was published. Also, the NRO did not log
+the clocks, and its only CPU figure was the average of a whole run, with the boot and the loads in it.
+1. One place decides the period: core::TimestampPeriodUsed (core/policy.h, pure) gives 1e9 / 614.4e6 for NVK (driver id 24, which
+   the console reports: E91) on Horizon while it reports exactly 1, and the reported period for everything else, so that a driver
+   that is fixed is not corrected twice. ProbePhysicalDevice puts it in Capabilities::timestamp_period (MH4N_PASS_TRACE reads it
+   there) and CreateBackend in the public properties of plume's device (VulkanDevice::physicalDeviceProperties), from which plume
+   converts its query results (Backend::FrameGpuTime*, pacing::g_gpu_total_ns, the status line): the vendored plume is not edited.
+   plume converts with 16 bits of fraction: 1.62760 becomes 1.62759, 6 parts in a million less (0.2 us in 33 ms).
+   Backend::Impl::limits keeps the driver's period. One line at start: "rhi: GPU timestamps: the driver says X ns per tick, using
+   Y". The vkprobe NRO's `rhi timestamp_period` is the one used (1.6276 on the console from now on); its `limit.timestampPeriod_ns`
+   is still the driver's.
+2. The tick is measured on every run (sync/tick_rate.h, pure), whatever period is used. HarvestFrames gives TickRate the RAW tick of
+   each frame's Begin mark, which it already read before plume's conversion, and two CPU times (steady_clock) that enclose the
+   moment the GPU wrote it: when the mark was recorded (the GPU runs it later) and when the frame's End was seen to have passed.
+   (A submit hook would not do for the first: it runs after vkQueueSubmit, when the GPU may have begun.) Nothing more is read and
+   nothing waits: two clock reads a frame, on the path and under the lock that record and read frames already. Two samples give
+   the time between the middles of their spans, off by at most half the sum of the two spans, whatever the delays were: 0.33 % with
+   spans of 100 ms and 30 s between them. It is a bound; it leaves out a CPU clock that runs wrong, and a GPU counter whose rate
+   changes in between. The first sample is the shortest span of the first 5 s; the second, at least 30 s later, the one that
+   makes the bound smallest. Nothing is given under 30 s, above 1 % of error or without timestamps: the line says why instead of a
+   number. Counters are masked with timestampValidBits and unwrapped; a sample out of order (a tick that stops, a tick or a CPU
+   time that goes back, a gap in which a short counter could have wrapped unseen) is dropped, and the baseline starts again after
+   it. A tick that jumps ahead in order is not seen. The line, after 60 s of status lines (from the status thread) and at the end,
+   in the log and in view.txt: "GPU clock check: 1.6276 ns/tick measured over 62 s (using 1.6276, driver says 1.0000); off by at
+   most ...", a Warning when the measure is more than 1 % off the period used. With --stats 0 there is only the end line.
+3. The `view:` line keeps its fields and their order and ends with (horizon_display/view_fields.h, pure) gpu_ns_per_tick= (the
+   period used), clk=CPU/GPU/memory MHz, sched_cpu= and render_cpu= (the CPU milliseconds a game frame of the scheduler's and of
+   the renderer's thread in that second; n/a without --render-thread or when no frame was made). The clocks (horizon_clocks.cpp)
+   are read, never set, with clkrst, as the hybrid does (runtime/dekopon/mh4g_clock.cpp): n/a, all three, when any cannot be
+   read, and one Warning if the sessions do not open. The CPU time (mh4n/host_thread_cpu.h) is the thread's own, as the entry
+   reads it at the end (svcGetInfo, ThreadTickCount), taken each second by the status thread: nothing runs on the scheduler
+   thread. Handles: a thread registers itself with an object made and destroyed on it (QueueGpu's thread function; the scheduler
+   thread, which runs the boot steps and the finishers), and Read uses the handle under the lock its destructor takes, so the
+   thread cannot end while its handle is in use and no Read uses it afterwards. Two readings are subtracted only when they are of
+   the same registration. Read from another thread, the count leaves out the slice that is running (Atmosphere's kern_svc_info.cpp
+   adds it only for the calling thread): a value can move between neighbouring seconds, by one slice at most.
+Who else reads the corrected time (found by the reviewer; the first text did not say it): the hooks' steady pacing (MH4U_STEADY or
+steady in mh4u.ini, with pace = vblank; port/src/hooks.cpp, Steady) decides from pacing::g_gpu_total_ns whether the game drops to
+half its rate. With the wrong unit it saw a GPU 1.628 times too fast, so on the console it can now step down sooner. It is OFF by
+default, like pace = vblank, and our runs set neither, so they do not change. The renderer's other reader (AdaptGpuFrames) is
+only used with MH4N_GPU_FRAMES=auto, an environment variable the console does not get.
+sched_cpu is CPU time, not useful work: when the game reaches its own frame cap, its limiter spins for 1 to 2 ms a frame unless
+limiter_sleep is on (off by default), and that counts. Where the game is below its cap, as in the village, it does not spin.
+Verified on the PC (Docker, lavapipe; nothing ran on the console). tests/measure_test.cpp (new), two cases in
+gpu_backend_sync_test and one in gpu_backend_core_test, written before the code and run against stubs. Failures were seen in
+measure_test's first 12 cases, in the sampling case and in the period's. NOT seen to fail first: measure_test's last 3 cases (two
+of host_thread_cpu and the fields of the line; that run aborted before them, because a failed REQUIRE left a thread running), and
+"plume_converts_with_the_period_the_device_holds", which pins how plume takes the period and passed at once. measure_test found a
+real error in the first version: it began the new baseline at the sample out of order, and the measure broke its own bound. Three
+expectations of measure_test itself were wrong and were corrected after the code: a baseline of 55 s (30 is what is promised), a
+bound taken against the true value instead of the measure, and made-up recording times that went back. All 15 cases pass. G2 to
+the village (5400 frames) measured 1.0000 ns/tick, off by at most 0.01 % after 47 s and 0.00 % after 237 s (10,795 frames, no
+restarts); lavapipe's tick is 1 ns. G1 with --render-thread on gave a number in render_cpu and in sched_cpu in each of the 19
+seconds in which the game made frames. Deterministic G1: SVC 083bb72d, IPC 221f8e01, state 3263684a. The `view` NRO builds with
+0 warnings.
+NOT verified: anything on the console. The 614.4 MHz factor there (the first run's own clock check will say), the clocks, the CPU
+times of its threads (svcGetInfo from another thread), the cost of the sampling and the end of its threads. vkprobe_test does not
+compile with or without this patch (Capabilities has a member its list lacks), and gpu_queue_test's case
+"guest_pointer_is_withheld_from_the_renderer_thread" fails with and without it: both are separate matters.
+Section 7: policy.h, policy.cpp, device.cpp, sync/impl.h, sync/sync.h, sync/timestamps.cpp, sync/CMakeLists.txt, queue_gpu.cpp,
+common/CMakeLists.txt, gpu_backend_core_test.cpp and gpu_backend_sync_test.cpp are files of khorne-hub's mh4n/ tree; the others
+are ours (horizon_display is 0054's) or new. The tree built from this folder is a MODIFIED version of his material, under
+GPL-3.0-or-later with the additional terms of section 7 (ADDITIONAL-TERMS in this folder): it is not the official version and it
+is not made or endorsed by khorne-hub. Checklist: README.md.
+
+--- /dev/null
++++ b/native/include/mh4n/host_thread_cpu.h
+@@ -0,0 +1,45 @@
++// The CPU time of the host threads the status line shows, read by another thread (MH4 Genesis S7-05, 0062).
++//
++// A thread names itself with a Registration, made and destroyed on that thread (a local of its main function, or an object the
++// scheduler thread makes and ends). Read() uses the thread's handle under the same lock that the Registration's destructor takes,
++// so the thread cannot end, nor its handle be closed or reused, while a Read uses it; after the destructor no Read does. A thread
++// that ends waits for one Read at most (a kernel call).
++//
++// Linux and Android: the thread's CPU clock (pthread_getcpuclockid). Horizon: svcGetInfo(ThreadTickCount) on the thread's handle,
++// what the runner's entry reads at the end of a run. Read from another thread it counts up to the thread's last switch
++// (Atmosphere's kern_svc_info.cpp adds the running slice only when the caller asks for itself), so a value can be short by the
++// slice in progress, which the next one then includes: over several seconds nothing is lost. Elsewhere: nothing is read.
++#pragma once
++
++#include <optional>
++
++#include "mh4n/types.h"
++
++namespace mh4n::host_thread_cpu {
++
++enum class Role : u32 { Scheduler, Render };
++
++class Registration {
++public:
++    explicit Registration(Role role);  // the calling thread takes the role (the last to take it is the one read)
++    ~Registration();
++    Registration(const Registration&) = delete;
++    Registration& operator=(const Registration&) = delete;
++
++private:
++    Role role_;
++    u64 id_;
++};
++
++struct Reading {
++    u64 ns = 0;  // the CPU time since the thread began
++    u64 id = 0;  // which Registration it is of: two readings can be subtracted only when it is the same
++};
++// Nothing when no thread has the role or its time cannot be read. Any thread.
++std::optional<Reading> Read(Role role);
++
++// The CPU milliseconds a frame between two readings of one thread. Nothing without both, when they are of two threads, when the
++// time went back or when no frame was made.
++std::optional<double> MsPerFrame(const std::optional<Reading>& before, const std::optional<Reading>& now, u64 frames);
++
++}  // namespace mh4n::host_thread_cpu
+--- a/native/src/common/CMakeLists.txt
++++ b/native/src/common/CMakeLists.txt
+@@ -2,6 +2,7 @@
+     SOURCES
+         assert.cpp
+         crc32.cpp
++        host_thread_cpu.cpp
+         log.cpp
+         options.cpp
+         registry.cpp
+--- /dev/null
++++ b/native/src/common/host_thread_cpu.cpp
+@@ -0,0 +1,96 @@
++// The CPU time of the host threads the status line shows (MH4 Genesis S7-05, 0062): see host_thread_cpu.h.
++#if defined(__SWITCH__)
++#include <switch.h>
++#elif defined(__linux__)
++#include <pthread.h>
++#include <time.h>
++#endif
++
++#include <mutex>
++
++#include "mh4n/host_thread_cpu.h"
++
++namespace mh4n::host_thread_cpu {
++
++namespace {
++
++#if defined(__SWITCH__)
++using ThreadHandle = ::Handle;
++ThreadHandle Current() {
++    return threadGetCurHandle();
++}
++std::optional<u64> TimeOf(ThreadHandle handle) {
++    u64 ticks = 0;
++    if (R_FAILED(svcGetInfo(&ticks, InfoType_ThreadTickCount, handle, TickCountInfo_Total))) {
++        return std::nullopt;
++    }
++    return armTicksToNs(ticks);
++}
++#elif defined(__linux__)
++using ThreadHandle = std::optional<clockid_t>;
++ThreadHandle Current() {
++    clockid_t clock{};
++    return pthread_getcpuclockid(pthread_self(), &clock) == 0 ? ThreadHandle(clock) : std::nullopt;
++}
++std::optional<u64> TimeOf(ThreadHandle clock) {
++    timespec t{};
++    if (!clock || clock_gettime(*clock, &t) != 0) {
++        return std::nullopt;
++    }
++    return static_cast<u64>(t.tv_sec) * 1'000'000'000 + static_cast<u64>(t.tv_nsec);
++}
++#else
++using ThreadHandle = int;
++ThreadHandle Current() {
++    return 0;
++}
++std::optional<u64> TimeOf(ThreadHandle) {
++    return std::nullopt;
++}
++#endif
++
++struct Slot {
++    u64 id = 0;  // of the Registration that has the role; 0: none
++    ThreadHandle handle{};
++};
++std::mutex g_mutex;  // Read holds it while it uses a handle; a Registration takes it to begin and to end
++Slot g_slots[2];
++u64 g_last_id = 0;
++
++}  // namespace
++
++Registration::Registration(Role role) : role_(role) {
++    const ThreadHandle handle = Current();
++    std::lock_guard lock(g_mutex);
++    id_ = ++g_last_id;
++    g_slots[static_cast<u32>(role_)] = Slot{id_, handle};
++}
++
++Registration::~Registration() {
++    std::lock_guard lock(g_mutex);
++    Slot& slot = g_slots[static_cast<u32>(role_)];
++    if (slot.id == id_) {
++        slot = Slot{};
++    }
++}
++
++std::optional<Reading> Read(Role role) {
++    std::lock_guard lock(g_mutex);
++    const Slot& slot = g_slots[static_cast<u32>(role)];
++    if (slot.id == 0) {
++        return std::nullopt;
++    }
++    if (const std::optional<u64> ns = TimeOf(slot.handle)) {
++        return Reading{*ns, slot.id};
++    }
++    return std::nullopt;
++}
++
++std::optional<double> MsPerFrame(const std::optional<Reading>& before, const std::optional<Reading>& now, u64 frames) {
++    if (!before || !now || before->id != now->id || now->ns < before->ns || frames == 0) {
++        return std::nullopt;
++    }
++    return static_cast<double>(now->ns - before->ns) / 1e6 / static_cast<double>(frames);
++}
++
++}  // namespace mh4n::host_thread_cpu
+--- a/native/src/gpu/backend/core/device.cpp
++++ b/native/src/gpu/backend/core/device.cpp
+@@ -75,7 +75,6 @@
+     caps.device_name = props.deviceName;
+     caps.api_version = props.apiVersion;
+     caps.vendor_id = props.vendorID;
+-    caps.timestamp_period = props.limits.timestampPeriod;
+     caps.max_texel_buffer_elements = props.limits.maxTexelBufferElements;
+     caps.uniform_buffer_offset_alignment = static_cast<u32>(props.limits.minUniformBufferOffsetAlignment);
+     caps.storage_buffer_offset_alignment = static_cast<u32>(props.limits.minStorageBufferOffsetAlignment);
+@@ -113,6 +112,13 @@
+     }
+     caps.driver_id = static_cast<u32>(driver.driverID);
+     caps.driver_name = driver.driverName;
++    // (S7-05: the one place a period is corrected; probe.limits keeps the driver's)
++    static_assert(core::kDriverIdMesaNvk == VK_DRIVER_ID_MESA_NVK);
++#if defined(__SWITCH__)
++    caps.timestamp_period = core::TimestampPeriodUsed(caps.driver_id, true, props.limits.timestampPeriod);
++#else
++    caps.timestamp_period = core::TimestampPeriodUsed(caps.driver_id, false, props.limits.timestampPeriod);
++#endif
+     caps.stride_alignment = (caps.portability_subset && subset_props.minVertexInputBindingStrideAlignment > 0)
+                                 ? subset_props.minVertexInputBindingStrideAlignment
+                                 : 1;
+@@ -599,6 +605,9 @@
+                                  failure.empty() ? "unknown failure" : failure)};
+     }
+     auto* device = static_cast<::plume::VulkanDevice*>(device_owner.get());
++    // plume converts every query result with the period of the properties it read when it made the device: it takes the one the
++    // caps give (S7-05). It turns it into 16 bits of fraction: 1.62760 becomes 1.62759, 6 parts in a million less.
++    device->physicalDeviceProperties.limits.timestampPeriod = probe.caps.timestamp_period;
+ 
+     auto impl = std::make_shared<Backend::Impl>();
+     impl->instance = std::move(instance);
+@@ -686,6 +695,8 @@
+              c.device_index, c.device_name, c.driver_name, c.driver_id, (c.api_version >> 22) & 0x7F,
+              (c.api_version >> 12) & 0x3FF, c.api_version & 0xFFF, impl->queue_family,
+              surface != VK_NULL_HANDLE ? "with a surface" : "no surface");
++    MH4N_LOG(Info, "RHI", "rhi: GPU timestamps: the driver says {:.4f} ns per tick, using {:.4f}", impl->limits.timestampPeriod,
++             c.timestamp_period);
+     MH4N_LOG(Info, "RHI",
+              "rhi: caps d24s8={} interlock={} index_uint8={} custom_border_color={} triangle_fans={} logic_op={} "
+              "dynamic_rendering={} "
+--- a/native/src/gpu/backend/core/policy.cpp
++++ b/native/src/gpu/backend/core/policy.cpp
+@@ -243,6 +243,13 @@
+     return !IsAppleDriver(driver_id, driver_name, 0);
+ }
+ 
++float TimestampPeriodUsed(u32 driver_id, bool horizon, float reported) {
++    if (horizon && driver_id == kDriverIdMesaNvk && reported == 1.0f) {
++        return static_cast<float>(1e9 / kTegraX1TimestampHz);
++    }
++    return reported;
++}
++
+ Result<CapabilityMask> CombineMasks(const char* environment_text, CapabilityMask option_mask) {
+     CapabilityMask mask = option_mask;
+     if (environment_text != nullptr && *environment_text != '\0') {
+--- a/native/src/gpu/backend/core/policy.h
++++ b/native/src/gpu/backend/core/policy.h
+@@ -79,6 +79,13 @@
+     return (queue_flags & wanted) == wanted;
+ }
+ 
++// The nanoseconds a timestamp tick lasts, for every reader of the GPU's timestamps: the period the driver reports, except on NVK on
++// Horizon (NXVK, the Switch's Tegra X1) while it reports exactly 1. Its ticks run at 614.4 MHz (E51, E104), so 1 makes every GPU time
++// 1.628 times too short. A driver that reports another period is believed, so that a fixed one is not corrected twice.
++inline constexpr u32 kDriverIdMesaNvk = 24; // VK_DRIVER_ID_MESA_NVK
++inline constexpr double kTegraX1TimestampHz = 614'400'000.0;
++float TimestampPeriodUsed(u32 driver_id, bool horizon, float reported);
++
+ // "a, b, c"
+ std::string JoinNames(const std::vector<std::string>& names);
+ 
+--- a/native/src/gpu/backend/sync/CMakeLists.txt
++++ b/native/src/gpu/backend/sync/CMakeLists.txt
+@@ -8,6 +8,7 @@
+     SOURCES
+         pipeline_cache.cpp
+         submit.cpp
++        tick_rate.cpp
+         timestamps.cpp
+     DEPENDS
+         mh4n_gpu_backend_core
+--- a/native/src/gpu/backend/sync/impl.h
++++ b/native/src/gpu/backend/sync/impl.h
+@@ -27,6 +27,7 @@
+     bool end_marked = false;        // MarkFrame(End) was recorded
+     bool abandoned = false;         // a newer Begin came before the End, or the End's recorder was dropped
+     bool dropped = false;           // the Begin's recorder was dropped: the reset and the write never ran
++    u64 recorded_ns = 0;            // the CPU's time when the Begin was recorded (S7-05: tick_rate.h)
+ };
+ 
+ struct SyncData {
+@@ -49,6 +50,7 @@
+     u64 last_begin_ns = 0;
+     u64 last_end_ns = 0;
+     u64 total_ns = 0;  // the GPU time of every frame read so far (Backend::FrameGpuTimeTotalNs)
++    sync::TickRate tick_rate;  // made with the queue's timestampValidBits when the timestamps are checked (S7-05)
+ };
+ 
+ SyncData& SyncState(Backend::Impl& backend);
+--- a/native/src/gpu/backend/sync/sync.h
++++ b/native/src/gpu/backend/sync/sync.h
+@@ -9,6 +9,7 @@
+ #include <string>
+ 
+ #include "gpu/backend/rhi.h"
++#include "gpu/backend/sync/tick_rate.h"
+ 
+ namespace mh4n::gpu::rhi::sync {
+ 
+@@ -29,6 +30,14 @@
+     u64 end_ns = 0;
+ };
+ FrameTimestamps LastFrameTimestamps(Backend& backend);
++// The timestamps' tick measured on this backend's frames so far (tick_rate.h; nothing is read or waited for here), beside the period
++// its readers use (Capabilities::timestamp_period) and the one the driver reports, in ns per tick. Any thread.
++struct TickRateCheck {
++    TickRate::Measure measure;
++    double used_ns = 0.0;
++    double driver_ns = 0.0;
++};
++TickRateCheck CheckTickRate(Backend& backend);
+ // Frames that hold a query pool at this moment (begun and not yet read, or being read).
+ size_t FramesInFlight(Backend& backend);
+ 
+--- /dev/null
++++ b/native/src/gpu/backend/sync/tick_rate.cpp
+@@ -0,0 +1,92 @@
++// The measure of the GPU's timestamp tick (MH4 Genesis S7-05, 0062): see tick_rate.h.
++#include "gpu/backend/sync/tick_rate.h"
++
++#include <cmath>
++
++#include <fmt/format.h>
++
++namespace mh4n::gpu::rhi::sync {
++
++TickRate::TickRate(u32 valid_bits) : mask_(valid_bits >= 64 ? ~u64{0} : (u64{1} << valid_bits) - 1) {}
++
++void TickRate::Add(u64 raw_tick, u64 before_ns, u64 after_ns) {
++    if (mask_ == 0) {
++        return;
++    }
++    const u64 raw = raw_tick & mask_;
++    const u64 step = (raw - last_raw_) & mask_;
++    const u64 half = mask_ / 2;  // (a step of more than half the range is a step back)
++    const bool in_order = after_ns >= before_ns &&
++                          (samples_ == 0 ||
++                           (before_ns >= last_before_ && after_ns >= last_after_ && step != 0 && step <= half &&
++                            (mask_ == ~u64{0} ||
++                             static_cast<double>(after_ns - last_before_) < kFastestTickNs * static_cast<double>(half))));
++    if (!in_order) {
++        // this sample is wrong, or the ones before it are: none is used, and the next one begins the baseline
++        ++restarts_;
++        samples_ = 0;
++        have_b_ = false;
++        return;
++    }
++    if (samples_ == 0) {
++        ticks_ = 0;
++        origin_ns_ = before_ns;
++    } else {
++        ticks_ += step;
++    }
++    ++samples_;
++    last_raw_ = raw;
++    last_before_ = before_ns;
++    last_after_ = after_ns;
++
++    Point p;
++    p.tick = static_cast<double>(ticks_);
++    p.span = static_cast<double>(after_ns - before_ns);
++    p.middle = static_cast<double>(before_ns - origin_ns_) + p.span / 2.0;
++    if (samples_ == 1 || (before_ns - origin_ns_ <= kFirstWindowNs && p.span < a_.span)) {
++        a_ = p;
++    } else if (const double time = p.middle - a_.middle;
++               time >= kMinSeconds * 1e9 && (!have_b_ || (a_.span + p.span) / time <= (a_.span + b_.span) / (b_.middle - a_.middle))) {
++        b_ = p;
++        have_b_ = true;
++    }
++}
++
++TickRate::Measure TickRate::Get() const {
++    Measure m;
++    m.samples = samples_;
++    m.restarts = restarts_;
++    if (mask_ == 0) {
++        m.reason = "the queue has no timestamps";
++        return m;
++    }
++    if (!have_b_) {
++        m.reason = "less than 30 s of frames in order";
++        return m;
++    }
++    const double time = b_.middle - a_.middle;
++    const double error = (a_.span + b_.span) / 2.0 / time;
++    if (error > kMaxError) {
++        m.reason = "the CPU times around the frames are too far apart for the baseline";
++        return m;
++    }
++    m.valid = true;
++    m.ns_per_tick = time / (b_.tick - a_.tick);
++    m.error = error;
++    m.seconds = time / 1e9;
++    return m;
++}
++
++std::string ClockCheckLine(const TickRate::Measure& m, double used_ns, double driver_ns, bool* warn) {
++    *warn = m.valid && std::abs(m.ns_per_tick / used_ns - 1.0) > 0.01;
++    if (!m.valid) {
++        return fmt::format("GPU clock check: no valid measurement ({}; {} frames, {} restarts); using {:.4f}, driver says {:.4f}", m.reason,
++                           m.samples, m.restarts, used_ns, driver_ns);
++    }
++    return fmt::format("GPU clock check: {:.4f} ns/tick measured over {:.0f} s (using {:.4f}, driver says {:.4f}); off by at most "
++                       "{:.2f} %, {} frames, {} restarts{}",
++                       m.ns_per_tick, m.seconds, used_ns, driver_ns, m.error * 100.0, m.samples, m.restarts,
++                       *warn ? "; MORE THAN 1 % OFF THE PERIOD USED: the GPU times of this run have the wrong unit" : "");
++}
++
++}  // namespace mh4n::gpu::rhi::sync
+--- /dev/null
++++ b/native/src/gpu/backend/sync/tick_rate.h
+@@ -0,0 +1,71 @@
++// How long one tick of the GPU's timestamps lasts, measured against the CPU's clock (MH4 Genesis S7-05, 0062), whatever period the
++// driver reports and the renderer uses. Pure: no Vulkan and no clock of its own.
++//
++// A sample is the raw tick of a frame's Begin mark and two CPU times that enclose the moment the GPU wrote it: `before_ns`, when
++// the mark was recorded (the GPU runs it later), and `after_ns`, when the frame's End was seen to have passed (the GPU had written
++// the Begin by then). Both are read where the frames are recorded and read already: nothing waits for the GPU to get them.
++//
++// The error. Between two samples A and B the time is the one between the middles of their spans (after - before), off by at most
++// half of A's span plus half of B's, however the delays fall inside them. With spans of 100 ms and 30 s between the samples that
++// is 0.33 %. It is a bound, not a typical error; it leaves out a CPU clock that runs wrong and a GPU counter whose rate changes
++// between A and B. A is the shortest span of the first kFirstWindowNs, B the sample at least kMinSeconds after A that makes the
++// error smallest, so a longer run measures better.
++//
++// The counter is unwrapped with the queue's timestampValidBits. A sample out of order (a tick that stops, a tick or a CPU time
++// that goes back, or a gap in which a short counter could have wrapped unseen) starts the baseline again: neither it nor anything
++// before it is used (which of them is wrong is not known). A tick that jumps ahead in order is not seen.
++#pragma once
++
++#include <string>
++
++#include "mh4n/types.h"
++
++namespace mh4n::gpu::rhi::sync {
++
++class TickRate {
++public:
++    static constexpr u64 kFirstWindowNs = 5'000'000'000;  // where A is chosen
++    static constexpr double kMinSeconds = 30.0;           // the shortest baseline that is reported
++    static constexpr double kMaxError = 0.01;             // the largest error that is reported, as a part of the measure
++    static constexpr double kFastestTickNs = 0.25;        // (4 GHz) the fastest counter the unwrapping allows for
++
++    // `valid_bits`: the queue family's timestampValidBits (0: no timestamps).
++    explicit TickRate(u32 valid_bits = 0);
++
++    void Add(u64 raw_tick, u64 before_ns, u64 after_ns);
++
++    struct Measure {
++        bool valid = false;
++        double ns_per_tick = 0.0;  // 0 unless valid
++        double error = 0.0;        // the most it is off by, as a part of it (0.01 is 1 %); 0 unless valid
++        double seconds = 0.0;      // between A and B; 0 unless valid
++        u64 samples = 0;           // since the last restart
++        u64 restarts = 0;
++        const char* reason = "";   // why it is not valid
++    };
++    Measure Get() const;
++
++private:
++    struct Point {
++        double tick = 0.0;    // unwrapped, since the baseline began
++        double middle = 0.0;  // ns since the baseline began
++        double span = 0.0;    // ns
++    };
++    u64 mask_ = 0;
++    u64 samples_ = 0;
++    u64 restarts_ = 0;
++    u64 last_raw_ = 0;
++    u64 last_before_ = 0;
++    u64 last_after_ = 0;
++    u64 origin_ns_ = 0;
++    u64 ticks_ = 0;
++    Point a_;
++    Point b_;
++    bool have_b_ = false;
++};
++
++// The log line of a measure, beside the period the readers use and the one the driver reports (ns per tick). `*warn` is set when
++// the measure is valid and more than 1 % off `used_ns`.
++std::string ClockCheckLine(const TickRate::Measure& measure, double used_ns, double driver_ns, bool* warn);
++
++}  // namespace mh4n::gpu::rhi::sync
+--- a/native/src/gpu/backend/sync/timestamps.cpp
++++ b/native/src/gpu/backend/sync/timestamps.cpp
+@@ -5,7 +5,14 @@
+ // printing a message and keeping nothing, when any query of it is unavailable: one pool per frame keeps every read
+ // on a pool whose two queries have been written). Begin resets the pair and writes query 0 at the bottom of the
+ // pipe; End writes query 1; a frame is read only once the submission that carried its End has been passed by the
+-// GPU (Backend::Impl::Completed()). plume converts the ticks to nanoseconds with the device's timestamp period.
++// GPU (Backend::Impl::Completed()). plume converts the ticks to nanoseconds with the device's timestamp period (the one the
++// core gave it, Capabilities::timestamp_period).
++//
++// S7-05 (0062): each frame read also gives TickRate (tick_rate.h) the raw tick of its Begin and two CPU times around it: when the
++// Begin was recorded and when its End was seen to have passed. Both are a clock read on the path that records and reads the
++// frames already: nothing else is read, and nothing waits.
++#include <chrono>
++
+ #include <fmt/format.h>
+ 
+ #include "gpu/backend/sync/impl.h"
+@@ -17,6 +24,11 @@
+ 
+ constexpr size_t kSparePools = 8;
+ 
++u64 CpuNs() {
++    return static_cast<u64>(
++        std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now().time_since_epoch()).count());
++}
++
+ bool TimestampsUsable(Backend::Impl& backend, SyncData& data) {
+     if (!data.timestamps_checked) {
+         data.timestamps_checked = true;
+@@ -24,8 +36,9 @@
+         vkGetPhysicalDeviceQueueFamilyProperties(backend.physical_device, &count, nullptr);
+         std::vector<VkQueueFamilyProperties> families(count);
+         vkGetPhysicalDeviceQueueFamilyProperties(backend.physical_device, &count, families.data());
+-        const bool bits = backend.queue_family < count && families[backend.queue_family].timestampValidBits > 0;
+-        data.timestamps_usable = bits && backend.caps.timestamp_period > 0.0f;
++        const u32 valid_bits = backend.queue_family < count ? families[backend.queue_family].timestampValidBits : 0;
++        data.tick_rate = sync::TickRate(valid_bits);
++        data.timestamps_usable = valid_bits > 0 && backend.caps.timestamp_period > 0.0f;
+         if (!data.timestamps_usable) {
+             MH4N_LOG(Warning, "RHI", "rhi: the queue family has no timestamps: FrameGpuTimeNs() will be 0");
+         }
+@@ -63,6 +76,7 @@
+             const VkResult r = vkGetQueryPoolResults(backend.device->vk, static_cast<::plume::VulkanQueryPool*>(frame.pool.get())->vk,
+                                                      0, 2, sizeof written, written, sizeof(u64), VK_QUERY_RESULT_64_BIT);
+             if (r == VK_SUCCESS) {
++                data.tick_rate.Add(written[0], frame.recorded_ns, CpuNs());  // (after `completed` was read: the Begin had run)
+                 frame.pool->queryResults();
+                 const u64* ticks = frame.pool->getResults();
+                 data.last_begin_ns = ticks[0];
+@@ -99,6 +113,16 @@
+     return FrameTimestamps{data.last_begin_ns, data.last_end_ns};
+ }
+ 
++TickRateCheck CheckTickRate(Backend& backend) {
++    SyncData& data = SyncState(backend.impl());
++    TickRateCheck check;
++    check.used_ns = backend.impl().caps.timestamp_period;
++    check.driver_ns = backend.impl().limits.timestampPeriod;
++    std::lock_guard lock(data.frame_mutex);
++    check.measure = data.tick_rate.Get();
++    return check;
++}
++
+ size_t FramesInFlight(Backend& backend) {
+     SyncData& data = SyncState(backend.impl());
+     std::lock_guard lock(data.frame_mutex);
+@@ -144,6 +168,7 @@
+             MH4N_LOG(Error, "RHI", "rhi: MarkFrame: the query pool could not be made");
+             return;
+         }
++        frame.recorded_ns = CpuNs();  // (before the mark is recorded: the GPU writes it later)
+         r.list->resetQueryPool(frame.pool.get(), 0, 2);
+         r.list->writeTimestamp(frame.pool.get(), 0);
+         const u64 id = frame.id;
+--- a/native/src/gpu/queue/queue_gpu.cpp
++++ b/native/src/gpu/queue/queue_gpu.cpp
+@@ -11,6 +11,7 @@
+ #include "gpu/backend/rhi.h"
+ #include "mh4n/log.h"
+ #include "mh4n/pacing_trace.h"
++#include "mh4n/host_thread_cpu.h"
+ #include "mh4n/host_thread_name.h"
+ 
+ namespace mh4n::gpu::queue {
+@@ -139,6 +140,8 @@
+ void QueueGpu::Start(std::function<void()> make_inner) {
+     thread_ = std::thread([this, make = std::move(make_inner), hook = RendererThreadStartHook()] {
+         SetHostThreadName("mh4n-render");
++        // (its CPU time, for the status line, until this function returns: S7-05)
++        const host_thread_cpu::Registration cpu_time(host_thread_cpu::Role::Render);
+         renderer_id_ = std::this_thread::get_id();
+         if (hook) {
+             hook();
+--- a/native/src/horizon_display/CMakeLists.txt
++++ b/native/src/horizon_display/CMakeLists.txt
+@@ -8,7 +8,7 @@
+ # whose global function pointers must not meet libnx's names in one translation unit (the same split as vkprobe's switch_rhi.cpp).
+ set(horizon_display_sources horizon_display.cpp)
+ if (MH4N_SWITCH)
+-    list(APPEND horizon_display_sources vi_surface.cpp)
++    list(APPEND horizon_display_sources horizon_clocks.cpp vi_surface.cpp)
+ endif()
+ mh4n_module(
+     SOURCES ${horizon_display_sources}
+@@ -18,6 +18,7 @@
+         mh4n_present
+         mh4n_screen_layout
+         mh4n_gpu_backend_core
++        mh4n_gpu_backend_sync
+         mh4n_gpu_native
+         mh4n_platform
+     THIRD_PARTY
+--- /dev/null
++++ b/native/src/horizon_display/horizon_clocks.cpp
+@@ -0,0 +1,57 @@
++// The Switch's clocks, read only (MH4 Genesis S7-05, 0062): see horizon_clocks.h.
++#if defined(__SWITCH__)
++
++#include <switch.h>
++
++#include "horizon_display/horizon_clocks.h"
++
++namespace mh4n::horizon_display {
++
++namespace {
++
++constexpr PcvModuleId kModules[3] = {PcvModuleId_CpuBus, PcvModuleId_GPU, PcvModuleId_EMC};
++ClkrstSession g_sessions[3];
++bool g_open[3] = {};
++bool g_initialized = false;
++
++}  // namespace
++
++u32 OpenClocks() {
++    if (!hosversionAtLeast(8, 0, 0)) {
++        return 1;
++    }
++    ::Result result = clkrstInitialize();
++    g_initialized = R_SUCCEEDED(result);
++    for (int i = 0; i < 3 && R_SUCCEEDED(result); ++i) {
++        result = clkrstOpenSession(&g_sessions[i], kModules[i], 3);  // (3: what the system's modules pass, clkrst.h)
++        g_open[i] = R_SUCCEEDED(result);
++    }
++    return result;
++}
++
++std::optional<ClockRates> ReadClocks() {
++    ::u32 hz[3] = {};
++    for (int i = 0; i < 3; ++i) {
++        if (!g_open[i] || R_FAILED(clkrstGetClockRate(&g_sessions[i], &hz[i]))) {
++            return std::nullopt;
++        }
++    }
++    return ClockRates{hz[0], hz[1], hz[2]};
++}
++
++void CloseClocks() {
++    for (int i = 0; i < 3; ++i) {
++        if (g_open[i]) {
++            clkrstCloseSession(&g_sessions[i]);
++            g_open[i] = false;
++        }
++    }
++    if (g_initialized) {
++        clkrstExit();
++        g_initialized = false;
++    }
++}
++
++}  // namespace mh4n::horizon_display
++
++#endif  // __SWITCH__
+--- /dev/null
++++ b/native/src/horizon_display/horizon_clocks.h
+@@ -0,0 +1,18 @@
++// The Switch's CPU, GPU and memory clocks, read and never set (MH4 Genesis S7-05, 0062). Horizon only. libnx's clkrst service
++// (firmware 8.0.0 and later), as the hybrid reads them (runtime/dekopon/mh4g_clock.cpp). For one thread: the status line's.
++#pragma once
++
++#include <optional>
++
++#include "horizon_display/view_fields.h"
++#include "mh4n/types.h"
++
++namespace mh4n::horizon_display {
++
++// Opens a session for each clock; 0, or the result code of the first failure (1: the firmware is older than 8.0.0).
++u32 OpenClocks();
++// Nothing when any of the three cannot be read.
++std::optional<ClockRates> ReadClocks();
++void CloseClocks();
++
++}  // namespace mh4n::horizon_display
+--- a/native/src/horizon_display/horizon_display.cpp
++++ b/native/src/horizon_display/horizon_display.cpp
+@@ -15,7 +15,9 @@
+ //      thread, composes it with screen_layout's rectangles into a swapchain image and presents it (FIFO unless --vsync off).
+ //   3. a thread prints one line a second (--stats): the frames the game made, the presenter's presented, published and dropped,
+ //      the GPU's time per frame when the device has timestamps, the pipelines still compiling, the memory left and the process's
+-//      map entries; it goes to stdout (nxlink) and to switch/mh4g/native/logs/view.txt. The screenshots of the displayed screens
++//      map entries, then (S7-05, view_fields.h) the GPU tick the times use, the console's clocks and the CPU milliseconds a game
++//      frame of the scheduler's and the renderer's thread in that second; after 60 s and at the end, the GPU tick this run measured
++//      (tick_rate.h). It goes to stdout (nxlink) and to switch/mh4g/native/logs/view.txt. The screenshots of the displayed screens
+ //      are the runner's own `--shots DIR --shot-every fN` (shots module): the same display, so they show what the presenter shows.
+ //
+ // Layout for the first image (--layout, default `large`): Azahar's large screen layout at its proportion 4 (--large-ratio), which is the
+@@ -38,13 +40,18 @@
+ #include <chrono>
+ #include <cstdio>
+ #include <memory>
++#include <optional>
+ #include <string>
+ #include <thread>
+ 
+ #include "../common/horizon_affinity.h"
++#include "gpu/backend/sync/sync.h"
+ #if defined(__SWITCH__)
++#include "horizon_display/horizon_clocks.h"
+ #include "horizon_display/vi_surface.h"
+ #endif
++#include "horizon_display/view_fields.h"
++#include "mh4n/host_thread_cpu.h"
+ #include "mh4n/host_thread_name.h"
+ #include "mh4n/log.h"
+ #include "mh4n/options.h"
+@@ -95,6 +102,9 @@
+     std::atomic<u32> game_frame{0};
+     std::atomic<u64> game_frames{0};  // changes of the game's frame counter seen so far
+     std::FILE* stats_file = nullptr;
++    // (made and ended by the scheduler thread, which runs the boot steps and the finishers; the status line's thread reads its
++    // time and is joined first: S7-05)
++    std::optional<host_thread_cpu::Registration> scheduler_cpu;
+ };
+ 
+ Shared& State() {
+@@ -133,10 +143,35 @@
+ #endif
+ }
+ 
++// The GPU tick this run measured (tick_rate.h), to the log and to the status file. The status line's thread, or after it ended.
++void LogClockCheck() {
++    Shared& s = State();
++    const rhi::sync::TickRateCheck check = rhi::sync::CheckTickRate(*s.backend);
++    bool warn = false;
++    const std::string line = rhi::sync::ClockCheckLine(check.measure, check.used_ns, check.driver_ns, &warn);
++    if (warn) {
++        MH4N_LOG(Warning, kLog, "{}", line);
++    } else {
++        MH4N_LOG(Info, kLog, "{}", line);
++    }
++    if (s.stats_file != nullptr) {
++        std::fprintf(s.stats_file, "%s\n", line.c_str());
++    }
++}
++
+ void StatsLoop(Runtime* rt, double period_seconds) {
+     SetHostThreadName("mh4n-stats");
+     KeepThisThreadOffSchedulerCore();
+     Shared& s = State();
++#if defined(__SWITCH__)
++    if (const u32 error = OpenClocks(); error != 0) {
++        MH4N_LOG(Warning, kLog, "the clocks cannot be read (clkrst: 0x{:x}): the status line says clk=n/a", error);
++    }
++#endif
++    using host_thread_cpu::Role;
++    std::optional<host_thread_cpu::Reading> last_sched = host_thread_cpu::Read(Role::Scheduler);
++    std::optional<host_thread_cpu::Reading> last_render = host_thread_cpu::Read(Role::Render);
++    bool clock_checked = false;
+     using clock = std::chrono::steady_clock;
+     const auto start = clock::now();
+     auto last = start;
+@@ -160,11 +195,18 @@
+         } else {
+             std::snprintf(gpu_text, sizeof gpu_text, "n/a");
+         }
++        const std::optional<host_thread_cpu::Reading> sched = host_thread_cpu::Read(Role::Scheduler);
++        const std::optional<host_thread_cpu::Reading> render = host_thread_cpu::Read(Role::Render);
++#if defined(__SWITCH__)
++        const std::optional<ClockRates> clocks = ReadClocks();
++#else
++        const std::optional<ClockRates> clocks;
++#endif
+         const pipeline_progress::State pipes = pipeline_progress::Get();
+         char text[512];
+         std::snprintf(text, sizeof text,
+                       "view: t=%.0f s game frame %u (+%llu, %.1f/s), presented +%llu (%llu), published +%llu, dropped +%llu, redraws %llu, "
+-                      "swapchain %ux%u mode %d, GPU %s, pipelines pending %u (list %u/%u%s), free %ld MiB, maps %ld\n",
++                      "swapchain %ux%u mode %d, GPU %s, pipelines pending %u (list %u/%u%s), free %ld MiB, maps %ld",
+                       std::chrono::duration<double>(now - start).count(), s.game_frame.load(),
+                       static_cast<unsigned long long>(dframes), static_cast<double>(dframes) / span,
+                       static_cast<unsigned long long>(st.presented - last_stats.presented), static_cast<unsigned long long>(st.presented),
+@@ -172,15 +214,28 @@
+                       static_cast<unsigned long long>(st.dropped - last_stats.dropped), static_cast<unsigned long long>(st.redraws),
+                       st.extent_width, st.extent_height, static_cast<int>(st.present_mode), gpu_text, pipes.pending, pipes.done, pipes.total,
+                       pipes.compiling ? ", compiling" : "", gpu::native::AvailableMemoryKb() / 1024, MapEntries());
+-        std::fputs(text, stdout);
++        const std::string line = text +
++                                 ViewFields(s.backend->Caps().timestamp_period, clocks, host_thread_cpu::MsPerFrame(last_sched, sched, dframes),
++                                            host_thread_cpu::MsPerFrame(last_render, render, dframes)) +
++                                 "\n";
++        std::fputs(line.c_str(), stdout);
+         if (s.stats_file != nullptr) {
+-            std::fputs(text, s.stats_file);
++            std::fputs(line.c_str(), s.stats_file);
+             std::fflush(s.stats_file);
+         }
+         last_stats = st;
+         last_frames = frames;
+         last_gpu_ns = gpu_ns;
++        last_sched = sched;
++        last_render = render;
++        if (!clock_checked && std::chrono::duration<double>(now - start).count() >= 60.0) {
++            clock_checked = true;
++            LogClockCheck();
++        }
+     }
++#if defined(__SWITCH__)
++    CloseClocks();
++#endif
+     (void)rt;
+ }
+ 
+@@ -384,6 +439,7 @@
+     });
+     if (config.stats_seconds > 0.0) {
+         s.stats_file = std::fopen(kStatsFile, "w");
++        s.scheduler_cpu.emplace(host_thread_cpu::Role::Scheduler);
+         s.stats_thread = std::thread(StatsLoop, runtime, config.stats_seconds);
+     }
+     rt.OnFinish([] {
+@@ -392,6 +448,8 @@
+         if (state.stats_thread.joinable()) {
+             state.stats_thread.join();
+         }
++        state.scheduler_cpu.reset();
++        LogClockCheck();
+         if (state.display != nullptr && state.presenter != nullptr) {
+             state.display->RemoveScreenSink(state.presenter.get());
+         }
+--- /dev/null
++++ b/native/src/horizon_display/view_fields.h
+@@ -0,0 +1,41 @@
++// The fields the status line of --display ends with (MH4 Genesis S7-05, 0062). Pure, so that the PC tests them; they come after
++// the older fields, whose order scripts read.
++#pragma once
++
++#include <cstdio>
++#include <optional>
++#include <string>
++
++#include "mh4n/types.h"
++
++namespace mh4n::horizon_display {
++
++struct ClockRates {  // Hz
++    u32 cpu = 0;
++    u32 gpu = 0;
++    u32 mem = 0;
++};
++
++// ", gpu_ns_per_tick=1.6276, clk=1020.0/460.8/1331.2 MHz, sched_cpu=11.09, render_cpu=n/a": the period the GPU times use, the
++// clocks, and the CPU milliseconds a game frame of the scheduler's and the renderer's thread. What is not known is n/a (the
++// clocks all together when any of them cannot be read).
++inline std::string ViewFields(double gpu_ns_per_tick, const std::optional<ClockRates>& clocks,
++                              const std::optional<double>& sched_cpu_ms, const std::optional<double>& render_cpu_ms) {
++    char period[32] = "n/a", clk[48] = "n/a", sched[32] = "n/a", render[32] = "n/a", text[192];
++    if (gpu_ns_per_tick > 0.0) {
++        std::snprintf(period, sizeof period, "%.4f", gpu_ns_per_tick);
++    }
++    if (clocks && clocks->cpu != 0 && clocks->gpu != 0 && clocks->mem != 0) {
++        std::snprintf(clk, sizeof clk, "%.1f/%.1f/%.1f MHz", clocks->cpu / 1e6, clocks->gpu / 1e6, clocks->mem / 1e6);
++    }
++    if (sched_cpu_ms) {
++        std::snprintf(sched, sizeof sched, "%.2f", *sched_cpu_ms);
++    }
++    if (render_cpu_ms) {
++        std::snprintf(render, sizeof render, "%.2f", *render_cpu_ms);
++    }
++    std::snprintf(text, sizeof text, ", gpu_ns_per_tick=%s, clk=%s, sched_cpu=%s, render_cpu=%s", period, clk, sched, render);
++    return text;
++}
++
++}  // namespace mh4n::horizon_display
+--- a/native/tests/gpu_backend_core_test.cpp
++++ b/native/tests/gpu_backend_core_test.cpp
+@@ -421,6 +421,25 @@
+     CHECK_FALSE(core::IsAppleDriver(13, "llvmpipe", 0x10005));
+ }
+ 
++// S7-05 (0062): NVK on Horizon reports a period of 1 ns but its timestamps count at 614.4 MHz (E51, E104).
++TEST_CASE("timestamps/the_period_used_is_the_drivers_except_on_nvk_on_horizon_while_it_reports_1") {
++    using core::TimestampPeriodUsed;
++    static_assert(core::kDriverIdMesaNvk == 24);
++    CHECK(static_cast<double>(TimestampPeriodUsed(core::kDriverIdMesaNvk, true, 1.0f)) == doctest::Approx(1e9 / 614.4e6).epsilon(1e-6));
++    // a driver that tells another period (a fixed one, or one that is wrong in another way) is believed
++    for (const float reported : {1.6276041667f, 2.0f, 0.5f, 0.999f, 1.001f, 0.0f}) {
++        CHECK(TimestampPeriodUsed(core::kDriverIdMesaNvk, true, reported) == reported);
++    }
++    // NVK anywhere else, and every other driver (llvmpipe is 13, RADV 3, Turnip 18, MoltenVK 14), on Horizon or not
++    CHECK(TimestampPeriodUsed(core::kDriverIdMesaNvk, false, 1.0f) == 1.0f);
++    for (const u32 driver : {0u, 3u, 13u, 14u, 18u, 23u, 25u}) {
++        for (const bool horizon : {false, true}) {
++            CHECK(TimestampPeriodUsed(driver, horizon, 1.0f) == 1.0f);
++            CHECK(TimestampPeriodUsed(driver, horizon, 52.083f) == 52.083f);
++        }
++    }
++}
++
+ // ---- the translation of the pipeline state (no device) -----------------------------------------------------------
+ 
+ namespace {
+--- a/native/tests/gpu_backend_sync_test.cpp
++++ b/native/tests/gpu_backend_sync_test.cpp
+@@ -975,3 +975,53 @@
+     backend->WaitIdle(backend->Submit(std::move(rec)));
+     CHECK(backend->FrameGpuTimeNs() == 0);
+ }
++
++// S7-05 (0062). plume converts its query results with the period in the device's properties, which the core sets to the one
++// every reader uses (Capabilities::timestamp_period): a change of it changes what plume gives. Elsewhere than on NVK on Horizon the
++// period is the driver's, so nothing changes here: this pins the place the correction goes through.
++TEST_CASE("timestamps/plume_converts_with_the_period_the_device_holds") {
++    std::shared_ptr<Backend> backend = MakeBackend();
++    if (!backend) return;
++    float& period = backend->impl().device->physicalDeviceProperties.limits.timestampPeriod;
++    CHECK(period == backend->Caps().timestamp_period);
++    CHECK(backend->impl().limits.timestampPeriod > 0.0f);  // (the driver's, kept apart)
++    std::shared_ptr<Image> image = MakeImage(*backend, Format::Rgba8Unorm, 8, 8);
++    const auto begin = [&] {
++        Recorder rec = backend->BeginRecording();
++        rec.MarkFrame(FrameMark::Begin);
++        rec.ClearImage(*image, ClearValue{});
++        rec.MarkFrame(FrameMark::End);
++        backend->WaitIdle(backend->Submit(std::move(rec)));
++        return static_cast<double>(sync::LastFrameTimestamps(*backend).begin_ns);
++    };
++    const double before = begin();
++    period *= 4.0f;
++    const double after = begin();
++    period /= 4.0f;
++    REQUIRE(before > 0.0);
++    CHECK(after / before == doctest::Approx(4.0).epsilon(0.05));
++}
++
++// S7-05 (0062): each frame that is read gives the tick's measure one sample, the raw tick of its Begin, with no wait.
++TEST_CASE("timestamps/every_frame_read_gives_the_tick_rate_a_sample_and_a_short_run_gives_no_number") {
++    std::shared_ptr<Backend> backend = MakeBackend();
++    if (!backend) return;
++    std::shared_ptr<Image> image = MakeImage(*backend, Format::Rgba8Unorm, 8, 8);
++    CHECK(sync::CheckTickRate(*backend).measure.samples == 0);
++    for (int i = 0; i < 12; ++i) {
++        Recorder rec = backend->BeginRecording();
++        rec.MarkFrame(FrameMark::Begin);
++        rec.ClearImage(*image, ClearValue{});
++        rec.MarkFrame(FrameMark::End);
++        backend->WaitIdle(backend->Submit(std::move(rec)));
++        CHECK(backend->FrameGpuTimeNs() > 0);
++        std::this_thread::sleep_for(1ms);
++    }
++    const sync::TickRateCheck check = sync::CheckTickRate(*backend);
++    CHECK(check.measure.samples == 12);
++    CHECK(check.measure.restarts == 0);
++    CHECK_FALSE(check.measure.valid);
++    CHECK(check.measure.ns_per_tick == 0.0);
++    CHECK(check.used_ns == doctest::Approx(backend->Caps().timestamp_period));
++    CHECK(check.driver_ns == doctest::Approx(backend->impl().limits.timestampPeriod));
++}
+--- /dev/null
++++ b/native/tests/measure_test.cpp
+@@ -0,0 +1,372 @@
++// MH4 Genesis S7-05 (0062): what the console's status line measures with, on the PC and without a device:
++//   - TickRate: how long a GPU timestamp tick lasts, from synthetic ticks and CPU times;
++//   - host_thread_cpu: the CPU time of another thread, and that no Read uses a thread that has gone;
++//   - the fields the status line ends with.
++// The period each device uses (core::TimestampPeriodUsed) is in gpu_backend_core_test.
++#include <doctest/doctest.h>
++
++#include <algorithm>
++#include <atomic>
++#include <chrono>
++#include <cmath>
++#include <optional>
++#include <string>
++#include <thread>
++#include <vector>
++
++#include "gpu/backend/sync/tick_rate.h"
++#include "horizon_display/view_fields.h"
++#include "mh4n/host_thread_cpu.h"
++
++using namespace mh4n;
++using gpu::rhi::sync::ClockCheckLine;
++using gpu::rhi::sync::TickRate;
++
++namespace {
++
++constexpr double kTegraHz = 614'400'000.0;
++constexpr double kTegraNs = 1e9 / kTegraHz;
++constexpr u64 kMs = 1'000'000;
++constexpr u64 kSecond = 1'000'000'000;
++
++struct Random {  // (an LCG: the same numbers on every host)
++    u64 state = 12345;
++    u64 Below(u64 n) {
++        state = state * 6364136223846793005ull + 1442695040888963407ull;
++        return (state >> 33) % n;
++    }
++};
++
++// Frames of a GPU whose counter runs at `hz` (and starts at `first_tick`), every 35 to 55 ms of CPU time from `start_ns` for
++// `seconds`. Each is recorded up to `early_ns` before the GPU writes its tick and seen to have passed up to `late_ns` after it:
++// what the harvest of the renderer gives, in order.
++void Feed(TickRate& rate, Random& random, double hz, u64 first_tick, u64 start_ns, double seconds, u64 early_ns, u64 late_ns,
++          u64 mask = ~u64{0}) {
++    const u64 end_ns = start_ns + static_cast<u64>(seconds * 1e9);
++    u64 last_before = 0, last_after = 0;  // (one thread records the frames and reads them, in order)
++    for (u64 t = start_ns; t <= end_ns; t += 35 * kMs + random.Below(20 * kMs)) {
++        const u64 tick = first_tick + static_cast<u64>(static_cast<double>(t) * hz / 1e9);
++        last_before = std::max(last_before, t - random.Below(early_ns + 1));
++        last_after = std::max(last_after, t + random.Below(late_ns + 1));
++        rate.Add(tick & mask, last_before, last_after);
++    }
++}
++
++void CheckMeasures(const TickRate::Measure& m, double ns_per_tick, double least_seconds) {
++    REQUIRE_MESSAGE(m.valid, std::string(m.reason));
++    CHECK(m.seconds >= least_seconds);
++    CHECK(m.error > 0.0);
++    CHECK(m.error <= TickRate::kMaxError);
++    // the bound it gives holds the truth
++    CHECK(std::abs(ns_per_tick / m.ns_per_tick - 1.0) <= m.error);
++}
++
++}  // namespace
++
++// ---- the GPU's tick ------------------------------------------------------------------------------------------
++
++TEST_CASE("tick_rate: 614.4 MHz ticks and jittered CPU times give 1.6276 ns within the error they give") {
++    for (const u64 seed : {1, 2, 3, 4, 5}) {
++        Random random{seed};
++        TickRate rate(64);
++        Feed(rate, random, kTegraHz, 987654321, 100 * kSecond, 65.0, 30 * kMs, 90 * kMs);
++        const TickRate::Measure m = rate.Get();
++        CheckMeasures(m, kTegraNs, TickRate::kMinSeconds);
++        CHECK(m.ns_per_tick == doctest::Approx(1.6276).epsilon(0.005));
++        CHECK(m.error < 0.005);
++        CHECK(m.restarts == 0);
++        CHECK(m.samples > 1000);
++    }
++}
++
++TEST_CASE("tick_rate: a tick of 1 ns gives 1, so the measure does not depend on the period anyone uses") {
++    Random random{7};
++    TickRate rate(64);
++    Feed(rate, random, 1e9, 5, kSecond, 40.0, 20 * kMs, 40 * kMs);
++    CheckMeasures(rate.Get(), 1.0, 30.0);
++}
++
++TEST_CASE("tick_rate: a constant delay cancels, however long") {
++    TickRate rate(64);
++    for (u64 t = kSecond; t <= 41 * kSecond; t += 50 * kMs) {
++        rate.Add(static_cast<u64>(static_cast<double>(t) * kTegraHz / 1e9), t - 100 * kMs, t + 60 * kMs);
++    }
++    const TickRate::Measure m = rate.Get();
++    CheckMeasures(m, kTegraNs, 30.0);
++    CHECK(m.ns_per_tick == doctest::Approx(kTegraNs).epsilon(1e-6));
++}
++
++TEST_CASE("tick_rate: a longer run gives a smaller error") {
++    Random random{11};
++    TickRate rate(64);
++    Feed(rate, random, kTegraHz, 0, kSecond, 40.0, 50 * kMs, 90 * kMs);
++    const TickRate::Measure first = rate.Get();
++    Feed(rate, random, kTegraHz, 0, 42 * kSecond, 160.0, 50 * kMs, 90 * kMs);
++    const TickRate::Measure second = rate.Get();
++    CheckMeasures(first, kTegraNs, 30.0);
++    CheckMeasures(second, kTegraNs, 30.0);
++    CHECK(second.error < first.error);
++    CHECK(second.seconds > first.seconds);
++}
++
++TEST_CASE("tick_rate: a counter of fewer bits is unwrapped, and the bits above them do not count") {
++    Random random{3};
++    // 36 bits wrap every 111.8 s: this one wraps 5 s into the run; 32 bits wrap every 7 s
++    for (const u32 bits : {36u, 32u}) {
++        const u64 mask = (u64{1} << bits) - 1;
++        TickRate rate(bits);
++        const u64 start = 10 * kSecond;
++        const u64 first_tick = (mask + 1) - static_cast<u64>(15.0 * kTegraHz);  // (wraps 5 s after `start`)
++        Feed(rate, random, kTegraHz, bits == 36 ? first_tick : 77, start, 65.0, 30 * kMs, 60 * kMs, mask);
++        const TickRate::Measure m = rate.Get();
++        CHECK(m.restarts == 0);
++        CheckMeasures(m, kTegraNs, TickRate::kMinSeconds);
++    }
++    // what is above the valid bits is not part of the counter
++    TickRate dirty(36);
++    u64 junk = 1;
++    for (u64 t = kSecond; t <= 41 * kSecond; t += 50 * kMs, ++junk) {
++        const u64 tick = static_cast<u64>(static_cast<double>(t) * kTegraHz / 1e9) & ((u64{1} << 36) - 1);
++        dirty.Add(tick | (junk << 36), t - 5 * kMs, t + 5 * kMs);
++    }
++    CHECK(dirty.Get().restarts == 0);
++    CheckMeasures(dirty.Get(), kTegraNs, 30.0);
++}
++
++TEST_CASE("tick_rate: a short counter that could have wrapped in a gap starts again instead of guessing") {
++    Random random{5};
++    const u64 mask = 0xFFFFFFFFull;
++    TickRate rate(32);
++    Feed(rate, random, kTegraHz, 0, kSecond, 20.0, 5 * kMs, 5 * kMs, mask);
++    CHECK(rate.Get().restarts == 0);
++    Feed(rate, random, kTegraHz, 0, 29 * kSecond, 20.0, 5 * kMs, 5 * kMs, mask);  // (8 s with no frame: more than one wrap)
++    CHECK(rate.Get().restarts == 1);
++    CHECK_FALSE(rate.Get().valid);
++    // a counter of 64 bits has no such limit
++    TickRate wide(64);
++    Feed(wide, random, kTegraHz, 0, kSecond, 20.0, 5 * kMs, 5 * kMs);
++    Feed(wide, random, kTegraHz, 0, 29 * kSecond, 20.0, 5 * kMs, 5 * kMs);
++    CHECK(wide.Get().restarts == 0);
++    CheckMeasures(wide.Get(), kTegraNs, 30.0);
++}
++
++TEST_CASE("tick_rate: too short a baseline, no sample or no timestamps give no number, and say why") {
++    Random random{9};
++    TickRate rate(64);
++    CHECK_FALSE(rate.Get().valid);
++    CHECK(std::string(rate.Get().reason) != "");
++    Feed(rate, random, kTegraHz, 0, kSecond, 28.0, 5 * kMs, 5 * kMs);
++    CHECK_FALSE(rate.Get().valid);
++    CHECK(rate.Get().ns_per_tick == 0.0);
++    CHECK(std::string(rate.Get().reason).find("30 s") != std::string::npos);
++
++    TickRate none(0);
++    Feed(none, random, kTegraHz, 0, kSecond, 60.0, 5 * kMs, 5 * kMs);
++    CHECK_FALSE(none.Get().valid);
++    CHECK(std::string(none.Get().reason).find("no timestamps") != std::string::npos);
++}
++
++TEST_CASE("tick_rate: spans too long for the baseline give no number") {
++    TickRate rate(64);
++    for (u64 t = kSecond; t <= 32 * kSecond; t += 50 * kMs) {
++        rate.Add(static_cast<u64>(static_cast<double>(t) * kTegraHz / 1e9), t - 500 * kMs, t + 500 * kMs);  // 1 s each: 3 %
++    }
++    const TickRate::Measure m = rate.Get();
++    CHECK_FALSE(m.valid);
++    CHECK(m.ns_per_tick == 0.0);
++    CHECK(std::string(m.reason) != "");
++}
++
++TEST_CASE("tick_rate: a sample out of order starts the baseline again, and what was before it is not used") {
++    enum class Bad { TickBack, TickStopped, BeforeBack, AfterBack, AfterUnderBefore };
++    for (const Bad bad : {Bad::TickBack, Bad::TickStopped, Bad::BeforeBack, Bad::AfterBack, Bad::AfterUnderBefore}) {
++        CAPTURE(static_cast<int>(bad));
++        TickRate rate(64);
++        const auto tick = [](u64 t) { return static_cast<u64>(static_cast<double>(t) * kTegraHz / 1e9); };
++        u64 t = kSecond;
++        for (; t <= 26 * kSecond; t += 50 * kMs) {
++            rate.Add(tick(t), t - 5 * kMs, t + 5 * kMs);
++        }
++        const u64 last = t - 50 * kMs;
++        switch (bad) {
++        case Bad::TickBack: rate.Add(tick(last) - 1000, t - 5 * kMs, t + 5 * kMs); break;
++        case Bad::TickStopped: rate.Add(tick(last), t - 5 * kMs, t + 5 * kMs); break;
++        case Bad::BeforeBack: rate.Add(tick(t), last - 6 * kMs, t + 5 * kMs); break;
++        case Bad::AfterBack: rate.Add(tick(t), last + kMs, last + 4 * kMs); break;
++        case Bad::AfterUnderBefore: rate.Add(tick(t), t + 5 * kMs, t + 4 * kMs); break;
++        }
++        CHECK(rate.Get().restarts == 1);
++        CHECK(rate.Get().samples <= 1);
++        // 25 s before it and 25 s after it are no baseline of 50 s
++        for (t += 50 * kMs; t <= 51 * kSecond; t += 50 * kMs) {
++            rate.Add(tick(t), t - 5 * kMs, t + 5 * kMs);
++        }
++        CHECK_FALSE(rate.Get().valid);
++        // 40 s after it are
++        for (; t <= 66 * kSecond; t += 50 * kMs) {
++            rate.Add(tick(t), t - 5 * kMs, t + 5 * kMs);
++        }
++        CheckMeasures(rate.Get(), kTegraNs, 30.0);
++        CHECK(rate.Get().seconds < 41.0);
++    }
++}
++
++TEST_CASE("tick_rate: the line says the measure beside the period used and the driver's, and warns above 1 %") {
++    TickRate::Measure m;
++    m.valid = true;
++    m.ns_per_tick = 1.6276;
++    m.error = 0.0032;
++    m.seconds = 62.3;
++    m.samples = 1180;
++    bool warn = true;
++    std::string line = ClockCheckLine(m, 1.6276, 1.0, &warn);
++    CHECK(line.find("GPU clock check: 1.6276 ns/tick measured over 62 s (using 1.6276, driver says 1.0000)") == 0);
++    CHECK(line.find("0.32 %") != std::string::npos);
++    CHECK(line.find("1180") != std::string::npos);
++    CHECK_FALSE(warn);
++
++    line = ClockCheckLine(m, 1.0, 1.0, &warn);  // (the correction missing: 63 % off)
++    CHECK(warn);
++    CHECK(line.find("GPU clock check: 1.6276 ns/tick measured over 62 s (using 1.0000, driver says 1.0000)") == 0);
++    CHECK(line.find("MORE THAN 1 %") != std::string::npos);
++
++    m.ns_per_tick = 1.6276 * 1.009;
++    ClockCheckLine(m, 1.6276, 1.0, &warn);
++    CHECK_FALSE(warn);
++    m.ns_per_tick = 1.6276 * 0.989;
++    ClockCheckLine(m, 1.6276, 1.0, &warn);
++    CHECK(warn);
++
++    TickRate::Measure none;
++    none.reason = "a reason";
++    none.samples = 12;
++    none.restarts = 3;
++    line = ClockCheckLine(none, 1.6276, 1.0, &warn);
++    CHECK_FALSE(warn);
++    CHECK(line.find("GPU clock check: no valid measurement (a reason; 12 frames, 3 restarts)") == 0);
++    CHECK(line.find("ns/tick") == std::string::npos);
++    CHECK(line.find("using 1.6276, driver says 1.0000") != std::string::npos);
++}
++
++// ---- the CPU time of another thread -----------------------------------------------------------------------------
++
++TEST_CASE("host_thread_cpu: the milliseconds a frame, and no division by zero") {
++    using namespace host_thread_cpu;
++    const Reading a{1'000'000'000, 4}, b{1'100'000'000, 4};
++    REQUIRE(MsPerFrame(a, b, 20).has_value());
++    CHECK(*MsPerFrame(a, b, 20) == doctest::Approx(5.0));
++    CHECK(*MsPerFrame(a, a, 20) == doctest::Approx(0.0));
++    CHECK_FALSE(MsPerFrame(a, b, 0).has_value());             // no frame advanced
++    CHECK_FALSE(MsPerFrame(std::nullopt, b, 20).has_value());  // the first second
++    CHECK_FALSE(MsPerFrame(a, std::nullopt, 20).has_value());
++    CHECK_FALSE(MsPerFrame(b, a, 20).has_value());  // went back
++    const Reading other{1'100'000'000, 5};
++    CHECK_FALSE(MsPerFrame(a, other, 20).has_value());  // another thread has the role now
++}
++
++#if defined(__linux__)
++TEST_CASE("host_thread_cpu: another thread's CPU time, not the wall time, and only while it is registered") {
++    using namespace host_thread_cpu;
++    CHECK_FALSE(Read(Role::Render).has_value());
++    std::atomic<int> step{0};
++    std::atomic<bool> leave{false};
++    std::thread worker([&] {
++        {
++            const Registration registration(Role::Render);
++            step = 1;
++            while (step != 2 && !leave) std::this_thread::yield();
++            const auto from = std::chrono::steady_clock::now();  // busy for 60 ms
++            while (std::chrono::steady_clock::now() - from < std::chrono::milliseconds(60)) {
++            }
++            step = 3;
++            while (step != 4 && !leave) std::this_thread::sleep_for(std::chrono::milliseconds(1));
++        }
++        step = 5;  // not registered, and still alive
++        while (step != 6 && !leave) std::this_thread::sleep_for(std::chrono::milliseconds(1));
++    });
++    struct Joiner {  // (a REQUIRE that fails leaves the case: the worker must end)
++        std::thread& thread;
++        std::atomic<bool>& leave;
++        ~Joiner() {
++            leave = true;
++            if (thread.joinable()) thread.join();
++        }
++    } joiner{worker, leave};
++    while (step != 1) std::this_thread::sleep_for(std::chrono::milliseconds(1));
++    const std::optional<Reading> start = Read(Role::Render);
++    REQUIRE(start.has_value());
++    CHECK_FALSE(Read(Role::Scheduler).has_value());
++    step = 2;
++    while (step != 3) std::this_thread::sleep_for(std::chrono::milliseconds(1));
++    const std::optional<Reading> busy = Read(Role::Render);
++    REQUIRE(busy.has_value());
++    CHECK(busy->id == start->id);
++    CHECK(busy->ns - start->ns >= 20 * kMs);  // (a loaded host can take the CPU from it)
++    std::this_thread::sleep_for(std::chrono::milliseconds(200));  // the worker sleeps: 200 ms of wall time, almost no CPU
++    const std::optional<Reading> idle = Read(Role::Render);
++    REQUIRE(idle.has_value());
++    CHECK(idle->ns - busy->ns < 100 * kMs);
++    step = 4;
++    while (step != 5) std::this_thread::sleep_for(std::chrono::milliseconds(1));
++    CHECK_FALSE(Read(Role::Render).has_value());
++    step = 6;
++    worker.join();
++
++    // the next thread in the role is another one
++    std::optional<Reading> second;
++    std::thread([&] {
++        const Registration registration(Role::Render);
++        second = Read(Role::Render);
++    }).join();
++    REQUIRE(second.has_value());
++    CHECK(second->id != start->id);
++    CHECK_FALSE(Read(Role::Render).has_value());
++}
++
++TEST_CASE("host_thread_cpu: an older registration that ends does not take the role from a newer one") {
++    using namespace host_thread_cpu;
++    std::optional<Registration> older(std::in_place, Role::Scheduler);
++    std::optional<Reading> newer_reading;
++    std::thread([&] {
++        const Registration newer(Role::Scheduler);
++        older.reset();
++        newer_reading = Read(Role::Scheduler);
++    }).join();
++    CHECK(newer_reading.has_value());
++    CHECK_FALSE(Read(Role::Scheduler).has_value());
++}
++
++TEST_CASE("host_thread_cpu: threads that come and go while another reads") {
++    using namespace host_thread_cpu;
++    std::atomic<bool> stop{false};
++    std::atomic<u64> read{0};
++    std::thread reader([&] {
++        while (!stop) {
++            if (const std::optional<Reading> r = Read(Role::Render)) {
++                read.fetch_add(1);
++                CHECK(r->ns < 60 * kSecond);  // (the short threads' own time, never another clock's value)
++            }
++        }
++    });
++    for (int i = 0; i < 500; ++i) {
++        std::thread([] { const Registration registration(Role::Render); std::this_thread::yield(); }).join();
++    }
++    stop = true;
++    reader.join();
++    CHECK_FALSE(Read(Role::Render).has_value());
++    MESSAGE("readings taken of the 500 short threads: " << read.load());
++}
++#endif
++
++// ---- the fields of the status line ----------------------------------------------------------------------------------
++
++TEST_CASE("view_fields: the fields in their order, and n/a for what is not known") {
++    using horizon_display::ClockRates;
++    using horizon_display::ViewFields;
++    CHECK(ViewFields(1.6276041667, ClockRates{1'020'000'000, 460'800'000, 1'331'200'000}, 11.094, 22.5) ==
++          ", gpu_ns_per_tick=1.6276, clk=1020.0/460.8/1331.2 MHz, sched_cpu=11.09, render_cpu=22.50");
++    CHECK(ViewFields(1.0, std::nullopt, std::nullopt, std::nullopt) ==
++          ", gpu_ns_per_tick=1.0000, clk=n/a, sched_cpu=n/a, render_cpu=n/a");
++    CHECK(ViewFields(0.0, ClockRates{1'020'000'000, 0, 1'331'200'000}, 0.0, std::nullopt) ==
++          ", gpu_ns_per_tick=n/a, clk=n/a, sched_cpu=0.00, render_cpu=n/a");
++}

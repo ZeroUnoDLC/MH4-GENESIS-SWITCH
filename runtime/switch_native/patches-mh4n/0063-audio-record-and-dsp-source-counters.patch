@@ -1,0 +1,1091 @@
+S7-05 / 0063 (new in this folder; applies after 0062): evidence for sound that repeats: --audio-record and counters of the DSP's
+sources.
+Why (E104). In the village the director hears sound that cuts and repeats the same part, also in runs whose underrun and overflow
+counters stay at 0: those only see whether our stream runs dry or overflows, not what it plays. The cause is not known, and this
+patch does not assume one: it keeps what is played and counts what can be seen.
+1. --audio-record PREFIX (off by default; with --audio stream, and so with --audio horizon and --play; audio_out/audio_record.h).
+   Two recordings in memory: `game`, every frame the DSP hands to the stream (StreamSink::Queue, also those a full ring
+   discards); and `out`, every frame the stream hands to the device side BEFORE resampling (AudioPump, with the fade and the
+   silence Pull adds when dry). The frames thrown away after an overflow are not in `out`: nobody hears them. Only the Horizon
+   pump fills `out`. A repeat in `game` comes from the game or the DSP; one only in `out` was added after them.
+   Nothing is written during the run: the finisher, which runs after the device's has joined its thread (finishers run in reverse),
+   writes PREFIX_game.wav, PREFIX_out.wav and PREFIX_index.txt (the game frame and the position in both, every 60 game frames)
+   over the ones of the last run: nothing piles up. The position in `out` is what the device had taken by then, not what was being
+   heard: the stream's and the device's buffers are behind it.
+   The memory is reserved when the run starts and written with zeros then, so no page is first touched later: 600 s of each, 157 MB
+   in all (the log says so), taken from what the renderer sees as free. An append copies and publishes a count: no lock, no
+   allocation. What does not fit is counted and reported; the first 600 s stay. One thread appends to each recording at a time (for
+   `out`, the thread that opens the device for its first four blocks, and then the device's, made after them). The run ends at
+   once, with the reason, when PREFIX is empty, when there is no memory, or when the sink is not the stream (the deterministic
+   mode makes no device). The entry makes PREFIX's folder.
+2. Counters of events of the HLE DSP's sources, for all of them together (mh4n/dsp_counters.h has what each one means and what it
+   cannot prove; NONE says that a sound was wrong): ran dry (dsp_dry: a source that had taken a buffer needed the next one and its
+   queue was empty; every sound that plays once ends so), refilled (dsp_refill: it took its next buffer before a reset, partial
+   reset or enable command: a gap of about 5 to 10 ms in a sound that went on, or one sound after another), loops (dsp_loop: a
+   looping buffer taken again; on purpose, or streamed through and rewritten, which is not seen) and again (dsp_again: the same
+   id, address and length as the buffer before it, with no command between; its data may have changed). They are in the source's
+   own state (dsp_hle/source.cpp) and nothing else reads that. The view: line (0062) ends with the events of each second
+   (dsp_dry=+N, ...), the AUDIO line of --audio-print with the totals, and one line at the end of every run, on the PC too.
+   tools/audio_repeats.cpp, in this repository, looks for repeats and gaps in the recordings.
+Verified on the PC. The new cases of audio_out_test (6), dsp_hle_test (5) and horizon_devices_test (1) failed against stubs
+before their code was written; now audio_out_test passes 28 of 28, dsp_hle_test 32 of 32 (its 422,388 checks include the oracle,
+which compares every frame with Azahar's own DSP), horizon_devices_test 17 of 17 (also built alone by s6_native.sh devices-test)
+and dsp_test 30 of 30. Deterministic G1 (SVC 083bb72d, IPC 221f8e01, state 3263684a), byte-identical to the reference. In G1 with
+--audio stream --audio-record, PREFIX_game.wav is byte-identical to the file of the WAV sink of another run; a second run leaves
+the same three files. G1 counts 5 sources run dry and G2 to the village 142, with 0 refilled, 0 loops and 0 again. The `view` NRO
+builds with 0 warnings.
+NOT verified: anything on the console, where the device fills `out`: the game's sound there, the cost of the copies, the memory
+they take from the renderer (157 MB), and the time to write the files (about 157 MB) when the run ends. No cause of the
+repeats was looked for here. The counters see the HLE DSP only (--dsp status has none).
+Section 7: audio_out.h, stream_factory.cpp, stream_sink.cpp, audio_out/CMakeLists.txt, dsp_hle/source.h, dsp_hle/source.cpp,
+services/dsp/dsp_dsp.cpp, audio_out_test.cpp and dsp_hle_test.cpp are files of khorne-hub's mh4n/ tree; switch_entry.cpp,
+horizon_devices, horizon_display and horizon_devices_test.cpp are ours (0030, 0040 to 0043, 0054), and the others are new. The tree
+built from this folder is a MODIFIED version of his material, under GPL-3.0-or-later with the additional terms of section 7
+(ADDITIONAL-TERMS in this folder): it is not the official version and it is not made or endorsed by khorne-hub. Checklist:
+README.md.
+
+--- /dev/null
++++ b/native/include/mh4n/dsp_counters.h
+@@ -0,0 +1,60 @@
++// Events of the sources of the HLE DSP, counted (MH4 Genesis S7-05, 0063): evidence for a sound that repeats or cuts. Each one is
++// something dsp_hle/source.cpp does itself, for all the sources together. NONE of them says that a sound was wrong: the game may
++// have meant every one of them.
++//
++//   ran_dry   A source that had taken a buffer needed the next one and its queue was empty: the rest of that frame is silent (or,
++//             when the buffer ended with the frame, the next one). Every sound that plays once ends like this, so a count says
++//             nothing about a sound that should have gone on.
++//   refilled  A source that had run dry took its next buffer before the game sent it a reset, partial reset or enable command: it
++//             went on after a silence of the rest of one frame and all of the next (about 5 to 10 ms). That fits a stream fed too
++//             late; it also fits a game that plays one sound after another on a source it never restarts.
++//   loops     A looping buffer that had been played was taken again, from its start. Music and ambience loop on purpose. A game can
++//             also stream through a looping buffer by writing new data over it: whether it did is not seen here.
++//   again     Not a loop: a buffer with the id, address and length of the one its source took before it, with no reset, partial
++//             reset or enable command between. The game may have written other data there, or may want it twice: neither is seen.
++//
++// The scheduler thread counts (relaxed: a few events a frame at most) and any thread reads. Nothing the DSP does depends on them.
++#pragma once
++
++#include <atomic>
++#include <string>
++
++#include "mh4n/types.h"
++
++namespace mh4n::dsp_counters {
++
++struct Counts {
++    u64 ran_dry = 0;
++    u64 refilled = 0;
++    u64 loops = 0;
++    u64 again = 0;
++};
++
++// (the cells, not a Counts: each one is atomic)
++inline std::atomic<u64> g_ran_dry{0};
++inline std::atomic<u64> g_refilled{0};
++inline std::atomic<u64> g_loops{0};
++inline std::atomic<u64> g_again{0};
++
++inline void Add(std::atomic<u64>& cell) {
++    cell.fetch_add(1, std::memory_order_relaxed);
++}
++
++// The totals since the program started.
++inline Counts Get() {
++    return Counts{g_ran_dry.load(std::memory_order_relaxed), g_refilled.load(std::memory_order_relaxed),
++                  g_loops.load(std::memory_order_relaxed), g_again.load(std::memory_order_relaxed)};
++}
++
++inline Counts Since(const Counts& now, const Counts& before) {
++    return Counts{now.ran_dry - before.ran_dry, now.refilled - before.refilled, now.loops - before.loops, now.again - before.again};
++}
++
++// " dsp_dry=3 dsp_refill=0 dsp_loop=41 dsp_again=0" with a separator of " " and no sign.
++inline std::string Fields(const Counts& counts, const std::string& separator, const std::string& sign) {
++    return separator + "dsp_dry=" + sign + std::to_string(counts.ran_dry) + separator + "dsp_refill=" + sign +
++           std::to_string(counts.refilled) + separator + "dsp_loop=" + sign + std::to_string(counts.loops) + separator + "dsp_again=" +
++           sign + std::to_string(counts.again);
++}
++
++}  // namespace mh4n::dsp_counters
+--- a/native/runner/switch_entry.cpp
++++ b/native/runner/switch_entry.cpp
+@@ -15,8 +15,8 @@
+ //     device and controls (native/src/horizon_devices); without it the runner's defaults (null audio, script input) stand;
+ //   - `--view` (entry only, S7-02): shorthand for `--gpu native-display --display`, the renderer on the console's screen
+ //     (native/src/horizon_display; only in an NRO built with the Vulkan driver, MH4N_NXVK);
+-//   - the folders of --shots, --pipeline-dir and --present-log are made with mkdir (S7-02), the cache of pipelines and the
+-//     screenshots being the first files of the runner that std::filesystem would have to create on libnx's fsdev;
++//   - the folders of --shots, --pipeline-dir, --present-log and --audio-record are made with mkdir (S7-02), the cache of
++//     pipelines and the screenshots being the first files of the runner that std::filesystem would have to create on fsdev;
+ //   - every host thread that names itself (SetHostThreadName: the renderer's, the presenter's, the timers') also leaves core 2;
+ //   - after the run: for each --trace-svc/--trace-ipc/--state-trace file, its size, lines and the
+ //     SHA-256 of everything after its first line (the header carries the date; the PC's side hashes
+@@ -421,7 +421,7 @@
+     // with mkdir: a value is a path relative to sdmc:/ as every other path of the entry.
+     for (std::size_t i = 1; i + 1 < args.size(); ++i) {
+         const bool folder = std::strcmp(args[i], "--shots") == 0 || std::strcmp(args[i], "--pipeline-dir") == 0;
+-        const bool file = std::strcmp(args[i], "--present-log") == 0;
++        const bool file = std::strcmp(args[i], "--present-log") == 0 || std::strcmp(args[i], "--audio-record") == 0;
+         if (folder || file) {
+             std::string path = args[i + 1];
+             if (file) {
+--- a/native/src/audio_out/audio_out.h
++++ b/native/src/audio_out/audio_out.h
+@@ -70,6 +70,8 @@
+ static_assert(MsToFrames(200) == kOverflowFrames && kOverflowFrames < kRingFrames);
+ static_assert((kRingFrames & (kRingFrames - 1)) == 0);
+ 
++class AudioRecord;  // audio_record.h
++
+ struct StreamStats {
+     u64 queued = 0;      // frames accepted into the ring
+     u64 pulled = 0;      // frames Pull gave from the ring (not the fade and the silence)
+@@ -112,11 +114,17 @@
+     // consumer should not steer with the DriftController meanwhile.
+     bool Priming() const { return priming_flag_.load(std::memory_order_relaxed); }
+ 
++    // S7-05 (0063), --audio-record (audio_record.h): set before any other thread uses the stream, then read by both sides. Queue
++    // adds every frame it is given to the record's `game`; the consumer adds what it plays to its `out`.
++    void SetRecord(std::shared_ptr<AudioRecord> record) { record_ = std::move(record); }
++    AudioRecord* Record() const { return record_.get(); }
++
+ private:
+     static constexpr std::size_t kMask = kRingFrames - 1;
+     static constexpr std::size_t kCacheLine = 64;
+ 
+     std::vector<s16> ring_;  // kRingFrames * 2, allocated once
++    std::shared_ptr<AudioRecord> record_;  // null unless --audio-record
+ 
+     // The producer's side.
+     alignas(kCacheLine) std::atomic<u64> write_{0};      // frames ever written; the producer stores
+--- /dev/null
++++ b/native/src/audio_out/audio_record.cpp
+@@ -0,0 +1,52 @@
++// --audio-record's files (MH4 Genesis S7-05, 0063): see audio_record.h.
++#include "audio_out/audio_record.h"
++
++#include <cstdio>
++
++#include <fmt/format.h>
++
++#include "audio_out/audio_out.h"
++#include "audio_out/wav_writer.h"
++
++namespace mh4n::audio_out {
++
++namespace {
++
++bool SaveTrack(const std::string& path, const RecordTrack& track, std::string* report) {
++    const std::size_t frames = track.Frames();
++    WavWriter writer;
++    bool ok = writer.Open(path, kStreamSampleRate, 2);
++    ok = ok && writer.Write(track.Data(), frames);
++    ok = writer.Close() && ok;
++    *report += fmt::format("{}: {:.1f} s{}{}\n", path, static_cast<double>(frames) / kStreamSampleRate,
++                           track.Lost() != 0 ? fmt::format(", {} frames did not fit", track.Lost()) : "", ok ? "" : ", NOT WRITTEN WHOLE");
++    return ok;
++}
++
++}  // namespace
++
++bool AudioRecord::Save(const std::string& prefix, std::string* report) const {
++    report->clear();
++    bool ok = SaveTrack(prefix + "_game.wav", game, report);
++    ok = SaveTrack(prefix + "_out.wav", out, report) && ok;
++
++    const std::string path = prefix + "_index.txt";
++    std::FILE* file = std::fopen(path.c_str(), "w");
++    bool index_ok = file != nullptr;
++    if (file != nullptr) {
++        index_ok = std::fprintf(file,
++                                "# the frames of %s_game.wav and %s_out.wav (%u a second) when each game frame began\n"
++                                "# game_frame game_frames out_frames\n",
++                                prefix.c_str(), prefix.c_str(), kStreamSampleRate) > 0;
++        for (const Row& row : rows_) {
++            index_ok = std::fprintf(file, "%u %llu %llu\n", row.frame, static_cast<unsigned long long>(row.game),
++                                    static_cast<unsigned long long>(row.out)) > 0 &&
++                       index_ok;
++        }
++        index_ok = std::fclose(file) == 0 && index_ok;
++    }
++    *report += fmt::format("{}: {} rows{}\n", path, rows_.size(), index_ok ? "" : ", NOT WRITTEN WHOLE");
++    return ok && index_ok;
++}
++
++}  // namespace mh4n::audio_out
+--- /dev/null
++++ b/native/src/audio_out/audio_record.h
+@@ -0,0 +1,87 @@
++// --audio-record PREFIX (MH4 Genesis S7-05, 0063): the sound of a run kept in memory and written at its end, so that the SD card
++// cannot disturb what is measured. Two recordings, stereo s16 at kStreamSampleRate:
++//   game  every frame the DSP offers the stream (StreamSink::Queue), also those a full ring discards;
++//   out   every frame the stream gives the device's side to resample (AudioPump, horizon_devices), with the fade and the silence
++//         Pull adds when it is dry. The frames thrown away after an overflow are not in it: nobody hears them. Only the Horizon
++//         pump fills it: with another device it stays empty.
++// A repeat that is in `game` comes from the game or the DSP; one that is only in `out` was added after them.
++//
++// All the memory is reserved when the record is made: a thread that appends takes no lock, allocates nothing, and past the end only
++// counts what does not fit. Each recording is appended to by one thread at a time, which publishes its frame count after the
++// samples: the scheduler thread `game` (and the index), and `out` the thread that opens the device (its first four blocks) and then
++// the device's own, made after them. Save reads them once both have stopped.
++#pragma once
++
++#include <algorithm>
++#include <atomic>
++#include <cstddef>
++#include <cstring>
++#include <string>
++#include <vector>
++
++#include "mh4n/types.h"
++
++namespace mh4n::audio_out {
++
++inline constexpr u32 kRecordSeconds = 600;  // the length of each recording: 78.5 MB each (10 minutes of 32,728 Hz stereo s16)
++
++class RecordTrack {
++public:
++    explicit RecordTrack(std::size_t capacity_frames) : samples_(capacity_frames * 2, 0) {}
++
++    void Append(const s16* stereo, std::size_t frames) {
++        const std::size_t used = frames_.load(std::memory_order_relaxed);
++        const std::size_t n = std::min(frames, Capacity() - used);
++        if (n > 0) {
++            std::memcpy(&samples_[used * 2], stereo, n * 2 * sizeof(s16));
++            frames_.store(used + n, std::memory_order_release);
++        }
++        if (n < frames) {
++            lost_.fetch_add(frames - n, std::memory_order_relaxed);
++        }
++    }
++
++    std::size_t Frames() const { return frames_.load(std::memory_order_acquire); }  // (the frames before it do not change)
++    u64 Lost() const { return lost_.load(std::memory_order_relaxed); }              // frames that did not fit
++    std::size_t Capacity() const { return samples_.size() / 2; }
++    const s16* Data() const { return samples_.data(); }
++
++private:
++    std::vector<s16> samples_;  // (written with zeros when made: no page is first touched during the run)
++    std::atomic<std::size_t> frames_{0};
++    std::atomic<u64> lost_{0};
++};
++
++class AudioRecord {
++public:
++    static constexpr u32 kIndexEvery = 60;         // game frames between two rows of the index
++    static constexpr std::size_t kMaxRows = 4096;  // (over an hour of them at 60 frames a second)
++
++    explicit AudioRecord(std::size_t capacity_frames) : game(capacity_frames), out(capacity_frames) { rows_.reserve(kMaxRows); }
++
++    RecordTrack game;
++    RecordTrack out;
++
++    // Where both recordings are when a game frame begins: a row for the first frame and for the first one of every kIndexEvery. The
++    // scheduler thread.
++    void OnGameFrame(u32 frame) {
++        if (rows_.size() < kMaxRows && (rows_.empty() || frame / kIndexEvery != rows_.back().frame / kIndexEvery)) {
++            rows_.push_back(Row{frame, game.Frames(), out.Frames()});  // (reserved: it does not allocate)
++        }
++    }
++    struct Row {
++        u32 frame = 0;
++        u64 game = 0;  // frames in `game` then
++        u64 out = 0;   // and in `out`: what the device had taken, not yet heard (the stream's and the device's buffers are behind it)
++    };
++    const std::vector<Row>& Rows() const { return rows_; }
++
++    // Writes PREFIX_game.wav, PREFIX_out.wav and PREFIX_index.txt over the ones of the last run, when no thread appends any more. False
++    // when one of them is not whole. `*report` says what was written (one line for each file).
++    bool Save(const std::string& prefix, std::string* report) const;
++
++private:
++    std::vector<Row> rows_;
++};
++
++}  // namespace mh4n::audio_out
+--- a/native/src/audio_out/CMakeLists.txt
++++ b/native/src/audio_out/CMakeLists.txt
+@@ -4,6 +4,7 @@
+ # is native/app/audio (N3-06). The headers are included as "audio_out/<name>.h".
+ mh4n_module(
+     SOURCES
++        audio_record.cpp
+         drift_controller.cpp
+         stream_factory.cpp
+         stream_sink.cpp
+--- a/native/src/audio_out/stream_factory.cpp
++++ b/native/src/audio_out/stream_factory.cpp
+@@ -3,8 +3,10 @@
+ #include <iterator>
+ #include <map>
+ #include <mutex>
++#include <new>
+ 
+ #include "audio_out/audio_out.h"
++#include "audio_out/audio_record.h"
+ #include "mh4n/log.h"
+ #include "mh4n/options.h"
+ #include "mh4n/registry.h"
+@@ -36,6 +38,47 @@
+     return streams;
+ }
+ 
++// --audio-record (S7-05, audio_record.h): the record of `stream`, before any other thread uses it. The files are written by the
++// finisher, which runs after the device's (finishers run in reverse and the device adds its own after this): its thread has
++// ended. False when the run cannot go on (it has asked to exit).
++bool StartRecord(Runtime& rt, StreamSink& stream) {
++    const auto prefix = rt.GetOptions().Get("--audio-record");
++    if (!prefix) {
++        return true;
++    }
++    std::shared_ptr<AudioRecord> record;
++    if (!prefix->empty()) {
++        try {
++            record = std::make_shared<AudioRecord>(std::size_t{kRecordSeconds} * kStreamSampleRate);
++        } catch (const std::bad_alloc&) {
++        }
++    }
++    if (!record) {
++        const std::string reason = prefix->empty() ? "--audio-record needs a PREFIX" : "--audio-record: no memory for the recordings";
++        MH4N_LOG(Error, kLog, "{}", reason);
++        rt.RequestExit(2, reason);
++        return false;
++    }
++    stream.SetRecord(record);
++    rt.OnFrame([record](u32 frame, u64) { record->OnGameFrame(frame); });
++    rt.OnFinish([record, name = *prefix] {
++        std::string report;
++        const bool ok = record->Save(name, &report);
++        for (std::size_t at = 0, end; (end = report.find('\n', at)) != std::string::npos; at = end + 1) {
++            const std::string line = report.substr(at, end - at);
++            if (ok) {
++                MH4N_LOG(Info, kLog, "--audio-record: {}", line);
++            } else {
++                MH4N_LOG(Error, kLog, "--audio-record: {}", line);
++            }
++        }
++    });
++    MH4N_LOG(Info, kLog, "--audio-record {}: the first {} s of the game's sound and of the stream's output fit ({:.0f} MB reserved now); "
++             "the files are written when the run ends", *prefix, kRecordSeconds,
++             2.0 * static_cast<double>(record->game.Capacity()) * 2 * sizeof(s16) / 1e6);
++    return true;
++}
++
+ std::unique_ptr<AudioSink> MakeStream(Runtime& rt) {
+     const Options& options = rt.GetOptions();
+     s64 latency_ms = kDefaultLatencyMs;
+@@ -54,6 +97,9 @@
+     }
+ 
+     auto stream = std::make_shared<StreamSink>(MsToFrames(static_cast<double>(latency_ms)));
++    if (!StartRecord(rt, *stream)) {
++        return nullptr;
++    }
+     {
+         std::lock_guard lock(g_registry_mutex);
+         auto& streams = Streams();
+@@ -77,8 +123,25 @@
+ 
+ MH4N_OPTION("runner", "--audio-latency", "MS",
+             "with --audio stream: the audio stream's target fill, 10 to 200 ms (default 40)");
++MH4N_OPTION("runner", "--audio-record", "PREFIX",
++            "with --audio stream or horizon: keep the first 10 minutes of sound in memory and write them when the run ends: "
++            "PREFIX_game.wav (what the DSP made), PREFIX_out.wav (what the stream gave the device, before resampling: horizon only) and "
++            "PREFIX_index.txt (where each game frame is in them)");
+ MH4N_REGISTER(AudioSinkFactory, "stream", [](Runtime& rt) { return MakeStream(rt); });
+ 
++// --audio-record with a sink that is not the stream would record nothing: the run ends at once and says so.
++MH4N_REGISTER(BootStep, "audio_out.record", BootStep{Phase::Tracing, [](Runtime& rt) {
++                  if (!rt.GetOptions().Has("--audio-record") || rt.ExitStatus()) {
++                      return;
++                  }
++                  const std::shared_ptr<StreamSink> stream = Find(rt);
++                  if (stream == nullptr || stream->Record() == nullptr) {
++                      MH4N_LOG(Error, kLog, "--audio-record records the stream: it needs --audio stream or --audio horizon (without "
++                               "--deterministic, which makes no device)");
++                      rt.RequestExit(2, "--audio-record needs --audio stream or horizon");
++                  }
++              }});
++
+ }  // namespace
+ 
+ std::shared_ptr<StreamSink> Find(Runtime& runtime) {
+--- a/native/src/audio_out/stream_sink.cpp
++++ b/native/src/audio_out/stream_sink.cpp
+@@ -14,6 +14,7 @@
+ #include <cstring>
+ 
+ #include "audio_out/audio_out.h"
++#include "audio_out/audio_record.h"
+ 
+ namespace mh4n::audio_out {
+ 
+@@ -23,6 +24,9 @@
+     if (frames == 0) {
+         return;
+     }
++    if (record_) {
++        record_->game.Append(stereo, frames);
++    }
+     const u64 w = write_.load(std::memory_order_relaxed);
+     const u64 r = read_.load(std::memory_order_acquire);
+ 
+--- a/native/src/dsp_hle/source.cpp
++++ b/native/src/dsp_hle/source.cpp
+@@ -14,6 +14,7 @@
+ #include <algorithm>
+ 
+ #include "audio/dsp_model.h"
++#include "mh4n/dsp_counters.h"
+ #include "mh4n/log.h"
+ 
+ namespace mh4n::dsp_hle {
+@@ -135,6 +136,10 @@
+     }
+     State& s = state_;
+ 
++    if (bits & (audio::dirty::kReset | audio::dirty::kPartialReset | audio::dirty::kEnable)) {
++        s.seen.dry = s.seen.last = false;  // (dsp_counters.h: a command came; a buffer that plays goes on)
++    }
++
+     if (bits & audio::dirty::kReset) {
+         Reset();
+         MH4N_LOG(Trace, kLog, "source_id={} reset", source_id);
+@@ -459,6 +464,11 @@
+     s.current_buffer.clear();
+ 
+     if (s.input_queue.empty()) {
++        if (s.seen.fed) {
++            s.seen.fed = false;
++            s.seen.dry = true;
++            dsp_counters::Add(dsp_counters::g_ran_dry);
++        }
+         return false;
+     }
+ 
+@@ -512,6 +522,17 @@
+         break;
+     }
+ 
++    if (s.seen.dry) {
++        dsp_counters::Add(dsp_counters::g_refilled);
++    }
++    if (buf.has_played) {  // (only a looping buffer is in the queue after it was played)
++        dsp_counters::Add(dsp_counters::g_loops);
++    } else if (s.seen.last && s.seen.last_id == buf.buffer_id && s.seen.last_address == buf.physical_address &&
++               s.seen.last_length == buf.length) {
++        dsp_counters::Add(dsp_counters::g_again);
++    }
++    s.seen = {true, false, true, buf.buffer_id, buf.physical_address, buf.length};
++
+     // The first playthrough starts at play_position, loops start at the beginning of the buffer.
+     s.current_sample_number = !buf.has_played ? buf.play_position : 0;
+     s.current_buffer_physical_address = buf.physical_address;
+--- a/native/src/dsp_hle/source.h
++++ b/native/src/dsp_hle/source.h
+@@ -174,6 +174,16 @@
+ 
+         // Filter state
+         SourceFilters filters = {};
++
++        // What the counters of mh4n/dsp_counters.h remember (S7-05, 0063): only they use it
++        struct Seen {
++            bool fed = false;   // it took a buffer and has not run dry since
++            bool dry = false;   // it ran dry, and no command has come since
++            bool last = false;  // the three below are the last buffer it took, and no command has come since
++            u16 last_id = 0;
++            u32 last_address = 0;
++            u32 last_length = 0;
++        } seen = {};
+     };
+ 
+     // The gain ramp of each mix: while a gain was changed in the last Tick, the first frame ramps from
+--- a/native/src/horizon_devices/audio_pump.cpp
++++ b/native/src/horizon_devices/audio_pump.cpp
+@@ -5,6 +5,8 @@
+ #include <algorithm>
+ #include <cstdlib>
+ 
++#include "audio_out/audio_record.h"
++
+ namespace mh4n::horizon_devices {
+ 
+ AudioPump::AudioPump(std::shared_ptr<audio_out::StreamSink> stream, u32 device_rate)
+@@ -17,6 +19,9 @@
+ 
+ std::size_t AudioPump::PullCounted(s16* dst, std::size_t frames) {
+     const std::size_t real = stream_->Pull(dst, frames);
++    if (audio_out::AudioRecord* const record = stream_->Record()) {  // (--audio-record: what the resampler takes, silence too)
++        record->out.Append(dst, frames);
++    }
+     if (real > 0) {
+         u64 nonzero = 0;
+         int peak = peak_.load(std::memory_order_relaxed);
+--- a/native/src/horizon_devices/horizon_audio.cpp
++++ b/native/src/horizon_devices/horizon_audio.cpp
+@@ -33,6 +33,7 @@
+ #include "audio_out/audio_out.h"
+ #include "horizon_devices/audio_pump.h"
+ #include "horizon_devices/horizon_devices.h"
++#include "mh4n/dsp_counters.h"
+ #include "mh4n/host.h"
+ #include "mh4n/log.h"
+ #include "mh4n/options.h"
+@@ -178,10 +179,11 @@
+     void Print(u32 frame) const {
+         const audio_out::StreamStats stats = stream_->Stats();
+         const PumpCounters c = pump_ ? pump_->Counters() : PumpCounters{};
+-        std::printf("AUDIO f=%u fill=%zu/%zu underruns=%llu overflows=%llu dropped=%llu factor=%.5f peak=%d late=%llu\n", frame,
++        std::printf("AUDIO f=%u fill=%zu/%zu underruns=%llu overflows=%llu dropped=%llu factor=%.5f peak=%d late=%llu%s\n", frame,
+                     stream_->Fill(), stream_->Target(), static_cast<unsigned long long>(stats.underruns),
+                     static_cast<unsigned long long>(stats.overflows), static_cast<unsigned long long>(stats.dropped), c.factor_last,
+-                    c.peak, static_cast<unsigned long long>(late_.load()));
++                    c.peak, static_cast<unsigned long long>(late_.load()),
++                    dsp_counters::Fields(dsp_counters::Get(), " ", "").c_str());  // (S7-05: totals, mh4n/dsp_counters.h)
+     }
+ 
+ private:
+--- a/native/src/horizon_display/horizon_display.cpp
++++ b/native/src/horizon_display/horizon_display.cpp
+@@ -17,8 +17,8 @@
+ //      the GPU's time per frame when the device has timestamps, the pipelines still compiling, the memory left and the process's
+ //      map entries, then (S7-05, view_fields.h) the GPU tick the times use, the console's clocks and the CPU milliseconds a game
+ //      frame of the scheduler's and the renderer's thread in that second; after 60 s and at the end, the GPU tick this run measured
+-//      (tick_rate.h). It goes to stdout (nxlink) and to switch/mh4g/native/logs/view.txt. The screenshots of the displayed screens
+-//      are the runner's own `--shots DIR --shot-every fN` (shots module): the same display, so they show what the presenter shows.
++//      (tick_rate.h). The line ends with the events of the DSP's sources in that second (0063, mh4n/dsp_counters.h). It goes to
++//      stdout (nxlink) and to switch/mh4g/native/logs/view.txt. The screenshots of the displayed screens are the runner's own `--shots DIR --shot-every fN` (shots module): the same display, so they show what the presenter shows.
+ //
+ // Layout for the first image (--layout, default `large`): Azahar's large screen layout at its proportion 4 (--large-ratio), which is the
+ // director's "Large top": in 1280x720 the top screen is 2.67x (1066x640) and the bottom screen 0.67x (213x160) beside it, both whole,
+@@ -51,6 +51,7 @@
+ #include "horizon_display/vi_surface.h"
+ #endif
+ #include "horizon_display/view_fields.h"
++#include "mh4n/dsp_counters.h"
+ #include "mh4n/host_thread_cpu.h"
+ #include "mh4n/host_thread_name.h"
+ #include "mh4n/log.h"
+@@ -171,6 +172,7 @@
+     using host_thread_cpu::Role;
+     std::optional<host_thread_cpu::Reading> last_sched = host_thread_cpu::Read(Role::Scheduler);
+     std::optional<host_thread_cpu::Reading> last_render = host_thread_cpu::Read(Role::Render);
++    dsp_counters::Counts last_dsp = dsp_counters::Get();
+     bool clock_checked = false;
+     using clock = std::chrono::steady_clock;
+     const auto start = clock::now();
+@@ -214,10 +216,12 @@
+                       static_cast<unsigned long long>(st.dropped - last_stats.dropped), static_cast<unsigned long long>(st.redraws),
+                       st.extent_width, st.extent_height, static_cast<int>(st.present_mode), gpu_text, pipes.pending, pipes.done, pipes.total,
+                       pipes.compiling ? ", compiling" : "", gpu::native::AvailableMemoryKb() / 1024, MapEntries());
++        const dsp_counters::Counts dsp = dsp_counters::Get();
+         const std::string line = text +
+                                  ViewFields(s.backend->Caps().timestamp_period, clocks, host_thread_cpu::MsPerFrame(last_sched, sched, dframes),
+                                             host_thread_cpu::MsPerFrame(last_render, render, dframes)) +
+-                                 "\n";
++                                 dsp_counters::Fields(dsp_counters::Since(dsp, last_dsp), ", ", "+") + "\n";
++        last_dsp = dsp;
+         std::fputs(line.c_str(), stdout);
+         if (s.stats_file != nullptr) {
+             std::fputs(line.c_str(), s.stats_file);
+--- a/native/src/services/dsp/dsp_dsp.cpp
++++ b/native/src/services/dsp/dsp_dsp.cpp
+@@ -47,6 +47,7 @@
+ #include "dsp_shared.h"
+ #include "mh4n/assert.h"
+ #include "mh4n/crc32.h"
++#include "mh4n/dsp_counters.h"
+ #include "mh4n/ipc.h"
+ #include "mh4n/log.h"
+ #include "mh4n/memory.h"
+@@ -694,6 +695,8 @@
+     rt.OnFinish([weak = std::weak_ptr<DspShared>(shared)] {
+         const std::shared_ptr<DspShared> self = weak.lock();
+         MH4N_LOG(Info, kLog, "dsp: {} AAC requests", self != nullptr ? self->AacDecodeRequests() : 0);
++        // (S7-05: what each one means, and what it does not prove, is in mh4n/dsp_counters.h)
++        MH4N_LOG(Info, kLog, "dsp: events of the sources, whole run:{}", dsp_counters::Fields(dsp_counters::Get(), " ", ""));
+     });
+ }
+ 
+--- a/native/tests/audio_out_test.cpp
++++ b/native/tests/audio_out_test.cpp
+@@ -25,6 +25,7 @@
+ #include <vector>
+ 
+ #include "audio_out/audio_out.h"
++#include "audio_out/audio_record.h"
+ #include "audio_out/drift_controller.h"
+ #include "audio_out/wav_writer.h"
+ #include "mh4n/clock.h"
+@@ -843,6 +844,178 @@
+     std::filesystem::remove(path, ignored);
+ }
+ 
++// ---- the record of a run (MH4 Genesis S7-05, 0063) -------------------------------------------------------------------------
++
++namespace {
++
++std::vector<std::string> ReadLines(const std::filesystem::path& path) {
++    std::ifstream in(path);
++    std::vector<std::string> lines;
++    for (std::string line; std::getline(in, line);) {
++        lines.push_back(line);
++    }
++    return lines;
++}
++
++// The three files of a record, in a folder of their own.
++struct RecordFiles {
++    std::filesystem::path folder = TempFile("record");
++    std::string prefix = (folder / "run").string();
++    RecordFiles() { std::filesystem::create_directories(folder); }
++    ~RecordFiles() {
++        std::error_code ignored;
++        std::filesystem::remove_all(folder, ignored);
++    }
++    std::filesystem::path Game() const { return folder / "run_game.wav"; }
++    std::filesystem::path Out() const { return folder / "run_out.wav"; }
++    std::filesystem::path Index() const { return folder / "run_index.txt"; }
++    std::ptrdiff_t Count() const {
++        return std::distance(std::filesystem::directory_iterator(folder), std::filesystem::directory_iterator());
++    }
++};
++
++}  // namespace
++
++TEST_CASE("record: a track keeps what fits, counts the rest, and never moves its memory") {
++    RecordTrack track(1000);
++    CHECK(track.Capacity() == 1000);
++    const s16* const data = track.Data();
++    std::vector<s16> in;
++    MakeFrames(in, 0, 700);
++    track.Append(in.data(), 700);
++    CHECK(track.Frames() == 700);
++    CHECK(track.Lost() == 0);
++    MakeFrames(in, 700, 700);
++    track.Append(in.data(), 700);  // 300 fit
++    CHECK(track.Frames() == 1000);
++    CHECK(track.Lost() == 400);
++    track.Append(in.data(), 0);
++    track.Append(in.data(), 50);  // none
++    CHECK(track.Frames() == 1000);
++    CHECK(track.Lost() == 450);
++    CHECK(track.Data() == data);
++    for (std::size_t i = 0; i < track.Frames(); ++i) {
++        REQUIRE(SeqOf(track.Data() + i * 2) == i);
++    }
++}
++
++TEST_CASE("record: the index has a row for the first game frame and for the first one of every 60") {
++    AudioRecord record(1000);
++    std::vector<s16> in;
++    MakeFrames(in, 0, 200);
++    record.OnGameFrame(5);  // (the counter can start anywhere)
++    record.game.Append(in.data(), 100);
++    record.out.Append(in.data(), 40);
++    for (u32 frame = 6; frame < 60; ++frame) {
++        record.OnGameFrame(frame);
++    }
++    record.OnGameFrame(61);  // (and skip numbers)
++    record.OnGameFrame(62);
++    record.game.Append(in.data(), 50);
++    record.OnGameFrame(250);
++    REQUIRE(record.Rows().size() == 3);
++    CHECK(record.Rows()[0].frame == 5);
++    CHECK(record.Rows()[0].game == 0);
++    CHECK(record.Rows()[1].frame == 61);
++    CHECK(record.Rows()[1].game == 100);
++    CHECK(record.Rows()[1].out == 40);
++    CHECK(record.Rows()[2].frame == 250);
++    CHECK(record.Rows()[2].game == 150);
++    // past its room it stops: the scheduler thread does not allocate
++    for (u32 i = 0; i < 2 * AudioRecord::kMaxRows; ++i) {
++        record.OnGameFrame(1000 + i * AudioRecord::kIndexEvery);
++    }
++    CHECK(record.Rows().size() == AudioRecord::kMaxRows);
++}
++
++TEST_CASE("record: Save writes the two WAV files and the index, and a second one replaces them") {
++    RecordFiles files;
++    std::vector<s16> in;
++    MakeFrames(in, 0, 1201);
++    for (const std::size_t frames : {900u, 300u}) {  // (the second run is shorter: nothing of the first is left)
++        AudioRecord record(1000);
++        record.OnGameFrame(0);
++        record.game.Append(in.data(), frames + 200);  // (1100 of 1000 the first time)
++        record.out.Append(in.data() + 2, frames);
++        record.OnGameFrame(60);
++        std::string report;
++        CHECK_MESSAGE(record.Save(files.prefix, &report), report);
++        CHECK(files.Count() == 3);
++        CHECK(report.find("run_game.wav") != std::string::npos);
++        CHECK((report.find("100 frames did not fit") != std::string::npos) == (frames == 900u));
++        const std::size_t game = std::min<std::size_t>(frames + 200, 1000);
++        REQUIRE(std::filesystem::exists(files.Game()));
++        REQUIRE(std::filesystem::exists(files.Out()));
++        CHECK(ReadWav(files.Game(), kStreamSampleRate, game) ==
++              std::vector<s16>(in.begin(), in.begin() + static_cast<std::ptrdiff_t>(game * 2)));
++        CHECK(ReadWav(files.Out(), kStreamSampleRate, frames) ==
++              std::vector<s16>(in.begin() + 2, in.begin() + 2 + static_cast<std::ptrdiff_t>(frames * 2)));
++        const std::vector<std::string> lines = ReadLines(files.Index());
++        REQUIRE(lines.size() >= 3);
++        CHECK(lines[0].rfind("#", 0) == 0);
++        CHECK(lines[lines.size() - 2] == "0 0 0");
++        CHECK(lines.back() == "60 " + std::to_string(game) + " " + std::to_string(frames));
++    }
++    AudioRecord record(10);
++    std::string report;
++    CHECK_FALSE(record.Save((files.folder / "no_such_folder" / "run").string(), &report));
++    CHECK(report.find("no_such_folder") != std::string::npos);
++}
++
++TEST_CASE("record: the stream records every frame it is offered, also what a full ring discards") {
++    auto record = std::make_shared<AudioRecord>(40000);
++    StreamSink stream(MsToFrames(40));
++    CHECK(stream.Record() == nullptr);
++    stream.SetRecord(record);
++    CHECK(stream.Record() == record.get());
++    std::vector<s16> in;
++    for (u64 seq = 0; seq < 12000; seq += 1500) {  // more than the ring holds, with nobody pulling
++        MakeFrames(in, seq, 1500);
++        stream.Queue(in.data(), 1500);
++    }
++    CHECK(stream.Stats().dropped > 0);
++    CHECK(record->game.Frames() == 12000);
++    for (std::size_t i = 0; i < record->game.Frames(); ++i) {
++        REQUIRE(SeqOf(record->game.Data() + i * 2) == i);
++    }
++    CHECK(record->out.Frames() == 0);  // (the consumer records what it plays)
++}
++
++TEST_CASE("record: two threads append while a third reads, and every frame before a count is whole") {
++    constexpr u64 kTotal = 400000;
++    AudioRecord record(kTotal);
++    std::atomic<bool> done{false};
++    std::atomic<u64> bad{0};
++    std::thread reader([&] {
++        std::size_t seen = 0;
++        while (!done.load(std::memory_order_acquire)) {
++            const std::size_t frames = record.game.Frames();
++            for (; seen < frames; ++seen) {
++                bad.fetch_add(SeqOf(record.game.Data() + seen * 2) != seen ? 1 : 0, std::memory_order_relaxed);
++            }
++        }
++    });
++    const auto append = [&](RecordTrack& track, std::size_t chunk) {
++        std::vector<s16> in;
++        for (u64 seq = 0; seq < kTotal; seq += chunk) {
++            const std::size_t n = static_cast<std::size_t>(std::min<u64>(chunk, kTotal - seq));
++            MakeFrames(in, seq, n);
++            track.Append(in.data(), n);
++        }
++    };
++    std::thread out([&] { append(record.out, 701); });
++    append(record.game, 160);
++    out.join();
++    done.store(true, std::memory_order_release);
++    reader.join();
++    CHECK(bad.load() == 0);
++    CHECK(record.game.Frames() == kTotal);
++    CHECK(record.out.Frames() == kTotal);
++    for (std::size_t i = 0; i < record.out.Frames(); ++i) {
++        REQUIRE(SeqOf(record.out.Data() + i * 2) == i);
++    }
++}
++
+ // ---- through the runtime: the factories, the options, Find ---------------------------------------------------
+ 
+ #if !__has_include("recomp.h")
+@@ -1010,4 +1183,56 @@
+     std::filesystem::remove(path, ignored);
+ }
+ 
++TEST_CASE("--audio-record: the files are written when the run ends, not before, and only with the stream") {
++    LogCapture log;
++    RecordFiles files;
++    CHECK(Usage("runner").find("--audio-record PREFIX") != std::string::npos);
++    std::vector<s16> in;
++    MakeFrames(in, 0, 3200);
++    {
++        Runtime rt;
++        REQUIRE(rt.Prepare(Parse({"--audio", "stream", "--audio-record", files.prefix}), {Phase::Devices, Phase::Tracing}));
++        CHECK(!rt.ExitStatus().has_value());
++        const auto stream = Find(rt);
++        REQUIRE(stream != nullptr);
++        REQUIRE(stream->Record() != nullptr);
++        CHECK(stream->Record()->game.Capacity() == std::size_t{kRecordSeconds} * kStreamSampleRate);
++        CHECK(stream->Record()->out.Capacity() == std::size_t{kRecordSeconds} * kStreamSampleRate);
++        CHECK(log.Has("600 s"));  // how much fits
++        REQUIRE(IsSuccess(rt.Memory().Map(0x01057000, kPageSize, MemPerm::ReadWrite, MemState::Private)));
++        REQUIRE(rt.Memory().Write<u32>(kFrameCounterAddress, 1));
++        rt.PollFrame();
++        rt.Interfaces().audio->Queue(in.data(), 1600);
++        REQUIRE(rt.Memory().Write<u32>(kFrameCounterAddress, 60));
++        rt.PollFrame();
++        rt.Interfaces().audio->Queue(in.data() + 3200, 1600);
++        CHECK(files.Count() == 0);
++    }  // Runtime::OnFinish
++    REQUIRE(files.Count() == 3);
++    CHECK(ReadWav(files.Game(), kStreamSampleRate, 3200) == in);
++    ReadWav(files.Out(), kStreamSampleRate, 0);  // (nobody pulled)
++    const std::vector<std::string> lines = ReadLines(files.Index());
++    REQUIRE(lines.size() >= 2);
++    CHECK(lines[lines.size() - 2] == "1 0 0");
++    CHECK(lines.back() == "60 1600 0");
++    CHECK(log.Has("run_game.wav"));
++
++    {  // without the option there is no record
++        Runtime rt;
++        REQUIRE(rt.Prepare(Parse({"--audio", "stream"}), {Phase::Devices, Phase::Tracing}));
++        CHECK(!rt.ExitStatus().has_value());
++        CHECK(Find(rt)->Record() == nullptr);
++    }
++    const std::vector<std::vector<std::string>> without_stream = {{"--audio", "null", "--audio-record", files.prefix},
++                                                                  {"--audio-record", files.prefix},
++                                                                  {"--audio", "stream", "--audio-record", ""}};
++    for (const std::vector<std::string>& args : without_stream) {
++        CAPTURE(args.size());
++        Runtime rt;  // nothing would be recorded (or the files have no name): the run ends and says why
++        CHECK(rt.Prepare(Parse(args), {Phase::Devices, Phase::Tracing}));
++        CHECK(rt.ExitStatus() == std::optional<int>(2));
++    }
++    CHECK(log.Has("--audio-record"));
++}
++
+ #endif  // __has_include("recomp.h")
+--- a/native/tests/dsp_hle_test.cpp
++++ b/native/tests/dsp_hle_test.cpp
+@@ -40,6 +40,7 @@
+ #include "dsp_hle/mixers.h"
+ #include "dsp_hle/source.h"
+ #include "mh4n/crc32.h"
++#include "mh4n/dsp_counters.h"
+ #include "mh4n/log.h"
+ 
+ namespace {
+@@ -664,6 +665,169 @@
+ 
+ }  // namespace
+ 
++// ---- the counters of the sources' events (MH4 Genesis S7-05, 0063) ------------------------------------------------
++
++namespace {
++
++// One source fed through its queue with PCM16 mono buffers of kFcram, at a rate of 1: a frame takes about 160 samples.
++struct CountedSource {
++    struct Queued {
++        u16 id = 0;
++        u32 length = 400;
++        bool looping = false;
++        u32 offset = 0;  // of its samples in kFcram
++    };
++    static constexpr u32 kStart =
++        audio::dirty::kFormat | audio::dirty::kMonoOrStereo | audio::dirty::kRateMultiplier | audio::dirty::kEnable;
++
++    CaseMemory memory;
++    Source source;
++    AdpcmCoefficients coefficients{};
++    dsp_counters::Counts start = dsp_counters::Get();
++
++    // One frame, with the buffers queued in it (four at most) and the dirty bits of the game's commands.
++    SourceStatus Tick(const std::vector<Queued>& queued = {}, u32 commands = 0) {
++        SourceConfiguration config{};
++        config.flags1_raw = (1u << 2) | 1;  // PCM16 mono
++        config.rate_multiplier = 1.0f;
++        config.enable = 1;
++        config.dirty_raw = commands;
++        for (std::size_t i = 0; i < queued.size(); ++i) {
++            audio::QueuedBufferConfig& b = config.buffers[i];
++            b.physical_address = audio::SwapHalves(kFcram + queued[i].offset);
++            b.length = audio::SwapHalves(queued[i].length);
++            b.buffer_id = queued[i].id;
++            b.is_looping = queued[i].looping ? 1 : 0;
++            config.buffers_dirty = static_cast<u16>(config.buffers_dirty | (1u << i));
++            config.dirty_raw |= audio::dirty::kBufferQueue;
++        }
++        return source.Tick(config, coefficients, memory, 0);
++    }
++    dsp_counters::Counts Counts() const { return dsp_counters::Since(dsp_counters::Get(), start); }
++};
++
++// Ticks until the source has run dry (20 frames at most).
++void RunDry(CountedSource& s) {
++    for (int i = 0; i < 20 && s.Counts().ran_dry == 0; ++i) {
++        s.Tick();
++    }
++    REQUIRE(s.Counts().ran_dry == 1);
++}
++
++}  // namespace
++
++TEST_CASE("dsp_counters: a sound that plays once runs dry once, whatever its length, and that is all") {
++    for (u32 length = 1; length <= 700; ++length) {
++        CAPTURE(length);
++        CountedSource s;
++        s.Tick({{1, length, false, 0}}, CountedSource::kStart);
++        for (int i = 0; i < 10; ++i) {
++            s.Tick();
++        }
++        REQUIRE(s.Tick().is_enabled == 0);
++        REQUIRE(s.Counts().ran_dry == 1);
++        REQUIRE(s.Counts().refilled == 0);
++        REQUIRE(s.Counts().loops == 0);
++        REQUIRE(s.Counts().again == 0);
++    }
++    // a source enabled with nothing to play had taken no buffer: it did not run dry
++    CountedSource empty;
++    empty.Tick({}, CountedSource::kStart);
++    empty.Tick();
++    CHECK(empty.Counts().ran_dry == 0);
++}
++
++TEST_CASE("dsp_counters: a stream fed in time never runs dry, and one fed a frame late is dry and then refilled") {
++    CountedSource s;
++    s.Tick({{1, 400, false, 0}, {2, 400, false, 0x1000}}, CountedSource::kStart);
++    for (u16 id = 3; id < 40; ++id) {  // a buffer lasts 2.5 frames, and one more comes every 2
++        s.Tick({{id, 400, false, (id % 4u) * 0x1000}});
++        CHECK(s.Tick().is_enabled == 1);
++    }
++    CHECK(s.Counts().ran_dry == 0);
++    CHECK(s.Counts().refilled == 0);
++    CHECK(s.Counts().again == 0);
++
++    struct Case {
++        u32 commands;
++        u64 refilled;
++    };
++    const Case cases[] = {
++        {0, 1},  // it goes on by itself
++        {audio::dirty::kEnable, 0},
++        {audio::dirty::kPartialReset, 0},
++        {audio::dirty::kReset | CountedSource::kStart, 0},
++    };
++    for (const Case& c : cases) {
++        CAPTURE(c.commands);
++        CountedSource late;
++        late.Tick({{1, 400, false, 0}}, CountedSource::kStart);
++        RunDry(late);
++        late.Tick({{2, 400, false, 0x1000}}, c.commands);
++        late.Tick();
++        CHECK(late.Counts().refilled == c.refilled);
++        CHECK(late.Counts().ran_dry == 1);
++    }
++}
++
++TEST_CASE("dsp_counters: a looping buffer counts each time it starts again") {
++    CountedSource s;
++    s.Tick({{1, 1000, true, 0}}, CountedSource::kStart);
++    u32 last = 0;
++    u64 wraps = 0;
++    for (int i = 0; i < 60; ++i) {
++        const u32 position = audio::SwapHalves(s.Tick().buffer_position);
++        wraps += position < last ? 1 : 0;  // (it is longer than a frame, so every wrap shows)
++        last = position;
++    }
++    CHECK(wraps >= 8);
++    CHECK(s.Counts().loops == wraps);
++    CHECK(s.Counts().ran_dry == 0);
++    CHECK(s.Counts().refilled == 0);
++    CHECK(s.Counts().again == 0);
++}
++
++TEST_CASE("dsp_counters: the same buffer again counts only with the same id, address and length and no command between") {
++    struct Case {
++        CountedSource::Queued second;
++        u32 commands;
++        u64 again;
++    };
++    const Case cases[] = {
++        {{1, 400, false, 0}, 0, 1},
++        {{2, 400, false, 0}, 0, 0},
++        {{1, 400, false, 0x1000}, 0, 0},
++        {{1, 401, false, 0}, 0, 0},
++        {{1, 400, false, 0}, audio::dirty::kEnable, 0},
++        {{1, 400, false, 0}, audio::dirty::kPartialReset, 0},
++        {{1, 400, false, 0}, audio::dirty::kReset | CountedSource::kStart, 0},
++    };
++    for (const Case& c : cases) {
++        CAPTURE(c.second.id);
++        CAPTURE(c.commands);
++        CountedSource s;
++        s.Tick({{1, 400, false, 0}}, CountedSource::kStart);
++        s.Tick({c.second}, c.commands);  // while the first one plays
++        for (int i = 0; i < 10; ++i) {
++            s.Tick();
++        }
++        CHECK(s.Counts().again == c.again);
++        CHECK(s.Counts().loops == 0);
++    }
++    CountedSource thrice;
++    thrice.Tick({{1, 400, false, 0}, {1, 400, false, 0}, {1, 400, false, 0}}, CountedSource::kStart);
++    for (int i = 0; i < 12; ++i) {
++        thrice.Tick();
++    }
++    CHECK(thrice.Counts().again == 2);
++}
++
++TEST_CASE("dsp_counters: the text of the fields") {
++    const dsp_counters::Counts counts{3, 0, 41, 2};
++    CHECK(dsp_counters::Fields(counts, " ", "") == " dsp_dry=3 dsp_refill=0 dsp_loop=41 dsp_again=2");
++    CHECK(dsp_counters::Fields(counts, ", ", "+") == ", dsp_dry=+3, dsp_refill=+0, dsp_loop=+41, dsp_again=+2");
++}
++
+ TEST_CASE("dsp_hle: a buffer is dropped only when no memory area could hold its bytes") {
+     // the bytes a buffer occupies
+     CHECK(BufferByteExtent(0, 1, 100) == 100);
+--- a/native/tests/horizon_devices_test.cpp
++++ b/native/tests/horizon_devices_test.cpp
+@@ -17,6 +17,7 @@
+ #include <vector>
+ 
+ #include "audio_out/audio_out.h"
++#include "audio_out/audio_record.h"
+ #include "horizon_devices/audio_pump.h"
+ #include "horizon_devices/input_map.h"
+ #include "horizon_devices/resampler.h"
+@@ -306,6 +307,45 @@
+     CHECK(run.underruns == 0);
+ }
+ 
++// S7-05 (0063): the `out` of --audio-record is what the resampler takes: every frame of it, with the fade and the silence of an
++// underrun, and none of those thrown away after an overflow.
++TEST_CASE("pump: a record has every source frame the resampler took, with the silence of an underrun and not what was discarded") {
++    auto record = std::make_shared<audio_out::AudioRecord>(200000);
++    auto stream = std::make_shared<audio_out::StreamSink>(audio_out::MsToFrames(audio_out::kDefaultLatencyMs));
++    stream->SetRecord(record);
++    AudioPump pump(stream, 48000);
++    std::vector<s16> frames(160 * 2), out(1024 * 2);
++    for (u32 i = 0; i < 50; ++i) {  // 8000 frames with nobody pulling: an overflow (over kOverflowFrames)
++        std::fill(frames.begin(), frames.end(), static_cast<s16>(1000 + i));
++        stream->Queue(frames.data(), 160);
++    }
++    CHECK(stream->Stats().overflows > 0);
++    double now = 0.0;
++    for (int i = 0; i < 20; ++i, now += 1024.0 / 48000.0) {
++        pump.Fill(out.data(), 1024, now);
++    }
++    const PumpCounters c = pump.Counters();
++    CHECK(c.discarded_frames > 0);
++    CHECK(stream->Stats().underruns == 1);  // (what the discard left is played, and nothing more comes)
++    CHECK(record->game.Frames() == 8000);
++    const std::size_t recorded = record->out.Frames();
++    REQUIRE(recorded > c.source_real);  // the silence of the underrun is in it
++    // it begins with the first frame that was not skipped or discarded, and holds the real ones in order, then the fade, then zeros
++    const s16* const data = record->out.Data();
++    const std::size_t first = 8000 - c.source_real;  // (the last `source_real` frames of the ring are what is left)
++    for (std::size_t i = 0; i < c.source_real; ++i) {
++        REQUIRE(data[i * 2] == static_cast<s16>(1000 + (first + i) / 160));
++    }
++    CHECK(data[c.source_real * 2] < 1049);
++    CHECK(data[(recorded - 1) * 2] == 0);
++    // every frame the resampler took: it takes whole chunks, up to one ahead, 3 to begin with, and the controller's +-0.5 %
++    const double nominal = 20.0 * 1024.0 * pump.NominalStep();
++    CHECK(recorded % CubicResampler::kChunkFrames == 0);
++    CHECK(static_cast<double>(recorded) >= nominal * audio_out::DriftController::kMinFactor);
++    CHECK(static_cast<double>(recorded) <=
++          nominal * audio_out::DriftController::kMaxFactor + 3.0 + static_cast<double>(CubicResampler::kChunkFrames));
++}
++
+ // ---- the controls --------------------------------------------------------------------------------------------
+ 
+ TEST_CASE("pad: every Switch button reaches its 3DS button; + is Start and - is Select") {
