@@ -1,0 +1,210 @@
+S7-05 / 0064 (new in this folder; applies after 0063): --render-thread and --screens-zero-copy are on by default on Horizon.
+What. On Horizon (__SWITCH__) the runner's `--render-thread` and `--screens-zero-copy` now default to on; everywhere else (the PC
+builds) they stay off, so the PC's behaviour is the one of 0063. `--render-queue` is untouched (default 2). An explicit
+`--render-thread off` or `--screens-zero-copy off` turns each one off on Horizon too, and MH4N_RENDER_THREAD still decides first.
+Why (E104, E106). On the console, in the village at 3x, `--screens-zero-copy on --render-thread on --render-queue 2` gave 23.1 game
+frames a second (C3, E104) and 22.7 (D2, E106), with a good picture and good audio in both runs. The other settings were slower,
+and some showed picture faults or audio that repeats (E104). The director approved making that setting the console's default
+(option A, 30 November 2026, after console session 3), so that the NRO needs no arguments for it.
+How.
+1. One small pure function decides both: display_mem::ResolveOnOff(value, horizon). `value` is the option's text, empty when it was
+   not given. A given option decides ("on" or "1" is on; any other text is off, as before). One that is not given is `horizon`.
+   ResolveOnOffHere(value) passes the platform of the build (__SWITCH__). Both options use it (RenderThreadWanted, and the end of
+   MakeNativeDisplayOn for the zero-copy one), so the tests of the PC can call it for both platforms.
+2. The log states the effective values, since the console's `args:` line no longer does. The line "the renderer runs on its own
+   thread (N frames queued at most)" stays as it was. New, always, once at the start of the renderer: `screens zero-copy: on (the
+   default on Horizon)`, `off (the default, which is off except on Horizon)` or `on|off (--screens-zero-copy VALUE)`
+   (DescribeOnOff). tools/s7_console_summary.sh (in this repository) reads both for the options of a log.
+3. The help texts of the two options and the comments that said "off by default until the console has measured it" now say what
+   was measured and cite E104 and E106.
+Verified on the PC (Docker, the image of tools/s7_g1_pc.sh; nothing ran on the console). Strict TDD: the four new cases of
+display_mem_test were written first and run against a stub that kept the old behaviour: 2 of the 14 cases failed, 6 assertions
+(the Horizon default was off; the log words were empty); with the code, display_mem_test passes 14 of 14 (159 assertions) and
+options_test 8 of 8 (57). Deterministic G1 (tools/s7_g1_pc.sh, 1700 frames, two runs): 1,082,146 SVC, 18,933 IPC, 1701 state lines,
+SVC 083bb72d, IPC 221f8e01, state 3263684a, byte-identical to the reference. The runner of the PC builds with 0 warnings. In
+three short PC runs of the renderer (60 frames, lavapipe, tools/s7_view_pc.sh) the log says `screens zero-copy: off (the default,
+which is off except on Horizon)` with no options (and no "own thread" line); with `--render-thread on --screens-zero-copy off`,
+the "own thread" line and `off (--screens-zero-copy off)`; with `--screens-zero-copy on`, `on (--screens-zero-copy on)`. The
+`view` NRO builds with 0 warnings (140,351,685 bytes) and carries both new strings.
+NOT verified: anything on the console. That the NRO with no arguments runs as the C3 and D2 runs did (the same settings, now
+reached by the default), and that the log's new line and the old "own thread" line appear there; that `--render-thread off` and
+`--screens-zero-copy off` turn each off on the console; the other scenes (G1's title, the hunts) with the new defaults. The values
+above were measured in the village at 3x only.
+Section 7: display_mem.h, display_mem.cpp and display_mem_test.cpp are files of khorne-hub's mh4n/ tree. The tree built from
+this folder is a MODIFIED version of his material, under GPL-3.0-or-later with the additional terms of section 7 (ADDITIONAL-TERMS
+in this folder): it is not the official version and it is not made or endorsed by khorne-hub. Checklist: README.md.
+
+--- a/native/src/display_mem/display_mem.cpp
++++ b/native/src/display_mem/display_mem.cpp
+@@ -637,6 +637,33 @@ std::optional<present::ScreenImage> DisplayMemGpu::BuildImageScreen(u32 screen)
+     return result;
+ }
+ 
++// (MH4 Genesis S7-05, 0064) On Horizon `--render-thread` and `--screens-zero-copy` are on unless the option says
++// otherwise; elsewhere (the PC builds) they are off unless it says on. Measured on the console in the village at 3x
++// (E104, E106): both on with `--render-queue 2` gave 23.1 and 22.7 game frames a second with a good picture and good audio
++// in both runs; the other settings were slower, and some showed picture faults or audio that repeats (E104).
++OnOff ResolveOnOff(const std::string& value, bool horizon) {
++    if (value.empty()) {
++        return OnOff{horizon, false};
++    }
++    return OnOff{value == "on" || value == "1", true};
++}
++
++OnOff ResolveOnOffHere(const std::string& value) {
++#ifdef __SWITCH__
++    return ResolveOnOff(value, true);
++#else
++    return ResolveOnOff(value, false);
++#endif
++}
++
++std::string DescribeOnOff(const OnOff& resolved, const std::string& option, const std::string& value, bool horizon) {
++    const char* state = resolved.on ? "on" : "off";
++    if (resolved.from_option) {
++        return std::string(state) + " (" + option + " " + value + ")";
++    }
++    return std::string(state) + (horizon ? " (the default on Horizon)" : " (the default, which is off except on Horizon)");
++}
++
+ void DisplayMemGpu::SetScreensZeroCopy(bool on) {
+     zero_copy_ = on;
+     if (on && scaled_ == nullptr) {
+@@ -751,25 +778,35 @@ std::unique_ptr<gpu::Gpu> MakeNativeDisplayOn(gpu::Host& host, const Options& op
+         }
+     }
+     auto display = std::make_unique<DisplayMemGpu>(host, std::move(inner));
+-    // (MH4 Genesis S7-05) `--screens-zero-copy on`: the screens the renderer draws go to the sinks as its images. Off by
+-    // default until the console has measured it: there, at 3x in the village, the scheduler's core spent 12 ms a frame
+-    // more than at 1x on the screens' readback, its copies and their upload (E102). An option, not a variable: the
+-    // console's NRO passes only arguments.
+-    const std::string zero_copy = options.GetString("--screens-zero-copy", "off");
+-    display->SetScreensZeroCopy(zero_copy == "on" || zero_copy == "1");
++    // (MH4 Genesis S7-05) `--screens-zero-copy`: the screens the renderer draws go to the sinks as its images. On by default
++    // on Horizon (0064), off elsewhere: on the console, in the village at 3x, with this on and `--render-thread on` the game
++    // ran at 23.1 and 22.7 frames a second with a good picture and audio (E104, E106). What the readback, copies and upload
++    // it removes cost alone was never measured (E104 withdrew the 12 ms a frame of E102). An option, not a variable: the
++    // console's NRO passes only arguments. `off` turns it off. The console's `args:` line no longer says
++    // it, so the log does, with where the value came from.
++    const std::string zero_copy = options.GetString("--screens-zero-copy", "");
++    const OnOff resolved = ResolveOnOffHere(zero_copy);
++#ifdef __SWITCH__
++    constexpr bool kHorizon = true;
++#else
++    constexpr bool kHorizon = false;
++#endif
++    MH4N_LOG(Info, kLog, "screens zero-copy: {}", DescribeOnOff(resolved, "--screens-zero-copy", zero_copy, kHorizon));
++    display->SetScreensZeroCopy(resolved.on);
+     return display;
+ }
+ 
+ // `--render-thread on` (or MH4N_RENDER_THREAD=1): the renderer and the screens' publication run on a thread of their
+ // own (gpu/queue, N2-22), so the game's thread only queues the GPU's work. Everything the renderer does, it does
+ // in the order the game asked, and InvalidateRegion waits for it: the guest sees the same memory, one frame later
+-// at most. Default off until each device has been measured.
++// at most. Default off, except on Horizon (MH4 Genesis S7-05, 0064), where the console measured it (E104, E106: with
++// `--screens-zero-copy on` the village at 3x ran at 23.1 and 22.7 game frames a second); `--render-thread off` turns it off
++// there, and MH4N_RENDER_THREAD still decides first.
+ bool RenderThreadWanted(const Options& options) {
+     if (const char* env = std::getenv("MH4N_RENDER_THREAD")) {
+         return *env == '1';
+     }
+-    const std::string value = options.GetString("--render-thread", "off");
+-    return value == "on" || value == "1";
++    return ResolveOnOffHere(options.GetString("--render-thread", "")).on;
+ }
+ 
+ std::unique_ptr<gpu::Gpu> MakeNativeDisplay(gpu::Host& host, const Options& options) {
+@@ -820,10 +857,11 @@ MH4N_REGISTER(gpu::GpuFactory, "native-display", MakeNativeDisplay);
+ MH4N_OPTION("runner", "--render-queue", "N",
+             "--render-thread on: the frames the game may run ahead of the renderer, 2 to 4 (default 2)");
+ MH4N_OPTION("runner", "--render-thread", "on|off",
+-            "--gpu native-display: run the renderer on a thread of its own (default off; MH4N_RENDER_THREAD=1 too)");
++            "--gpu native-display: run the renderer on a thread of its own (default on on Horizon, off elsewhere; "
++            "MH4N_RENDER_THREAD=1 or 0 decides first)");
+ MH4N_OPTION("runner", "--screens-zero-copy", "on|off",
+             "--gpu native-display: the screens the renderer draws go to the presenter as its GPU images, with no readback, "
+-            "copy or upload by the CPU (default off; MH4 Genesis S7-05)");
++            "copy or upload by the CPU (default on on Horizon, off elsewhere; MH4 Genesis S7-05)");
+ MH4N_REGISTER(present::DisplayGpu, "native-display", {});
+ MH4N_REGISTER(BootStep, "display_mem.attach", BootStep{Phase::Services, AttachStep});
+ 
+--- a/native/src/display_mem/display_mem.h
++++ b/native/src/display_mem/display_mem.h
+@@ -53,6 +53,20 @@ class ScaledScreens;
+ 
+ namespace mh4n::display_mem {
+ 
++// (MH4 Genesis S7-05, 0064) The value of an on|off runner option whose default depends on the platform (`--render-thread`,
++// `--screens-zero-copy`): what it came to and where that came from. `value` is the option's text, empty when it was not
++// given. An option that is given decides ("on" or "1" is on, any other text is off, as before); one that is not given
++// is on when the platform is Horizon and off elsewhere.
++struct OnOff {
++    bool on = false;
++    bool from_option = false;  // the option was given (not the default)
++};
++OnOff ResolveOnOff(const std::string& value, bool horizon);
++// The same decision for the platform this is built for (__SWITCH__ is Horizon).
++OnOff ResolveOnOffHere(const std::string& value);
++// The words the log gives for it, e.g. `on (the default on Horizon)` or `off (--screens-zero-copy off)`.
++std::string DescribeOnOff(const OnOff& resolved, const std::string& option, const std::string& value, bool horizon);
++
+ // What the GPU learns from the runtime once the `display_mem.attach` boot step has run.
+ struct RuntimeLink {
+     Runtime* runtime = nullptr;
+--- a/native/tests/display_mem_test.cpp
++++ b/native/tests/display_mem_test.cpp
+@@ -287,3 +287,53 @@ TEST_CASE("display_mem: the top screen is as wide as the hooks' rows say") {
+     CHECK(frame.bottom->width == 320);
+ }
+ #endif
++
++// (MH4 Genesis S7-05, 0064) --render-thread and --screens-zero-copy: on by default on Horizon only; a given option decides.
++TEST_CASE("display_mem: an on|off option defaults to on on Horizon and to off elsewhere") {
++    const display_mem::OnOff pc = display_mem::ResolveOnOff("", false);
++    CHECK_FALSE(pc.on);
++    CHECK_FALSE(pc.from_option);
++    const display_mem::OnOff horizon = display_mem::ResolveOnOff("", true);
++    CHECK(horizon.on);
++    CHECK_FALSE(horizon.from_option);
++}
++
++TEST_CASE("display_mem: a given on|off option decides on both platforms") {
++    for (const bool horizon : {false, true}) {
++        CAPTURE(horizon);
++        for (const char* on : {"on", "1"}) {
++            CAPTURE(on);
++            const display_mem::OnOff r = display_mem::ResolveOnOff(on, horizon);
++            CHECK(r.on);
++            CHECK(r.from_option);
++        }
++        // `off` (and any other text, as before) turns it off even where the default is on
++        for (const char* off : {"off", "0", "no", "ON"}) {
++            CAPTURE(off);
++            const display_mem::OnOff r = display_mem::ResolveOnOff(off, horizon);
++            CHECK_FALSE(r.on);
++            CHECK(r.from_option);
++        }
++    }
++}
++
++TEST_CASE("display_mem: the build's own default is Horizon's on the console and the PC's elsewhere") {
++#ifdef __SWITCH__
++    CHECK(display_mem::ResolveOnOffHere("").on);
++#else
++    CHECK_FALSE(display_mem::ResolveOnOffHere("").on);
++#endif
++    CHECK(display_mem::ResolveOnOffHere("on").on);
++    CHECK_FALSE(display_mem::ResolveOnOffHere("off").on);
++}
++
++TEST_CASE("display_mem: the log words give the value and where it came from") {
++    using display_mem::DescribeOnOff;
++    using display_mem::ResolveOnOff;
++    const std::string opt = "--screens-zero-copy";
++    CHECK(DescribeOnOff(ResolveOnOff("", true), opt, "", true) == "on (the default on Horizon)");
++    CHECK(DescribeOnOff(ResolveOnOff("", false), opt, "", false) == "off (the default, which is off except on Horizon)");
++    CHECK(DescribeOnOff(ResolveOnOff("off", true), opt, "off", true) == "off (--screens-zero-copy off)");
++    CHECK(DescribeOnOff(ResolveOnOff("on", false), opt, "on", false) == "on (--screens-zero-copy on)");
++    CHECK(DescribeOnOff(ResolveOnOff("1", true), opt, "1", true) == "on (--screens-zero-copy 1)");
++}

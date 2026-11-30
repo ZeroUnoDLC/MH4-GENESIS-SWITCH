@@ -48,7 +48,7 @@ El híbrido sigue siendo la versión jugable y el NRO de producción, hasta que 
 >      - D2 repite C3, con 22,7 cuadros/s;
 >      - **el límite es la CPU del hilo del *renderer***: 42 ms por cuadro, contra 29 de GPU;
 >   3. **agente, en la PC (el 30 de noviembre, el director eligió A):**
->      - `--render-thread on --render-queue 2 --screens-zero-copy on`, por defecto en Horizon;
+>      - **hecho en la PC (E107), falta la consola:** `0064` deja `--render-thread on --render-queue 2 --screens-zero-copy on` por defecto en Horizon, con el NRO `view` `1d0a83de…` en `artifacts/S7-05c-20261130/`;
 >      - después, perfilar la CPU del hilo del *renderer*, que tiene que bajar de 42 a menos de 33 ms por cuadro;
 >   4. **director, cuando pueda:** escuchar `village_game.wav` en los cuatro lugares de E106;
 >   5. abiertos: por qué D1 presentó 58 cuadros por segundo y C2b 20, con las mismas opciones; y la falla de imagen de C2.

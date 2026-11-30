@@ -7,7 +7,11 @@
 #
 # What it gives for each log, and how (the formulas of E104):
 #   - the options that change what is measured (--shots, --screens-zero-copy, --render-thread, --scale), from the `args:` line, and
-#     the audio's target (from its own line: its default changed in patch 0060). After the logs, for each pair: what differs among
+#     the audio's target (from its own line: its default changed in patch 0060). The EFFECTIVE values of the last two, since patch
+#     0064 turned them on by default on Horizon and the `args:` line no longer says so: render-thread is on when the log has the
+#     renderer's line "the renderer runs on its own thread" (old logs too), else what the args say (absent: off); screens-zero-copy
+#     is the one the line "screens zero-copy: on|off (...)" states when the log has it, else the args' (absent: off, the old
+#     default). After the logs, for each pair: what differs among
 #     those and "other" (the rest of the `args:` line, such as the route or --pipeline-wait). A pair that differs in more than one
 #     does not compare one change. The NRO is NOT in the logs, nor is how warm the pipeline cache was: check both by hand;
 #   - the game's frames a second: the frames between the window's first and last `view:` lines over their time, and the p5, p50
@@ -27,12 +31,12 @@ while [ $# -gt 0 ]; do
     case "$1" in
         --from) from=${2:?--from FRAME}; shift 2 ;;
         --to) to=${2:?--to FRAME}; shift 2 ;;
-        -h|--help) sed -n '2,24p' "$0"; exit 0 ;;
+        -h|--help) sed -n '2,28p' "$0"; exit 0 ;;
         -*) echo "unknown option $1" >&2; exit 2 ;;
         *) logs+=("$1"); shift ;;
     esac
 done
-[ ${#logs[@]} -gt 0 ] || { sed -n '2,24p' "$0"; exit 2; }
+[ ${#logs[@]} -gt 0 ] || { sed -n '2,28p' "$0"; exit 2; }
 for f in "${logs[@]}"; do [ -r "$f" ] || { echo "cannot read $f" >&2; exit 2; }; done
 case "$from$to" in *[!0-9]*) echo "--from and --to take game frame numbers" >&2; exit 2 ;; esac
 
@@ -85,6 +89,11 @@ FNR == 1 { f++; name[f] = name_of(FILENAME) }
     option[f, "other"] = other
 }
 
+# (0064) the effective values, which the `args:` line does not say when they are the default: the own line of the renderer when it runs
+# on its own thread, and the zero-copy line (kept apart from the args: the order of the lines in a log is not relied on)
+/the renderer runs on its own thread/ { thread_line[f] = 1 }
+/screens zero-copy: (on|off)/ { match($0, /screens zero-copy: (on|off)/); zero_copy_line[f] = substr($0, RSTART + 19, RLENGTH - 19) }
+
 /stream sink: target [0-9]+ ms/ { match($0, /target [0-9]+ ms/); option[f, "audio-target"] = substr($0, RSTART + 7, RLENGTH - 7) }
 
 /^view: t=/ {
@@ -126,6 +135,10 @@ FNR == 1 { f++; name[f] = name_of(FILENAME) }
 /events of the sources, whole run/ || /^EXIT status=/ || /--audio-record: .*\.(wav|txt):/ { whole[f] = whole[f] "\n      " $0 }
 
 END {
+    for (i = 1; i <= f; i++) {
+        if (i in thread_line) option[i, "render-thread"] = "on"
+        if (i in zero_copy_line) option[i, "zero-copy"] = zero_copy_line[i]
+    }
     for (i = 1; i <= f; i++) {
         printf "== %s\n", name[i]
         printf "   options: shots=%s, screens-zero-copy=%s, render-thread=%s, scale=%s, audio target=%s%s\n", option_of(i, "shots"),
