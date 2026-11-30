@@ -1,6 +1,6 @@
 # S7-05, sesión de consola 3: las mediciones nuevas y las dos fallas abiertas
 
-Estado: **preparado; nada corrió todavía.** Usa las mediciones de `0062` y `0063` ([E105](../EXPERIMENTOS.md)) en la aldea a 3×. Son dos corridas, una por configuración, y buscan cuatro respuestas:
+Estado: **hecha el 30 de noviembre ([E106](../EXPERIMENTOS.md)); los resultados, al final.** Usa las mediciones de `0062` y `0063` ([E105](../EXPERIMENTOS.md)) en la aldea a 3×. Son dos corridas, una por configuración, y buscan cuatro respuestas:
 1. **¿Cuánto dura de verdad un *tick* de la GPU en la consola?** El factor 1,628 viene de E51, en el híbrido. En el nativo nunca se midió.
 2. **¿De dónde vienen las repeticiones del audio?** Se graba el audio en dos puntos: como sale del juego y como sale de nuestro reproductor.
 3. **¿Cómo es la falla de imagen** con `--screens-zero-copy on` y sin el hilo del *renderer*? El director la vio en la sesión 2, pero no se sabe qué era ni en qué pantalla.
@@ -55,3 +55,14 @@ Primero, `tools/s7_console_summary.sh` sobre los dos registros. D1 y D2 difieren
 | **La repetición de C3** | El ritmo, la GPU y lo que vio y oyó el director, contra C3 |
 
 **Lo que esta sesión no prueba:** que la grabación de D1 no altere lo que mide (reserva 157 MB y copia muestras), ni que las fallas aparezcan justo en esa corrida. Si D1 sale sin fallas de audio, la grabación no responde la pregunta 2.
+
+## Resultados (30 de noviembre, [E106](../EXPERIMENTOS.md))
+
+Las dos corridas terminaron con `EXIT status=0`. La consola estaba en otra IP del *hotspot*, y se buscó por la MAC, como siempre. D1 tardó unos segundos en escribir las grabaciones.
+
+1. **El reloj de la GPU:** cuatro medidas, entre 1,6274 y 1,6277 ns por *tick*, con un error de 0,02 % como máximo. **El factor queda confirmado en el nativo.**
+2. **Las repeticiones del audio:** el director las oyó en D1 y no en D2. **`out` coincide con `game` muestra por muestra** (con `tools/audio_align`, en el 99,9993 % de los cuadros), salvo 2 ms de silencio en una carga. **Nuestro *stream* no las agrega**: vienen del juego o del DSP, o de lo que pasa después del *stream*. `dsp_again` subió 4 veces en D1 y ninguna en D2. **Falta escuchar `village_game.wav`** en 1:13–1:15, 1:25–1:27, 1:45–1:55 y 2:10–2:12 para saber de qué lado está.
+3. **La falla de imagen:** **no apareció.** D1 tiene las opciones de C2b, pero presentó 57,8 cuadros por segundo contra 19,7. No se sabe qué cambió: el NRO, la grabación o la variación entre corridas.
+4. **C3 se repite:** D2 da 22,7 cuadros/s contra 23,1, sin fallas. **El límite es la CPU del hilo del *renderer***: 42 ms por cuadro, contra 29 ms de GPU.
+
+**Siguiente (el director eligió A):** el hilo del *renderer* y `--screens-zero-copy on` por defecto en Horizon, y después perfilar la CPU del hilo del *renderer*.

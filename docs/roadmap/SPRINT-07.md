@@ -41,9 +41,17 @@ El híbrido sigue siendo la versión jugable y el NRO de producción, hasta que 
 >   - **el audio:** los cortes con repeticiones también ocurren sin `0061`, y los contadores no los detectan.
 > - **Agente, en la PC (el 30 de noviembre, el director eligió arreglar primero las mediciones):**
 >   1. **hecho en la PC (E105), falta la consola:** `0062` corrige y mide en cada corrida el período de la GPU, y registra los relojes y la CPU por segundo. `0063` graba el audio en dos puntos, cuenta eventos del DSP y trae un detector. `tools/s7_console_summary.sh` resume los registros y avisa cuando dos corridas no miden un solo cambio;
->   2. **director, en la consola:** la [sesión 3](../testing/s7-05-consola-3.md), ~15 min. Mide el reloj de la GPU, graba las repeticiones del audio, describe la falla de imagen de `0061` y repite C3;
->   3. después, la falla de imagen de `0061` sin el hilo del *renderer*, y los ~20 cuadros presentados por segundo;
->   4. con esos datos, volver a ordenar las mejoras de S7-05.
+>   2. **la [sesión 3](../testing/s7-05-consola-3.md) se hizo (E106):**
+>      - el factor 1,6276 queda confirmado en el nativo;
+>      - nuestro *stream* entrega exactamente el audio del DSP: las repeticiones vienen de antes o de después;
+>      - la falla de imagen no apareció;
+>      - D2 repite C3, con 22,7 cuadros/s;
+>      - **el límite es la CPU del hilo del *renderer***: 42 ms por cuadro, contra 29 de GPU;
+>   3. **agente, en la PC (el 30 de noviembre, el director eligió A):**
+>      - `--render-thread on --render-queue 2 --screens-zero-copy on`, por defecto en Horizon;
+>      - después, perfilar la CPU del hilo del *renderer*, que tiene que bajar de 42 a menos de 33 ms por cuadro;
+>   4. **director, cuando pueda:** escuchar `village_game.wav` en los cuatro lugares de E106;
+>   5. abiertos: por qué D1 presentó 58 cuadros por segundo y C2b 20, con las mismas opciones; y la falla de imagen de C2.
 > - **Regla de medición:** el audio y el ritmo se miden sin `--shots`.
 
 ## Cola de ejecución
