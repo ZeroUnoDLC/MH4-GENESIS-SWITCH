@@ -1,8 +1,10 @@
 S7-05 / 0060 (new in this folder): the audio stream's default target fill is 80 ms on Horizon (40 elsewhere).
-On the console the game's audio reaches the stream in bursts: with the 40 ms default, G1 to the title gave 12 underruns
-(the stream reads full between them), each a cut until the stream fills to the target again; --render-thread on took them
-to 8, and --audio-latency 80 to 0 over 2.5 minutes with the renderer on the scheduler's core (E101). 80 ms adds 40 ms of
-audio latency, which this game does not show. --audio-latency still chooses; its help text (stream_factory.cpp) still
+On the console, with the 40 ms default, G1 to the title gave 12 underruns (the stream often reads full between them, which
+fits audio that comes in bursts, not proven), each a cut until the stream fills to the target again; --render-thread on took
+them to 8, and --audio-latency 80 to 0 over 2.5 minutes, one run of each (E101). In the village at 3x, 80 ms did NOT help:
+5 underruns between frames 2400 and 5400 with 40 ms (B2) and 5 with 80 (C1, E104). 80 ms adds 40 ms of audio latency; whether
+it can be noticed was not judged (the comment in the code, "which this game does not show", is an unverified claim).
+--audio-latency still chooses; its help text (stream_factory.cpp) still
 says "default 40", the default of every other build. The overflow mark (kOverflowFrames, 200 ms) stays above it.
 Section 7: audio_out.h is a file of khorne-hub's mh4n/ tree. The tree built from this folder is a MODIFIED version of his
 material, under GPL-3.0-or-later with the additional terms of section 7 (ADDITIONAL-TERMS in this folder): it is not the

@@ -76,9 +76,13 @@ Se corrieron A1–A3 y B1–B3 ([E101](../EXPERIMENTOS.md) y E102). B4 no hizo f
 
 | | Resultado |
 |---|---|
-| A1 / A2 / A3 | 12 / 8 / **0** *underruns*. Con 80 ms de colchón, el audio no corta |
-| B1, aldea 1× | GPU 5,1 ms; juego a 20,9/s; núcleo 2 a 39,2 ms por cuadro |
-| B2, aldea 3× | **GPU 19,9 ms**, contra 33,85 del híbrido; juego a 14,9/s; núcleo 2 a 51,4 ms |
-| B3, 3× con el *renderer* en su hilo | GPU 18,9 ms; juego a 17,8/s; **núcleo 2 a 14,0 ms**: el juego espera al *renderer* |
+| A1 / A2 / A3 | 12 / 8 / **0** *underruns* en G1, una corrida de cada una. En la aldea a 3×, 80 ms no mejoró (E104) |
+| B1, aldea 1× | GPU 8,2 ms; juego a 20,9/s; hilo del planificador a 39,2 ms por cuadro |
+| B2, aldea 3× | **GPU 32,3 ms**, contra 33,85 del híbrido; juego a 14,9/s; hilo del planificador a 51,4 ms |
+| B3, 3× con el *renderer* en su hilo | GPU 30,8 ms; juego a 17,8/s; **hilo del planificador a 14,0 ms** |
 
-**Conclusión:** el límite es la CPU del *renderer*, no la GPU. Son ~25 ms por cuadro a 1×, y ~12 más a 3× por la copia de las pantallas. Lo siguiente es pasarle las pantallas al presentador como imágenes de la GPU.
+**Corregido el 30 de noviembre (E104):**
+- **Los tiempos de GPU de esta tabla ya llevan el factor 1,628.** Los crudos eran 5,1, 19,9 y 18,9 ms, porque el nativo usa el período que informa NXVK (1 ns), y cada *tick* dura 1,628 ns (E51).
+- **La CPU es el promedio de la corrida entera**, con el arranque y las cargas, no el de la aldea.
+
+**Conclusión:** a 3×, la GPU del nativo y la del híbrido cuestan casi lo mismo, al borde de los 33,3 ms de 30 cuadros/s. El límite inmediato es la CPU: el hilo del planificador está ocupado el 91 % del tiempo, y el 30 % con el *renderer* aparte. Cuánto pesa la copia de las pantallas no está medido; lo prueba la [sesión 2](s7-05-consola-2.md).

@@ -15,7 +15,7 @@ El híbrido sigue siendo la versión jugable y el NRO de producción, hasta que 
 > **Agente, en la PC: S7-05** (el director eligió A el 29 de noviembre: primero cerrar los pendientes de S7-04 y después S7-05). Los pendientes, según E99:
 > - **cerrados:**
 >   - los NRO recompilados con la serie completa (`artifacts/S7-04b-20261129/`);
->   - las capturas revisadas;
+>   - las capturas, copiadas; se abrieron 3 de las 22 imágenes, y muestran el logo de CAPCOM y el título;
 >   - la lista atascada, arreglada en `0059`, con su prueba;
 > - **los *underruns***: se miden en la próxima sesión de consola, sin recompilar. Es `view` con `--audio-print 300`, con y sin `--render-thread on`, y con `--audio-latency 80`.
 >
@@ -24,18 +24,27 @@ El híbrido sigue siendo la versión jugable y el NRO de producción, hasta que 
 >   - el [mapa de las mejoras](../research/s7-05-mejoras-gpu-nativo.md), con un orden propuesto: E85, E56, E73–E75, E59, E81. Agrega la copia de las pantallas por la CPU como candidato propio del nativo;
 >   - **G2**, del encendido a la aldea con el cazador quieto, automático (E100).
 > - **La sesión 1 se hizo (E101, E102).**
->   - **El audio no corta con 80 ms de colchón.**
->   - **En la aldea a 3× el nativo gasta un 41 % menos de GPU que el híbrido** (19,9 contra 33,85 ms), pero el juego va a 15–18 cuadros/s.
->   - **El límite es la CPU del *renderer*:** ~25 ms por cuadro a 1×, y ~12 más a 3× por la copia de las pantallas.
+>   - **El audio:** con 80 ms de colchón, G1 dio 0 cortes en una corrida; en la aldea a 3× no mejoró (E104).
+>   - **La GPU, corregida el 30 de noviembre (E104):** en la aldea a 3×, el nativo y el híbrido gastan casi lo mismo, 32,3 contra 33,85 ms, al borde de los 33,3 de 30 cuadros/s. La primera lectura, un 41 % menos, era falsa: los tiempos de GPU del nativo en la consola van multiplicados por 1,628.
+>   - **La CPU:** el juego va a 14–18 cuadros/s. El hilo del planificador está ocupado el 91 % del tiempo, y el 30 % con el *renderer* aparte, así que el límite inmediato es la CPU. Cuánto cuesta la copia de las pantallas no está medido: lo prueba la sesión 2.
 > - **Agente, en la PC (el director eligió A):**
 >   1. pasarle las pantallas al presentador como imágenes de la GPU, sin la copia por la CPU;
 >   2. `--audio-latency 80` por defecto en Horizon.
 >
->   Después vienen el desglose de los ~25 ms base del *renderer* y, al final, las mejoras de GPU del híbrido.
+>   El director decidió este orden con cifras que después se corrigieron (E104). Después de la sesión 2 se revisa, porque las mejoras de GPU del híbrido vuelven a importar a 3×.
 > - **Hecho en la PC (E103):**
 >   - `0060`, el audio a 80 ms;
->   - `0061`, `--screens-zero-copy`: la misma imagen en la PC, sin la lectura de vuelta.
-> - **Director, en la consola:** la [sesión 2 de S7-05](../testing/s7-05-consola-2.md), la A/B en la aldea a 3×.
+>   - `0061`, `--screens-zero-copy`: sin la lectura de vuelta. En la comparación del subagente en la PC, la imagen es la misma, salvo el bloque de la esquina a 3×.
+> - **La sesión 2 se hizo (E104),** con una corrida de cada configuración, en la aldea a 3×:
+>   - **la mejor:** `--screens-zero-copy on` con `--render-thread on` y sin capturas: 23,1 cuadros/s. El director vio bien la imagen y oyó bien el audio. La misma configuración con `off` dio 17,8;
+>   - **`0061` sigue apagado por defecto:** con el *renderer* en el hilo principal, el director vio fallas de imagen que no están explicadas;
+>   - **el audio:** los cortes con repeticiones también ocurren sin `0061`, y los contadores no los detectan.
+> - **Agente, en la PC, lo próximo:**
+>   1. la falla de imagen de `0061` sin el hilo del *renderer*, y los ~20 cuadros presentados por segundo;
+>   2. los cortes y las repeticiones del audio, con una medida que los detecte;
+>   3. corregir el período de la GPU en el nativo, y registrar los relojes y la CPU por tramo, para no volver a comparar unidades distintas;
+>   4. con esos datos, volver a ordenar las mejoras de S7-05.
+> - **Regla de medición:** el audio y el ritmo se miden sin `--shots`.
 
 ## Cola de ejecución
 
@@ -44,7 +53,7 @@ El híbrido sigue siendo la versión jugable y el NRO de producción, hasta que 
 | S7-01 · hecha (E93): la serie rebasada en `patches-mh4n/`; 62 módulos sin avisos; G1 determinista con los hashes de E92 ([receta](../platform/native-switch-build-mh4n.md)) | Agente | S6-12 | **La base nueva del árbol:** el `mh4n/` de 4u-native `cd1b36ed`, con nuestra serie (`0001`–`0043`) rebasada encima en una carpeta propia de parches. La serie sobre `native` `4115c4e` se conserva como la referencia de la etapa 1. Lleva el aviso de la sección 7 en el README de esa carpeta y en la cabecera de cada parche que toque código de khorne-hub. Criterio: los módulos y el *runner* compilan para Horizon sin avisos, y G1 determinista sin imagen sobre la base nueva da en la PC los hashes de E92, o se explica la diferencia. |
 | S7-02 · hecha en la PC (E94): el título se dibuja con el *renderer* nativo (lavapipe); el NRO `view` está listo y falta la consola | Agente | S7-01 | **La primera imagen:** el *renderer* de 4u-native como GPU del runtime en Horizon. Presenta por el `swapchain/` y el `present/` de `native` sobre VI con NXVK, compila los *shaders* con glslang y deja de lado lo de teléfono y PC (OpenGL, FSR 1, generación de cuadros). Guarda capturas en la SD como respaldo, y al arrancar imprime los créditos que pide la sección 7. Criterio: un NRO que en la PC compila y enlaza sin avisos, con un guion de consola para que el título se vea en la pantalla y quede en las capturas. |
 | S7-03 · en parte: el README con la lista, `ADDITIONAL-TERMS` copiado, los créditos al arrancar y el nombre «MH4 Genesis (modified)»; falta la página de créditos cuando haya interfaz | Agente | S6-12 | **La sección 7 en la práctica:**<br>• los créditos con khorne-hub y su página oficial, al arrancar y, cuando haya interfaz, en una página de créditos;<br>• la versión marcada como modificada en el nombre y en los créditos;<br>• no usar el nombre "4u-native";<br>• `ADDITIONAL-TERMS` y la fuente completa si algún día se distribuye.<br>Criterio: una lista de cumplimiento en el README de los parches, revisada contra el texto de `ADDITIONAL-TERMS`. |
-| S7-04 · hecha en la consola (E95–E98): G1 con los hashes de E92; S6-11 (el audio con 3 *underruns* en las cargas, la entrada completa); **el título en el panel, «perfecto» para el director**, con 1–2 ms de GPU a 1×. Hubo cuatro fallas que sólo da la consola, arregladas en `0036`, `0056`, `0057` y `0058` ([troubleshooting](../troubleshooting/horizon-cierre-sin-volcado-2168-0001.md)) | Director + agente | S6-11, S7-02 | **Una sola sesión de consola:**<br>• S6-11: la música del título ~100 s sin cortes, cada botón y la pantalla táctil, y G1 determinista como control ([guion](../testing/s6-11-audio-entrada.md));<br>• la primera imagen: G1 hasta el título con el *renderer*.<br>Criterio: los contadores de audio sin cortes, el volcado de entrada siguiendo cada botón, los hashes de E92 en el control, y el título en la pantalla y en las capturas. |
+| S7-04 · hecha en la consola (E95–E98): G1 con los hashes de E92; S6-11 (el audio con 3 *underruns* en las cargas, la entrada completa); **el título en el panel, «perfecto» para el director**, con 1–2 ms de GPU a 1× sin corregir (E104). Hubo cuatro fallas que sólo da la consola, arregladas en `0036`, `0056`, `0057` y `0058` ([troubleshooting](../troubleshooting/horizon-cierre-sin-volcado-2168-0001.md)) | Director + agente | S6-11, S7-02 | **Una sola sesión de consola:**<br>• S6-11: la música del título ~100 s sin cortes, cada botón y la pantalla táctil, y G1 determinista como control ([guion](../testing/s6-11-audio-entrada.md));<br>• la primera imagen: G1 hasta el título con el *renderer*.<br>Criterio: los contadores de audio sin cortes, el volcado de entrada siguiendo cada botón, los hashes de E92 en el control, y el título en la pantalla y en las capturas. |
 | S7-05 · después de S7-04 | Agente + director | S7-04 | **Las mejoras de GPU del híbrido, en el *renderer* nativo,** de a una y con A/B: `fmulz` (E56), las normales por vectores (E59; 4u-native tiene un equivalente parcial), la lectura en el lugar de la retroalimentación (E81), el color del TEV sin redondeo por etapa (E85) y la pantalla de abajo a escala 1 (E73–E75). Criterio: menos GPU por cuadro en cada A/B, con la imagen igual. |
 | S7-06 · después de S7-05 | Agente + director | S7-05 | **La medida contra el híbrido:** la aldea a 3× y 461 MHz, con el mismo criterio que E82 y E86. Después, la interfaz de una pantalla (`onescreen` de 4u-native, con su tabla generada en local). |
 

@@ -55,8 +55,8 @@ Consecuencia: **las dos pantallas del juego se dibujan en un mismo *target* por 
 
 Matices para comparar con el híbrido:
 
-- Es el tiempo del **intervalo** entre el primer comando grabado de una pantalla y su envío, no un contador de pasadas. Suma las dos pantallas (arriba y abajo) de cada cuadro de juego: `g_gpu_total_ns` es el total y se divide por cuadros de juego. Es comparable con el «GPU por cuadro» del perfilador del híbrido (E82: 33,85 ms en la aldea a 3× y 461 MHz), que también suma todas las zonas.
-- Si no hay *timestamps* en el dispositivo, la línea dice `n/a`. Con NVK en la consola, E97 y E98 ya mostraron cifras (1–2 ms en el título a 1×).
+- Es el tiempo del **intervalo** entre el primer comando grabado de una pantalla y su envío, no un contador de pasadas. Suma las dos pantallas (arriba y abajo) de cada cuadro de juego: `g_gpu_total_ns` es el total y se divide por cuadros de juego. **En la consola sólo es comparable con el «GPU por cuadro» del híbrido (E82: 33,85 ms en la aldea a 3× y 461 MHz) después de multiplicarlo por 1,628** (E104). El nativo usa el `timestampPeriod` de NXVK, que dice 1 ns, pero la GPU cuenta a 614,4 MHz (E51). El híbrido ya lo corrige. Tampoco se verificó que los dos midan el mismo tramo de trabajo.
+- Si no hay *timestamps* en el dispositivo, la línea dice `n/a`. Con NVK en la consola, E97 y E98 ya mostraron cifras (1–2 ms en el título a 1×, sin corregir).
 - Los contadores finos (`MH4N_GPU_COUNTERS`, `FrameCounters` en `:1700-1760`: `dst_copies`, `pingpongs`, `fixup_draws`, `pull_draws`, `draw_us`…) son variables de entorno. No sirven en la consola sin la puerta de la sección 2.3.
 
 ### 2.3 Cómo se parametriza el *renderer* (y qué hay que añadir)

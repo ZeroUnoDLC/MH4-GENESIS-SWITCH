@@ -182,7 +182,7 @@ Una sola sesión, del paso 0 al 7, con la consola de E06 en portátil y conectad
 | 4 · La imagen, caché fría (`view`) | La primera presentación cayó por `present_wait` (`0056`). Después, el cierre sin volcado por `pthread_detach` (`0058`; antes se probó `0057`). **`9637cffb`** dio `EXIT status=0`, y el director vio **el título en el panel, «perfecto»**. Fueron 5227 cuadros presentados, con 1–2 ms de GPU a 1× y 27 *pipelines*, y el juego nunca se frenó (E97) |
 | 5 · La imagen, caché tibia | 21 *pipelines* desde la caché en 43 ms, y 9084 presentados con 14 perdidos. La GPU, con mediana de 1,29 ms. 12 *underruns*. «Se vio bien y más rápido» (E98) |
 | 6 · El *renderer* en su hilo | 9046 presentados. **6 *underruns***, la mitad. 4 *pipelines* de la lista quedan atascados, sin dibujos omitidos después de los 20 s (E98) |
-| 7 · Cierre | Las 11 capturas de la SD están en `artifacts/S7-04-20261129/shots/` (privadas), y en PNG en `shots-png/`. En el cuadro 1000 está el logo de CAPCOM, y en el 2000 en adelante, el título con «ver 1.1» arriba y «PRESS A» abajo. El *hotspot* se apaga |
+| 7 · Cierre | Las 11 capturas de la SD están en `artifacts/S7-04-20261129/shots/` (privadas), y en PNG en `shots-png/`. Se abrieron tres de las 22 imágenes: el logo de CAPCOM en el cuadro 1000, y el título con «ver 1.1» arriba y «PRESS A» abajo en el 2000. Los tiempos de GPU de esta tabla están sin corregir: van multiplicados por 1,628 (E104). El *hotspot* se apaga |
 
 **Criterio de S7-04: se cumple.** Los hashes de E92 en el control, los contadores de audio sin cortes en el título, el volcado de entrada con cada botón, y el título en el panel y en las capturas.
 

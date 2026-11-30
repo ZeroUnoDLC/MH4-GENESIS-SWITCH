@@ -2,9 +2,10 @@ S7-05 / 0061 (new in this folder): --screens-zero-copy on: the screens the rende
 On the console the renderer and the presenter share one device (0052), yet every screen reached the compositor as CPU pixels:
 display_mem asked the renderer for the picture of the framebuffer shown (ReadScaledScreen), whose upright picture the GPU had
 copied to a host buffer; the scheduler's core waited for that copy and copied it again, and the compositor uploaded it once more
-("compositor screen upload") before it drew it. In the village at 3x that core spent 51.4 ms a frame against 39.2 at 1x, about
-12 ms that grow with the pixels, and the wait made the CPU and the GPU take turns, while the GPU itself needed only ~19.9 ms a
-frame (E102). present.h already has the form for this, a backend image with its region and the timeline value of the submission
+("compositor screen upload") before it drew it. CORRECTED (E104): an earlier text put about 12 ms a frame of CPU at 3x on this
+copy and said the GPU needed only ~19.9 ms. The CPU figures were averages of whole runs that differ in more than the scale, so the
+cost of the copy is not measured; and the GPU times lacked the 1.628 factor of NXVK (32.3 ms, not 19.9). Console session 2 compares
+off and on with one NRO. present.h already has the form for this, a backend image with its region and the timeline value of the submission
 that drew it, and compositor.cpp already draws it: it samples the image in GENERAL, its submission waits for that value at the
 fragment stage, and it keeps the image until its own submission has passed. No display gave that form until now.
 With the runner's new option --screens-zero-copy on|off (default off; an option because the console's NRO passes only
