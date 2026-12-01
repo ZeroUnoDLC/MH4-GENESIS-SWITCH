@@ -59,7 +59,14 @@ El híbrido sigue siendo la versión jugable y el NRO de producción, hasta que 
 >          - `MH4N_GPU_FRAMES=3` no mejora;
 >        - **hecho en la PC (E111), falta la consola:** los programas de PICA compilados en la biblioteca de código, con `0066`. Hay 0 diferencias contra el intérprete y los pasos bajan un 97 %. NRO `1e4ac184…`;
 >        - **la [sesión 5](../testing/s7-05-consola-5.md) se hizo (E112):** los programas compilados ahorran 4,7 ms de CPU por cuadro, pero el ritmo sigue en 23, porque la espera de la GPU crece lo mismo. El *renderer* y la GPU se esperan entre sí;
->        - **agente, en la PC (el director eligió A):** un lector del registro de tiempos de 4u-native (`MH4N_PACING_TRACE`), para ver quién espera a quién en cada cuadro;
+>        - **las sesiones 6 a 11 (1 de diciembre; E114–E120) midieron la cadena completa:**
+>          - el registro de tiempos, su lector y el tiempo de cada envío a la GPU, con `0067`–`0069`;
+>          - **los cuadros duran exactamente 2 o 3 VBlanks**;
+>          - una GPU más rápida sube el ritmo; una CPU más rápida, enviar antes (`0068`) o el modo de presentación, no;
+>          - **sin dibujar la pantalla de abajo, la aldea a 3× va a 30,8 cuadros/s, contra 22,8** (E120). Dibujarla a 3× cuesta ~11 ms por cuadro;
+>          - por el camino hubo varias lecturas equivocadas, todas corregidas en el registro: el umbral y la regla de la pasada (E116, E117), y «la GPU al 99,8 %» (E119);
+>        - **agente, en la PC (el director eligió A):** la pantalla de abajo a escala 1 (`0070`, `--gpu-bottom-1x`). Es la mejora E73–E75 que este plan ya traía (la tercera del orden, con el diseño en la [sección 3.3 del mapa](../research/s7-05-mejoras-gpu-nativo.md)), y la sesión 11 hizo la prueba de campo que el diseño pedía;
+>        - **después, director en la consola:** la sesión 12, con la opción encendida y apagada, y mirando la pantalla de abajo;
 >   4. **director, cuando pueda:** escuchar `village_game.wav` en los cuatro lugares de E106;
 >   5. abiertos: por qué D1 presentó 58 cuadros por segundo y C2b 20, con las mismas opciones; y la falla de imagen de C2.
 > - **Regla de medición:** el audio y el ritmo se miden sin `--shots`.
