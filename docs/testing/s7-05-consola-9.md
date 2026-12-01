@@ -1,6 +1,6 @@
 # S7-05, sesión de consola 9: enviar a la GPU más seguido
 
-Estado: **pendiente.** Se escribió después de [E117](../EXPERIMENTOS.md) y del parche `0068`.
+Estado: **cortada después de K1 el 1 de diciembre ([E118](../EXPERIMENTOS.md)):** enviar cada 128 dibujos no sube el ritmo; la GPU arranca antes, pero el cuadro no se acorta.
 
 Una sola pregunta, la que dejó abierta [E117](../EXPERIMENTOS.md): **si el *renderer* envía su grabación cada 128, 64 o 32 dibujos en vez de cada 256, ¿la GPU empieza la escena de la aldea mientras el *renderer* sigue grabando, y sube el ritmo?** La sesión 8 ([E116](../EXPERIMENTOS.md)) mostró que la GPU queda quieta ~16 ms por cuadro mientras se graba la lista GX grande (~300 dibujos, ~22 ms), porque el primer envío de esa lista sale a los 256 dibujos, ~19 ms después de empezar. Apagar la regla de la pasada (`MH4N_SUBMIT_AT_PASS=0`) no cambió nada (E117). Falta probar el umbral mismo.
 
