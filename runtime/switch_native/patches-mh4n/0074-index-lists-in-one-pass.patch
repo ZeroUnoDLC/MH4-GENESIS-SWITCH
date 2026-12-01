@@ -1,0 +1,642 @@
+S7-05 / 0074 (new in this folder; applies after 0073): an indexed draw's index list is read in one pass: widened to u32, ranged (smallest and largest) and, for a draw that may take the lighting fix-up in the vertex stage, its table of triangles with three different vertices made, with 16-bit loads the compiler vectorizes. The same results bit for bit; MH4N_INDEX_ONE_PASS=0 puts the two old loops back.
+What. VertexLoader::LoadInto read the list of an indexed draw (8 or 16-bit, in guest memory) with a loop that built each u16 from two byte loads, wrote it widened to the loader's u32 list and kept the smallest and the largest; and, for a draw the renderer's vertex-stage fix-up may take (the loader asked to defer the list: needs.fixup_gs with the Vs mode), the renderer's WritePullTrianglesOf then walked that u32 list AGAIN for the table of the triangles with three different vertices (a word per triangle written with a dependent counter). Now, with one_pass_ on (the default), LoadInto calls ScanIndicesOnePass (src/gpu/vertex/index_scan.h, new): blocks of 512 indices, each a loop of 16-bit loads by memcpy, widen, min and max (a loop clang vectorizes: 2.5 times faster than the byte loads in the micro-benchmark below), followed by the table's loop (the old one, triangle by triangle) over the triangles the block completed, while their indices are in the cache. The table is left in the loader (LoadedDraw::pull_table, pull_kept, pull_table_ready, valid as `list` is) and the renderer's WritePullTriangles copies the kept words from it instead of walking the list again (it falls back to WritePullTrianglesOf when the table is not there). The loops of before are kept as ScanIndicesReference, PullTableReference (WritePullTrianglesOf's body) and the old loops inside LoadInto, selected by one_pass_ = MH4N_INDEX_ONE_PASS not 0 (read once, a function-local static; SetOnePass for the tests); with it 0 the renderer logs one line at the start, only then:
+  index lists: MH4N_INDEX_ONE_PASS=0, read in the two loops of before 0074
+The table is made only for a deferred list of a list, strip or native fan topology (a fan converted to a list is not deferred), which is what WritePullTriangles asked for; PackIndices (a deferred list the draw does not use as pull) drops it. The CPU path (RunLoadVertices calls LoadInto too, not deferred) gets the faster widening and ranging and no table.
+What is the same, and what is not: the widened list, the smallest and largest, the number of triangles kept and the table's words [0, kept) are the old loops'; so is the word after the last kept one when the last triangle was dropped (the old loop wrote that triangle's number there; the one-pass table, kept in the loader, has the same). When the last triangle was kept, that word was never written by the old loop (it held whatever the ring held) and the new copy writes what the loader's scratch held: nothing reads it (the pull draw reads the first kept words: corners = 3 * kept), and the test compares exactly the defined ones.
+Why (E124, docs/research/s7-05-cpu-renderer.md, proposal 3). On the console in the village at 3x the renderer thread spends 31 ms of CPU a frame; 249 draws a frame take the pull path with 135 600 corners. A perf profile of that thread on the PC puts LoadInto's byte-by-byte index loop (lines 355 to 359, 1.9 % of the thread) and WritePullTrianglesOf (2.6 % own) at ~5 % together. The note's estimate for the console is ~0.6 to 0.8 ms of the 31 (an estimate; not measured there). A micro-benchmark on the PC of the 540 corners of an average pull draw (clang -O3, libc++, noisy: another job was running): the old loops 304 ns for the range and 356 ns for range plus table, the one pass 121 and 176 ns.
+How.
+  1. native/src/gpu/vertex/index_scan.h (new, ours), pure: IndexOnePassEnabled(), PullKind, IndexScan, PullTriangles, PullTableReference, ScanIndicesReference and ScanIndicesOnePass.
+  2. native/src/gpu/vertex/vertex_loader.h and vertex_loader.cpp (khorne-hub's): LoadedDraw's three new fields, VertexLoader's constructor (reads the switch and logs), SetOnePass, the scratch of the table, the one-pass branch in LoadInto in front of the old loops, the deferred branch handing the table over, PackIndices dropping it.
+  3. native/src/gpu/native/native_gpu.cpp (khorne-hub's): WritePullTriangles copies the loader's table when it is there.
+  4. native/tests/gpu_index_scan_test.cpp (new, ours).
+  tools/s7_view_pc.sh (not in this patch) passes the three switches of 0072 to 0074 to the PC run, for the A/B.
+Verified on the PC (Docker, lavapipe; nothing ran on the console), strict TDD:
+  gpu_index_scan_test (3 cases) was written first against a stub (ScanIndicesOnePass returning nothing, no table in the loader) and seen to FAIL: 3 of 3 cases, 15 of 32 assertions; with the code 3 of 3 (744 579 assertions). What it pins down: ScanIndicesOnePass against the old loops (ScanIndicesReference) over 8 and 16-bit lists of the three topologies, every length from 1 to 20, the lengths around the block of 512 (63, 64, 255, 256, 511, 512, 513, 1023 to 1025 and 1536, each with 0 to 3 more) and 25 random lengths up to 3000, three random lists of each (of 6 shapes: a range of 4 values, nearly every triangle degenerate; the whole range; the restart values 0xFF and 0xFFFF among small ones; a strip that joins its parts by repeating a vertex; ascending; three values), 1602 lists in all: the widened list the same with nothing written past it, the same smallest and largest, the same number kept, the table's defined words the same and nothing written past the table, and without a table the same range; a worked example by hand of each topology (list (0 1 2)(2 2 3)(3 4 5)(5 5 5)(6 7 8): triangles 0, 2, 4; strip 0 1 2 3 3 4 5: 0, 1, 4; fan 1 5 7 1 9: only triangle 0, and the dropped last one's number, 2, in the word after it); and TWO VERTEXLOADERS over the same draws, one with SetOnePass(true) and one with false, 3 topologies x 8 and 16-bit x restart on and off x 60 random draws x deferred and not: the same status, topology, count, base vertex, first vertex, range, deferred flag, index type and data, widened list and vertex buffers, and, for a deferred list, a table that equals PullTableReference over the list and a loader of the old loops that never makes one; PackIndices then gives the same index data on both and drops the table. The existing gpu_vertex_test (28 cases, with the dump check) passes with the one pass on.
+  Batteries (clang 19, libc++, mh4g-s7pc:/w/build-tests, lavapipe), 0 warnings in the build, run with 0072 to 0074 in the tree: map_front_test 7/7, gpu_texture_front_test 2/2, gpu_pica_fast_test 5/5, gpu_index_scan_test 3/3, gpu_texture_test 24/24, gpu_pica_test 49/49, gpu_vertex_test 28/28, gpu_shader_test 49/49, gpu_cpuvertex_test 55/55, gpu_cpuvertex_batch_test 38/38, gpu_fragment_key_test 30/30, gpu_fbops_test 24/24, gpu_memory_budget_test 4/4, hd_textures_test 1/1, display_mem_test 18/18, bottom_1x_test 14/14, bottom_scale_test 6/6, options_test 8/8, measure_test 31/31, submit_threshold_test 5/5, gpu_backend_core_test 56/56 (1 skipped), gpu_backend_sync_test 14/14, gpu_backend_readback_test 14/14, gpu_backend_targets_test 37/37, env_option_test 5/5, present_test 23/23, present_contract_test 8/8, swapchain_test 46/46, runtime_test 30/30, capture_player_test 37/37, shots_test 19/19, screen_layout_test 7/7, common_test 18/18. The known failures fail as before: gpu_queue_test 29/30, gpu_pipeline_test 13/14, gpu_compose_test 12/14, gpu_gx_test 50/52 (the same two cases; it does not change), and two more that this list had not named, gpu_sampling_test 15/21 and gpu_tev_test 22/31, which fail the same on a tree of 0001-0071 built apart for that check (with gpu_gx_test).
+  G1 deterministic, 1700 frames, two runs: svc 083bb72d, ipc 221f8e01, state 3263684a, byte-identical to S6-09b (G1 is --gpu null: it never reaches the renderer).
+G2 at 3x, the village, with tools/s7_view_pc.sh and MH4N_SCREEN_WAIT=1, EXTRA_ARGS="--render-thread off --screens-zero-copy off --gpu-bottom-1x on" (the synchronous configuration, where two runs match), 3300 frames, a shot every 100 frames (32 of each screen) and the composed picture dumped every frame, those of every 100th picture kept (DUMP_EVERY=1, DUMP_KEEP=100), the playbase user folder and the G2 village input, MH4N_GPU_COUNTERS=60: all three on (the defaults) against all three off (MH4N_TEX_LOOKUP_MAP=1 MH4N_GX_FAST=0 MH4N_INDEX_ONE_PASS=0, each run's log with the three "off" lines and the other's with none): 0 DIFFERING PIXELS in all 64 shots (32 top of 864 000 pixels, 32 bottom of 76 800) and in all 24 composed dumps both runs wrote (presented_0 and 22 others, and last.ppm; the display writes a picture only when it composed it, which depends on timing even here: 6 numbers were dumped only by the run with the switches on and 3 only by the other, none to compare); the counts of the renderer per game frame, window 2470 to 3250, the same in both (native draws 627.5, pull draws 249, CPU-path draws 356.5, texture binds 376.8)
+  The counters and the render thread's CPU, the same G2 at 3x with the Horizon values (--render-thread on --screens-zero-copy on --gpu-bottom-1x on, MH4N_SCREEN_WAIT=1, frames 2470 to 3250, medians a game frame; the PC's CPU is ~8x the console's, so the DIRECTION only): two runs each, alternating, all on / all off: render_cpu p50 3.59 and 3.60 ms against 3.74 and 3.77 (p95 3.82 and 3.77 against 3.90 and 3.97), i.e. 0.15 to 0.17 ms (4 to 5 %) less with them on; tex_us 269 and 270 against 320 and 324 us a game frame (-16 %); vtx_us 1036 and 1021 against 1008 and 1027 (no difference beyond the noise between the two runs of each); compose_us 640 and 637 against 630 and 649, draw_us 2857 and 2858 against 2863 and 2938, cpu_us 421 and 427 against 422 and 430 (not touched, as expected). Only the textures' share (0072) shows clearly on the PC; the 0073 and 0074 shares are under the noise (~1 to 2 % of the thread each in the profile, 0.04 to 0.07 ms of 3.7)
+  The series 0001-0074 applies with git apply to a fresh `git archive cd1b36ed mh4n` export (core.autocrlf=false) and gives the volume's tree.
+  The console NRO (runner-nro view, with the PICA table of 0066: "has the PICA table: the link names pica_native_table"): 0 warnings.
+NOT verified: the console (what the one pass gains in the Cortex-A57, with devkitA64's vectorizer: the note's ~0.6 to 0.8 ms is an estimate, and a different compiler may vectorize the 16-bit loop differently); each of the three patches ALONE (the G2 comparison above is all three on against all three off, and the A/B of the console, session 14, is the same); the lists of the game that are not the village's (the tests cover random ones of every shape, not the game's own); that the loader's table is not used when PullRange rejects the draw after LoadInto made it (it is made for every deferred list, and dropped when the draw is not a pull one: a few draws' work, not measured).
+Section 7: native/src/gpu/vertex/vertex_loader.h, native/src/gpu/vertex/vertex_loader.cpp and native/src/gpu/native/native_gpu.cpp are files of khorne-hub's mh4n/ tree (with the additions of our earlier patches); native/src/gpu/vertex/index_scan.h and native/tests/gpu_index_scan_test.cpp are ours (new here). The tree built from this folder is a MODIFIED version of his material, under GPL-3.0-or-later with the additional terms of section 7 (ADDITIONAL-TERMS in this folder): it is not the official version and it is not made or endorsed by khorne-hub. Checklist: README.md.
+--- a/native/src/gpu/native/native_gpu.cpp
++++ b/native/src/gpu/native/native_gpu.cpp
+@@ -8356,6 +8356,15 @@
+             return pull_triangles_;
+         }
+         if (d.indices_deferred) {
++            // (S7-05, 0074) the loader made the table in the pass that read the list: the same words, up to the one after the last
++            // kept triangle (the old loop's last write)
++            if (d.pull_table_ready) {
++                const u32 words = std::min(d.pull_kept + 1, pull_triangles_);
++                if (d.pull_table.size() >= words) {
++                    std::memcpy(table, d.pull_table.data(), 4 * size_t{words});
++                    return d.pull_kept;
++                }
++            }
+             return WritePullTrianglesOf(d.list.data(), d.count, d.topology, table);
+         }
+         const u8* data = d.index_data.data();
+--- /dev/null
++++ b/native/src/gpu/vertex/index_scan.h
+@@ -0,0 +1,178 @@
++// (MH4 Genesis S7-05, 0074) The index lists of indexed draws, scanned once.
++//
++// An indexed draw's index list (8 or 16-bit, in guest memory) is read three times on the renderer thread: LoadInto widens it to u32
++// and finds its smallest and largest value (the range of vertices to load) with two byte loads for every u16; and, for a draw that
++// takes the lighting fix-up in the vertex stage, WritePullTrianglesOf then walks the widened list again for the table of triangles
++// with three different vertices. 135 600 corners a frame in the village at 3x (docs/research/s7-05-cpu-renderer.md: ~5 % of the
++// thread's CPU, E124). ScanIndicesOnePass does the widening, the range and the table in one pass over the guest's list, in blocks
++// (the widening and the range of a block, vectorizable: a 16-bit load, a widen, a min and a max; then the table of the triangles the
++// block completed, while its indices are still in the cache), with the same results as ScanIndicesReference, which is the two old
++// loops kept as they were, bit for bit: the widened list, the range, the table's words up to the one after the last kept triangle
++// (the one the old loop wrote last), and how many triangles it kept.
++//
++// MH4N_INDEX_ONE_PASS=0 puts the old way back (read once). Pure; tests/gpu_index_scan_test.cpp.
++#pragma once
++
++#include <algorithm>
++#include <bit>
++#include <cstdlib>
++#include <cstring>
++
++#include "mh4n/types.h"
++
++namespace mh4n::gpu::vertex {
++
++// MH4N_INDEX_ONE_PASS=0: the two loops of before 0074 (on by default; read once).
++inline bool IndexOnePassEnabled() {
++    static const bool on = [] {
++        const char* v = std::getenv("MH4N_INDEX_ONE_PASS");
++        return v == nullptr || v[0] != '0';
++    }();
++    return on;
++}
++
++// How the triangles of a list are made of its indices (vertex::Topology without the shader one).
++enum class PullKind : u8 { None, List, Strip, Fan };
++
++struct IndexScan {
++    u32 low = 0xFFFFFFFFu;  // the smallest index
++    u32 high = 0;           // the largest
++    u32 kept = 0;           // the triangles with three different vertices (the table's length)
++};
++
++// The number of triangles a list of `n` indices makes (the table's room).
++constexpr u32 PullTriangles(PullKind kind, u32 n) {
++    switch (kind) {
++    case PullKind::List: return n / 3;
++    case PullKind::Strip:
++    case PullKind::Fan: return n >= 2 ? n - 2 : 0;
++    case PullKind::None: break;
++    }
++    return 0;
++}
++
++// WritePullTrianglesOf as it was (native_gpu.cpp): the number of each triangle with three different vertices, in the list's order.
++// `table` has room for PullTriangles words; the loop writes the triangle's number at the next free word for every triangle, kept or
++// not, so the word after the last kept one holds the last triangle's number when that was dropped.
++template <typename Index>
++inline u32 PullTableReference(const Index* index, u32 n, PullKind kind, u32* table) {
++    u32 kept = 0;
++    const auto put = [&](u32 t, u32 a, u32 b, u32 c) {
++        table[kept] = t;
++        kept += (a != b && b != c && a != c) ? 1u : 0u;
++    };
++    switch (kind) {
++    case PullKind::List:
++        for (u32 t = 0; 3 * t + 2 < n; ++t) put(t, index[3 * t], index[3 * t + 1], index[3 * t + 2]);
++        break;
++    case PullKind::Strip:
++        for (u32 t = 0; t + 2 < n; ++t) put(t, index[t], index[t + 1], index[t + 2]);
++        break;
++    case PullKind::Fan:
++        for (u32 t = 0; t + 2 < n; ++t) put(t, index[t + 1], index[t + 2], index[0]);
++        break;
++    case PullKind::None:
++        break;
++    }
++    return kept;
++}
++
++// The two old loops: LoadInto's widening and range (two byte loads for each u16), then the table over the widened list. `table` may be
++// null (no table asked for).
++inline IndexScan ScanIndicesReference(const u8* src, bool wide, u32 n, u32* out, PullKind kind, u32* table) {
++    IndexScan r;
++    u32 lo = 0xFFFFFFFFu, hi = 0;
++    if (wide) {
++        for (u32 i = 0; i < n; ++i) {
++            const u32 v = static_cast<u32>(src[2 * i]) | (static_cast<u32>(src[2 * i + 1]) << 8);
++            out[i] = v;
++            lo = std::min(lo, v);
++            hi = std::max(hi, v);
++        }
++    } else {
++        for (u32 i = 0; i < n; ++i) {
++            const u32 v = src[i];
++            out[i] = v;
++            lo = std::min(lo, v);
++            hi = std::max(hi, v);
++        }
++    }
++    r.low = lo;
++    r.high = hi;
++    if (table != nullptr) {
++        r.kept = PullTableReference(out, n, kind, table);
++    }
++    return r;
++}
++
++// The same in one pass (see the top): blocks of kBlock indices. Within a block the first loop is the widening and the range (the
++// 16-bit load by memcpy, which the compiler turns into a vector load, and a min and a max over u32s), the second is the table's loop
++// over the triangles the block has completed (a triangle is complete once its last index is in `out`), which reads `out` while it is
++// in the cache. The table's loop is the reference's own, triangle by triangle, so its words are the same.
++inline constexpr u32 kIndexBlock = 512;
++
++inline IndexScan ScanIndicesOnePass(const u8* src, bool wide, u32 n, u32* out, PullKind kind, u32* table) {
++    static_assert(std::endian::native == std::endian::little, "the guest's index list is little-endian");
++    IndexScan r;
++    u32 lo = 0xFFFFFFFFu, hi = 0;
++    u32 t = 0, kept = 0;  // the next triangle, and how many of those before it are kept
++    const u32 total = table != nullptr ? PullTriangles(kind, n) : 0;
++    for (u32 base = 0; base < n; base += kIndexBlock) {
++        const u32 m = std::min(kIndexBlock, n - base);
++        u32* o = out + base;
++        if (wide) {
++            const u8* p = src + 2 * static_cast<std::size_t>(base);
++            for (u32 j = 0; j < m; ++j) {
++                u16 w;
++                std::memcpy(&w, p + 2 * j, sizeof w);
++                const u32 v = w;
++                o[j] = v;
++                lo = std::min(lo, v);
++                hi = std::max(hi, v);
++            }
++        } else {
++            const u8* p = src + base;
++            for (u32 j = 0; j < m; ++j) {
++                const u32 v = p[j];
++                o[j] = v;
++                lo = std::min(lo, v);
++                hi = std::max(hi, v);
++            }
++        }
++        if (table == nullptr) {
++            continue;
++        }
++        const u32 filled = base + m;
++        // the triangles whose last index is below `filled`
++        u32 ready = 0;
++        switch (kind) {
++        case PullKind::List: ready = filled / 3; break;
++        case PullKind::Strip:
++        case PullKind::Fan: ready = filled >= 2 ? filled - 2 : 0; break;
++        case PullKind::None: break;
++        }
++        ready = std::min(ready, total);
++        const auto put = [&](u32 tri, u32 a, u32 b, u32 c) {
++            table[kept] = tri;
++            kept += (a != b && b != c && a != c) ? 1u : 0u;
++        };
++        switch (kind) {
++        case PullKind::List:
++            for (; t < ready; ++t) put(t, out[3 * t], out[3 * t + 1], out[3 * t + 2]);
++            break;
++        case PullKind::Strip:
++            for (; t < ready; ++t) put(t, out[t], out[t + 1], out[t + 2]);
++            break;
++        case PullKind::Fan:
++            for (; t < ready; ++t) put(t, out[t + 1], out[t + 2], out[0]);
++            break;
++        case PullKind::None: break;
++        }
++    }
++    r.low = lo;
++    r.high = hi;
++    r.kept = kept;
++    return r;
++}
++
++}  // namespace mh4n::gpu::vertex
+--- a/native/src/gpu/vertex/vertex_loader.cpp
++++ b/native/src/gpu/vertex/vertex_loader.cpp
+@@ -26,6 +26,7 @@
+ 
+ #include "gpu/pica/regs.h"
+ #include "gpu/pica/state.h"
++#include "gpu/vertex/index_scan.h"
+ #include "mh4n/log.h"
+ 
+ namespace mh4n::gpu::vertex {
+@@ -166,6 +167,16 @@
+     return "?";
+ }
+ 
++VertexLoader::VertexLoader(const VertexCaps& caps) : caps_(caps), one_pass_(IndexOnePassEnabled()) {
++    if (!one_pass_) {  // (S7-05, 0074: one line, the first time)
++        static const bool told = [] {
++            MH4N_LOG(Info, kLog, "index lists: MH4N_INDEX_ONE_PASS=0, read in the two loops of before 0074");
++            return true;
++        }();
++        (void)told;
++    }
++}
++
+ LoadedDraw VertexLoader::Load(gpu::Host& host, const pica::DrawCall& draw) {
+     LoadedDraw out;
+     LoadInto(host, draw, out);
+@@ -205,6 +216,9 @@
+     out.first_vertex = 0;
+     out.fan_converted = out.indices_widened_u8 = out.restart_widened = false;
+     out.indices_deferred = false;
++    out.pull_table_ready = false;
++    out.pull_table = {};
++    out.pull_kept = 0;
+     out.list = {};
+     out.list_low = out.list_high = 0;
+     out.index_source = nullptr;
+@@ -319,6 +333,8 @@
+     std::vector<u32>& indices = indices_; // Indexed draws: the index values
+     indices.clear();
+     bool source_u16 = false;
++    bool table_made = false;  // (0074) the pull table was made in the pass that read the index list
++    u32 table_kept = 0;
+     if (draw.kind == pica::DrawKind::Arrays) {
+         vertex_min = draw.vertex_offset;
+         vertex_num = draw.num_vertices;
+@@ -351,7 +367,24 @@
+                 // (one loop for each index size, without a test inside: the compiler vectorizes them)
+                 u32* out_index = indices.data();
+                 const u32 n = draw.num_vertices;
+-                if (source_u16) {
++                if (one_pass_) {
++                    // (S7-05, 0074) One pass over the guest's list: widened, ranged and, for a list the renderer's vertex-stage fix-up
++                    // may take (it asked for it deferred, and the draw is not a fan made a list), its triangle table (index_scan.h)
++                    const PullKind kind = out.topology == Topology::TriangleList    ? PullKind::List
++                                          : out.topology == Topology::TriangleStrip ? PullKind::Strip
++                                          : out.topology == Topology::TriangleFan   ? PullKind::Fan
++                                                                                    : PullKind::None;
++                    table_made = defer_indices && !convert_fan && kind != PullKind::None;
++                    u32* table = nullptr;
++                    if (table_made) {
++                        pull_table_.resize(PullTriangles(kind, n));
++                        table = pull_table_.data();
++                    }
++                    const IndexScan scan = ScanIndicesOnePass(p, source_u16, n, out_index, kind, table);
++                    lo = scan.low;
++                    hi = scan.high;
++                    table_kept = scan.kept;
++                } else if (source_u16) {
+                     for (u32 i = 0; i < n; ++i) {
+                         const u32 v = ReadU16(p + 2 * i);
+                         out_index[i] = v;
+@@ -540,6 +573,11 @@
+         out.index_source_u16 = source_u16;
+         deferred_source_u16_ = source_u16;
+         deferred_native_u8_ = native_u8;
++        if (table_made) {
++            out.pull_table_ready = true;
++            out.pull_table = std::span<const u32>(pull_table_.data(), pull_table_.size());
++            out.pull_kept = table_kept;
++        }
+         return;
+     }
+     PackList(out, indexed, source_u16, native_u8);
+@@ -550,6 +588,8 @@
+         return;
+     }
+     out.indices_deferred = false;
++    out.pull_table_ready = false;
++    out.pull_table = {};
+     out.list = {};
+     out.index_source = nullptr;
+     PackList(out, true, deferred_source_u16_, deferred_native_u8_);
+--- a/native/src/gpu/vertex/vertex_loader.h
++++ b/native/src/gpu/vertex/vertex_loader.h
+@@ -206,6 +206,13 @@
+     // ... and the list in guest memory, as the PICA reads it (8 or 16-bit), valid while the guest memory is
+     const u8* index_source = nullptr;
+     bool index_source_u16 = false;
++    // (S7-05, 0074) The deferred list's table of the triangles with three different vertices (the pull draw's: what
++    // WritePullTrianglesOf makes from `list` and `topology`), made in the pass that read the list, valid as `list` is: the triangles'
++    // numbers up to the word after the last kept one, and how many were kept. Only when LoadInto made it (MH4N_INDEX_ONE_PASS
++    // not 0, a deferred list, a list/strip/fan topology).
++    bool pull_table_ready = false;
++    std::span<const u32> pull_table;
++    u32 pull_kept = 0;
+ };
+ 
+ struct VertexCounters {
+@@ -221,7 +228,7 @@
+ 
+ class VertexLoader {
+ public:
+-    explicit VertexLoader(const VertexCaps& caps) : caps_(caps) {}
++    explicit VertexLoader(const VertexCaps& caps);
+ 
+     // Loads the vertices of `draw` (its state must be valid, i.e. call this from Backend::Draw)
+     // from the guest memory behind `host`. Arrays: the vertices vertex_offset ... + num_vertices-1;
+@@ -241,6 +248,14 @@
+     const VertexCaps& caps() const {
+         return caps_;
+     }
++    // (S7-05, 0074) Whether LoadInto reads an index list in one pass (the default, MH4N_INDEX_ONE_PASS=0 turns it off) or in the
++    // two loops of before: for the A/B of the switch and the tests, which run both over the same draws.
++    void SetOnePass(bool on) {
++        one_pass_ = on;
++    }
++    bool one_pass() const {
++        return one_pass_;
++    }
+     const VertexCounters& counters() const {
+         return counters_;
+     }
+@@ -251,6 +266,8 @@
+     void PackList(LoadedDraw& out, bool indexed, bool source_u16, bool native_u8);
+ 
+     std::vector<u32> indices_, list_, triangles_;  // LoadInto's scratch
++    std::vector<u32> pull_table_;                  // (0074) the deferred list's triangle table
++    bool one_pass_;
+     bool deferred_source_u16_ = false, deferred_native_u8_ = false;  // a deferred list's (PackIndices)
+ };
+ 
+--- /dev/null
++++ b/native/tests/gpu_index_scan_test.cpp
+@@ -0,0 +1,276 @@
++// The index lists read in one pass (MH4 Genesis S7-05, 0074) against the two loops they replace, which stay as the reference behind
++// MH4N_INDEX_ONE_PASS=0. Random index lists (8 and 16-bit, the three topologies, degenerate triangles, the restart values, every
++// length around the block size) and draws loaded by two VertexLoaders, one on each path. Synthetic data only.
++#include <doctest/doctest.h>
++
++#include <algorithm>
++#include <array>
++#include <cstring>
++#include <memory>
++#include <random>
++#include <vector>
++
++#include "gpu/pica/backend.h"
++#include "gpu/pica/state.h"
++#include "gpu/vertex/index_scan.h"
++#include "gpu/vertex/vertex_loader.h"
++#include "gpu_capture/capture_host.h"
++
++using namespace mh4n;
++using namespace mh4n::gpu;
++using namespace mh4n::gpu::vertex;
++using mh4n::gpu_capture::CaptureHost;
++namespace pica = mh4n::gpu::pica;
++
++namespace {
++
++constexpr u32 kFcram = 0x20000000;
++constexpr u32 kBase = kFcram + 0x100000;
++
++// A random list of `n` indices of `bytes` (1 or 2) each: of a small range (many equal neighbours: degenerate triangles), of any
++// range, with the restart values, strips that repeat a vertex to join their parts, or ascending.
++std::vector<u32> RandomList(std::mt19937& rng, u32 n, bool u16) {
++    const u32 top = u16 ? 0xFFFFu : 0xFFu;
++    std::vector<u32> v(n);
++    switch (rng() % 6) {
++    case 0:
++        for (u32& x : v) x = static_cast<u32>(rng() % 4);
++        break;
++    case 1:
++        for (u32& x : v) x = static_cast<u32>(rng() % (top + 1));
++        break;
++    case 2:
++        for (u32& x : v) x = rng() % 5 == 0 ? top : static_cast<u32>(rng() % 40);
++        break;
++    case 3:  // a strip joined by repeats
++        for (u32 i = 0; i < n; ++i) v[i] = (i % 7 == 3 || i % 7 == 4) ? (i / 7) * 3 : (i / 7) * 3 + i % 7;
++        for (u32& x : v) x &= top;
++        break;
++    case 4:
++        for (u32 i = 0; i < n; ++i) v[i] = i & top;
++        break;
++    default:
++        for (u32& x : v) x = static_cast<u32>(rng() % 3) * (top / 2);
++        break;
++    }
++    return v;
++}
++
++std::vector<u8> Bytes(const std::vector<u32>& v, bool u16) {
++    std::vector<u8> b;
++    for (u32 x : v) {
++        b.push_back(static_cast<u8>(x));
++        if (u16) b.push_back(static_cast<u8>(x >> 8));
++    }
++    return b;
++}
++
++// Lengths that matter: every small one, around the block of the one-pass scan, and random ones.
++std::vector<u32> Lengths(std::mt19937& rng) {
++    std::vector<u32> n;
++    for (u32 i = 1; i <= 20; ++i) n.push_back(i);
++    for (u32 base : {63u, 64u, 255u, 256u, 511u, 512u, 513u, 1023u, 1024u, 1025u, 1536u}) {
++        for (u32 d : {0u, 1u, 2u, 3u}) n.push_back(base + d);
++    }
++    for (int i = 0; i < 25; ++i) n.push_back(1 + static_cast<u32>(rng() % 3000));
++    return n;
++}
++
++// Whether the old loop's last write (the number of the last triangle, at the word after the last kept one) is one that counts: only
++// when the last triangle is a dropped one; otherwise that word is left as it was (garbage), in the old code and in the new.
++bool LastTriangleDropped(const std::vector<u32>& list, PullKind kind) {
++    const u32 n = static_cast<u32>(list.size());
++    const u32 tri = PullTriangles(kind, n);
++    if (tri == 0) return false;
++    const u32 t = tri - 1;
++    u32 a = 0, b = 0, c = 0;
++    switch (kind) {
++    case PullKind::List: a = list[3 * t]; b = list[3 * t + 1]; c = list[3 * t + 2]; break;
++    case PullKind::Strip: a = list[t]; b = list[t + 1]; c = list[t + 2]; break;
++    case PullKind::Fan: a = list[t + 1]; b = list[t + 2]; c = list[0]; break;
++    case PullKind::None: break;
++    }
++    return !(a != b && b != c && a != c);
++}
++
++}  // namespace
++
++TEST_CASE("index scan: the range, the widened list and the triangle table of one pass are the old loops' (every kind, size, shape)") {
++    std::mt19937 rng(2026);
++    u64 lists = 0;
++    for (const bool u16 : {false, true}) {
++        for (const PullKind kind : {PullKind::List, PullKind::Strip, PullKind::Fan}) {
++            for (const u32 n : Lengths(rng)) {
++                for (int shape = 0; shape < 3; ++shape) {
++                    const std::vector<u32> list = RandomList(rng, n, u16);
++                    const std::vector<u8> bytes = Bytes(list, u16);
++                    std::vector<u32> out_a(n + 8, 0xAAAAAAAAu), out_b(n + 8, 0xAAAAAAAAu);
++                    const u32 tri = PullTriangles(kind, n);
++                    std::vector<u32> table_a(tri + 4, 0xBBBBBBBBu), table_b(tri + 4, 0xBBBBBBBBu);
++                    const IndexScan a = ScanIndicesReference(bytes.data(), u16, n, out_a.data(), kind, table_a.data());
++                    const IndexScan b = ScanIndicesOnePass(bytes.data(), u16, n, out_b.data(), kind, table_b.data());
++                    REQUIRE(a.low == b.low);
++                    REQUIRE(a.high == b.high);
++                    REQUIRE(a.kept == b.kept);
++                    REQUIRE(out_a == out_b);  // (the widened list, and nothing written past it)
++                    // the table's words: the kept triangles', and the old loop's last write (the number of a dropped last triangle,
++                    // at the word after the last kept one)
++                    const u32 defined = a.kept + (LastTriangleDropped(list, kind) ? 1u : 0u);
++                    for (u32 i = 0; i < defined; ++i) {
++                        REQUIRE(table_a[i] == table_b[i]);
++                    }
++                    for (u32 i = tri; i < table_b.size(); ++i) {  // nothing written past the table
++                        REQUIRE(table_b[i] == 0xBBBBBBBBu);
++                    }
++                    // and without a table
++                    std::vector<u32> out_c(n + 8, 0xAAAAAAAAu);
++                    const IndexScan c = ScanIndicesOnePass(bytes.data(), u16, n, out_c.data(), kind, nullptr);
++                    REQUIRE(c.low == a.low);
++                    REQUIRE(c.high == a.high);
++                    REQUIRE(out_c == out_a);
++                    ++lists;
++                }
++            }
++        }
++    }
++    CHECK(lists > 1000);
++}
++
++TEST_CASE("index scan: the old loop's table is what the lighting fix-up expects (triangles with three different vertices)") {
++    // worked out by hand: a list (0 1 2) (2 2 3) (3 4 5) (5 5 5) (6 7 8): triangles 0, 2 and 4 have three different vertices
++    const std::vector<u32> list = {0, 1, 2, 2, 2, 3, 3, 4, 5, 5, 5, 5, 6, 7, 8};
++    const std::vector<u8> bytes = Bytes(list, true);
++    std::vector<u32> out(list.size()), table(5, 99);
++    const IndexScan r = ScanIndicesOnePass(bytes.data(), true, 15, out.data(), PullKind::List, table.data());
++    CHECK(r.low == 0);
++    CHECK(r.high == 8);
++    CHECK(r.kept == 3);
++    CHECK(table[0] == 0);
++    CHECK(table[1] == 2);
++    CHECK(table[2] == 4);
++    // a strip (0 1 2 3 3 4 5): triangles (0 1 2) (1 2 3) (2 3 3) (3 3 4) (3 4 5): 0, 1 and 4 are kept
++    const std::vector<u32> strip = {0, 1, 2, 3, 3, 4, 5};
++    const std::vector<u8> sb = Bytes(strip, false);
++    std::vector<u32> out2(strip.size()), table2(5, 99);
++    const IndexScan s = ScanIndicesOnePass(sb.data(), false, 7, out2.data(), PullKind::Strip, table2.data());
++    CHECK(s.kept == 3);
++    CHECK(table2[0] == 0);
++    CHECK(table2[1] == 1);
++    CHECK(table2[2] == 4);
++    // a fan (1 5 7 1 9): the triangles are (v1 v2 v0) = (5 7 1), (7 1 1) and (1 9 1): only the first has three different vertices. The
++    // old loop wrote the number of the last (dropped) triangle, 2, in the word after the kept one: a pull draw never reads it.
++    const std::vector<u32> fan = {1, 5, 7, 1, 9};
++    const std::vector<u8> fb = Bytes(fan, false);
++    std::vector<u32> out3(fan.size()), table3(3, 99);
++    const IndexScan f = ScanIndicesOnePass(fb.data(), false, 5, out3.data(), PullKind::Fan, table3.data());
++    CHECK(f.kept == 1);
++    CHECK(table3[0] == 0);
++    CHECK(table3[1] == 2);
++    CHECK(table3[2] == 99);
++}
++
++namespace {
++
++struct Scene {
++    CaptureHost host;
++    std::unique_ptr<pica::PicaState> state = std::make_unique<pica::PicaState>();
++    pica::DrawCall draw;
++
++    // One loader of one byte, indexed draws.
++    Scene(u32 topology) {
++        draw.state = state.get();
++        draw.vertex_base_address = kBase;
++        state->regs[0x200] = (kBase >> 4) << 1;
++        // attribute 0: format 1 (u8), 1 element; loader 0: component 0, 1 byte
++        state->regs[0x201] = 0x1;
++        state->regs[0x202] = 0;  // total attributes 1 (bits 28-31 = 0), no defaults
++        state->regs[0x203] = 0;
++        state->regs[0x204] = 0;
++        state->regs[0x205] = (1u << 16) | (1u << 28);
++        state->regs[0x2B0 + 9] = 0;
++        state->regs[0x2B0 + 0xB] = 0;
++        state->regs[0x2B0 + 0xC] = 0;
++        state->regs[0x25E] = (state->regs[0x25E] & ~(3u << 8)) | (topology << 8);
++        std::vector<u8> vertices(70000);
++        for (std::size_t i = 0; i < vertices.size(); ++i) vertices[i] = static_cast<u8>(i * 7);
++        REQUIRE(host.WriteBoth(kBase, vertices.data(), static_cast<u32>(vertices.size())));
++    }
++    void Indexed(const std::vector<u8>& bytes, bool u16, u32 count) {
++        draw.kind = pica::DrawKind::Indexed;
++        draw.index_u16 = u16;
++        draw.index_offset = 0x80000;
++        draw.num_vertices = count;
++        REQUIRE(host.WriteBoth(kBase + 0x80000, bytes.data(), static_cast<u32>(bytes.size())));
++    }
++};
++
++}  // namespace
++
++TEST_CASE("index scan: two loaders, one in one pass and one in the two old loops, load the same draws") {
++    std::mt19937 rng(77);
++    u64 with_table = 0;
++    for (const u32 topology : {pica::kTopologyList, pica::kTopologyStrip, pica::kTopologyFan}) {
++        for (const bool u16 : {false, true}) {
++            for (const bool restart : {false, true}) {
++                VertexCaps caps;
++                caps.primitive_restart_always_on = restart;
++                caps.index_uint8 = true;
++                caps.triangle_fans = true;  // (fans stay fans: a list, so the table is made)
++                VertexLoader fast(caps), ref(caps);
++                fast.SetOnePass(true);
++                ref.SetOnePass(false);
++                LoadedDraw a, b;  // (reused from draw to draw, as the renderer's is)
++                for (int round = 0; round < 60; ++round) {
++                    const u32 n = 3 + static_cast<u32>(rng() % (round % 7 == 0 ? 1500 : 60));
++                    const std::vector<u32> list = RandomList(rng, n, u16);
++                    Scene sc(topology);
++                    sc.Indexed(Bytes(list, u16), u16, n);
++                    for (const bool defer : {true, false}) {
++                        fast.LoadInto(sc.host, sc.draw, a, true, defer);
++                        ref.LoadInto(sc.host, sc.draw, b, true, defer);
++                        REQUIRE(a.status == b.status);
++                        REQUIRE(a.topology == b.topology);
++                        REQUIRE(a.count == b.count);
++                        REQUIRE(a.base_vertex == b.base_vertex);
++                        REQUIRE(a.first_vertex == b.first_vertex);
++                        REQUIRE(a.indices_deferred == b.indices_deferred);
++                        REQUIRE(a.list_low == b.list_low);
++                        REQUIRE(a.list_high == b.list_high);
++                        REQUIRE(a.index_type == b.index_type);
++                        REQUIRE(a.index_data == b.index_data);
++                        REQUIRE(std::vector<u32>(a.list.begin(), a.list.end()) == std::vector<u32>(b.list.begin(), b.list.end()));
++                        REQUIRE(a.buffers.size() == b.buffers.size());
++                        for (std::size_t i = 0; i < a.buffers.size(); ++i) {
++                            REQUIRE(a.buffers[i].data == b.buffers[i].data);
++                        }
++                        REQUIRE_FALSE(b.pull_table_ready);  // (the old loops never make it)
++                        if (a.indices_deferred) {
++                            // the table the renderer used to make from the list: the same as the one this pass made
++                            REQUIRE(a.pull_table_ready);
++                            const PullKind kind = topology == pica::kTopologyList    ? PullKind::List
++                                                  : topology == pica::kTopologyStrip ? PullKind::Strip
++                                                                                     : PullKind::Fan;
++                            std::vector<u32> want(PullTriangles(kind, a.count) + 1, 0);
++                            const u32 kept = PullTableReference(a.list.data(), a.count, kind, want.data());
++                            REQUIRE(a.pull_kept == kept);
++                            const u32 defined = kept + (LastTriangleDropped(std::vector<u32>(a.list.begin(), a.list.end()), kind) ? 1u : 0u);
++                            REQUIRE(a.pull_table.size() >= defined);
++                            for (u32 i = 0; i < defined; ++i) {
++                                REQUIRE(a.pull_table[i] == want[i]);
++                            }
++                            ++with_table;
++                            fast.PackIndices(a);
++                            ref.PackIndices(b);
++                            REQUIRE_FALSE(a.pull_table_ready);
++                            REQUIRE(a.index_data == b.index_data);
++                            REQUIRE(a.index_type == b.index_type);
++                        } else {
++                            REQUIRE_FALSE(a.pull_table_ready);
++                        }
++                    }
++                }
++            }
++        }
++    }
++    CHECK(with_table > 200);
++}

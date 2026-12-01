@@ -1,0 +1,727 @@
+S7-05 / 0072 (new in this folder; applies after 0071): the renderer's two texture maps (the texture cache's entries_ and native_gpu.cpp's texture_images_) get a small table of iterators in front of their find. The maps, their elements and their order are the same; MH4N_TEX_LOOKUP_MAP=1 turns the table off.
+What. A new class, FrontedMap (native/include/mh4n/map_front.h), wraps a std::map: `find` first asks a direct-mapped table of {hash, iterator} (1024 slots for the cache's entries_, 512 for the images), and on a slot that holds that key it returns the iterator without descending the tree; on a miss it asks the map as before and remembers an element it finds. `emplace` remembers the new element, `erase` and `clear` forget; begin/end, lower_bound, size, count and the const find are the map's. TextureCache::entries_ and Impl::texture_images_ are FrontedMaps now, and every other line that uses them is the same but for the name of the iterator type. On by default everywhere; MH4N_TEX_LOOKUP_MAP=1 (read once, a function-local static, as the file's other variables) makes the FrontedMaps made after it plain std::maps, and the renderer logs one line when it starts, only then:
+  texture lookups: MH4N_TEX_LOOKUP_MAP=1, the plain std::maps (no table of iterators in front of them)
+Why (E124, docs/research/s7-05-cpu-renderer.md, proposal 1). In the village at 3x with the bottom screen at 1x the renderer thread spends 31 ms of CPU a frame on the console, and two VBlanks are 33.3 ms. A perf profile of that thread on the PC puts ~3 % of it in these lookups: texture_images_ is a std::map keyed by an array of SIX CacheKeys (24 integers, compared lexicographically at every one of ~7 levels of a tree of ~150 images; 383 image bindings a frame), 1.8 % of the thread, and TextureCache::Get does another std::map descent for each (the note's ~1.7 %). The research note's estimate for the console is ~0.8 to 1.1 ms of the 31; that is an estimate and was not measured there.
+Why a table in front and not a hash map (the first thing to try, and not done). The ORDER of these maps is used. TextureCache::Notify finds the entries near an address range with lower_bound and relies on their address order; TextureCache::Sweep walks them; and ReleaseTextures and ReleaseHd of native_gpu.cpp list the images in map order and then std::sort them by the recording stamp or the frame, which does not keep the order of equal elements, so WHICH of two images with the same stamp goes first depends on the map's order. A hash map would change those orders (which texture is let go first, in what order the log lines come) without changing any pixel: not bit-identical by construction. With the table in front the elements, their order and the iterators are the std::map's, so none of that can change.
+How.
+  1. native/include/mh4n/map_front.h (new, ours), pure: FrontedMap<Key, T, Hash, kSlots, Less>, MixHash (the finaliser of splitmix64) and MapFrontOffByEnv(). A slot is {used, hash, iterator}; a key lives in the one slot its hash picks; every change of the set of elements goes through the class, so no slot keeps the iterator of an erased element (erase clears the slot that holds it, clear clears all). Copying is deleted (the slots hold iterators of their own map).
+  2. native/src/gpu/texture/cache.h and cache.cpp (khorne-hub's): `CacheKeyHash` (HashOf: the four fields through MixHash), `Config::lookup_front` (default true, false when MH4N_TEX_LOOKUP_MAP=1), `lookup_front_hits()` (the lookups the table answered, for the tests), `entries_` a FrontedMap with 1024 slots; Forget takes the new iterator type.
+  3. native/src/gpu/native/native_gpu.cpp (khorne-hub's): TexImageKey gets operator== (defaulted: the same equality its operator< has) and TexImageKeyHash (a 2D texture's key has only its first face; a cube's six all count); `texture_images_` is a FrontedMap with 512 slots; the two vectors of iterators of ReleaseTextures and ReleaseHd use its iterator type; the log line above.
+  4. native/tests/map_front_test.cpp and native/tests/gpu_texture_front_test.cpp (new, ours).
+  tools/s7_view_pc.sh (not in this patch) passes the three switches of 0072 to 0074 to the PC run, for the A/B.
+Verified on the PC (Docker, lavapipe; nothing ran on the console), strict TDD:
+  map_front_test (7 cases) and gpu_texture_front_test (2 cases) were written first against a stub (FrontedMap::find returning end() and the cache's hit counter 0) and seen to FAIL: map_front_test 6 of 7 cases (7 assertions failed before the first of each case stopped it), gpu_texture_front_test 2 of 2 (14 assertions: its checks that the table answers lookups; the comparisons with the plain map pass against a stub, which is the plain map); with the code 7 of 7 (1 653 878 assertions) and 2 of 2 (470 047 assertions). What they pin down. map_front_test: random sequences of emplace (of keys that are already there too), find, erase through the iterator find gave, count, lower_bound and clear, on a FrontedMap and on a std::map in step, 6 seeds x 6000 steps with the table on and off, with a table of 4 slots (every lookup collides), with a hash that sends every key to one of two slots and with one slot; the results of every call, the elements and their ORDER the same at every 25th step, and a second pass over every key (the table's hits) the same; an erased key is not found, and can be put in again. gpu_texture_front_test: two TextureCaches over the same guest memory, one with the table and one without, given the same 4000 random calls (Get, Pixels, ReleasePixels, OnFlush/OnInvalidate/OnGpuWrite over random ranges, guest writes with and without a notification, NextFrame, Sweep, Has, Clear, Insert with the right hash and a wrong one), 220 keys that share addresses and differ by format or size, the safety net on and off (lower_bound path), the rolling check on and off: the same texture (key, content hash, generation, decoded bytes, every flag and frame), the same sizes, the same Sweep counts, the same CacheStats, at every step.
+  Batteries (clang 19, libc++, mh4g-s7pc:/w/build-tests, lavapipe), 0 warnings in the build, run with 0072 to 0074 in the tree: map_front_test 7/7, gpu_texture_front_test 2/2, gpu_pica_fast_test 5/5, gpu_index_scan_test 3/3, gpu_texture_test 24/24, gpu_pica_test 49/49, gpu_vertex_test 28/28, gpu_shader_test 49/49, gpu_cpuvertex_test 55/55, gpu_cpuvertex_batch_test 38/38, gpu_fragment_key_test 30/30, gpu_fbops_test 24/24, gpu_memory_budget_test 4/4, hd_textures_test 1/1, display_mem_test 18/18, bottom_1x_test 14/14, bottom_scale_test 6/6, options_test 8/8, measure_test 31/31, submit_threshold_test 5/5, gpu_backend_core_test 56/56 (1 skipped), gpu_backend_sync_test 14/14, gpu_backend_readback_test 14/14, gpu_backend_targets_test 37/37, env_option_test 5/5, present_test 23/23, present_contract_test 8/8, swapchain_test 46/46, runtime_test 30/30, capture_player_test 37/37, shots_test 19/19, screen_layout_test 7/7, common_test 18/18. The known failures fail as before: gpu_queue_test 29/30, gpu_pipeline_test 13/14, gpu_compose_test 12/14, gpu_gx_test 50/52 (the same two cases; it does not change), and two more that this list had not named, gpu_sampling_test 15/21 and gpu_tev_test 22/31, which fail the same on a tree of 0001-0071 built apart for that check (with gpu_gx_test).
+  G1 deterministic, 1700 frames, two runs: svc 083bb72d, ipc 221f8e01, state 3263684a, byte-identical to S6-09b (G1 is --gpu null: it never reaches the renderer).
+  The G2 pictures and the counters of the three patches together are under 0074.
+NOT verified: the console (what the table gains in the Cortex-A57, with devkitA64's compiler and NXVK as the driver: the research note's ~0.8 to 1.1 ms is an estimate); that the 1024 and 512 slots are the best sizes (they hold the village's ~150 images and the cache's few hundred entries with room; no other size was measured); the interaction with HD texture packs (hd_textures_test passes; no pack ran in G2).
+Section 7: native/src/gpu/texture/cache.h, native/src/gpu/texture/cache.cpp and native/src/gpu/native/native_gpu.cpp are files of khorne-hub's mh4n/ tree (with the additions of our earlier patches); native/include/mh4n/map_front.h, native/tests/map_front_test.cpp and native/tests/gpu_texture_front_test.cpp are ours (new here). The tree built from this folder is a MODIFIED version of his material, under GPL-3.0-or-later with the additional terms of section 7 (ADDITIONAL-TERMS in this folder): it is not the official version and it is not made or endorsed by khorne-hub. Checklist: README.md.
+--- /dev/null
++++ b/native/include/mh4n/map_front.h
+@@ -0,0 +1,143 @@
++// (MH4 Genesis S7-05, 0072) A std::map with a small table of iterators in front of its find.
++//
++// The renderer looks textures up in two ordered maps (the texture cache's `entries_`, keyed by a CacheKey, and native_gpu.cpp's
++// `texture_images_`, keyed by six CacheKeys): 383 image bindings a frame in the village at 3x, each a descent of ~7 levels of a tree
++// with a lexicographic compare of up to 24 integers at every level (E124 and docs/research/s7-05-cpu-renderer.md: about 3 % of the
++// renderer thread's CPU). The maps cannot become hash maps without a change that is visible: the order of their iteration is used
++// (the cache's Notify walks the entries by address with lower_bound; the eviction lists of ReleaseTextures and ReleaseHd are built in
++// map order and sorted with std::sort, which does not keep the order of equal keys). So the map stays a std::map, and each lookup
++// first asks a direct-mapped table, `kSlots` entries of {hash, iterator}: a hit costs one hash and one compare of the key, a miss
++// goes to the map exactly as before. Nothing else about the map changes: same elements, same order, same iterators (a std::map's
++// iterators stay valid until their element is erased, which is why the table can hold them).
++//
++// Rules that keep the table right: every change of the set of elements goes through this class (emplace, erase, clear), so the table
++// is never left with an iterator of an erased element; an element is in the one slot its key's hash picks. `find` on a const map and
++// `count` do not touch the table.
++//
++// MH4N_TEX_LOOKUP_MAP=1 turns the table off for every map made after the variable is read (once, a function-local static): the
++// maps are then the std::maps they were, for an A/B.
++#pragma once
++
++#include <cstddef>
++#include <cstdlib>
++#include <functional>
++#include <map>
++#include <utility>
++#include <vector>
++
++#include "mh4n/types.h"
++
++namespace mh4n {
++
++// MH4N_TEX_LOOKUP_MAP=1: no table in front of the texture maps (read once).
++inline bool MapFrontOffByEnv() {
++    static const bool off = [] {
++        const char* v = std::getenv("MH4N_TEX_LOOKUP_MAP");
++        return v != nullptr && v[0] == '1';
++    }();
++    return off;
++}
++
++// A 64-bit mixer (the finaliser of splitmix64) for the hashes of keys.
++inline u64 MixHash(u64 x) {
++    x ^= x >> 30;
++    x *= 0xBF58476D1CE4E5B9ull;
++    x ^= x >> 27;
++    x *= 0x94D049BB133111EBull;
++    x ^= x >> 31;
++    return x;
++}
++
++// `Hash` must give equal hashes for equal keys and `Key` must have operator==; two keys that are not equal under `Less` are not equal
++// under ==, and the other way round (the same set of keys).
++template <class Key, class T, class Hash, std::size_t kSlots = 512, class Less = std::less<Key>>
++class FrontedMap {
++    static_assert(kSlots != 0 && (kSlots & (kSlots - 1)) == 0, "a power of two");
++
++public:
++    using Map = std::map<Key, T, Less>;
++    using iterator = typename Map::iterator;
++    using const_iterator = typename Map::const_iterator;
++    using value_type = typename Map::value_type;
++
++    // `front`: whether the table is used (false: every call is the std::map's).
++    explicit FrontedMap(bool front = !MapFrontOffByEnv()) : front_(front) {
++        if (front_) {
++            slots_.resize(kSlots);
++        }
++    }
++    FrontedMap(const FrontedMap&) = delete;
++    FrontedMap& operator=(const FrontedMap&) = delete;
++
++    iterator begin() { return map_.begin(); }
++    iterator end() { return map_.end(); }
++    const_iterator begin() const { return map_.begin(); }
++    const_iterator end() const { return map_.end(); }
++    std::size_t size() const { return map_.size(); }
++    bool empty() const { return map_.empty(); }
++    bool front() const { return front_; }
++    u64 front_hits() const { return hits_; }
++
++    iterator find(const Key& key) {
++        if (!front_) {
++            return map_.find(key);
++        }
++        const std::size_t h = hasher_(key);
++        Slot& slot = slots_[h & (kSlots - 1)];
++        if (slot.used && slot.hash == h && slot.it->first == key) {
++            ++hits_;
++            return slot.it;
++        }
++        const iterator it = map_.find(key);
++        if (it != map_.end()) {
++            slot = {true, h, it};
++        }
++        return it;
++    }
++    const_iterator find(const Key& key) const { return map_.find(key); }
++    std::size_t count(const Key& key) const { return map_.count(key); }
++    iterator lower_bound(const Key& key) { return map_.lower_bound(key); }
++
++    template <class... Args>
++    std::pair<iterator, bool> emplace(const Key& key, Args&&... args) {
++        auto result = map_.emplace(key, std::forward<Args>(args)...);
++        if (front_) {
++            const std::size_t h = hasher_(key);
++            slots_[h & (kSlots - 1)] = {true, h, result.first};
++        }
++        return result;
++    }
++
++    // The element goes, and the table's memory of it.
++    iterator erase(iterator it) {
++        if (front_) {
++            const std::size_t h = hasher_(it->first);
++            Slot& slot = slots_[h & (kSlots - 1)];
++            if (slot.used && slot.it == it) {
++                slot.used = false;
++            }
++        }
++        return map_.erase(it);
++    }
++    void clear() {
++        map_.clear();
++        for (Slot& slot : slots_) {
++            slot.used = false;
++        }
++    }
++
++private:
++    struct Slot {
++        bool used = false;
++        std::size_t hash = 0;
++        iterator it{};
++    };
++
++    Map map_;
++    std::vector<Slot> slots_;
++    Hash hasher_{};
++    u64 hits_ = 0;
++    bool front_;
++};
++
++}  // namespace mh4n
+--- a/native/src/gpu/native/native_gpu.cpp
++++ b/native/src/gpu/native/native_gpu.cpp
+@@ -81,6 +81,7 @@
+ #include "gpu/vertex/vertex_loader.h"
+ #include "mh4n/bottom_1x.h"
+ #include "mh4n/log.h"
++#include "mh4n/map_front.h"
+ #include "mh4n/registry.h"
+ #include "mh4n/submit_threshold.h"
+ #include "mh4n/host_thread_name.h"
+@@ -816,6 +817,18 @@
+     bool cube = false;
+     std::array<texture::CacheKey, 6> faces{};
+     friend bool operator<(const TexImageKey& a, const TexImageKey& b) { return std::tie(a.cube, a.faces) < std::tie(b.cube, b.faces); }
++    friend bool operator==(const TexImageKey&, const TexImageKey&) = default;
++};
++// The hash of a key for the table in front of texture_images_ (S7-05, 0072: mh4n/map_front.h). A 2D texture's key has only its first
++// face; a cube's six are all in it.
++struct TexImageKeyHash {
++    std::size_t operator()(const TexImageKey& key) const {
++        u64 h = key.cube ? 0x51ED270B2A7F3C19ull : 0;
++        for (std::size_t i = 0; i < (key.cube ? key.faces.size() : 1); ++i) {
++            h = MixHash(h ^ texture::HashOf(key.faces[i])) + i;
++        }
++        return static_cast<std::size_t>(h);
++    }
+ };
+ struct TexImage {
+     std::shared_ptr<rhi::Image> image;
+@@ -2218,6 +2231,9 @@
+         MH4N_LOG(Info, kLog, "textures: images up to {} MB (the device's memory {} MB), {}{}", TextureBudgetBytes() >> 20,
+                  DeviceMemoryMb(), cache_config.release_pixels ? "decoded copies let go once uploaded" : "decoded copies kept",
+                  !cache_config.spot_check ? ", no spot check" : cache_config.rolling_check ? "" : ", no rolling check");
++        if (MapFrontOffByEnv()) {  // (S7-05, 0072)
++            MH4N_LOG(Info, kLog, "texture lookups: MH4N_TEX_LOOKUP_MAP=1, the plain std::maps (no table of iterators in front of them)");
++        }
+         texture_cache_ = std::make_unique<texture::TextureCache>(host_, cache_config);
+         samplers_ = std::make_unique<fragment::sampling::SamplerCache>(backend_);
+         {  // HD texture packs (hd_textures.h): the app's folder of them, else Azahar's place in the user folder
+@@ -5053,7 +5069,7 @@
+     // Releases the images not bound by the current recording and last bound before frame `before`, the least recently bound
+     // first, until the images hold at most `down_to` bytes.
+     void ReleaseTextures(u64 down_to, u64 before) {
+-        std::vector<std::pair<u64, std::map<TexImageKey, TexImage>::iterator>> unused;
++        std::vector<std::pair<u64, TexImages::iterator>> unused;
+         for (auto it = texture_images_.begin(); it != texture_images_.end(); ++it) {
+             if (it->second.stamp != recording_serial_ && it->second.used_frame < before) {
+                 unused.emplace_back(it->second.stamp, it);
+@@ -5141,7 +5157,7 @@
+         if (hd_.image_bytes() <= down_to || frame <= idle) {
+             return;
+         }
+-        std::vector<std::pair<u64, std::map<TexImageKey, TexImage>::iterator>> old;
++        std::vector<std::pair<u64, TexImages::iterator>> old;
+         for (auto it = texture_images_.begin(); it != texture_images_.end(); ++it) {
+             if (it->second.hd >= 0 && it->second.stamp != recording_serial_ && it->second.used_frame < frame - idle) {
+                 old.emplace_back(it->second.used_frame, it);
+@@ -8464,7 +8480,10 @@
+     std::shared_ptr<std::atomic<bool>> reserving_ = std::make_shared<std::atomic<bool>>(false);
+     std::unique_ptr<texture::AsyncDecoder> decoder_;
+     std::unique_ptr<fragment::sampling::SamplerCache> samplers_;
+-    std::map<TexImageKey, TexImage> texture_images_;
++    // (S7-05, 0072: a table of iterators in front of the lookups; the order and the elements are a std::map's, which ReleaseTextures
++    // and ReleaseHd depend on: they list the images in that order and std::sort does not keep the order of equal stamps)
++    using TexImages = FrontedMap<TexImageKey, TexImage, TexImageKeyHash, 512>;
++    TexImages texture_images_;
+     u64 texture_bytes_ = 0;
+     u64 textures_released_ = 0;           // images let go (the budget, the memory short)
+     HdTextures hd_;                       // HD texture packs (hd_textures.h)
+--- a/native/src/gpu/texture/cache.cpp
++++ b/native/src/gpu/texture/cache.cpp
+@@ -74,7 +74,7 @@
+     texture.decoded_frame = frame_;
+ }
+ 
+-void TextureCache::Forget(std::map<CacheKey, CachedTexture>::iterator it) {
++void TextureCache::Forget(Entries::iterator it) {
+     pixel_bytes_ -= it->second.rgba8.size();
+     entries_.erase(it);
+ }
+--- a/native/src/gpu/texture/cache.h
++++ b/native/src/gpu/texture/cache.h
+@@ -32,6 +32,7 @@
+ 
+ #include "gpu/texture/formats.h"
+ #include "mh4n/gpu.h"
++#include "mh4n/map_front.h"
+ 
+ namespace mh4n::gpu::texture {
+ 
+@@ -48,6 +49,15 @@
+     }
+ };
+ 
++// The hash of a key for the table in front of the cache's map (mh4n/map_front.h; S7-05, 0072).
++inline std::size_t HashOf(const CacheKey& k) {
++    return static_cast<std::size_t>(
++        MixHash((u64{k.paddr} << 32 | static_cast<u32>(k.format)) ^ (MixHash(u64{k.width} << 32 | k.height) * 0x9E3779B97F4A7C15ull)));
++}
++struct CacheKeyHash {
++    std::size_t operator()(const CacheKey& k) const { return HashOf(k); }
++};
++
+ // The rolling check's slices: a texture bigger than the spot check hashes whole is cut in this many, and each first hit in a
+ // frame hashes the next one, so that every byte of it is looked at again within kSlices frames (half a second at two
+ // pictures a game frame, 30 a second). 16 hashed twice the bytes for a quarter of a second less: the steppe's textures are
+@@ -114,10 +124,14 @@
+         // The decoded copy is let go once the texture's image holds it (ReleasePixels; MH4N_TEXTURE_KEEP_PIXELS=1 keeps
+         // it, as before). Kept, every texture an area ever drew stayed in memory twice, as pixels here and as an image.
+         bool release_pixels = true;
++        // The lookups of `entries_` go through a table of iterators in front of the map (mh4n/map_front.h; S7-05, 0072), unless
++        // MH4N_TEX_LOOKUP_MAP=1. The cache holds the same entries in the same order either way.
++        bool lookup_front = true;
+     };
+ 
+-    explicit TextureCache(gpu::Host& host) : host_(host) {}
+-    TextureCache(gpu::Host& host, Config config) : host_(host), config_(config) {}
++    explicit TextureCache(gpu::Host& host) : host_(host), entries_(!MapFrontOffByEnv()) {}
++    TextureCache(gpu::Host& host, Config config)
++        : host_(host), config_(config), entries_(config.lookup_front && !MapFrontOffByEnv()) {}
+ 
+     // The decoded texture, valid until the next call that changes the cache; nullptr when its
+     // memory is not mapped or its size is not valid.
+@@ -180,17 +194,24 @@
+     const Config& config() const {
+         return config_;
+     }
++    // How many lookups the table in front of the map answered (0 with the table off).
++    u64 lookup_front_hits() const {
++        return entries_.front_hits();
++    }
+ 
+ private:
+     void Notify(u32 paddr, u32 size);
+     // Decodes `memory` into the entry's pixels; false when the bytes do not decode.
+     bool Decode(CachedTexture& texture, const u8* memory, std::size_t bytes);
+     void SetPixels(CachedTexture& texture, std::vector<u8>&& rgba8);
+-    void Forget(std::map<CacheKey, CachedTexture>::iterator it);
++    // The entries in address order (Notify looks only at the entries near its range, Sweep walks them in that order), with a
++    // table of iterators in front of the lookups (S7-05, 0072: mh4n/map_front.h; the order and the elements are the map's).
++    using Entries = FrontedMap<CacheKey, CachedTexture, CacheKeyHash, 1024>;
++    void Forget(Entries::iterator it);
+ 
+     gpu::Host& host_;
+     Config config_;
+-    std::map<CacheKey, CachedTexture> entries_;  // (in address order: Notify looks only at the entries near its range)
++    Entries entries_;
+     CacheStats stats_;
+     u64 frame_ = 1;
+     u32 next_generation_ = 0;
+--- /dev/null
++++ b/native/tests/gpu_texture_front_test.cpp
+@@ -0,0 +1,169 @@
++// The texture cache with and without the table of iterators in front of its map (MH4 Genesis S7-05, 0072): two caches over the same
++// guest memory, given the same random calls, must agree on everything a caller can see. Synthetic data only.
++#include <doctest/doctest.h>
++
++#include <algorithm>
++#include <cstring>
++#include <random>
++#include <vector>
++
++#include "gpu/texture/cache.h"
++#include "gpu_capture/capture_host.h"
++
++using namespace mh4n;
++using namespace mh4n::gpu::texture;
++
++namespace {
++
++constexpr u32 kFcram = 0x20000000;
++
++struct Shape {
++    Format format;
++    u32 width, height;
++};
++constexpr Shape kShapes[] = {{Format::I8, 8, 8},     {Format::RGBA8, 8, 8},   {Format::RGB565, 16, 8},
++                             {Format::I8, 16, 16},   {Format::RGBA8, 16, 16}, {Format::A8, 32, 8}};
++
++void SameStats(const CacheStats& a, const CacheStats& b) {
++    CHECK(a.hits == b.hits);
++    CHECK(a.misses == b.misses);
++    CHECK(a.rehashes == b.rehashes);
++    CHECK(a.unchanged == b.unchanged);
++    CHECK(a.redecodes == b.redecodes);
++    CHECK(a.failures == b.failures);
++    CHECK(a.stale == b.stale);
++    CHECK(a.spotted == b.spotted);
++    CHECK(a.rolled == b.rolled);
++    CHECK(a.repixels == b.repixels);
++    CHECK(a.swept == b.swept);
++    CHECK(a.spot_bytes == b.spot_bytes);
++}
++
++void SameTexture(const CachedTexture* a, const CachedTexture* b) {
++    REQUIRE((a == nullptr) == (b == nullptr));
++    if (a == nullptr) {
++        return;
++    }
++    CHECK(a->key == b->key);
++    CHECK(a->content_hash == b->content_hash);
++    CHECK(a->generation == b->generation);
++    CHECK(a->rgba8 == b->rgba8);
++    CHECK(a->maybe_changed == b->maybe_changed);
++    CHECK(a->spot_hash == b->spot_hash);
++    CHECK(a->spot_frame == b->spot_frame);
++    CHECK(a->used_frame == b->used_frame);
++    CHECK(a->decoded_frame == b->decoded_frame);
++    CHECK(a->changed_once == b->changed_once);
++    CHECK(a->roll == b->roll);
++}
++
++// `keys` distinct keys: the same address with other shapes (a key differs by format or size only), and addresses a few bytes
++// apart so that ranges overlap more than one entry.
++std::vector<CacheKey> MakeKeys(std::mt19937& rng, u32 keys) {
++    std::vector<CacheKey> out;
++    for (u32 i = 0; i < keys; ++i) {
++        const Shape& s = kShapes[rng() % std::size(kShapes)];
++        const u32 paddr = kFcram + 0x1000 + (rng() % 160) * 0x40;
++        CacheKey k{paddr, s.format, s.width, s.height};
++        if (std::find(out.begin(), out.end(), k) == out.end()) {
++            out.push_back(k);
++        }
++    }
++    return out;
++}
++
++void Run(bool check_all, bool rolling, unsigned seed) {
++    std::mt19937 rng(seed);
++    gpu_capture::CaptureHost host;
++    // memory with some content (random bytes over the range the keys use)
++    std::vector<u8> bytes(0x2000 + 0x1000);
++    for (u8& b : bytes) b = static_cast<u8>(rng());
++    REQUIRE(host.WriteBoth(kFcram + 0x1000, bytes.data(), static_cast<u32>(bytes.size())));
++
++    TextureCache::Config on_config{.check_all_on_notify = check_all, .rolling_check = rolling, .lookup_front = true};
++    TextureCache::Config off_config = on_config;
++    off_config.lookup_front = false;
++    TextureCache on(host, on_config), off(host, off_config);
++    const std::vector<CacheKey> keys = MakeKeys(rng, 220);
++    std::vector<std::vector<u8>> pixel_store;
++
++    for (int step = 0; step < 4000; ++step) {
++        const CacheKey& k = keys[rng() % keys.size()];
++        switch (rng() % 14) {
++        case 0: case 1: case 2: case 3: case 4: case 5:
++            SameTexture(on.Get(k), off.Get(k));
++            break;
++        case 6:
++            SameTexture(on.Pixels(k), off.Pixels(k));
++            break;
++        case 7:
++            on.ReleasePixels(k);
++            off.ReleasePixels(k);
++            break;
++        case 8: {  // a notification over a random range
++            const u32 paddr = kFcram + 0x1000 + (rng() % 0x2000);
++            const u32 size = 1 + rng() % 600;
++            switch (rng() % 3) {
++            case 0: on.OnFlush(paddr, size); off.OnFlush(paddr, size); break;
++            case 1: on.OnInvalidate(paddr, size); off.OnInvalidate(paddr, size); break;
++            default: on.OnGpuWrite(paddr, size); off.OnGpuWrite(paddr, size); break;
++            }
++            break;
++        }
++        case 9: {  // the guest changes some bytes (sometimes with a notification, sometimes without)
++            const u32 at = kFcram + 0x1000 + (rng() % 0x2000);
++            const u32 n = 1 + rng() % 40;
++            std::vector<u8> patch(n);
++            for (u8& b : patch) b = static_cast<u8>(rng());
++            REQUIRE(host.WriteBoth(at, patch.data(), n));
++            if (rng() % 2 == 0) {
++                on.OnFlush(at, n);
++                off.OnFlush(at, n);
++            }
++            break;
++        }
++        case 10:
++            on.NextFrame();
++            off.NextFrame();
++            break;
++        case 11: {
++            const u64 unused = rng() % 6, settled = rng() % 6;
++            CHECK(on.Sweep(unused, settled) == off.Sweep(unused, settled));
++            break;
++        }
++        case 12:
++            CHECK(on.Has(k) == off.Has(k));
++            break;
++        default:
++            if (rng() % 60 == 0) {
++                on.Clear();
++                off.Clear();
++            } else {  // Insert: a texture decoded elsewhere, kept when its memory still holds those bytes
++                const std::size_t n = EncodedBytes(k.format, k.width, k.height);
++                const u8* memory = host.PhysicalPointer(k.paddr, static_cast<u32>(n));
++                REQUIRE(memory != nullptr);
++                const u64 hash = ContentHash(memory, n) + (rng() % 2);  // (+1: bytes that are not the memory's: refused)
++                std::vector<u8> a(static_cast<std::size_t>(k.width) * k.height * 4, static_cast<u8>(step));
++                std::vector<u8> b = a;
++                CHECK(on.Insert(k, hash, std::move(a)) == off.Insert(k, hash, std::move(b)));
++            }
++            break;
++        }
++        REQUIRE(on.size() == off.size());
++        REQUIRE(on.pixel_bytes() == off.pixel_bytes());
++    }
++    SameStats(on.stats(), off.stats());
++    CHECK(off.lookup_front_hits() == 0);
++    CHECK(on.lookup_front_hits() > 0);
++}
++
++}  // namespace
++
++TEST_CASE("texture cache: with the table in front of the map it does what the plain map does (every call, safety net on)") {
++    for (unsigned seed = 1; seed <= 4; ++seed) Run(true, true, seed);
++}
++
++TEST_CASE("texture cache: the same with only the overlapping entries marked by a notification (lower_bound)") {
++    for (unsigned seed = 11; seed <= 16; ++seed) Run(false, true, seed);
++    for (unsigned seed = 21; seed <= 24; ++seed) Run(false, false, seed);
++}
+--- /dev/null
++++ b/native/tests/map_front_test.cpp
+@@ -0,0 +1,238 @@
++// mh4n/map_front.h (MH4 Genesis S7-05, 0072): a std::map with a small direct-mapped table of iterators in front of its find. It must
++// behave exactly as the std::map it wraps: the same results for every call, the same order of iteration. Synthetic data only.
++#include <doctest/doctest.h>
++
++#include <array>
++#include <cstdint>
++#include <map>
++#include <random>
++#include <string>
++#include <tuple>
++#include <vector>
++
++#include "mh4n/map_front.h"
++
++using namespace mh4n;
++
++namespace {
++
++struct Key {
++    u32 a = 0;
++    u32 b = 0;
++    std::array<u32, 3> rest{};
++    friend bool operator==(const Key&, const Key&) = default;
++    friend bool operator<(const Key& x, const Key& y) { return std::tie(x.a, x.b, x.rest) < std::tie(y.a, y.b, y.rest); }
++};
++
++struct GoodHash {
++    std::size_t operator()(const Key& k) const {
++        u64 h = k.a * 0x9E3779B97F4A7C15ull;
++        h ^= (u64{k.b} << 7) ^ (u64{k.rest[0]} << 21) ^ (u64{k.rest[1]} << 33) ^ (u64{k.rest[2]} << 45);
++        h ^= h >> 29;
++        h *= 0xBF58476D1CE4E5B9ull;
++        h ^= h >> 32;
++        return static_cast<std::size_t>(h);
++    }
++};
++// Every key in one of two slots: the worst collisions a table can have.
++struct BadHash {
++    std::size_t operator()(const Key& k) const { return k.a & 1u; }
++};
++
++Key MakeKey(std::mt19937& rng, u32 space) {
++    Key k;
++    k.a = rng() % space;
++    k.b = rng() % 3;
++    k.rest = {static_cast<u32>(rng() % 2), 0, static_cast<u32>(rng() % 2)};
++    return k;
++}
++
++template <class Front, class Map>
++void SameContents(Front& front, Map& oracle) {
++    REQUIRE(front.size() == oracle.size());
++    auto f = front.begin();
++    auto o = oracle.begin();
++    for (; o != oracle.end(); ++f, ++o) {
++        REQUIRE(f != front.end());
++        REQUIRE(f->first == o->first);
++        REQUIRE(f->second == o->second);
++    }
++    REQUIRE(f == front.end());
++}
++
++// Random operations on a fronted map and on a plain std::map; every result must be the same.
++template <class Hash, std::size_t kSlots>
++void RandomOps(bool front_on, unsigned seed, u32 key_space, int steps) {
++    std::mt19937 rng(seed);
++    FrontedMap<Key, int, Hash, kSlots> front(front_on);
++    std::map<Key, int> oracle;
++    CHECK(front.front() == front_on);
++    for (int step = 0; step < steps; ++step) {
++        const Key k = MakeKey(rng, key_space);
++        switch (rng() % 8) {
++        case 0:
++        case 1: {  // emplace (the key may be there already)
++            const int v = static_cast<int>(rng() % 1000);
++            const auto got = front.emplace(k, v);
++            const auto want = oracle.emplace(k, v);
++            REQUIRE(got.second == want.second);
++            REQUIRE(got.first->first == k);
++            REQUIRE(got.first->second == want.first->second);
++            break;
++        }
++        case 2:
++        case 3:
++        case 4: {  // find, then maybe change the value through the iterator
++            auto got = front.find(k);
++            auto want = oracle.find(k);
++            REQUIRE((got == front.end()) == (want == oracle.end()));
++            if (want != oracle.end()) {
++                REQUIRE(got->first == k);
++                REQUIRE(got->second == want->second);
++                if (rng() % 3 == 0) {
++                    got->second += 1;
++                    want->second += 1;
++                }
++            }
++            break;
++        }
++        case 5: {  // erase by the iterator find gave
++            auto got = front.find(k);
++            auto want = oracle.find(k);
++            REQUIRE((got == front.end()) == (want == oracle.end()));
++            if (want != oracle.end()) {
++                const auto next_got = front.erase(got);
++                const auto next_want = oracle.erase(want);
++                REQUIRE((next_got == front.end()) == (next_want == oracle.end()));
++                if (next_want != oracle.end()) {
++                    REQUIRE(next_got->first == next_want->first);
++                }
++                REQUIRE(front.find(k) == front.end());  // the table must not remember it
++            }
++            break;
++        }
++        case 6: {  // count and lower_bound
++            REQUIRE(front.count(k) == oracle.count(k));
++            const auto got = front.lower_bound(k);
++            const auto want = oracle.lower_bound(k);
++            REQUIRE((got == front.end()) == (want == oracle.end()));
++            if (want != oracle.end()) {
++                REQUIRE(got->first == want->first);
++            }
++            break;
++        }
++        default:
++            if (rng() % 40 == 0) {
++                front.clear();
++                oracle.clear();
++                REQUIRE(front.find(k) == front.end());
++            }
++            break;
++        }
++        if (step % 25 == 0) {
++            SameContents(front, oracle);
++        }
++    }
++    SameContents(front, oracle);
++    // every key of the space: the answer of find is the oracle's, the second time (the table's hit) too
++    for (u32 pass = 0; pass < 2; ++pass) {
++        for (u32 a = 0; a < key_space; ++a) {
++            for (u32 b = 0; b < 3; ++b) {
++                const Key probe{a, b, {0, 0, 0}};
++                const auto got = front.find(probe);
++                const auto want = oracle.find(probe);
++                REQUIRE((got == front.end()) == (want == oracle.end()));
++                if (want != oracle.end()) {
++                    REQUIRE(got->second == want->second);
++                }
++            }
++        }
++    }
++}
++
++}  // namespace
++
++TEST_CASE("map_front: a key put in is found again, and the table answers it") {
++    FrontedMap<Key, int, GoodHash> map(true);
++    const Key k{7, 1, {1, 0, 0}};
++    const auto put = map.emplace(k, 42);
++    REQUIRE(put.second);
++    auto it = map.find(k);
++    REQUIRE(it != map.end());
++    CHECK(it->second == 42);
++    CHECK(it == put.first);
++    CHECK(map.front_hits() >= 1);  // the emplace left it in the table
++    const u64 hits = map.front_hits();
++    CHECK(map.find(k) == it);
++    CHECK(map.front_hits() == hits + 1);
++    CHECK(map.find(Key{8, 1, {1, 0, 0}}) == map.end());
++}
++
++TEST_CASE("map_front: with the table off it is the std::map, and counts no hits") {
++    FrontedMap<Key, int, GoodHash> map(false);
++    CHECK_FALSE(map.front());
++    const Key k{7, 1, {1, 0, 0}};
++    map.emplace(k, 42);
++    CHECK(map.find(k) != map.end());
++    CHECK(map.find(k)->second == 42);
++    CHECK(map.front_hits() == 0);
++}
++
++TEST_CASE("map_front: an erased key is gone from the table too, and the same key can be put in again") {
++    FrontedMap<Key, int, GoodHash> map(true);
++    const Key k{3, 0, {0, 0, 0}};
++    map.emplace(k, 1);
++    REQUIRE(map.find(k) != map.end());
++    map.erase(map.find(k));
++    CHECK(map.find(k) == map.end());
++    CHECK(map.size() == 0);
++    map.emplace(k, 2);
++    REQUIRE(map.find(k) != map.end());
++    CHECK(map.find(k)->second == 2);
++    map.clear();
++    CHECK(map.find(k) == map.end());
++}
++
++TEST_CASE("map_front: random operations give the std::map's results, table on and off, many keys") {
++    for (unsigned seed = 1; seed <= 6; ++seed) {
++        RandomOps<GoodHash, 512>(true, seed, 400, 6000);
++        RandomOps<GoodHash, 512>(false, seed, 400, 6000);
++    }
++}
++
++TEST_CASE("map_front: random operations with a table of 4 slots (every lookup collides)") {
++    for (unsigned seed = 11; seed <= 16; ++seed) {
++        RandomOps<GoodHash, 4>(true, seed, 60, 6000);
++    }
++}
++
++TEST_CASE("map_front: random operations when every key hashes to one of two slots") {
++    for (unsigned seed = 21; seed <= 26; ++seed) {
++        RandomOps<BadHash, 8>(true, seed, 50, 6000);
++        RandomOps<BadHash, 1>(true, seed, 50, 3000);
++    }
++}
++
++TEST_CASE("map_front: the order of iteration is the key order, after any inserts and erases") {
++    std::mt19937 rng(99);
++    FrontedMap<Key, int, GoodHash, 16> front(true);
++    std::map<Key, int> oracle;
++    for (int i = 0; i < 500; ++i) {
++        const Key k = MakeKey(rng, 80);
++        front.emplace(k, i);
++        oracle.emplace(k, i);
++        if (i % 3 == 0) {
++            const Key e = MakeKey(rng, 80);
++            auto it = front.find(e);
++            if (it != front.end()) {
++                front.erase(it);
++                oracle.erase(e);
++            }
++        }
++    }
++    // the order a caller of begin()..end() sees (the eviction lists of native_gpu.cpp sort what they find in it)
++    std::vector<Key> a, b;
++    for (const auto& [k, v] : front) a.push_back(k);
++    for (const auto& [k, v] : oracle) b.push_back(k);
++    CHECK(a == b);
++}

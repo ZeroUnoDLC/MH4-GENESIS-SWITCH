@@ -1,0 +1,801 @@
+S7-05 / 0073 (new in this folder; applies after 0072): a lighter interpreter of the GX command lists (PICA command lists): the byte mask by table, the list read through its pointer with no copy of the extra words, the 16 bool uniforms as a mask, and one pass over a program upload that differs. The same effects in the same order; MH4N_GX_FAST=0 puts the old loop back.
+What. CommandProcessor::ProcessCmdList dispatches to ProcessCmdListFast (new) or ProcessCmdListReference (the loop as it was, verbatim), by a flag made from MH4N_GX_FAST at construction (on unless the variable starts with 0; read once, a function-local static) and changeable with SetFastPath for the tests. The flag also selects, for every later write:
+  - the expansion of a command's 4-bit byte mask: `ExpandMask` is now a table of the 16 answers (kExpandedMasks, built from the old loop, which stays as ExpandMaskLoop); the reference path calls the loop;
+  - ShaderSetup::WriteUniformBoolReg: the unit's 16 flags (bytes of 0 or 1) are gathered into a mask with one multiply per 8 flags and compared with the written value; nothing changed (the game rewrites the flags it has) returns at once, else the flags that differ are the set bits of the difference, written one by one, each taking a NextSerial() as the loop did. The loop is kept as WriteUniformBoolRegReference;
+  - ShaderSetup::UpdateProgramCodeRange: the memcmp that tells the game uploaded the same words again stays (the common case, 2 KB in libc's vector memcmp), but a run that differs is now updated word by word in place, each word compared once, instead of by a call of UpdateProgramCode per word that compared again (same program_dirty, same program_serial taken for each word that changed, same biggest_program_size). Kept as UpdateProgramCodeRangeReference.
+ProcessCmdListFast reads a command's two words with two loads when both are in the list (list_.head set and index + 1 < length; else ListWord, which also reads past the end of the list from guest memory, as before). A command's extra words are read in place, as a span into the list, when all of them are inside the list, the pointer is word-aligned, and no register the command writes can run a draw (the draw triggers and the immediate-mode attribute port: the one write that calls out of the processor into a backend that may write guest memory); otherwise they are copied to the array first, as before. The array is not zeroed in either case. The extra words are still read from the list as it is after the command's first write (a jump written as the first word makes them come from the new list), and a jump written among them still does not change which words are left to write.
+Why (E124, docs/research/s7-05-cpu-renderer.md, proposal 2). A perf profile of the renderer thread on the PC puts 11 % of it in the command lists outside the draws (ProcessCmdList 4.35 % own, ExpandMask ~1 %, ListWord per word, the 255-word array, WriteUniformBoolReg 0.8 % with its atomic NextSerial, UpdateProgramCodeRange's memcmp 1.1 %, HandleSpecialRegBatch 4.2 % with its callees). Nothing in it is slow by itself: thousands of register writes a frame. The note's estimate for the console is ~0.5 to 0.8 ms of the 31 (an estimate; not measured there).
+How.
+  1. native/src/gpu/pica/regs.h (khorne-hub's): ExpandMaskLoop and the table.
+  2. native/src/gpu/pica/state.h and state.cpp (khorne-hub's): WriteUniformBoolReg and UpdateProgramCodeRange as above, with the two reference versions.
+  3. native/src/gpu/pica/gx_fast.h (new, ours): GxFastEnabled().
+  4. native/src/gpu/pica/command_processor.h and command_processor.cpp (khorne-hub's): the flag, SetFastPath, ProcessCmdListFast and ProcessCmdListReference, the dispatch of the mask, the bool uniforms and the program range; one log line at the start, only with MH4N_GX_FAST=0 (once):
+  GX command-list interpreter: MH4N_GX_FAST=0, the loop as it was before 0073
+  5. native/tests/gpu_pica_fast_test.cpp (new, ours).
+  tools/s7_view_pc.sh (not in this patch) passes the three switches of 0072 to 0074 to the PC run, for the A/B.
+Verified on the PC (Docker, lavapipe; nothing ran on the console), strict TDD:
+  gpu_pica_fast_test (5 cases) was written first against a stub (the mask table all zeros, WriteUniformBoolReg and UpdateProgramCodeRange doing nothing, ProcessCmdListFast doing nothing) and seen to FAIL: 5 of 5 cases, 23 611 of 31 210 assertions; with the code 5 of 5 (378 143 assertions). What it pins down: the mask table is the loop's answer for every mask (and every value above 15, which the loop ignored); 3000 random states and writes of the bool uniforms, fast against reference: the same flags, the same dirty flag, a serial taken exactly when the reference took one, and the same NUMBER of serials taken (the global counter moved as far); 3000 random program uploads (the same words, one word changed, a run changed, a window that ends past the words), the same code, program_dirty, biggest_program_size and the same number of serials; and OLD AGAINST NEW on random command lists: two command processors over the same guest memory, one on each path, 12 seeds x 25 lists of 8 to 80 commands made of random words (every register of the PICA: both shader units and their mirror, bool, int and float uniforms in both float formats, program and swizzle uploads that repeat earlier ones with one word changed, the lighting, fog, procedural and gas tables, the interrupt request, immediate mode, draw triggers, groups of consecutive registers that cover a trigger, batches of up to 255 words, any mask, jumps through the command-buffer registers with extra words that come from the new list, odd tails, ids past the last register), the list handed over cut short so that the last command's extra words are past its end; after every list the same registers, dirty bits, both shader setups, every table, the immediate state, the register-write log (every write, in order), the number of draws and the last draw's state, the interrupts signalled with their delays, the counters, and the same serials changed. Directed cases: a list two bytes off a word, one that runs into the end of memory (partly read by pointer, partly word by word as zeros), one not in guest memory, empty and one-word lists. The existing gpu_pica_test (49 cases) passes on the new path; a deliberate break of the fast loop (not skipping the pad word, the bool loop stopping at bit 3) was seen to fail the new test before the code was put back.
+  Batteries (clang 19, libc++, mh4g-s7pc:/w/build-tests, lavapipe), 0 warnings in the build, run with 0072 to 0074 in the tree: map_front_test 7/7, gpu_texture_front_test 2/2, gpu_pica_fast_test 5/5, gpu_index_scan_test 3/3, gpu_texture_test 24/24, gpu_pica_test 49/49, gpu_vertex_test 28/28, gpu_shader_test 49/49, gpu_cpuvertex_test 55/55, gpu_cpuvertex_batch_test 38/38, gpu_fragment_key_test 30/30, gpu_fbops_test 24/24, gpu_memory_budget_test 4/4, hd_textures_test 1/1, display_mem_test 18/18, bottom_1x_test 14/14, bottom_scale_test 6/6, options_test 8/8, measure_test 31/31, submit_threshold_test 5/5, gpu_backend_core_test 56/56 (1 skipped), gpu_backend_sync_test 14/14, gpu_backend_readback_test 14/14, gpu_backend_targets_test 37/37, env_option_test 5/5, present_test 23/23, present_contract_test 8/8, swapchain_test 46/46, runtime_test 30/30, capture_player_test 37/37, shots_test 19/19, screen_layout_test 7/7, common_test 18/18. The known failures fail as before: gpu_queue_test 29/30, gpu_pipeline_test 13/14, gpu_compose_test 12/14, gpu_gx_test 50/52 (the same two cases; it does not change), and two more that this list had not named, gpu_sampling_test 15/21 and gpu_tev_test 22/31, which fail the same on a tree of 0001-0071 built apart for that check (with gpu_gx_test).
+  G1 deterministic, 1700 frames, two runs: svc 083bb72d, ipc 221f8e01, state 3263684a, byte-identical to S6-09b (G1 is --gpu null: it never reaches the renderer).
+  The G2 pictures and the counters of the three patches together are under 0074.
+NOT verified: the console (what the loop gains in the Cortex-A57 and with devkitA64: the note's ~0.5 to 0.8 ms is an estimate); that a command's extra words are never read from memory that a draw's own write changes (a draw in the middle of a list that rewrites the list being read: the pointer path is not used when the command writes a trigger or the attribute port, which is where a backend is called, but the game's lists were not searched for such a thing: GX is the guest's own memory); the unaligned case on the console's AArch64 (the pointer path needs a word-aligned list; an unaligned one takes the copy and behaves as before).
+Section 7: native/src/gpu/pica/regs.h, native/src/gpu/pica/state.h, native/src/gpu/pica/state.cpp, native/src/gpu/pica/command_processor.h and native/src/gpu/pica/command_processor.cpp are files of khorne-hub's mh4n/ tree (with the additions of our earlier patches); native/src/gpu/pica/gx_fast.h and native/tests/gpu_pica_fast_test.cpp are ours (new here). The tree built from this folder is a MODIFIED version of his material, under GPL-3.0-or-later with the additional terms of section 7 (ADDITIONAL-TERMS in this folder): it is not the official version and it is not made or endorsed by khorne-hub. Checklist: README.md.
+--- a/native/src/gpu/pica/command_processor.cpp
++++ b/native/src/gpu/pica/command_processor.cpp
+@@ -18,9 +18,11 @@
+ #include "gpu/pica/command_processor.h"
+ 
+ #include <algorithm>
++#include <cstdint>
+ #include <cstring>
+ #include <utility>
+ 
++#include "gpu/pica/gx_fast.h"
+ #include "mh4n/log.h"
+ 
+ namespace mh4n::gpu::pica {
+@@ -60,7 +62,15 @@
+ } // namespace
+ 
+ CommandProcessor::CommandProcessor(gpu::Host& host, Backend& backend)
+-    : host_(host), backend_(backend), state_(std::make_unique<PicaState>()) {}
++    : host_(host), backend_(backend), state_(std::make_unique<PicaState>()), fast_(GxFastEnabled()) {
++    if (!fast_) {  // (S7-05, 0073: one line, the first time)
++        static const bool told = [] {
++            MH4N_LOG(Info, kLog, "GX command-list interpreter: MH4N_GX_FAST=0, the loop as it was before 0073");
++            return true;
++        }();
++        (void)told;
++    }
++}
+ 
+ CommandProcessor::~CommandProcessor() = default;
+ 
+@@ -227,6 +237,88 @@
+ }
+ 
+ void CommandProcessor::ProcessCmdList(u32 paddr, u32 size) {
++    if (fast_) {
++        ProcessCmdListFast(paddr, size);
++    } else {
++        ProcessCmdListReference(paddr, size);
++    }
++}
++
++namespace {
++
++// Whether writing registers [first, last] may run a draw: the draw triggers, and the immediate-mode attribute port (its last
++// word draws). A draw is the one write that calls out of the processor into a backend that may write guest memory.
++constexpr bool RangeMayDraw(u32 first, u32 last) {
++    return (first <= reg::kTriggerDrawIndexed && last >= reg::kTriggerDraw) ||
++           (first <= reg::kFixedAttribData + 2 && last >= reg::kFixedAttribData);
++}
++
++}  // namespace
++
++// (S7-05, 0073) The same loop as ProcessCmdListReference with the same effects in the same order, reading the list through its
++// pointer: a command's two words are two loads when both are in the list, and its extra words are not copied to an array first but
++// read in place when all of them are in the list, the pointer is word-aligned, and no write among them can run a draw (a draw is
++// the only write that calls a backend, which could write into guest memory; then the words are copied first, as before).
++void CommandProcessor::ProcessCmdListFast(u32 paddr, u32 size) {
++    ++lists_;
++    ResetList(paddr, size);
++
++    bool stop_requested = false;
++    while (list_.index < list_.length) {
++        if (stop_requested) {
++            break;
++        }
++        // Commands start on a multiple of 8 bytes.
++        list_.index += list_.index & 1u;
++
++        u32 value, header_word;
++        if (list_.head != nullptr && list_.index + 1 < list_.length) {
++            const u8* at = list_.head + 4 * static_cast<size_t>(list_.index);
++            value = Load32(at);
++            header_word = Load32(at + 4);
++            list_.index += 2;
++        } else {
++            value = ListWord(list_.index++);
++            header_word = ListWord(list_.index++);
++        }
++        const CommandHeader header(header_word);
++
++        WriteInternalReg(header.id, value, header.mask, stop_requested);
++
++        // Any extra parameters. They are read from the list as it is after the first write (a jump among them does not change
++        // which words are left to write).
++        const u32 count = header.count;
++        if (count == 0) {
++            continue;
++        }
++        const u32 start = list_.index;
++        list_.index += count;
++        std::span<const u32> values;
++        std::array<u32, 255> copy;
++        const u32 first_reg = header.group ? header.id + 1 : header.id;
++        const u32 last_reg = header.group ? header.id + count : header.id;
++        const u8* from = list_.head != nullptr && start <= list_.length && count <= list_.length - start
++                             ? list_.head + 4 * static_cast<size_t>(start)
++                             : nullptr;
++        if (from != nullptr && (reinterpret_cast<std::uintptr_t>(from) & 3u) == 0 && !RangeMayDraw(first_reg, last_reg)) {
++            values = std::span<const u32>(reinterpret_cast<const u32*>(from), count);
++        } else {
++            for (u32 i = 0; i < count; ++i) {
++                copy[i] = ListWord(start + i);
++            }
++            values = std::span<const u32>(copy.data(), count);
++        }
++        if (!header.group) {
++            // The same register written count more times (program and swizzle uploads, tables).
++            WriteInternalRegBatch(header.id, values, header.mask, stop_requested);
++        } else {
++            // The registers from id + 1 on.
++            WriteInternalRegSequential(header.id + 1, values, header.mask, stop_requested);
++        }
++    }
++}
++
++void CommandProcessor::ProcessCmdListReference(u32 paddr, u32 size) {
+     ++lists_;
+     ResetList(paddr, size);
+ 
+@@ -342,7 +434,7 @@
+ 
+     // Azahar: "Figure out how register masking acts on e.g. vs.uniform_setup.set_value". The
+     // register gets the masked value; the handlers below get the whole word.
+-    const u32 write_mask = ExpandMask(mask);
++    const u32 write_mask = fast_ ? ExpandMask(mask) : ExpandMaskLoop(mask);
+     s.regs[id] = (s.regs[id] & ~write_mask) | (value & write_mask);
+     LogWrite(id, mask, value);
+ 
+@@ -360,7 +452,7 @@
+     PicaState& s = *state_;
+ 
+     delay_.AddCommands(values.size());
+-    const u32 write_mask = ExpandMask(mask);
++    const u32 write_mask = fast_ ? ExpandMask(mask) : ExpandMaskLoop(mask);
+     // Only the last value reaches the register array; the batch handlers know.
+     s.regs[id] = (s.regs[id] & ~write_mask) | (values.back() & write_mask);
+     for (const u32 value : values) {
+@@ -534,9 +626,16 @@
+ 
+     if (rel == reg::kShaderBoolUniforms) {
+         const u32 bits = BitsOf(regs[id], 0, 16);
+-        unit.WriteUniformBoolReg(bits);
+-        if (mirror) {
+-            s.gs.WriteUniformBoolReg(bits);
++        if (fast_) {
++            unit.WriteUniformBoolReg(bits);
++            if (mirror) {
++                s.gs.WriteUniformBoolReg(bits);
++            }
++        } else {
++            unit.WriteUniformBoolRegReference(bits);
++            if (mirror) {
++                s.gs.WriteUniformBoolRegReference(bits);
++            }
+         }
+     } else if (InRange(rel, reg::kShaderIntUniforms, 4)) {
+         const u32 index = rel - reg::kShaderIntUniforms;
+@@ -686,9 +785,16 @@
+             MH4N_LOG(Error, kLog, "invalid {} program offset {} count {}", is_vs ? "VS" : "GS",
+                      offset, count);
+         } else {
+-            unit.UpdateProgramCodeRange(offset, values);
+-            if (mirror) {
+-                s.gs.UpdateProgramCodeRange(offset, values);
++            if (fast_) {
++                unit.UpdateProgramCodeRange(offset, values);
++                if (mirror) {
++                    s.gs.UpdateProgramCodeRange(offset, values);
++                }
++            } else {
++                unit.UpdateProgramCodeRangeReference(offset, values);
++                if (mirror) {
++                    s.gs.UpdateProgramCodeRangeReference(offset, values);
++                }
+             }
+             offset += count;
+         }
+--- a/native/src/gpu/pica/command_processor.h
++++ b/native/src/gpu/pica/command_processor.h
+@@ -42,6 +42,16 @@
+     // `paddr`, with the registers as they are.
+     void ProcessCmdList(u32 paddr, u32 size);
+ 
++    // (S7-05, 0073) The lighter interpreter (on by default; MH4N_GX_FAST=0 turns it off) and the one it replaced, which stays as
++    // the reference: the A/B of the switch and the tests run both over the same lists. `fast` selects the interpreter of
++    // ProcessCmdList, the mask table, the flag mask of the bool uniforms and the program upload of 0073 for every later write.
++    void SetFastPath(bool fast) {
++        fast_ = fast;
++    }
++    bool fast_path() const {
++        return fast_;
++    }
++
+     // GPU::SubmitCmdList: runs the list the command-buffer registers of channel `index` (0 or 1)
+     // name, if the channel's trigger register is set, then clears the trigger.
+     void SubmitCmdList(u32 index);
+@@ -89,6 +99,8 @@
+     // at a time; an unmapped word reads as 0.
+     u32 ListWord(u32 index) const;
+     void ResetList(u32 paddr, u32 size);
++    void ProcessCmdListFast(u32 paddr, u32 size);
++    void ProcessCmdListReference(u32 paddr, u32 size);
+ 
+     // pica_core.cpp's handlers, in the order they are called from the command list loop.
+     void WriteInternalReg(u32 id, u32 value, u32 mask, bool& stop_requested);
+@@ -117,6 +129,7 @@
+     DelayGenerator delay_;
+     CommandList list_;
+     bool log_writes_ = false;
++    bool fast_ = true;  // GxFastEnabled() (the constructor)
+     bool writes_taken_ = false;  // TakeRegisterWrites was called: someone reads the log
+     std::vector<gpu::RegisterWrite> writes_;
+     u32 sequence_ = 0;
+--- /dev/null
++++ b/native/src/gpu/pica/gx_fast.h
+@@ -0,0 +1,20 @@
++// (MH4 Genesis S7-05, 0073) The switch of the lighter command-list interpreter.
++//
++// MH4N_GX_FAST=0 puts the interpreter back as it was before 0073 (ProcessCmdListReference, the loop over the four bits of the mask,
++// the 16 flags one at a time, the memcmp and UpdateProgramCode of every word): for an A/B, and as the reference the tests compare
++// the new one with. On by default; read once.
++#pragma once
++
++#include <cstdlib>
++
++namespace mh4n::gpu::pica {
++
++inline bool GxFastEnabled() {
++    static const bool on = [] {
++        const char* v = std::getenv("MH4N_GX_FAST");
++        return v == nullptr || v[0] != '0';
++    }();
++    return on;
++}
++
++}  // namespace mh4n::gpu::pica
+--- a/native/src/gpu/pica/regs.h
++++ b/native/src/gpu/pica/regs.h
+@@ -45,7 +45,7 @@
+ 
+ // The 4-bit parameter mask of a command header expanded to bytes (pica_core.cpp,
+ // ExpandBitsToBytes): 0b0101 -> 0x00FF00FF.
+-constexpr u32 ExpandMask(u32 mask4) {
++constexpr u32 ExpandMaskLoop(u32 mask4) {
+     u32 result = 0;
+     for (u32 i = 0; i < 4; ++i) {
+         if ((mask4 >> i) & 1u) {
+@@ -55,6 +55,18 @@
+     return result;
+ }
+ 
++// (S7-05, 0073) The same as a table of the 16 answers: every register write of a command list expands its mask.
++inline constexpr std::array<u32, 16> kExpandedMasks = [] {
++    std::array<u32, 16> table{};
++    for (u32 mask = 0; mask < 16; ++mask) {
++        table[mask] = ExpandMaskLoop(mask);
++    }
++    return table;
++}();
++constexpr u32 ExpandMask(u32 mask4) {
++    return kExpandedMasks[mask4 & 15u];
++}
++
+ constexpr bool InRange(u32 id, u32 first, u32 count) {
+     return id >= first && id < first + count;
+ }
+--- a/native/src/gpu/pica/state.cpp
++++ b/native/src/gpu/pica/state.cpp
+@@ -77,6 +77,29 @@
+ }
+ 
+ void ShaderSetup::WriteUniformBoolReg(u32 value) {
++    // (S7-05, 0073) The 16 flags as a mask: one compare tells the common case (the game writes the flags it has) and the changed
++    // ones are the set bits of the difference. The flags are bytes of 0 or 1 (every writer stores a comparison's result), eight of them
++    // to a word: the multiply gathers the low bit of each byte into the top byte.
++    static_assert(sizeof(bool) == 1 && std::endian::native == std::endian::little);
++    u64 low, high;
++    std::memcpy(&low, uniform_b.data(), 8);
++    std::memcpy(&high, uniform_b.data() + 8, 8);
++    constexpr u64 kGather = 0x0102040810204080ull;
++    const u32 current = static_cast<u32>((low * kGather) >> 56) | (static_cast<u32>((high * kGather) >> 56) << 8);
++    u32 changed = (current ^ value) & 0xFFFFu;
++    if (changed == 0) {
++        return;
++    }
++    uniforms_dirty = true;
++    do {
++        const u32 bit = static_cast<u32>(std::countr_zero(changed));
++        uniform_b[bit] = ((value >> bit) & 1u) != 0;
++        uniforms_serial = NextSerial();  // (one for each flag that changed, as the loop took them)
++        changed &= changed - 1;
++    } while (changed != 0);
++}
++
++void ShaderSetup::WriteUniformBoolRegReference(u32 value) {
+     for (u32 i = 0; i < uniform_b.size(); ++i) {
+         const bool bit = ((value >> i) & 1u) != 0;
+         const bool prev = std::exchange(uniform_b[i], bit);
+@@ -172,6 +195,31 @@
+ 
+ void ShaderSetup::UpdateProgramCodeRange(u32 offset, std::span<const u32> values) {
+     // (the game uploads the same words again and again: those change nothing, compared at once)
++    if (offset + values.size() <= program_code.size()) {
++        if (std::memcmp(program_code.data() + offset, values.data(), values.size_bytes()) == 0) {
++            return;
++        }
++        // (S7-05, 0073) Something differs: update the words that do here, each compared once (the reference compared the whole run
++        // with memcmp and then every word again inside UpdateProgramCode, a call each)
++        u32* code = program_code.data() + offset;
++        for (u32 i = 0; i < values.size(); ++i) {
++            if (code[i] == values[i]) {
++                continue;
++            }
++            code[i] = values[i];
++            program_dirty = true;
++            program_serial = NextSerial();
++            biggest_program_size = std::max(biggest_program_size, offset + i + 1);
++        }
++        return;
++    }
++    for (u32 i = 0; i < values.size(); ++i) {
++        UpdateProgramCode(offset + i, values[i]);
++    }
++}
++
++void ShaderSetup::UpdateProgramCodeRangeReference(u32 offset, std::span<const u32> values) {
++    // (the game uploads the same words again and again: those change nothing, compared at once)
+     if (offset + values.size() <= program_code.size() &&
+         std::memcmp(program_code.data() + offset, values.data(), values.size_bytes()) == 0) {
+         return;
+--- a/native/src/gpu/pica/state.h
++++ b/native/src/gpu/pica/state.h
+@@ -100,6 +100,8 @@
+     static u64 NextSerial();
+ 
+     void WriteUniformBoolReg(u32 value);
++    // The loop over the 16 flags that WriteUniformBoolReg was (S7-05, 0073): the reference, for MH4N_GX_FAST=0 and for the tests.
++    void WriteUniformBoolRegReference(u32 value);
+     void WriteUniformIntReg(u32 index, const std::array<u8, 4>& values);
+ 
+     // `index_reg` is the unit's uniform-setup register (index bits 0-6, float32 format bit 31);
+@@ -116,6 +118,8 @@
+ 
+     void UpdateProgramCode(u32 offset, u32 value);
+     void UpdateProgramCodeRange(u32 offset, std::span<const u32> values);
++    // What UpdateProgramCodeRange was (S7-05, 0073): the memcmp, then UpdateProgramCode of every word.
++    void UpdateProgramCodeRangeReference(u32 offset, std::span<const u32> values);
+     void UpdateSwizzleData(u32 offset, u32 value);
+     void UpdateSwizzleDataRange(u32 offset, std::span<const u32> values);
+ 
+--- /dev/null
++++ b/native/tests/gpu_pica_fast_test.cpp
+@@ -0,0 +1,425 @@
++// The lighter command-list interpreter of MH4 Genesis S7-05 (0073) against the one it replaced (kept as the reference behind
++// MH4N_GX_FAST=0): the mask table, the flag mask of the bool uniforms, the program upload, and the loop that reads the list with a
++// pointer. Everything here is synthetic: command lists made by this file from random words, and two command processors, one on each
++// path, that must end every list in the same state.
++#include <doctest/doctest.h>
++
++#include <array>
++#include <cstring>
++#include <random>
++#include <vector>
++
++#include "gpu/pica/command_processor.h"
++#include "gpu/pica/recording_backend.h"
++#include "gpu_capture/capture_host.h"
++#include "mh4n/gpu.h"
++
++using namespace mh4n;
++using namespace mh4n::gpu;
++using namespace mh4n::gpu::pica;
++using mh4n::gpu_capture::CaptureHost;
++
++namespace {
++
++constexpr u32 kFcram = 0x20000000;
++
++// ---- the state, compared field by field (the serials by whether they changed, not by value: the counter is global) ----------------
++
++template <class T>
++void SameBytes(const T& a, const T& b) {
++    CHECK(std::memcmp(&a, &b, sizeof(T)) == 0);
++}
++
++void SameSetup(const ShaderSetup& a, const ShaderSetup& b) {
++    SameBytes(a.uniform_f, b.uniform_f);
++    CHECK(a.uniform_b == b.uniform_b);
++    CHECK(a.uniform_i == b.uniform_i);
++    CHECK(a.uniform_queue.buffer == b.uniform_queue.buffer);
++    CHECK(a.uniform_queue.index == b.uniform_queue.index);
++    CHECK(a.entry_point == b.entry_point);
++    CHECK(a.program_code == b.program_code);
++    CHECK(a.swizzle_data == b.swizzle_data);
++    CHECK(a.biggest_program_size == b.biggest_program_size);
++    CHECK(a.biggest_swizzle_size == b.biggest_swizzle_size);
++    CHECK(a.program_dirty == b.program_dirty);
++    CHECK(a.swizzle_dirty == b.swizzle_dirty);
++    CHECK(a.uniforms_dirty == b.uniforms_dirty);
++}
++
++void SameState(const PicaState& a, const PicaState& b) {
++    CHECK(a.regs == b.regs);
++    CHECK(a.dirty.qwords == b.dirty.qwords);
++    SameSetup(a.vs, b.vs);
++    SameSetup(a.gs, b.gs);
++    CHECK(a.lighting.luts == b.lighting.luts);
++    CHECK(a.lighting.lut_dirty == b.lighting.lut_dirty);
++    CHECK(a.fog.lut == b.fog.lut);
++    CHECK(a.fog.lut_dirty == b.fog.lut_dirty);
++    CHECK(a.gas.lut == b.gas.lut);
++    CHECK(a.gas.index == b.gas.index);
++    CHECK(a.gas.table_dirty == b.gas.table_dirty);
++    CHECK(a.proctex.noise_table == b.proctex.noise_table);
++    CHECK(a.proctex.color_map_table == b.proctex.color_map_table);
++    CHECK(a.proctex.alpha_map_table == b.proctex.alpha_map_table);
++    CHECK(a.proctex.color_table == b.proctex.color_table);
++    CHECK(a.proctex.color_diff_table == b.proctex.color_diff_table);
++    CHECK(a.proctex.table_dirty == b.proctex.table_dirty);
++    SameBytes(a.default_attributes, b.default_attributes);
++    SameBytes(a.immediate.input_vertex, b.immediate.input_vertex);
++    CHECK(a.immediate.current_attribute == b.immediate.current_attribute);
++    CHECK(a.immediate.reset_geometry_pipeline == b.immediate.reset_geometry_pipeline);
++    CHECK(a.immediate.queue.buffer == b.immediate.queue.buffer);
++    CHECK(a.immediate.queue.index == b.immediate.queue.index);
++}
++
++struct Serials {
++    u64 vs_program, vs_swizzle, vs_uniforms, gs_program, gs_swizzle, gs_uniforms;
++    static Serials Of(const PicaState& s) {
++        return {s.vs.program_serial, s.vs.swizzle_serial, s.vs.uniforms_serial,
++                s.gs.program_serial, s.gs.swizzle_serial, s.gs.uniforms_serial};
++    }
++};
++// Which serials changed between two moments.
++std::array<bool, 6> Changed(const Serials& a, const Serials& b) {
++    return {a.vs_program != b.vs_program,   a.vs_swizzle != b.vs_swizzle,   a.vs_uniforms != b.vs_uniforms,
++            a.gs_program != b.gs_program,   a.gs_swizzle != b.gs_swizzle,   a.gs_uniforms != b.gs_uniforms};
++}
++
++// ---- two processors with the same memory -------------------------------------------------------------------------------------------
++
++struct Twin {
++    CaptureHost host_fast, host_ref;
++    RecordingBackend backend_fast, backend_ref;
++    CommandProcessor fast{host_fast, backend_fast};
++    CommandProcessor ref{host_ref, backend_ref};
++
++    Twin() {
++        fast.SetFastPath(true);
++        ref.SetFastPath(false);
++        fast.SetRegisterWriteLog(true);
++        ref.SetRegisterWriteLog(true);
++    }
++
++    void Place(const std::vector<u32>& words, u32 paddr) {
++        std::vector<u8> bytes(words.size() * 4);
++        if (!bytes.empty()) std::memcpy(bytes.data(), words.data(), bytes.size());
++        REQUIRE(host_fast.WriteBoth(paddr, bytes.data(), static_cast<u32>(bytes.size())));
++        REQUIRE(host_ref.WriteBoth(paddr, bytes.data(), static_cast<u32>(bytes.size())));
++    }
++
++    // The same list on both; everything a caller can see must be the same afterwards.
++    void RunBoth(u32 paddr, u32 size_bytes) {
++        const Serials before_fast = Serials::Of(fast.state()), before_ref = Serials::Of(ref.state());
++        fast.ProcessCmdList(paddr, size_bytes);
++        ref.ProcessCmdList(paddr, size_bytes);
++        SameState(fast.state(), ref.state());
++        CHECK(Changed(before_fast, Serials::Of(fast.state())) == Changed(before_ref, Serials::Of(ref.state())));
++        CHECK(fast.command_lists_processed() == ref.command_lists_processed());
++        CHECK(fast.draws_issued() == ref.draws_issued());
++        CHECK(fast.gas_lut_writes() == ref.gas_lut_writes());
++        const std::vector<RegisterWrite> wf = fast.TakeRegisterWrites(), wr = ref.TakeRegisterWrites();
++        REQUIRE(wf.size() == wr.size());
++        for (std::size_t i = 0; i < wf.size(); ++i) {
++            REQUIRE(wf[i].reg == wr[i].reg);
++            REQUIRE(wf[i].mask == wr[i].mask);
++            REQUIRE(wf[i].value == wr[i].value);
++        }
++        REQUIRE(backend_fast.draws.size() == backend_ref.draws.size());
++        if (!backend_fast.draws.empty()) {
++            const RecordedDraw& a = backend_fast.draws.back();
++            const RecordedDraw& b = backend_ref.draws.back();
++            SameState(*a.state, *b.state);
++        }
++        const auto sf = host_fast.TakeSignalled(), sr = host_ref.TakeSignalled();
++        REQUIRE(sf.size() == sr.size());
++        for (std::size_t i = 0; i < sf.size(); ++i) {
++            CHECK(sf[i].id == sr[i].id);
++            CHECK(sf[i].delay_ns == sr[i].delay_ns);
++        }
++    }
++};
++
++// ---- random command lists -----------------------------------------------------------------------------------------------------------
++
++struct Upload {
++    u32 offset;
++    std::vector<u32> words;
++};
++
++class Gen {
++public:
++    explicit Gen(unsigned seed) : rng_(seed) {}
++
++    // A list of up to `commands` commands. A jump goes to `jump_to` (the address and size of another list) when given.
++    std::vector<u32> List(u32 commands, u32 jump_paddr = 0, u32 jump_size = 0) {
++        std::vector<u32> w;
++        for (u32 c = 0; c < commands; ++c) {
++            if (w.size() % 2 != 0 && R() % 8 != 0) {
++                w.push_back(0xDEADBEEF);  // (usually the pad; sometimes the list is left misaligned: the loop skips a word)
++            }
++            Command(w, jump_paddr, jump_size);
++        }
++        if (R() % 4 == 0) {
++            w.push_back(R());  // an odd tail
++        }
++        return w;
++    }
++
++private:
++    u32 R() { return static_cast<u32>(rng_()); }
++    u32 Pick(std::initializer_list<u32> values) {
++        return *(values.begin() + R() % values.size());
++    }
++    u32 Value() {
++        switch (R() % 6) {
++        case 0: return 0;
++        case 1: return 0xFFFF;
++        case 2: return 0xFFFFFFFFu;
++        case 3: return R() & 0xFFFF;
++        default: return R();
++        }
++    }
++    static u32 Header(u32 id, u32 mask, u32 extra, bool group) {
++        return id | (mask << 16) | (extra << 20) | (group ? 0x80000000u : 0u);
++    }
++    u32 Mask() { return R() % 3 == 0 ? static_cast<u32>(R() % 16) : 0xF; }
++    u32 Count() {
++        switch (R() % 10) {
++        case 0: return 255;
++        case 1: case 2: case 3: return 0;
++        case 4: return 8 + R() % 100;
++        default: return R() % 5;
++        }
++    }
++    void Emit(std::vector<u32>& w, u32 id, std::vector<u32> values, bool group, u32 mask) {
++        w.push_back(values[0]);
++        w.push_back(Header(id, mask, static_cast<u32>(values.size() - 1), group));
++        w.insert(w.end(), values.begin() + 1, values.end());
++    }
++    std::vector<u32> Values(u32 n) {
++        std::vector<u32> v(n);
++        for (u32& x : v) x = Value();
++        return v;
++    }
++
++    void Command(std::vector<u32>& w, u32 jump_paddr, u32 jump_size) {
++        const u32 vs = reg::kVs, gs = reg::kGs;
++        const u32 base = R() % 2 ? vs : gs;
++        switch (R() % 24) {
++        case 0: case 1:  // the bool uniforms: the same value again, a change of one bit, any
++            Emit(w, base + reg::kShaderBoolUniforms, {Pick({0, 0xFFFF, 0xA5C3, 0x1, 0x8000, 0x10000}), }, false, Mask());
++            break;
++        case 2:  // int uniforms
++            Emit(w, base + reg::kShaderIntUniforms + R() % 4, {Value()}, false, Mask());
++            break;
++        case 3: case 4: {  // a program upload at an offset, sometimes the one the game made before (the same words again)
++            const u32 limit = base == vs ? 512 : 4096;
++            Upload up;
++            if (!uploads_.empty() && R() % 5 < 2) {
++                up = uploads_[R() % uploads_.size()];
++                if (R() % 3 == 0 && !up.words.empty()) up.words[R() % up.words.size()] ^= 1u << (R() % 32);  // one word differs
++            } else {
++                const u32 n = 1 + (R() % 4 == 0 ? R() % 255 : R() % 12);
++                up.offset = R() % (limit + 4);  // (sometimes past the limit: refused)
++                up.words = Values(n);
++            }
++            uploads_.push_back(up);
++            Emit(w, base + reg::kShaderProgramOffset, {up.offset}, false, 0xF);
++            std::vector<u32> data = up.words;
++            Emit(w, base + reg::kShaderProgramData + R() % 8, data, R() % 8 == 0, Mask());
++            break;
++        }
++        case 5:  // swizzle upload
++            Emit(w, base + reg::kShaderSwizzleOffset, {R() % 100}, false, 0xF);
++            Emit(w, base + reg::kShaderSwizzleData + R() % 8, Values(1 + R() % 20), false, Mask());
++            break;
++        case 6: case 7: case 8:  // float uniforms
++            Emit(w, base + reg::kShaderUniformIndex, {Pick({0, 5, 90, 95, 0x80000000u | 3, 127})}, false, 0xF);
++            Emit(w, base + reg::kShaderUniformData + R() % 8, Values(1 + R() % 30), R() % 8 == 0, Mask());
++            break;
++        case 9:  // output mask, main offset, input buffer config
++            Emit(w, base + Pick({reg::kShaderOutputMask, reg::kShaderMainOffset, reg::kShaderInputBufferConfig}), {Value()}, false, Mask());
++            break;
++        case 10:  // lighting table
++            Emit(w, reg::kLightingLutConfig, {Pick({0, 5, 0x100, 0x1700, 0x1800, 0x1F00})}, false, 0xF);
++            Emit(w, reg::kLightingLutData + R() % 8, Values(1 + R() % 40), R() % 8 == 0, Mask());
++            break;
++        case 11:  // fog table
++            Emit(w, reg::kFogLutOffset, {R() % 130}, false, 0xF);
++            Emit(w, reg::kFogLutData + R() % 8, Values(1 + R() % 20), R() % 8 == 0, Mask());
++            break;
++        case 12:  // procedural texture tables
++            Emit(w, reg::kProcTexLutConfig, {(R() % 6) << 8 | R() % 256}, false, 0xF);
++            Emit(w, reg::kProcTexLutData + R() % 8, Values(1 + R() % 20), R() % 8 == 0, Mask());
++            break;
++        case 13:  // gas
++            Emit(w, reg::kGasLutIndex, {R() % 40}, false, Mask());
++            Emit(w, reg::kGasLutData, Values(1 + R() % 4), R() % 4 == 0, Mask());
++            break;
++        case 14:  // the interrupt request (it compares its own bytes with the compare register)
++            Emit(w, reg::kIrqCompare, {Value()}, false, 0xF);
++            Emit(w, reg::kIrqRequest, {Value()}, false, Mask());
++            break;
++        case 15:  // immediate mode
++            Emit(w, reg::kFixedAttribIndex, {R() % 17}, false, 0xF);
++            Emit(w, reg::kFixedAttribData + R() % 3, Values(1 + R() % 8), R() % 8 == 0, Mask());
++            break;
++        case 16:  // a draw (nothing in the registers is set up, the backend only records it)
++            Emit(w, R() % 2 ? reg::kTriggerDraw : reg::kTriggerDrawIndexed, {Value()}, false, Mask());
++            break;
++        case 17:  // a group of consecutive registers, anywhere (a trigger may be inside it)
++            Emit(w, R() % (kNumRegs + 4), Values(1 + Count()), true, Mask());
++            break;
++        case 18:  // a batch to one register, anywhere
++            Emit(w, R() % (kNumRegs + 4), Values(1 + Count()), false, Mask());
++            break;
++        case 19:  // a jump (the command-buffer registers, then the trigger, perhaps with extra words that come from the new list)
++            if (jump_size != 0 && R() % 3 == 0) {
++                Emit(w, reg::kCommandBufferAddress, {jump_paddr >> 3}, false, 0xF);
++                Emit(w, reg::kCommandBufferSize, {jump_size >> 3}, false, 0xF);
++                Emit(w, reg::kCommandBufferTrigger, Values(1 + R() % 3), false, 0xF);
++            }
++            break;
++        default:  // any register, any mask
++            Emit(w, R() % (kNumRegs + 8), Values(1 + Count()), R() % 2 == 0, Mask());
++            break;
++        }
++    }
++
++    std::mt19937 rng_;
++    std::vector<Upload> uploads_;
++};
++
++}  // namespace
++
++TEST_CASE("gx fast: the mask table is the loop's answer for every mask") {
++    for (u32 mask = 0; mask < 16; ++mask) {
++        CHECK(ExpandMask(mask) == ExpandMaskLoop(mask));
++    }
++    CHECK(ExpandMask(0b0101) == 0x00FF00FFu);
++    CHECK(ExpandMask(0xF) == 0xFFFFFFFFu);
++    CHECK(ExpandMask(0) == 0);
++    for (u32 any = 0; any < 4096; ++any) {  // (the loop looks at the low four bits only)
++        CHECK(ExpandMask(any) == ExpandMaskLoop(any));
++    }
++}
++
++TEST_CASE("gx fast: the bool uniforms by mask do what the loop of 16 did, serials included") {
++    std::mt19937 rng(7);
++    for (int round = 0; round < 3000; ++round) {
++        ShaderSetup a, b;
++        const u32 start = rng() & 0xFFFF;
++        a.WriteUniformBoolRegReference(start);
++        b.WriteUniformBoolRegReference(start);
++        a.ClearDirty();
++        b.ClearDirty();
++        const u32 value = rng() % 4 == 0 ? start : (rng() % 3 == 0 ? start ^ (1u << (rng() % 16)) : static_cast<u32>(rng()));
++        const u64 serial_a = a.uniforms_serial, serial_b = b.uniforms_serial;
++        const u64 probe0 = ShaderSetup::NextSerial();
++        a.WriteUniformBoolReg(value);
++        const u64 probe1 = ShaderSetup::NextSerial();
++        b.WriteUniformBoolRegReference(value);
++        const u64 probe2 = ShaderSetup::NextSerial();
++        CHECK(a.uniform_b == b.uniform_b);
++        CHECK(a.uniforms_dirty == b.uniforms_dirty);
++        CHECK((a.uniforms_serial != serial_a) == (b.uniforms_serial != serial_b));
++        // the same number of serials taken (one for each bit that changed): the counter moved as far
++        CHECK(probe1 - probe0 == probe2 - probe1);
++    }
++}
++
++TEST_CASE("gx fast: the program upload does what the memcmp and the word-by-word update did") {
++    std::mt19937 rng(8);
++    for (int round = 0; round < 3000; ++round) {
++        ShaderSetup a, b;
++        const u32 size = 1 + rng() % 40;
++        std::vector<u32> base(size);
++        for (u32& w : base) w = static_cast<u32>(rng());
++        const u32 offset = rng() % (4096 - size + 1);
++        a.UpdateProgramCodeRangeReference(offset, base);
++        b.UpdateProgramCodeRangeReference(offset, base);
++        a.ClearDirty();
++        b.ClearDirty();
++        // then: the same words, one word different, a run different, others entirely, shorter or longer at the same offset
++        std::vector<u32> next = base;
++        switch (rng() % 4) {
++        case 0: break;
++        case 1: next[rng() % size] ^= 1u << (rng() % 32); break;
++        case 2:
++            for (u32 i = rng() % size; i < size; ++i) next[i] = static_cast<u32>(rng());
++            break;
++        default:
++            for (u32& w : next) w = rng() % 2 ? w : static_cast<u32>(rng());
++            break;
++        }
++        const u32 at = rng() % 3 == 0 ? offset + rng() % size : offset;  // (also a window that ends past the words)
++        if (at + next.size() > 4096) {
++            continue;
++        }
++        const u64 serial_a = a.program_serial, serial_b = b.program_serial;
++        const u64 probe0 = ShaderSetup::NextSerial();
++        a.UpdateProgramCodeRange(at, next);
++        const u64 probe1 = ShaderSetup::NextSerial();
++        b.UpdateProgramCodeRangeReference(at, next);
++        const u64 probe2 = ShaderSetup::NextSerial();
++        CHECK(a.program_code == b.program_code);
++        CHECK(a.program_dirty == b.program_dirty);
++        CHECK(a.biggest_program_size == b.biggest_program_size);
++        CHECK((a.program_serial != serial_a) == (b.program_serial != serial_b));
++        CHECK(probe1 - probe0 == probe2 - probe1);  // one serial for each word that changed, as before
++    }
++}
++
++TEST_CASE("gx fast: random command lists end in the same state on the fast path and on the reference") {
++    for (unsigned seed = 1; seed <= 12; ++seed) {
++        Twin t;
++        Gen gen(seed);
++        const u32 jump_at = kFcram + 0x20000;
++        const std::vector<u32> target = gen.List(30);
++        t.Place(target, jump_at);
++        for (int round = 0; round < 25; ++round) {
++            const std::vector<u32> list = gen.List(8 + round * 3, jump_at, static_cast<u32>(target.size()) * 4);
++            const u32 at = kFcram + 0x1000;
++            t.Place(list, at);
++            // The size handed over is sometimes less than the words in memory (the extra words of the last command then come from
++            // past the end) and sometimes all of them.
++            u32 words = static_cast<u32>(list.size());
++            if (round % 3 == 1 && words > 4) words -= 1 + words % 3;
++            t.RunBoth(at, words * 4);
++        }
++    }
++}
++
++TEST_CASE("gx fast: lists in awkward places: unaligned, running into unmapped memory, extra words past the end, jumps with extras") {
++    Twin t;
++    Gen gen(77);
++    // a list whose first word is two bytes off a word (the pointer path must not read it as words)
++    {
++        const std::vector<u32> list = gen.List(40);
++        t.Place(list, kFcram + 0x5002);
++        t.RunBoth(kFcram + 0x5002, static_cast<u32>(list.size()) * 4);
++    }
++    // a list that ends where memory does: part of it is read through the host's pointer, the rest word by word, as zeros
++    {
++        const u32 end = kFcram + 0x10000000;
++        const std::vector<u32> list = gen.List(20);
++        const u32 at = end - 64;
++        std::vector<u32> head(list.begin(), list.begin() + std::min<std::size_t>(list.size(), 16));
++        t.Place(head, at);
++        t.RunBoth(at, 256);
++        t.RunBoth(at, 64);
++    }
++    // a list that is not in guest memory at all
++    t.RunBoth(0x30000000, 64);
++    // the last command's extra words are past the size handed over
++    for (int i = 0; i < 20; ++i) {
++        const std::vector<u32> list = gen.List(12 + i);
++        t.Place(list, kFcram + 0x8000);
++        for (u32 cut = 0; cut < 6 && cut < list.size(); ++cut) {
++            t.RunBoth(kFcram + 0x8000, static_cast<u32>(list.size() - cut) * 4);
++        }
++    }
++    // an empty list and a list of one word
++    t.RunBoth(kFcram + 0x8000, 0);
++    t.RunBoth(kFcram + 0x8000, 4);
++}
