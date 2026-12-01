@@ -66,7 +66,10 @@ El híbrido sigue siendo la versión jugable y el NRO de producción, hasta que 
 >          - **sin dibujar la pantalla de abajo, la aldea a 3× va a 30,8 cuadros/s, contra 22,8** (E120). Dibujarla a 3× cuesta ~11 ms por cuadro;
 >          - por el camino hubo varias lecturas equivocadas, todas corregidas en el registro: el umbral y la regla de la pasada (E116, E117), y «la GPU al 99,8 %» (E119);
 >        - **agente, en la PC (el director eligió A):** la pantalla de abajo a escala 1 (`0070`, `--gpu-bottom-1x`). Es la mejora E73–E75 que este plan ya traía (la tercera del orden, con el diseño en la [sección 3.3 del mapa](../research/s7-05-mejoras-gpu-nativo.md)), y la sesión 11 hizo la prueba de campo que el diseño pedía;
->        - **después, director en la consola:** la sesión 12, con la opción encendida y apagada, y mirando la pantalla de abajo;
+>        - **la sesión 12 se hizo (E122):** con `--gpu-bottom-1x on`, la aldea a 3× va a **~29,5 cuadros/s contra 23**, y el director ve bien la pantalla de abajo;
+>        - **agente, en la PC (el director eligió A):** `0071` la enciende por defecto en Horizon cuando la pantalla de abajo se muestra a 1× o menos, como en la disposición *large*;
+>        - **después:** la CPU del *renderer* (31 ms, cerca del límite) para llegar a 30 parejos, y la medida contra el híbrido (S7-06);
+>        - **pedido del director para la interfaz (1 de diciembre):** la pantalla principal ocupando toda la Switch, con las partes importantes de la de abajo superpuestas donde hacen falta, como `onescreen` de 4u-native. Ya figuraba en S7-06. Necesita la tabla de piezas del juego, generada en local y privada, el presentador y la entrada táctil. Se hace cuando el ritmo esté estable;
 >   4. **director, cuando pueda:** escuchar `village_game.wav` en los cuatro lugares de E106;
 >   5. abiertos: por qué D1 presentó 58 cuadros por segundo y C2b 20, con las mismas opciones; y la falla de imagen de C2.
 > - **Regla de medición:** el audio y el ritmo se miden sin `--shots`.
