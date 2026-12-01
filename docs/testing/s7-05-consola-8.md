@@ -1,6 +1,6 @@
 # S7-05, sesión de consola 8: la línea de tiempo de la GPU
 
-Estado: **pendiente.** NRO nuevo (`9fa096e9…`, privado, parche `0067`), el primero que marca en el registro de tiempos cuándo se envía cada lote de trabajo a la GPU y cuándo empieza y termina en la GPU.
+Estado: **hecha el 1 de diciembre ([E116](../EXPERIMENTOS.md)):** la GPU queda quieta ~16 ms por cuadro mientras el *renderer* graba la escena, porque la regla de envío de 4u-native retiene el trabajo hasta cortar la pasada.
 
 Una sola pregunta, la que dejó abierta [E115](../EXPERIMENTOS.md): **en la aldea a 3×, ¿por qué la GPU es el límite si sus propios *timestamps* dicen que sólo trabaja el 64 % del cuadro?** Hay dos explicaciones, y esta corrida las separa:
 
