@@ -1,6 +1,6 @@
 # S7-05, sesión de consola 12: la pantalla de abajo a 1× en la aldea a 3×
 
-Estado: **pendiente.** El parche `0070` está probado sólo en la PC (lavapipe). Nada de él corrió en la consola.
+Estado: **hecha el 1 de diciembre ([E122](../EXPERIMENTOS.md)):** con la pantalla de abajo a 1×, la aldea a 3× va a ~29,5 cuadros/s contra 23, y el director la ve bien.
 
 Una sola pregunta, la que dejó abierta [E120](../EXPERIMENTOS.md): **en la aldea a 3×, ¿dibujar la pantalla de abajo a 1× en vez de 3× devuelve los ~11 ms por cuadro que cuesta (de 22,8 a ~30 cuadros/s), y la pantalla de abajo se ve bien?** Lo que se sabe:
 
