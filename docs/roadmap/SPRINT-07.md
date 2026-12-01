@@ -72,8 +72,12 @@ El híbrido sigue siendo la versión jugable y el NRO de producción, hasta que 
 >          - el [perfil de la PC](../research/s7-05-cpu-renderer.md) propuso cuatro recortes, y el director aprobó los tres primeros (opción A, 1 de diciembre);
 >          - **hechos en la PC (E125):** `0072`–`0074` no cambian la imagen, vienen encendidos por defecto y cada uno tiene un interruptor que lo apaga. En la PC bajan la CPU del hilo un 4–5 %;
 >          - **la [sesión 14](../testing/s7-05-consola-14.md) se hizo (E126),** con cuatro corridas en orden ABBA. En la consola, los tres recortes devuelven **~0,85 ms de CPU por cuadro** (31,2 → 30,4), menos de lo estimado. Las texturas (`0072`) explican ~0,5 ms. `vtx_us` sube 0,22 ms, por `0073` o `0074`, sin saber cuál. El ritmo y la imagen no cambian;
->        - **después:** la propuesta 4 si hace falta, y la medida contra el híbrido (S7-06);
->        - **pedido del director para la interfaz (1 de diciembre):** la pantalla principal ocupando toda la Switch, con las partes importantes de la de abajo superpuestas donde hacen falta, como `onescreen` de 4u-native. Ya figuraba en S7-06. Necesita la tabla de piezas del juego, generada en local y privada, el presentador y la entrada táctil. Se hace cuando el ritmo esté estable;
+>        - **el director decidió (1 de diciembre) no medir más por ahora.** En la aldea a 3×, el nativo ya va a ~30 cuadros/s, el tope del juego, contra 28,0 del híbrido (E82). La propuesta 4, las mejoras de GPU del híbrido que faltan (E85, y las partes de E59 y E81) y la medida formal de S7-06 quedan para cuando una escena las pida;
+>        - **pedido del director para la interfaz (1 de diciembre), elegido ese mismo día (A):** la pantalla principal ocupando toda la Switch, con las partes importantes de la de abajo superpuestas donde hacen falta, siguiendo a `onescreen` de 4u-native.
+>          - **El estudio en la PC se hizo (E127, [nota](../research/s7-06-onescreen.md)).** La tabla del árbol sirve para el juego del director, así que no hay que generar una propia.
+>          - **La mitad del juego no se activa con nuestra biblioteca de código,** porque no trae la tabla de direcciones de su versión.
+>          - **Faltan tres cosas en Horizon:** que el presentador avise que la pantalla de abajo está escondida, el tacto según el diseño y una forma de traer la pantalla de abajo.
+>          - **Falta que el director elija** una de las opciones de la nota;
 >   4. **director, cuando pueda:** escuchar `village_game.wav` en los cuatro lugares de E106;
 >   5. abiertos: por qué D1 presentó 58 cuadros por segundo y C2b 20, con las mismas opciones; y la falla de imagen de C2.
 > - **Regla de medición:** el audio y el ritmo se miden sin `--shots`.
