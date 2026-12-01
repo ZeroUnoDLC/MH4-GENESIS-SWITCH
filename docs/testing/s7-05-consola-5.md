@@ -1,6 +1,10 @@
 # S7-05, sesión de consola 5: los programas de PICA compilados
 
-Estado: **preparado; nada corrió todavía.** El NRO `view` es `1e4ac184…`, con la serie `0001`–`0066` y los programas de PICA del juego compilados ([E111](../EXPERIMENTOS.md)). **Es privado**, porque lleva código generado a partir del juego.
+Estado: **hecha el 1 de diciembre ([E112](../EXPERIMENTOS.md)).**
+- **Lo que se ganó:** los programas compilados bajan 4,7 ms de CPU del *renderer* por cuadro (35,5 → 30,8).
+- **Lo que no cambió:** el ritmo sigue en 23 cuadros/s, porque la espera de la GPU sube lo mismo.
+
+El NRO `view` es `1e4ac184…`, con la serie `0001`–`0066` y los programas de PICA del juego compilados ([E111](../EXPERIMENTOS.md)). **Es privado**, porque lleva código generado a partir del juego.
 
 Una sola pregunta: **¿cuánto baja la CPU del hilo del *renderer* cuando el camino de la CPU deja de interpretar los programas de PICA?** En E110, ese camino gastaba 8,2 ms por cuadro con 74 198 pasos del intérprete, y la CPU del *renderer* era el límite: 35 ms por cuadro, a 23 cuadros/s.
 
