@@ -1,6 +1,6 @@
 # S7-05, sesión de consola 10: qué hace la GPU en los ~16 ms que no se ven
 
-Estado: **preparada, sin hacer.** El NRO es el del parche `0069`; falta la corrida L1.
+Estado: **hecha el 1 de diciembre ([E119](../EXPERIMENTOS.md)):** la GPU está ocupada el 99,8 % con trabajo del *renderer* (~43 ms por cuadro); la composición del presentador cuesta ~1 ms.
 
 Una sola pregunta, la que dejaron abierta [E116](../EXPERIMENTOS.md) y [E118](../EXPERIMENTOS.md): **en la aldea a 3×, ¿qué hace la GPU durante los ~16 ms por cuadro que quedan fuera de los *timestamps* de las pantallas del *renderer*?** Lo que se sabe:
 
