@@ -1,6 +1,6 @@
 # S7-05, sesión de consola 13: la pantalla de abajo a 1× por defecto
 
-Estado: **pendiente.** Es el NRO del parche `0071`; el director aprobó el cambio (opción A, 1 de diciembre de 2026) después de [E122](../EXPERIMENTOS.md).
+Estado: **hecha el 1 de diciembre ([E124](../EXPERIMENTOS.md)):** sin argumentos, el NRO pone la pantalla de abajo a 1× y la aldea a 3× va a 29,4 cuadros/s.
 
 Una sola pregunta: **sin ningún argumento de `--gpu-bottom-1x`, ¿el NRO decide solo dibujar la pantalla de abajo a 1× y la aldea a 3× va a ~29,5 cuadros/s, como N1 y N1b?** Lo que se sabe:
 

@@ -1,5 +1,19 @@
 # Historial
 
+## 2026-12-01 · S7-05: la aldea a 3× a ~29,5 cuadros por segundo en el runtime nativo
+
+En la consola, con los relojes de portátil, la aldea a 3× pasó de 14–18 cuadros/s a **~29,5** (E102 → E124). El cambio que más aportó es **dibujar la pantalla de abajo a 1×** cuando se muestra a 1× o menos, como en la disposición *large*: dibujarla a 3× costaba ~10 ms de GPU por cuadro (E120, E122). Ahora el NRO la decide solo, y `--gpu-bottom-1x on|off` sigue mandando si se pasa. También entran por defecto en Horizon el hilo del *renderer* y la copia cero de las pantallas (`0064`), y los programas de PICA del juego compilados en la biblioteca de código (`0066`, privados). El director ve bien la pantalla de abajo.
+
+- **Las herramientas nuevas:**
+  - `--env` para el NRO;
+  - los contadores sumados del *renderer*;
+  - el registro de tiempos, con la línea de tiempo de la GPU y de cada envío (`0065`, `0067`, `0069`);
+  - `tools/pacing_report.py`;
+  - `tools/audio_align` para el audio.
+- **Lo que no cambió:** el límite más cercano ahora es la CPU del *renderer* (31 ms por cuadro), así que 30 parejos todavía no están asegurados.
+
+[E102–E124](docs/EXPERIMENTOS.md)
+
 ## 2026-11-29 · S7-04: la primera imagen del runtime nativo en la consola
 
 El runtime nativo, con el *renderer* de 4u-native (khorne-hub, versión modificada), dibuja MH4U del encendido al título en la Switch. Lo presenta el `swapchain/` de `native` sobre VI con NXVK, sin OpenGL. El director vio el título correcto en el panel, y las tres capturas que se abrieron lo muestran:
