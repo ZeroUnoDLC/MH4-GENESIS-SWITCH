@@ -641,5 +641,204 @@ class GpuCliTests(unittest.TestCase):
             self.assertIn("kGpuSubmit", buf.getvalue())
 
 
+# ---- every submission's span on the GPU (0069) --------------------------------------------------------------------------
+
+SEEN, SPAN_BEGIN, SPAN_END = 78, 79, 80
+
+
+def submission(value, submit, seen, begin, end, us=100, presenter=False, span=True):
+    """One submission to the queue: its kGpuSubmit (the time the call returned, `us` the call took), and with `span` its three GPU
+    marks, all with its value (times in ms since BASE). `presenter`: the composition (also a kPresentSubmit)."""
+    e = [(ms(submit), GPU_SUBMIT, value), (ms(submit), SUBMIT_US, us)]
+    if presenter:
+        e.append((ms(submit), PRESENT_SUBMIT, value))
+    if span:
+        e += [(ms(seen), SEEN, value), (ms(begin), SPAN_BEGIN, value), (ms(end), SPAN_END, value)]
+    return e
+
+
+def span_scenario():
+    """Five submissions. R1 0.2..10.0 ms. R2 begins at 12.0 (submitted at 9.0, before the GPU went idle at 10.0; the GPU saw it at 9.5
+    and it started 2.5 ms later: a wait at its start). P3, the presenter's composition, 20.3..30.0 (submitted at 19.0, in the gap that
+    began at 18.0). R4 36.0..40.0 (submitted at 33.0, in the gap that began at 30.0). Submission 9 has no span. Game frames at 0, 20
+    and 40 ms."""
+    e = []
+    e += submission(1, 0.0, 0.1, 0.2, 10.0)
+    e += submission(2, 9.0, 9.5, 12.0, 18.0)
+    e += submission(3, 19.0, 20.0, 20.3, 30.0, presenter=True)
+    e += submission(4, 33.0, 33.1, 36.0, 40.0)
+    e += submission(9, 36.5, 0, 0, 0, span=False)
+    e += [(ms(t), SWAP_APPLIED, 0) for t in (0.0, 20.0, 40.0)]
+    return sorted(e, key=lambda x: x[0])
+
+
+class SpanAbsentTests(unittest.TestCase):
+    def test_a_trace_without_the_new_kinds_has_no_section_7_and_does_not_list_them_as_absent(self):
+        for entries in (grid_trace(MIX), gpu_scenario()):
+            r = pr.analyze(entries, from_s=0.0)
+            self.assertIsNone(r["spans"])
+            text = pr.format_report(r)
+            self.assertNotIn("EVERY SUBMISSION", text)
+            self.assertNotIn("kSubmitGpu", text)
+            heads = [x[:2] for x in text.splitlines() if len(x) > 2 and x[0].isdigit() and x[1] == "."]
+            self.assertEqual(heads, ["1.", "2.", "3.", "4.", "5."] + (["6."] if r["gpu"] is not None else []))
+
+    def test_a_trace_with_them_has_section_7_and_names_the_kinds(self):
+        r = pr.analyze(span_scenario(), from_s=0.0)
+        self.assertIsNotNone(r["spans"])
+        text = pr.format_report(r)
+        self.assertIn("7. EVERY SUBMISSION ON THE GPU", text)
+        self.assertIn("kSubmitGpuBegin", text)
+        self.assertNotIn("kinds absent from the file: none", text)  # (it lists the 60-odd kinds this trace has none of)
+        line = [x for x in text.splitlines() if x.startswith("  kinds absent from the file:")][0]
+        self.assertNotIn("kSubmitGpu", line)
+
+    def test_the_kinds_are_the_three_after_77(self):
+        self.assertEqual([pr.K[n] for n in ("kSubmitGpuSeen", "kSubmitGpuBegin", "kSubmitGpuEnd")], [78, 79, 80])
+        self.assertEqual(pr.K["kGpuEndSubmit"], 77)
+
+
+class SpanBusyAndGapsTests(unittest.TestCase):
+    def setUp(self):
+        self.r = pr.analyze(span_scenario(), from_s=0.0)
+        self.s = self.r["spans"]
+
+    def test_every_submission_and_the_ones_without_a_span(self):
+        sb = self.s["submits"]
+        self.assertEqual(sb["n"], 5)
+        self.assertEqual(sb["with_span"], 4)
+        self.assertEqual(sb["without_span"], 1)
+        self.assertEqual(sb["unpaired"], 0)
+
+    def test_the_union_of_the_spans_is_the_gpu_busy_share(self):
+        # 9.8 + 6.0 + 9.7 + 4.0 ms of the 40 ms window
+        self.assertAlmostEqual(self.s["busy_us"], 29500.0, places=0)
+        self.assertAlmostEqual(self.s["busy_pct"], 100.0 * 29.5 / 40.0, places=1)
+
+    def test_overlapping_spans_are_counted_once(self):
+        e = submission(1, 0.0, 0.0, 1.0, 5.0) + submission(2, 0.5, 0.5, 4.0, 9.0) + [(ms(0), SWAP_APPLIED, 0), (ms(10), SWAP_APPLIED, 0)]
+        s = pr.analyze(sorted(e), from_s=0.0)["spans"]
+        self.assertAlmostEqual(s["busy_us"], 8000.0, places=0)  # 1..9 ms, not 4 + 5
+        self.assertEqual(s["gaps"]["n"], 0)
+
+    def test_the_gaps_their_histogram_and_the_idle_time_per_game_frame(self):
+        g = self.s["gaps"]
+        self.assertEqual(g["n"], 3)
+        self.assertAlmostEqual(g["total_us"], 10300.0, places=0)
+        hist = {label: (n, us) for label, n, us in g["hist"]}
+        self.assertEqual(hist["2-5 ms"][0], 2)
+        self.assertEqual(hist["5-10 ms"][0], 1)
+        self.assertEqual(sum(n for n, _ in hist.values()), 3)
+        pf = g["per_frame"]
+        self.assertEqual(pf["n"], 2)
+        self.assertAlmostEqual(pf["p50"], 5150.0, places=0)  # 4.0 ms in the first frame, 6.3 in the second
+        self.assertAlmostEqual(pf["max"], 6300.0, places=0)
+
+    def test_each_gap_by_the_submission_that_ended_it(self):
+        e = self.s["enders"]
+        # R2 had been submitted (its call began at 8.9 ms) before the gap began at 10.0: it waited, and its wait is the gap
+        self.assertEqual(e["waited"][0], 1)
+        self.assertAlmostEqual(e["waited"][1], 2000.0, places=0)
+        self.assertAlmostEqual(e["held_us"], 2000.0, places=0)  # the gap lies inside its seen (9.5) .. begin (12.0)
+        # P3 (call began 18.9, after the gap began at 18.0) and R4 (32.9, after 30.0): the GPU had nothing to run
+        self.assertEqual(e["not_waited"][0], 2)
+        self.assertAlmostEqual(e["not_waited"][1], 8300.0, places=0)
+        self.assertEqual(e["unknown"][0], 0)
+        # the owner of the submission that ended each gap
+        self.assertEqual(e["by_presenter"][0], 1)
+        self.assertAlmostEqual(e["by_presenter"][1], 2300.0, places=0)
+        self.assertEqual(e["by_renderer"][0], 2)
+        self.assertAlmostEqual(e["by_renderer"][1], 8000.0, places=0)
+
+    def test_a_gap_whose_ender_has_no_submit_mark_is_unknown(self):
+        e = [x for x in span_scenario() if not (x[1] in (GPU_SUBMIT, SUBMIT_US) and x[2] == 2)]
+        en = pr.analyze(e, from_s=0.0)["spans"]["enders"]
+        self.assertEqual(en["unknown"][0], 1)
+        self.assertEqual(en["waited"][0], 0)
+
+    def test_the_time_of_the_spans_by_owner(self):
+        o = self.s["owners"]
+        self.assertAlmostEqual(o["presenter_us"], 9700.0, places=0)
+        self.assertAlmostEqual(o["renderer_us"], 19800.0, places=0)
+        self.assertAlmostEqual(o["presenter_pct"], 100.0 * 9.7 / 40.0, places=1)
+        self.assertAlmostEqual(o["renderer_pct"], 100.0 * 19.8 / 40.0, places=1)
+
+    def test_the_presenters_composition_per_game_frame_and_per_submission(self):
+        p = self.s["presenter"]
+        self.assertEqual(p["spans"]["n"], 1)
+        self.assertAlmostEqual(p["spans"]["p50"], 9700.0, places=0)
+        self.assertEqual(p["per_frame"]["n"], 2)
+        self.assertAlmostEqual(p["per_frame"]["p50"], 4850.0, places=0)  # 0 ms in the first frame, 9.7 in the second
+        self.assertAlmostEqual(p["per_frame"]["p95"], 9700.0, places=0)
+
+    def test_the_wait_at_the_start_of_each_submission(self):
+        w = self.s["start_wait"]
+        # begin - seen: R1 0.1, R2 2.5, P3 0.3, R4 2.9
+        self.assertEqual(w["renderer"]["n"], 3)
+        self.assertAlmostEqual(w["renderer"]["max"], 2900.0, places=0)
+        self.assertEqual(w["presenter"]["n"], 1)
+        self.assertAlmostEqual(w["presenter"]["p50"], 300.0, places=0)
+
+    def test_the_report_names_the_numbers(self):
+        text = pr.format_report(self.r)
+        self.assertIn("7. EVERY SUBMISSION ON THE GPU", text)
+        self.assertIn("GPU busy by the union of the submissions' spans", text)
+        self.assertIn("already submitted before the gap began", text)
+        self.assertIn("presenter's composition", text)
+        self.assertIn("2-5 ms", text)
+
+
+class SpanWindowTests(unittest.TestCase):
+    def test_spans_and_gaps_are_clipped_to_the_window(self):
+        s = pr.analyze(span_scenario(), from_s=0.011, to_s=0.025)["spans"]  # 11..25 ms
+        # busy: R2 12..18 = 6.0, P3 20.3..25 = 4.7; gaps: 11..12 (1.0 of the 2.0), 18..20.3 (2.3)
+        self.assertAlmostEqual(s["busy_us"], 10700.0, places=0)
+        self.assertAlmostEqual(s["gaps"]["total_us"], 3300.0, places=0)
+        self.assertEqual(s["gaps"]["n"], 2)
+        self.assertAlmostEqual(s["owners"]["presenter_us"], 4700.0, places=0)
+
+    def test_a_begin_with_no_end_is_unpaired_and_a_value_is_paired_by_its_own(self):
+        e = span_scenario() + [(ms(41.0), SPAN_BEGIN, 77), (ms(2.0), SPAN_END, 55)]
+        s = pr.analyze(sorted(e), from_s=0.0)["spans"]
+        self.assertEqual(s["submits"]["unpaired"], 2)
+        self.assertAlmostEqual(s["busy_us"], 29500.0, places=0)
+
+
+class SpanScreenCheckTests(unittest.TestCase):
+    def test_a_screen_begins_inside_the_span_of_the_submission_its_mark_names(self):
+        # screen 7 began at 5 ms, carried by submission 1 (span 0.2..10); screen 8 began at 25 ms and its mark names submission 2 (span
+        # 12..18) -- a wrong pairing
+        e = span_scenario() + [(ms(5.0), GPU_BEGIN, 7), (ms(8.0), GPU_END, 7), (ms(5.0), BEGIN_SUBMIT, 1), (ms(8.0), END_SUBMIT, 1),
+                               (ms(25.0), GPU_BEGIN, 8), (ms(26.0), GPU_END, 8), (ms(25.0), BEGIN_SUBMIT, 2), (ms(26.0), END_SUBMIT, 2)]
+        c = pr.analyze(sorted(e), from_s=0.0)["spans"]["screen_check"]
+        self.assertEqual(c["n"], 2)
+        self.assertEqual(c["inside"], 1)
+        self.assertEqual(c["end_inside"], 1)
+        text = pr.format_report(pr.analyze(sorted(e), from_s=0.0))
+        self.assertIn("screens whose begin lies inside the span of the submission", text)
+
+    def test_no_screens_is_said(self):
+        text = pr.format_report(pr.analyze(span_scenario(), from_s=0.0))
+        self.assertIn("screens with a begin and its carrier's span: none", text)
+
+
+class SpanCliTests(unittest.TestCase):
+    def test_the_report_of_a_file_and_the_dump_name_the_new_kinds(self):
+        with tempfile.TemporaryDirectory() as d:
+            path = os.path.join(d, "t.bin")
+            with open(path, "wb") as f:
+                f.write(pack(span_scenario()))
+            buf = io.StringIO()
+            with redirect_stdout(buf):
+                rc = pr.main([path, "--from-s", "0"])
+            self.assertEqual(rc, 0)
+            self.assertIn("7. EVERY SUBMISSION ON THE GPU", buf.getvalue())
+            buf = io.StringIO()
+            with redirect_stdout(buf):
+                pr.main([path, "--dump-s", "0", "--dump-len", "0.05"])
+            self.assertIn("kSubmitGpuBegin", buf.getvalue())
+            self.assertIn("kSubmitGpuSeen", buf.getvalue())
+
+
 if __name__ == "__main__":
     unittest.main()

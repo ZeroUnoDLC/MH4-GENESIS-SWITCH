@@ -1,0 +1,871 @@
+S7-05 / 0069 (new in this folder; applies after 0068): the pacing trace gets a GPU time span for EVERY submission to the shared queue, not only for the renderer's screens: when the GPU saw it, when it was free to start it, and when it finished.
+What. Three new kinds of mark in native/include/mh4n/pacing_trace.h, appended after 77 (nothing renumbered), marked only when MH4N_PACING_TRACE is on, at the GPU's own time converted to CLOCK_MONOTONIC like kGpuBegin, each with the submission's timeline value (low 32 bits: the value of its kGpuSubmit, and of its kPresentSubmit when it is the presenter's composition):
+  kSubmitGpuSeen 78: a timestamp at TOP_OF_PIPE in a small command buffer BEFORE the submission's own: the queue's front end reached the submission;
+  kSubmitGpuBegin 79: a timestamp at BOTTOM_OF_PIPE in the same buffer, after Seen and still before the submission's commands;
+  kSubmitGpuEnd 80: a timestamp at BOTTOM_OF_PIPE in a small buffer AFTER the submission's commands.
+  Every submission passes core/submit.cpp (SubmitRecorder: the renderer's lists, the presenter's composition, ReadBuffer, readback). With the trace on it takes a slot, records the two buffers (core::BeginSpan) and puts them around the lists it submits ([before] [prelude] [commands] [after]); the slot's three queries are in one pool of 512 x 3, reset by the "before" buffer itself. The spans are read WITHOUT waiting, in sync/timestamps.cpp's HarvestFrames (where the screens' timestamps are read already), once the timeline has passed the submission, and marked through the same GpuClock (0067), so they are on the same clock as every other mark. The slot goes back to the ring when it has been read.
+  New: gpu/backend/core/span_book.h (SpanBook: the slots' bookkeeping, pure, no Vulkan), gpu/backend/core/submit_spans.h and submit_spans.cpp (the pool, the two buffers, the reading), gpu/backend/sync/span_marks.h (SpanMarks: a span's ticks to its three marks, and SubmitSpanLine, the log line). Backend::Impl gets one more slot (spans) like the other modules'. The text log says, with the "GPU timeline:" line at 60 s and at the end (horizon_display.cpp): "submission spans: N read, K submissions without one (every slot in use), ...".
+  Stage choice, and its limits. A timestamp at a stage runs once the stages before it have finished AND the submission's waits, if the wait's stage mask includes it. The renderer's and the presenter's waits are at graphics stages (Stage::FragmentShader and AllGraphics both map to GRAPHICS), so a TOP_OF_PIPE write is not necessarily held by them (Vulkan: a wait blocks the stages in its dstStageMask and the logically later ones, and TOP_OF_PIPE is the first). That is why there are two at the start. Seen (TOP_OF_PIPE) is when the GPU got to the submission. Begin (BOTTOM_OF_PIPE, still ahead of the commands) is later than every wait and than everything before it in the queue, so it is the earliest moment the GPU was free to run THIS submission: the span Begin..End is "the GPU busy with it", Begin - Seen is what it waited at its start (a semaphore, or the work before), and the end is BOTTOM_OF_PIPE, after the last command. Limits, which the numbers inherit: (1) Begin waits for ALL earlier work on the queue, so two consecutive submissions never overlap in these marks even if the GPU could have overlapped them; the union of the spans is therefore a lower bound of the GPU's activity and the gaps between them an upper bound of its idleness. (2) A driver may do a BOTTOM_OF_PIPE write as "wait for idle, then write": if the console's does, the marks themselves keep the GPU from overlapping the submissions and slow the frame; NOT known (compare L1's frame rate with J1's, 22.8). (3) Submissions that do not pass SubmitRecorder have no span: the presenter's signalling submission (vk_swapchain.cpp, under the queue lock) and the empty submission that exports a sync file (shared_images.cpp, kFenceSubmit); neither carries a command buffer. (4) The spans are read where the screens' timestamps are, so they need MH4N_GPU_COUNTERS (the clock is made of those samples). (5) Cost when on: two command buffers (TakeCommandList) and three timestamps per submission, 3 more marks, one more read per submission, at ~6 submissions a game frame; nothing waits for the GPU.
+  Cost when off (no MH4N_PACING_TRACE): a test of the same flag the code has since 0067 in SubmitRecorder; no slot, no pool, no buffer, no read, no mark. Nothing new happens: the pool is created on the first traced submission only.
+Why (E114-E118). In the village at 3x the GPU is the limit: more GPU clock raises the frame rate (E115: +16 % with +33 % clock), more CPU, a different present mode and submitting sooner do not (E115, E118: every 128 draws halves the GPU's idle time between the renderer's screens and the frame rate stays at 22.4 against 23.1). Those screens (kGpuBegin..kGpuEnd, 0067) cover ~64 % of the time, so ~16 ms of each game frame are outside them. Either the GPU does work outside the renderer's screens (the presenter's composition, Compositor::Submit, or any other submission to the queue), or it waits (a semaphore at the start of a submission). The trace could not tell them apart: it placed the screens and only marked the other submissions when the call returned.
+The pairing of a screen with its submission (kGpuBeginSubmit), which E116 said did not match a hand dump: it is RIGHT, and the reader (section 6) is unchanged. On the console trace J1 (consola-8, 10,729 screens): the submission that carried each screen's Begin rises in the order of the screens without one exception (10,728 of 10,728), the End's the same, and the End's is never earlier than the Begin's (10,729 of 10,729); the Begin of a screen lies after the call that carried it returned for all but 27 of them (the GPU can start a few hundred us before the call returns; the reader counts a screen only when it begins before the call BEGAN). Hand check of three screens at 140.0 s (ms since that second): screen 7812 begins at 23.302, carried by submission 21970, which returned 86 ms earlier; its End (39.967) by 21972; screen 7813 begins at 39.981, carried by 21973; the next, 7814, at 67.888, carried by 21976, and between the End of 7813 (21974, at 51.689) and that Begin the only submission is 21975, the presenter's composition (a kPresentSubmit mark with that value), returned 92 ms before that Begin, and the GPU is quiet between the screens for 16.2 ms. The "submission latency ~81 ms" is real: the renderer is ~11 submissions (~2 game frames: what PaceGpu leaves in flight) ahead of the GPU (newest submitted value minus the Begin's carrier at each Begin: p50 11, max 11). "100 % already submitted, not started" is true too, and does not mean what E116 made of it: the GPU does NOT wait for the renderer to submit, it has ~80 ms of queue in front of it. After 60 s there are 3287 gaps of 10 ms or more between two screens; in 3094 of them the only submissions between the screens are the presenter's compositions (one in 2947, two in 147), in 193 there is none, and in none is there a submission of the renderer's. The hand dump of E116 (0.12 s at second 140) could not match because the screen that begins at 23.302 ms there is not the big list that starts to record at 6.87: it comes from a submission made ~80 ms before, outside the dump; and the gap starts when the renderer starts that list because PaceGpu lets the renderer go when the GPU ends its screen (kPaceOut and the End of 7811 at 6.8 ms), not because the GPU waits for the list. What the GPU does in those 16 ms (the composition at 16 ms of GPU, or the composition waiting) is what the new marks are for; the reader's new section 7 also checks the pairing from outside section 6.
+Reader (tools/pacing_report.py, tools/test_pacing_report.py: 80 cases, 62 of before). Section 7, only in a trace that has one of the new kinds: submissions in the window with a span and without one; the GPU busy by the union of the spans; the gaps between spans (per game frame p50/p95, share, a histogram of their sizes); for each gap, the submission whose span ended it and whether that submission had been submitted before the gap began (it waited) or after (the GPU had nothing to run), how much of the waiting gaps' time lies between the GPU seeing the submission and its start, and whether the ender was the presenter's composition (the value of a kPresentSubmit) or the renderer's; the time inside the spans by owner; the presenter's composition on the GPU, per submission and per game frame (p50/p95); the wait at each submission's start (Begin - Seen) by owner; and the check of section 6 from outside: a screen's Begin and End lie inside the spans of the submissions kGpuBeginSubmit and kGpuEndSubmit name. A trace made before the new kinds reports exactly as before, with no section 7 and no new kind in the "kinds absent" list: the reports and --dump-s dumps of the six real console traces (consola-6, consola-7's I1, I2 and I3, consola-8's J1 and consola-9's K1) are byte-identical before and after (cmp).
+Verified on the PC (Docker, lavapipe; nothing ran on the console):
+  tests/measure_test.cpp: 9 new cases (SpanBook: slots and their full ring, the queries of a slot, a span read only when its submission has completed with its own value and ticks, values made out of order, a slot free again after it was read (1000 submissions in a ring of 4 all get a span), an abandoned submission, ticks never written or with the end before the start; SpanMarks: three marks at the value's low 32 bits on the clock, and none without a sample; the log line) were written first against stubs (header with no behaviour) and seen to FAIL: the 8 of SpanBook and SpanMarks, 37 assertions (30 cases, 22 passed), and the log line apart (1 of 31, 2 assertions); with the code measure_test 31 of 31 pass.
+  tools/test_pacing_report.py: 18 new cases on synthetic traces (the kinds and no section 7 in an old trace, the union and overlapping spans, the gaps, their histogram and the idle time per game frame, each gap by the submission that ended it with and without its submit mark, the owners, the presenter per submission and per frame, the wait at the start, the window's edges, a begin with no end, the screen check right and wrong, the CLI and the dump) were written first against a stub of analyze_spans: 16 of the 18 failed (the two that passed need nothing of it); with the reader 80 of 80 pass.
+  Batteries (clang 19, libc++, mh4g-s7pc:/w/build-tests, lavapipe), built with 0 warnings: measure_test 31/31, submit_threshold_test 5/5, gpu_backend_core_test 56/56 (1 skipped), gpu_backend_sync_test 14/14, gpu_backend_readback_test 14/14, gpu_backend_targets_test 37/37, env_option_test 5/5, display_mem_test 18/18, options_test 8/8, present_test 23/23, present_contract_test 8/8, swapchain_test 46/46, runtime_test 30/30. gpu_queue_test 29/30 and gpu_pipeline_test 13/14: the two that were failing before (queue/guest_pointer_is_withheld_from_the_renderer_thread, pipeline/a_forced_miss_draws_the_same_image_through_the_ubershader_and_the_cache_round_trips). common_test, run on this build: it fails exactly its two subprocess cases ("a failed MH4N_ASSERT logs at Critical and aborts", "MH4N_UNREACHABLE logs and aborts": the test case CRASHED with SIGABRT), as 0068 reported, and the rest of its cases pass; it links nothing this patch changes, and it was NOT run on a base build, so whether it failed before is not known. gpu_compose_test (not one of the batteries before; it was built here for the first time) fails 2 of 14 (compose/a_draw_with_no_dirty_fragment_state_reuses_the_allocation_and_the_binding_sets, compose/the_base_description_and_the_one_layout), in code this patch does not touch; also NOT run on a base build.
+  G1 deterministic, 1700 frames, two runs (the runner built with 0 warnings): svc 083bb72d, ipc 221f8e01, state 3263684a, byte-identical to S6-09b.
+  One run with tools/s7_view_pc.sh (G2 to frame 2700, SCALE=3, --render-thread on --screens-zero-copy on, MH4N_GPU_COUNTERS=60, MH4N_PACING_TRACE, 32 MB, the window from game frame 2400): exit 0, 274,994 marks (4.2 MB; the new marks are 3 per submission, 17.7 per game frame). Whole file: 15,959 kGpuSubmit and 15,953 spans (kSubmitGpuSeen, kSubmitGpuBegin and kSubmitGpuEnd 15,953 each, all paired by value, with Seen <= Begin <= End in every one); the 6 submissions without a span are the last 6 of the file, the last 3.8 ms before the process ended, not yet read or not yet written to the file. The log at the end: "submission spans: 15967 read, 0 submissions without one (every slot in use), 0 never written, 0 end before start, 0 not submitted, 2 in use", and "GPU timeline: ... known within +-885 us over 10792 samples". In this run no span begins before the call that submitted it returned. Section 7 over the window (game frames 2400 to 2698; lavapipe, where the GPU is the CPU: only the counts mean something): 2061 submissions, 2055 with a span in the window (the 6 are the file's last, outside the report), and the screen check 598 of 598 for the Begin and 598 of 598 for the End (5392 of 5392 for both over the whole file). Spans of 11 to 21 s appear in this run (the longest 21.3 s): the first draw of a pipeline on lavapipe compiles it inside the submission (the log: "the longest 10776 ms").
+  The series 0001-0069 applies with git apply to a fresh `git archive cd1b36ed mh4n` export (core.autocrlf=false) and gives the volume's tree.
+  The console NRO (runner-nro view, the code of g1rt with the PICA table of 0066: "has the PICA table: the link names pica_native_table"): 0 warnings; the log text and the kinds are in it.
+NOT verified: everything on the console. That timestamps at TOP_OF_PIPE and BOTTOM_OF_PIPE in separate small command buffers behave as described on NVK/Maxwell (the screens' own BOTTOM_OF_PIPE writes do, since 0062); whether the driver turns BOTTOM_OF_PIPE into a wait for idle and so changes the timeline it measures (compare the frame rate with J1's 22.8, and with the trace off); that the spans cover the ~16 ms the screens do not, and what they hold: the composition at ~16 ms of GPU a frame, or the composition waiting at a semaphore (that is what the console run L1 is for, docs/testing/s7-05-consola-10.md); that 512 slots are enough there (the renderer is ~11 submissions ahead of the GPU in J1; if the ring fills, the log says so and the reader counts the submissions without a span); the cost of the two extra buffers per submission at ~6 submissions a game frame on the console's CPU.
+Section 7: native/include/mh4n/pacing_trace.h (khorne-hub's header), native/src/gpu/backend/core/{submit.cpp,impl.h,CMakeLists.txt} and native/src/gpu/backend/sync/{sync.h,timestamps.cpp} are files of khorne-hub's mh4n/ tree; native/src/horizon_display/horizon_display.cpp (0054), native/src/gpu/backend/core/{span_book.h,submit_spans.h,submit_spans.cpp}, native/src/gpu/backend/sync/span_marks.h and the cases in native/tests/measure_test.cpp are ours. The tree built from this folder is a MODIFIED version of his material, under GPL-3.0-or-later with the additional terms of section 7 (ADDITIONAL-TERMS in this folder): it is not the official version and it is not made or endorsed by khorne-hub. Checklist: README.md.
+--- a/native/include/mh4n/pacing_trace.h
++++ b/native/include/mh4n/pacing_trace.h
+@@ -108,6 +108,11 @@
+     kGpuBeginSubmit = 76, // marked with kGpuBegin: the timeline value (low 32 bits) of the submission that carried that Begin, which is
+                           // the value of one kGpuSubmit
+     kGpuEndSubmit = 77,   // ... and with kGpuEnd: the submission that carried the End
++    // every submission's own span on the GPU (S7-05, 0069), marked like kGpuBegin at the GPU's time converted to CLOCK_MONOTONIC when its
++    // timestamps were read; the value of the three marks of one submission is its timeline value (low 32 bits), the one of its kGpuSubmit
++    kSubmitGpuSeen = 78,  // the queue's front end reached the submission (a timestamp at TOP_OF_PIPE: not held by the submission's waits)
++    kSubmitGpuBegin = 79, // the submission's waits had passed and the work before it had finished (BOTTOM_OF_PIPE, ahead of its commands)
++    kSubmitGpuEnd = 80,   // the submission's last command finished (BOTTOM_OF_PIPE, after its commands)
+ };
+ 
+ struct Entry {
+--- a/native/src/gpu/backend/core/CMakeLists.txt
++++ b/native/src/gpu/backend/core/CMakeLists.txt
+@@ -24,6 +24,7 @@
+         policy.cpp
+         recorder.cpp
+         submit.cpp
++        submit_spans.cpp
+         to_plume.cpp
+     DEPENDS
+         mh4n_gpu_backend_plume
+--- a/native/src/gpu/backend/core/impl.h
++++ b/native/src/gpu/backend/core/impl.h
+@@ -45,6 +45,7 @@
+ struct SyncData;
+ struct ReadbackData;
+ struct StateData;
++struct SubmitSpansData;  // (S7-05, 0069: core/submit_spans.cpp's own)
+ // The same for the per-recorder state of the other modules (Recorder::Impl::targets and ::state).
+ struct RecorderTargetsData;
+ struct RecorderStateData;
+@@ -136,6 +137,7 @@
+     Slot<SyncData> sync{nullptr, nullptr};
+     Slot<ReadbackData> readback{nullptr, nullptr};
+     Slot<StateData> state{nullptr, nullptr};
++    Slot<SubmitSpansData> spans{nullptr, nullptr};  // (S7-05, 0069: core's own, for the pacing trace's span of each submission)
+ 
+     TimelineValue Completed();
+     void WaitFor(TimelineValue value);
+--- /dev/null
++++ b/native/src/gpu/backend/core/span_book.h
+@@ -0,0 +1,137 @@
++// A GPU time span for EVERY submission to the shared queue (MH4 Genesis S7-05, 0069): the bookkeeping, with no Vulkan in it so that
++// the PC can test it. Used by core/submit_spans.cpp (the slots' query pool and the little command buffers) and by sync/ (the
++// conversion to the CPU's clock and the marks of the pacing trace).
++//
++// A slot is three GPU timestamps of one submission, in one query pool of `slots` x 3 queries:
++//   0 seen    TOP_OF_PIPE, first command of the submission: the queue's front end reached it. The submission's waits do not hold it
++//             back when their stage mask is later in the pipe (the renderer's and the presenter's waits are at graphics stages).
++//   1 start   BOTTOM_OF_PIPE, still before the submission's own commands: written once the waits have passed AND everything before it
++//             on the queue has finished, so it is the earliest time the GPU was free to run this submission's work.
++//   2 end     BOTTOM_OF_PIPE, after the submission's last command.
++// start-end is the submission's span ("the GPU was busy"); seen-start is what it waited at the start (a semaphore, or the work before).
++//
++// The life of a slot: Acquire (before the commands are recorded), then Submitted with the timeline value the submission got, or
++// Abandon when no submission was made; Harvest reads it once that value has completed and frees it. Nothing here is thread safe: the
++// caller holds one lock for the book.
++#pragma once
++
++#include <algorithm>
++#include <array>
++#include <deque>
++#include <vector>
++
++#include "mh4n/types.h"
++
++namespace mh4n::gpu::rhi::core {
++
++inline constexpr u32 kSpanTicks = 3;  // the timestamps of a slot: seen, start, end
++
++// What a read slot gives: the three raw ticks and what the submission was.
++struct SpanTicks {
++    u64 value = 0;            // the submission's timeline value
++    u64 seen = 0, start = 0, end = 0;
++    u64 submit_begin_ns = 0;  // when the call that submitted it began (the pacing trace's clock); the GPU cannot have run it before
++};
++
++// What reading a slot's queries said: Ok, the three ticks were written; NotReady, they were not (the driver gave up on the work).
++enum class SpanRead { Ok, NotReady };
++
++class SpanBook {
++public:
++    static constexpr int kNone = -1;
++
++    struct Counts {
++        u64 acquired = 0;      // slots given
++        u64 skipped_full = 0;  // submissions that went without a span: every slot was in use
++        u64 harvested = 0;     // spans given out
++        u64 not_run = 0;       // slots whose ticks were never written
++        u64 bad = 0;           // slots whose ticks cannot be a span (the end before the start)
++        u64 abandoned = 0;     // slots whose submission was never made
++        u32 in_use = 0;        // slots now given and not read
++    };
++
++    explicit SpanBook(u32 slots) : state_(slots) {
++        for (u32 i = 0; i < slots; ++i) free_.push_back(static_cast<int>(i));
++    }
++
++    u32 Slots() const { return static_cast<u32>(state_.size()); }
++
++    // The query of a slot's tick (`which`: 0 seen, 1 start, 2 end) in the pool.
++    static u32 QueryOf(int slot, u32 which) { return static_cast<u32>(slot) * kSpanTicks + which; }
++
++    // A free slot for the submission about to be recorded, or kNone when every one is in use.
++    int Acquire() {
++        if (free_.empty()) {
++            ++counts_.skipped_full;
++            return kNone;
++        }
++        const int slot = free_.front();
++        free_.pop_front();
++        ++counts_.acquired;
++        return slot;
++    }
++
++    // The slot's submission was made: its timeline value and the CPU time its call began.
++    void Submitted(int slot, u64 value, u64 submit_begin_ns) {
++        Entry& e = state_[static_cast<size_t>(slot)];
++        e.value = value;
++        e.submit_begin_ns = submit_begin_ns;
++        submitted_.push_back(slot);
++    }
++
++    // The slot's submission was not made.
++    void Abandon(int slot) {
++        ++counts_.abandoned;
++        free_.push_back(slot);
++    }
++
++    // Reads, with `read(slot, ticks)`, every submitted slot whose value is <= `completed` (no waiting: read is a call that does not
++    // wait and says NotReady for ticks not written), frees it, and gives `emit(SpanTicks)` the ones that are a span. Values are not
++    // taken to come in order of Submitted (two threads can return from their submit calls in either order). Returns what was emitted.
++    template <class ReadFn, class EmitFn>
++    u32 Harvest(u64 completed, ReadFn&& read, EmitFn&& emit) {
++        u32 emitted = 0;
++        for (size_t i = 0; i < submitted_.size();) {
++            const int slot = submitted_[i];
++            const Entry& e = state_[static_cast<size_t>(slot)];
++            if (e.value > completed) {
++                ++i;
++                continue;
++            }
++            submitted_.erase(submitted_.begin() + static_cast<std::ptrdiff_t>(i));
++            std::array<u64, kSpanTicks> ticks{};
++            const SpanRead r = read(slot, ticks);
++            free_.push_back(slot);
++            if (r != SpanRead::Ok) {
++                ++counts_.not_run;
++                continue;
++            }
++            if (ticks[2] < ticks[1]) {
++                ++counts_.bad;
++                continue;
++            }
++            ++counts_.harvested;
++            ++emitted;
++            emit(SpanTicks{e.value, ticks[0], ticks[1], ticks[2], e.submit_begin_ns});
++        }
++        return emitted;
++    }
++
++    Counts Count() const {
++        Counts c = counts_;
++        c.in_use = Slots() - static_cast<u32>(free_.size());
++        return c;
++    }
++
++private:
++    struct Entry {
++        u64 value = 0;
++        u64 submit_begin_ns = 0;
++    };
++    std::vector<Entry> state_;
++    std::deque<int> free_;
++    std::vector<int> submitted_;
++    Counts counts_;
++};
++
++}  // namespace mh4n::gpu::rhi::core
+--- a/native/src/gpu/backend/core/submit.cpp
++++ b/native/src/gpu/backend/core/submit.cpp
+@@ -6,6 +6,7 @@
+ #include <fmt/format.h>
+ 
+ #include "gpu/backend/core/impl.h"
++#include "gpu/backend/core/submit_spans.h"
+ #include "gpu/backend/driver_hooks.h"
+ #include "mh4n/assert.h"
+ #include "mh4n/log.h"
+@@ -256,7 +257,7 @@
+     r.vulkan_list()->end();
+     // The prelude first, ended by its barrier: what its compute work wrote is visible to every graphics stage after it
+     // (the index and vertex reads, the shaders' reads).
+-    const ::plume::RenderCommandList* lists[2] = {r.list.get(), nullptr};
++    const ::plume::RenderCommandList* lists[4] = {r.list.get(), nullptr, nullptr, nullptr};
+     u32 list_count = 1;
+     if (r.has_prelude) {
+         auto* prelude = static_cast<::plume::VulkanCommandList*>(r.other.get());
+@@ -272,12 +273,25 @@
+         lists[1] = r.list.get();
+         list_count = 2;
+     }
+-    const ::plume::RenderCommandList** list = lists;
+-
+-    TimelineValue value = 0;
+     // S7-05 (0067): the pacing trace's kGpuSubmit, when the call that hands the work to the queue returned, and how long it took with
+     // the wait for the lock in it (every submission to the shared queue, the presenter's composition's included, passes here)
+     const bool traced = pacing::Trace::Get().On();
++    // S7-05 (0069): with the trace on, every submission is wrapped in two little command lists that write its timestamps (before its
++    // commands, and after them), so that it has a span of its own on the GPU's timeline (submit_spans.h). Off: nothing here runs.
++    SpanRecording span;
++    if (traced) {
++        span = BeginSpan(backend);
++        if (span.before != nullptr) {
++            // [before] [the prelude] [the commands] [after]
++            for (u32 i = list_count; i > 0; --i) lists[i] = lists[i - 1];
++            lists[0] = span.before.get();
++            lists[list_count + 1] = span.after.get();
++            list_count += 2;
++        }
++    }
++    const ::plume::RenderCommandList** list = lists;
++
++    TimelineValue value = 0;
+     const u64 submit_begin_ns = traced ? pacing::NowNs() : 0;
+     pacing::g_submit_begin_ns = submit_begin_ns;  // (for the hooks below: the GPU timestamps' bracket)
+     {
+@@ -328,8 +342,13 @@
+         pacing::MarkAt(pacing::kGpuSubmit, static_cast<u32>(value), submit_end_ns);
+         pacing::MarkAt(pacing::kGpuSubmitUs, static_cast<u32>((submit_end_ns - submit_begin_ns) / 1000), submit_end_ns);
+     }
++    SpanSubmitted(backend, span.slot, value, submit_begin_ns);  // (0069: no-op without a span)
+     {
+         std::lock_guard lock(backend.list_mutex);
++        if (span.before != nullptr) {
++            backend.in_flight_lists.push_back(InFlightList{value, std::move(span.before)});
++            backend.in_flight_lists.push_back(InFlightList{value, std::move(span.after)});
++        }
+         backend.in_flight_lists.push_back(InFlightList{value, std::move(r.list)});
+         if (r.has_prelude) {
+             backend.in_flight_lists.push_back(InFlightList{value, std::move(r.other)});
+--- /dev/null
++++ b/native/src/gpu/backend/core/submit_spans.cpp
+@@ -0,0 +1,151 @@
++// A GPU time span for every submission to the shared queue (MH4 Genesis S7-05, 0069): see submit_spans.h and span_book.h.
++#include "gpu/backend/core/submit_spans.h"
++
++#include <vector>
++
++#include "mh4n/log.h"
++
++namespace mh4n::gpu::rhi {
++
++// The per-backend state of this file: the slot Backend::Impl::spans.
++struct SubmitSpansData {
++    std::mutex mutex;
++    bool checked = false;
++    bool usable = false;
++    bool warned_full = false;
++    std::unique_ptr<::plume::RenderQueryPool> pool;
++    std::unique_ptr<core::SpanBook> book;
++};
++
++namespace core {
++
++namespace {
++
++SubmitSpansData& DataOf(Backend::Impl& backend) {
++    static std::mutex slot_mutex;
++    std::lock_guard lock(slot_mutex);
++    if (backend.spans == nullptr) {
++        backend.spans = Slot<SubmitSpansData>(new SubmitSpansData, [](SubmitSpansData* p) { delete p; });
++    }
++    return *backend.spans;
++}
++
++// (data.mutex held) Whether the queue has timestamps; makes the book and the pool the first time.
++bool Usable(Backend::Impl& backend, SubmitSpansData& data) {
++    if (!data.checked) {
++        data.checked = true;
++        u32 count = 0;
++        vkGetPhysicalDeviceQueueFamilyProperties(backend.physical_device, &count, nullptr);
++        std::vector<VkQueueFamilyProperties> families(count);
++        vkGetPhysicalDeviceQueueFamilyProperties(backend.physical_device, &count, families.data());
++        const u32 valid_bits = backend.queue_family < count ? families[backend.queue_family].timestampValidBits : 0;
++        if (valid_bits > 0 && backend.caps.timestamp_period > 0.0f) {
++            data.pool = backend.device_owner->createQueryPool(kSubmitSpanSlots * kSpanTicks);
++            if (data.pool != nullptr && static_cast<::plume::VulkanQueryPool*>(data.pool.get())->vk != VK_NULL_HANDLE) {
++                data.book = std::make_unique<SpanBook>(kSubmitSpanSlots);
++                data.usable = true;
++            } else {
++                data.pool.reset();
++                MH4N_LOG(Warning, "RHI", "rhi: the submissions' timestamp pool could not be made: no spans for the submissions");
++            }
++        } else {
++            MH4N_LOG(Warning, "RHI", "rhi: the queue family has no timestamps: no spans for the submissions");
++        }
++    }
++    return data.usable;
++}
++
++VkQueryPool PoolOf(SubmitSpansData& data) {
++    return static_cast<::plume::VulkanQueryPool*>(data.pool.get())->vk;
++}
++
++}  // namespace
++
++SpanRecording BeginSpan(Backend::Impl& backend) {
++    SpanRecording out;
++    SubmitSpansData& data = DataOf(backend);
++    VkQueryPool pool = VK_NULL_HANDLE;
++    {
++        std::lock_guard lock(data.mutex);
++        if (!Usable(backend, data)) {
++            return out;
++        }
++        out.slot = data.book->Acquire();
++        if (out.slot == SpanBook::kNone) {
++            if (!data.warned_full) {
++                data.warned_full = true;
++                MH4N_LOG(Warning, "RHI",
++                         "rhi: every one of the {} submission spans is in use: the submissions that find none go without (the spans are read "
++                         "where the screens' timestamps are, so they need MH4N_GPU_COUNTERS)",
++                         kSubmitSpanSlots);
++            }
++            return out;
++        }
++        pool = PoolOf(data);
++    }
++    const u32 q_seen = SpanBook::QueryOf(out.slot, 0), q_start = SpanBook::QueryOf(out.slot, 1), q_end = SpanBook::QueryOf(out.slot, 2);
++
++    // Before: the slot's three queries are reset (a command outside a pass: its own list), then `seen` at the top of the pipe, and
++    // `start` at the bottom, which waits for everything before this submission on the queue and for its waits.
++    out.before = TakeCommandList(backend);
++    VkCommandBuffer first = static_cast<::plume::VulkanCommandList*>(out.before.get())->vk;
++    vkCmdResetQueryPool(first, pool, q_seen, kSpanTicks);
++    vkCmdWriteTimestamp(first, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, pool, q_seen);
++    vkCmdWriteTimestamp(first, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, pool, q_start);
++    static_cast<::plume::VulkanCommandList*>(out.before.get())->end();
++
++    // After: `end`, once every command of the submission has finished.
++    out.after = TakeCommandList(backend);
++    VkCommandBuffer last = static_cast<::plume::VulkanCommandList*>(out.after.get())->vk;
++    vkCmdWriteTimestamp(last, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, pool, q_end);
++    static_cast<::plume::VulkanCommandList*>(out.after.get())->end();
++    return out;
++}
++
++void SpanSubmitted(Backend::Impl& backend, int slot, TimelineValue value, u64 submit_begin_ns) {
++    if (slot == SpanBook::kNone) {
++        return;
++    }
++    SubmitSpansData& data = DataOf(backend);
++    std::lock_guard lock(data.mutex);
++    if (value == 0) {
++        data.book->Abandon(slot);
++    } else {
++        data.book->Submitted(slot, value, submit_begin_ns);
++    }
++}
++
++u32 HarvestSubmitSpans(Backend::Impl& backend, const std::function<void(const SpanTicks&)>& emit) {
++    SubmitSpansData& data = DataOf(backend);
++    std::vector<SpanTicks> spans;
++    {
++        std::lock_guard lock(data.mutex);
++        if (!data.usable) {
++            return 0;
++        }
++        const TimelineValue completed = backend.Completed();
++        const VkQueryPool pool = PoolOf(data);
++        data.book->Harvest(
++            completed,
++            [&](int slot, std::array<u64, kSpanTicks>& ticks) {
++                // no wait, and no partial result: VK_NOT_READY unless the three were written
++                const VkResult r = vkGetQueryPoolResults(backend.device->vk, pool, SpanBook::QueryOf(slot, 0), kSpanTicks,
++                                                         sizeof(u64) * kSpanTicks, ticks.data(), sizeof(u64), VK_QUERY_RESULT_64_BIT);
++                return r == VK_SUCCESS ? SpanRead::Ok : SpanRead::NotReady;
++            },
++            [&](const SpanTicks& span) { spans.push_back(span); });
++    }
++    for (const SpanTicks& span : spans) {
++        emit(span);
++    }
++    return static_cast<u32>(spans.size());
++}
++
++SpanBook::Counts SubmitSpanCounts(Backend::Impl& backend) {
++    SubmitSpansData& data = DataOf(backend);
++    std::lock_guard lock(data.mutex);
++    return data.book != nullptr ? data.book->Count() : SpanBook::Counts{};
++}
++
++}  // namespace core
++}  // namespace mh4n::gpu::rhi
+--- /dev/null
++++ b/native/src/gpu/backend/core/submit_spans.h
+@@ -0,0 +1,51 @@
++// A GPU time span for every submission to the shared queue (MH4 Genesis S7-05, 0069): the Vulkan side. See span_book.h for the three
++// timestamps of a slot, and for what each one means; this file records them (two small command buffers around the submission's own),
++// reads them without waiting, and gives the numbers to whoever reports them (sync/timestamps.cpp: the pacing trace).
++//
++// The spans are read, and marked, where the renderer's screens are (sync/timestamps.cpp, HarvestFrames), so they come only with the
++// timestamps of the screens too (MH4N_GPU_COUNTERS on the console): the clock that puts a tick on the CPU's time is made of those.
++//
++// Only with the pacing trace on (MH4N_PACING_TRACE): with it off, SubmitRecorder never calls anything here, nothing is created, and
++// the submission is the one it always was. The limits, kept here so that they are not forgotten:
++//   - The span is a measure of the queue, not of the submission's own work alone: `start` waits for the work before it, so a
++//     submission that begins while the previous one is still finishing starts when that one has finished (the spans do not overlap,
++//     the GPU's own overlap between two submissions is not seen).
++//   - A BOTTOM_OF_PIPE timestamp may be done by a driver as "wait for idle, then write". If so the extra timestamps keep two
++//     consecutive submissions from overlapping on the GPU, and the trace itself changes the timeline a little. NOT known for the
++//     console's driver: compare a run with the trace on and off before trusting a fine difference.
++//   - Submissions that do not pass SubmitRecorder have no span: the presenter's signalling submission (swapchain/vk_swapchain.cpp)
++//     and the empty one that exports a sync file (shared_images.cpp, kFenceSubmit) carry no command buffer.
++#pragma once
++
++#include <functional>
++#include <memory>
++
++#include "gpu/backend/core/impl.h"
++#include "gpu/backend/core/span_book.h"
++
++namespace mh4n::gpu::rhi::core {
++
++// The slots in one backend's ring: at the console's ~6 submissions a game frame and a backlog of ~12 submissions that is 40 times what
++// it needs, and 512 x 3 queries is a small pool.
++inline constexpr u32 kSubmitSpanSlots = 512;
++
++// One submission's share: the slot, and the two command lists that write its timestamps (recorded and ended, to be submitted before
++// and after the commands of the submission). `slot` is SpanBook::kNone, and the lists null, when the submission goes without a span.
++struct SpanRecording {
++    int slot = SpanBook::kNone;
++    std::unique_ptr<::plume::RenderCommandList> before;
++    std::unique_ptr<::plume::RenderCommandList> after;
++};
++
++// Takes a slot and records its two lists (core::TakeCommandList). Any thread; the pacing trace must be on.
++SpanRecording BeginSpan(Backend::Impl& backend);
++// The slot's submission was made with this value, its call beginning at `submit_begin_ns`; or was not (value 0).
++void SpanSubmitted(Backend::Impl& backend, int slot, TimelineValue value, u64 submit_begin_ns);
++
++// Reads, without waiting, the spans whose submission has completed and gives each to `emit` (called with no lock held). Returns how
++// many. Any thread.
++u32 HarvestSubmitSpans(Backend::Impl& backend, const std::function<void(const SpanTicks&)>& emit);
++// The book's counts, to say at the end how many submissions went without a span.
++SpanBook::Counts SubmitSpanCounts(Backend::Impl& backend);
++
++}  // namespace mh4n::gpu::rhi::core
+--- /dev/null
++++ b/native/src/gpu/backend/sync/span_marks.h
+@@ -0,0 +1,39 @@
++// The marks of a submission's span (MH4 Genesis S7-05, 0069): its three GPU ticks on the CPU's clock (gpu_clock.h), as the pacing
++// trace takes them (kSubmitGpuSeen, kSubmitGpuBegin, kSubmitGpuEnd, each with the submission's timeline value, low 32 bits). Pure.
++#pragma once
++
++#include <string>
++#include <vector>
++
++#include "gpu/backend/core/span_book.h"
++#include "gpu/backend/sync/gpu_clock.h"
++#include "mh4n/pacing_trace.h"
++
++namespace mh4n::gpu::rhi::sync {
++
++struct SpanMark {
++    u32 kind = 0;
++    u32 value = 0;
++    u64 ns = 0;  // CLOCK_MONOTONIC
++};
++
++// Seen, begin and end, in that order; none while the clock has no sample to convert with.
++inline std::vector<SpanMark> SpanMarks(const core::SpanTicks& span, const GpuClock& clock) {
++    if (!clock.Get().valid) {
++        return {};
++    }
++    const u32 value = static_cast<u32>(span.value);
++    return {SpanMark{pacing::kSubmitGpuSeen, value, clock.ToMonoNs(span.seen)},
++            SpanMark{pacing::kSubmitGpuBegin, value, clock.ToMonoNs(span.start)},
++            SpanMark{pacing::kSubmitGpuEnd, value, clock.ToMonoNs(span.end)}};
++}
++
++// The log line of the book's counts: every submission should have a span, so what went without is said.
++inline std::string SubmitSpanLine(const core::SpanBook::Counts& c) {
++    return "submission spans: " + std::to_string(c.harvested) + " read, " + std::to_string(c.skipped_full) +
++           " submissions without one (every slot in use), " + std::to_string(c.not_run) + " never written, " +
++           std::to_string(c.bad) + " end before start, " + std::to_string(c.abandoned) + " not submitted, " +
++           std::to_string(c.in_use) + " in use";
++}
++
++}  // namespace mh4n::gpu::rhi::sync
+--- a/native/src/gpu/backend/sync/sync.h
++++ b/native/src/gpu/backend/sync/sync.h
+@@ -8,6 +8,7 @@
+ #include <span>
+ #include <string>
+ 
++#include "gpu/backend/core/span_book.h"
+ #include "gpu/backend/rhi.h"
+ #include "gpu/backend/sync/gpu_clock.h"
+ #include "gpu/backend/sync/tick_rate.h"
+@@ -44,6 +45,8 @@
+ // The bracket of the GPU's ticks on the CPU's clock (gpu_clock.h), which the pacing trace's GPU marks use; invalid (no samples)
+ // when the trace is off. Any thread.
+ GpuClock::Bracket GpuTimelineBracket(Backend& backend);
++// What the spans of the submissions came to so far (span_book.h; zeros while the trace is off). Any thread.
++core::SpanBook::Counts SubmitSpanCounts(Backend& backend);
+ 
+ // The pipeline-cache blob check as a pure function: "" when the blob's header is a Vulkan pipeline-cache header
+ // of version one for this vendor, device and pipelineCacheUUID, else the reason it is refused.
+--- a/native/src/gpu/backend/sync/timestamps.cpp
++++ b/native/src/gpu/backend/sync/timestamps.cpp
+@@ -8,6 +8,9 @@
+ // GPU (Backend::Impl::Completed()). plume converts the ticks to nanoseconds with the device's timestamp period (the one the
+ // core gave it, Capabilities::timestamp_period).
+ //
++// S7-05 (0069): with the pacing trace on, the same harvest also reads the span of every submission to the queue (core/submit_spans.h:
++// three timestamps each, in one pool of the core's) and marks it at the GPU's time converted by the same GpuClock.
++//
+ // S7-05 (0062): each frame read also gives TickRate (tick_rate.h) the raw tick of its Begin and two CPU times around it: when the
+ // Begin was recorded and when its End was seen to have passed. Both are a clock read on the path that records and reads the
+ // frames already: nothing else is read, and nothing waits.
+@@ -16,7 +19,9 @@
+ 
+ #include <fmt/format.h>
+ 
++#include "gpu/backend/core/submit_spans.h"
+ #include "gpu/backend/sync/impl.h"
++#include "gpu/backend/sync/span_marks.h"
+ #include "mh4n/log.h"
+ #include "mh4n/pacing_trace.h"
+ 
+@@ -63,6 +68,8 @@
+ 
+ namespace sync {
+ 
++void HarvestSpans(Backend::Impl& backend, SyncData& data);
++
+ void HarvestFrames(Backend::Impl& backend, SyncData& data) {
+     const TimelineValue completed = backend.Completed();
+     for (auto it = data.frames.begin(); it != data.frames.end();) {
+@@ -122,6 +129,19 @@
+             ++it;
+         }
+     }
++    HarvestSpans(backend, data);  // (0069)
++}
++
++void HarvestSpans(Backend::Impl& backend, SyncData& data) {
++    // (not before the clock has a sample: a tick cannot be put on the CPU's clock without one; the spans wait in their slots)
++    if (!pacing::Trace::Get().On() || !data.gpu_clock.Get().valid) {
++        return;
++    }
++    core::HarvestSubmitSpans(backend, [&](const core::SpanTicks& span) {
++        for (const SpanMark& m : SpanMarks(span, data.gpu_clock)) {
++            pacing::MarkAt(static_cast<pacing::Kind>(m.kind), m.value, m.ns);
++        }
++    });
+ }
+ 
+ FrameTimestamps LastFrameTimestamps(Backend& backend) {
+@@ -149,6 +169,10 @@
+     return data.gpu_clock.Get();
+ }
+ 
++core::SpanBook::Counts SubmitSpanCounts(Backend& backend) {
++    return core::SubmitSpanCounts(backend.impl());
++}
++
+ size_t FramesInFlight(Backend& backend) {
+     SyncData& data = SyncState(backend.impl());
+     std::lock_guard lock(data.frame_mutex);
+--- a/native/src/horizon_display/horizon_display.cpp
++++ b/native/src/horizon_display/horizon_display.cpp
+@@ -45,6 +45,7 @@
+ #include <thread>
+ 
+ #include "../common/horizon_affinity.h"
++#include "gpu/backend/sync/span_marks.h"
+ #include "gpu/backend/sync/sync.h"
+ #if defined(__SWITCH__)
+ #include "horizon_display/horizon_clocks.h"
+@@ -164,6 +165,11 @@
+         if (s.stats_file != nullptr) {
+             std::fprintf(s.stats_file, "%s\n", timeline.c_str());
+         }
++        const std::string spans = rhi::sync::SubmitSpanLine(rhi::sync::SubmitSpanCounts(*s.backend));  // (S7-05, 0069)
++        MH4N_LOG(Info, kLog, "{}", spans);
++        if (s.stats_file != nullptr) {
++            std::fprintf(s.stats_file, "%s\n", spans.c_str());
++        }
+     }
+ }
+ 
+--- a/native/tests/measure_test.cpp
++++ b/native/tests/measure_test.cpp
+@@ -1,12 +1,15 @@
+ // MH4 Genesis S7-05 (0062): what the console's status line measures with, on the PC and without a device:
+ //   - TickRate: how long a GPU timestamp tick lasts, from synthetic ticks and CPU times;
+ //   - GpuClock (0067): a GPU tick on the CPU's clock, with the bracket the offset is known within;
++//   - SpanBook and SpanMarks (0069): a GPU time span for every submission to the queue: which slot a submission's three
++//     timestamps are in, when they are read, and the marks they become;
+ //   - host_thread_cpu: the CPU time of another thread, and that no Read uses a thread that has gone;
+ //   - the fields the status line ends with.
+ // The period each device uses (core::TimestampPeriodUsed) is in gpu_backend_core_test.
+ #include <doctest/doctest.h>
+ 
+ #include <algorithm>
++#include <array>
+ #include <atomic>
+ #include <chrono>
+ #include <cmath>
+@@ -15,10 +18,13 @@
+ #include <thread>
+ #include <vector>
+ 
++#include "gpu/backend/core/span_book.h"
+ #include "gpu/backend/sync/gpu_clock.h"
++#include "gpu/backend/sync/span_marks.h"
+ #include "gpu/backend/sync/tick_rate.h"
+ #include "horizon_display/view_fields.h"
+ #include "mh4n/host_thread_cpu.h"
++#include "mh4n/pacing_trace.h"
+ 
+ using namespace mh4n;
+ using gpu::rhi::sync::ClockCheckLine;
+@@ -505,6 +511,219 @@
+ }
+ #endif
+ 
++// ---- a GPU time span for every submission (0069) -----------------------------------------------------------------------
++
++namespace {
++
++using gpu::rhi::core::SpanBook;
++using gpu::rhi::core::SpanRead;
++using gpu::rhi::core::SpanTicks;
++using gpu::rhi::sync::SpanMark;
++using gpu::rhi::sync::SubmitSpanLine;
++using gpu::rhi::sync::SpanMarks;
++
++// The three ticks a submission "wrote" in slot `slot`: a function of the slot, so that a span read from the wrong slot shows.
++std::array<u64, 3> TicksOfSlot(int slot) {
++    const u64 base = 1000 * (static_cast<u64>(slot) + 1);
++    return {base, base + 10, base + 500};
++}
++
++// Harvest with every slot readable, collecting what is emitted.
++std::vector<SpanTicks> HarvestAll(SpanBook& book, u64 completed) {
++    std::vector<SpanTicks> out;
++    book.Harvest(
++        completed,
++        [](int slot, std::array<u64, 3>& ticks) {
++            ticks = TicksOfSlot(slot);
++            return SpanRead::Ok;
++        },
++        [&](const SpanTicks& s) { out.push_back(s); });
++    return out;
++}
++
++}  // namespace
++
++TEST_CASE("span_book: each submission gets a slot of its own until the ring is full, and then none, counted") {
++    SpanBook book(4);
++    CHECK(book.Slots() == 4);
++    std::vector<int> slots;
++    for (int i = 0; i < 4; ++i) {
++        const int s = book.Acquire();
++        REQUIRE(s != SpanBook::kNone);
++        CHECK(s >= 0);
++        CHECK(s < 4);
++        slots.push_back(s);
++    }
++    std::sort(slots.begin(), slots.end());
++    CHECK(std::adjacent_find(slots.begin(), slots.end()) == slots.end());  // (all different)
++    CHECK(book.Acquire() == SpanBook::kNone);
++    CHECK(book.Acquire() == SpanBook::kNone);
++    const SpanBook::Counts c = book.Count();
++    CHECK(c.acquired == 4);
++    CHECK(c.skipped_full == 2);
++    CHECK(c.in_use == 4);
++}
++
++TEST_CASE("span_book: the three queries of a slot are consecutive and no two slots share one") {
++    CHECK(SpanBook::QueryOf(0, 0) == 0);
++    CHECK(SpanBook::QueryOf(0, 2) == 2);
++    CHECK(SpanBook::QueryOf(1, 0) == 3);
++    CHECK(SpanBook::QueryOf(5, 1) == 16);
++    std::vector<u32> seen;
++    for (int slot = 0; slot < 8; ++slot) {
++        for (u32 which = 0; which < 3; ++which) seen.push_back(SpanBook::QueryOf(slot, which));
++    }
++    std::sort(seen.begin(), seen.end());
++    for (u32 i = 0; i < seen.size(); ++i) CHECK(seen[i] == i);
++}
++
++TEST_CASE("span_book: a span is read only once its submission has completed, with its own value and its own ticks") {
++    SpanBook book(8);
++    const int a = book.Acquire(), b = book.Acquire(), c = book.Acquire();
++    book.Submitted(a, 101, 5000);
++    book.Submitted(b, 102, 6000);
++    book.Submitted(c, 103, 7000);
++    CHECK(HarvestAll(book, 100).empty());  // (nothing has passed)
++    std::vector<SpanTicks> got = HarvestAll(book, 102);
++    REQUIRE(got.size() == 2);
++    std::sort(got.begin(), got.end(), [](const SpanTicks& x, const SpanTicks& y) { return x.value < y.value; });
++    CHECK(got[0].value == 101);
++    CHECK(got[0].submit_begin_ns == 5000);
++    CHECK(got[0].seen == TicksOfSlot(a)[0]);
++    CHECK(got[0].start == TicksOfSlot(a)[1]);
++    CHECK(got[0].end == TicksOfSlot(a)[2]);
++    CHECK(got[1].value == 102);
++    CHECK(got[1].submit_begin_ns == 6000);
++    CHECK(got[1].end == TicksOfSlot(b)[2]);
++    // the third one comes later, and each is read once
++    CHECK(HarvestAll(book, 102).empty());
++    got = HarvestAll(book, 500);
++    REQUIRE(got.size() == 1);
++    CHECK(got[0].value == 103);
++    CHECK(got[0].seen == TicksOfSlot(c)[0]);
++    const SpanBook::Counts counts = book.Count();
++    CHECK(counts.harvested == 3);
++    CHECK(counts.in_use == 0);
++}
++
++TEST_CASE("span_book: values that were made out of order still find their own slots") {
++    // two threads: the one with value 7 returns from its submit after the one with value 8
++    SpanBook book(8);
++    const int s7 = book.Acquire(), s8 = book.Acquire();
++    book.Submitted(s8, 8, 800);
++    book.Submitted(s7, 7, 700);
++    std::vector<SpanTicks> got = HarvestAll(book, 8);
++    REQUIRE(got.size() == 2);
++    for (const SpanTicks& s : got) {
++        const int slot = s.value == 7 ? s7 : s8;
++        CHECK(s.start == TicksOfSlot(slot)[1]);
++        CHECK(s.submit_begin_ns == s.value * 100);
++    }
++}
++
++TEST_CASE("span_book: a slot is free again after it was read, and not before") {
++    SpanBook book(2);
++    const int a = book.Acquire(), b = book.Acquire();
++    CHECK(book.Acquire() == SpanBook::kNone);
++    book.Submitted(a, 1, 10);
++    book.Submitted(b, 2, 20);
++    CHECK(book.Acquire() == SpanBook::kNone);  // (submitted, not read)
++    CHECK(HarvestAll(book, 1).size() == 1);
++    const int again = book.Acquire();
++    CHECK(again == a);                          // (the one that was read)
++    CHECK(book.Acquire() == SpanBook::kNone);
++    // a long run: with a harvest after each submission every one of 1000 gets a span, in a ring of 4
++    SpanBook ring(4);
++    u32 emitted = 0;
++    for (u64 value = 1; value <= 1000; ++value) {
++        const int slot = ring.Acquire();
++        REQUIRE(slot != SpanBook::kNone);
++        ring.Submitted(slot, value, value);
++        emitted += static_cast<u32>(HarvestAll(ring, value).size());
++    }
++    CHECK(emitted == 1000);
++    CHECK(ring.Count().skipped_full == 0);
++    CHECK(ring.Count().acquired == 1000);
++}
++
++TEST_CASE("span_book: a submission that was never made frees its slot and gives no span") {
++    SpanBook book(2);
++    const int a = book.Acquire();
++    book.Abandon(a);
++    CHECK(book.Count().abandoned == 1);
++    CHECK(book.Count().in_use == 0);
++    CHECK(HarvestAll(book, 1000).empty());
++    CHECK(book.Acquire() != SpanBook::kNone);
++    CHECK(book.Acquire() != SpanBook::kNone);
++    CHECK(book.Acquire() == SpanBook::kNone);
++}
++
++TEST_CASE("span_book: ticks that were never written, or end before they begin, give no span and free the slot") {
++    SpanBook book(4);
++    const int a = book.Acquire(), b = book.Acquire(), c = book.Acquire();
++    book.Submitted(a, 1, 10);
++    book.Submitted(b, 2, 20);
++    book.Submitted(c, 3, 30);
++    std::vector<SpanTicks> got;
++    const u32 n = book.Harvest(
++        3,
++        [&](int slot, std::array<u64, 3>& ticks) {
++            if (slot == a) return SpanRead::NotReady;  // (the GPU dropped that work: its queries stay unwritten)
++            ticks = slot == b ? std::array<u64, 3>{100, 300, 200} : std::array<u64, 3>{100, 150, 400};  // b: end < start
++            return SpanRead::Ok;
++        },
++        [&](const SpanTicks& s) { got.push_back(s); });
++    CHECK(n == 1);
++    REQUIRE(got.size() == 1);
++    CHECK(got[0].value == 3);
++    const SpanBook::Counts counts = book.Count();
++    CHECK(counts.not_run == 1);
++    CHECK(counts.bad == 1);
++    CHECK(counts.harvested == 1);
++    CHECK(counts.in_use == 0);
++}
++
++TEST_CASE("span_marks: the three ticks of a submission become three marks at its timeline value, on the CPU's clock") {
++    GpuClock clock(2.0, 64);  // 2 ns a tick
++    CHECK(SpanMarks(SpanTicks{9, 10, 20, 30, 0}, clock).empty());  // (no sample yet: nothing to convert with)
++    clock.Add(1000, 5'000'000, 5'000'000);  // tick 1000 is CPU time 5 ms: the offset is 5 ms - 2000 ns
++    REQUIRE(clock.Get().valid);
++    SpanTicks s;
++    s.value = (u64{7} << 32) | 0x1234;  // (only the low 32 bits are in the mark)
++    s.seen = 1100;
++    s.start = 1200;
++    s.end = 1500;
++    const std::vector<SpanMark> marks = SpanMarks(s, clock);
++    REQUIRE(marks.size() == 3);
++    CHECK(marks[0].kind == pacing::kSubmitGpuSeen);
++    CHECK(marks[1].kind == pacing::kSubmitGpuBegin);
++    CHECK(marks[2].kind == pacing::kSubmitGpuEnd);
++    for (const SpanMark& m : marks) CHECK(m.value == 0x1234);
++    CHECK(marks[0].ns == 5'000'000 + 200);
++    CHECK(marks[1].ns == 5'000'000 + 400);
++    CHECK(marks[2].ns == 5'000'000 + 1000);
++    CHECK(pacing::kSubmitGpuSeen == 78);  // (appended after 77: nothing is renumbered)
++    CHECK(pacing::kSubmitGpuBegin == 79);
++    CHECK(pacing::kSubmitGpuEnd == 80);
++}
++
++TEST_CASE("span_book: the log line says how many submissions had a span and how many went without") {
++    SpanBook::Counts c;
++    c.acquired = 120;
++    c.harvested = 117;
++    c.skipped_full = 3;
++    c.not_run = 1;
++    c.bad = 2;
++    c.abandoned = 4;
++    c.in_use = 5;
++    CHECK(SubmitSpanLine(c) ==
++          "submission spans: 117 read, 3 submissions without one (every slot in use), 1 never written, 2 end before start, 4 not "
++          "submitted, 5 in use");
++    CHECK(SubmitSpanLine(SpanBook::Counts{}) ==
++          "submission spans: 0 read, 0 submissions without one (every slot in use), 0 never written, 0 end before start, 0 not "
++          "submitted, 0 in use");
++}
++
+ // ---- the fields of the status line ----------------------------------------------------------------------------------
+ 
+ TEST_CASE("view_fields: the fields in their order, and n/a for what is not known") {

@@ -35,10 +35,14 @@ KINDS = {
     64: "kGpuSubmit", 65: "kGpuSubmitUs", 66: "kGpuBegin", 67: "kGpuEnd", 68: "kPaceIn", 69: "kPaceOut",
     70: "kPresentSubmit", 71: "kPresentWait", 72: "kPresentQueueIn", 73: "kPresentQueueHeld", 74: "kPresentQueueOut",
     75: "kFenceSubmit", 76: "kGpuBeginSubmit", 77: "kGpuEndSubmit",
+    # every submission's own span on the GPU (S7-05, 0069)
+    78: "kSubmitGpuSeen", 79: "kSubmitGpuBegin", 80: "kSubmitGpuEnd",
 }
 K = {name: num for num, name in KINDS.items()}
 # the kinds of the GPU's timeline: a trace made before they existed has none, and its report is the one it always was
 GPU_KINDS = frozenset(range(64, 78))
+# the kinds of the submissions' spans (0069): a trace made before them has none, and has no section 7, and does not list them as absent
+SPAN_KINDS = frozenset(range(78, 81))
 
 _EMU = "emulator thread (guest code, kernel, VBlank event)"
 _REN = "renderer thread"
@@ -61,6 +65,7 @@ THREADS = {
     "kPresentSubmit": "presenter's thread", "kPresentWait": "presenter's thread", "kPresentQueueIn": "presenter's thread",
     "kPresentQueueHeld": "presenter's thread", "kPresentQueueOut": "presenter's thread",
     "kFenceSubmit": "the thread that exports a sync file",
+    "kSubmitGpuSeen": "as kGpuBegin", "kSubmitGpuBegin": "as kGpuBegin", "kSubmitGpuEnd": "as kGpuBegin",
 }
 for _n in KINDS.values():
     if _n.startswith("kRender") and _n not in ("kRenderListIn", "kRenderListOut"):
@@ -328,6 +333,162 @@ def analyze_gpu(entries, lo, hi, frame_marks):
     }
 
 
+SCREEN_CHECK_TOL_NS = 1000  # the conversion of ticks to the CPU's clock rounds to the ns: a screen's begin is inside a span to this
+
+
+def analyze_spans(entries, lo, hi, frame_marks):
+    """The window [lo, hi] (ns) seen through the span of EVERY submission to the queue (0069: kSubmitGpuSeen/Begin/End, each with
+    the submission's timeline value). A span runs from the moment the GPU was free to start the submission (its waits had passed and
+    the work before it had finished: kSubmitGpuBegin) to its last command (kSubmitGpuEnd); kSubmitGpuSeen is when the queue's front end
+    reached it, so begin - seen is what it waited at its start. The submissions' calls (kGpuSubmit) and the presenter's compositions
+    (kPresentSubmit) are read from the whole file, by the same value."""
+    submits, us_at = {}, {}  # submits: timeline value -> [call began, call returned]
+    seen, begin, end = {}, {}, {}
+    presenter_values = set()
+    screen_begin, screen_end, begin_carry, end_carry = {}, {}, {}, {}
+    for ns, kind, v in entries:
+        if kind == K["kGpuSubmit"]:
+            submits[v] = [ns, ns]
+        elif kind == K["kGpuSubmitUs"]:
+            us_at[ns] = v
+        elif kind == K["kSubmitGpuSeen"]:
+            seen[v] = ns
+        elif kind == K["kSubmitGpuBegin"]:
+            begin[v] = ns
+        elif kind == K["kSubmitGpuEnd"]:
+            end[v] = ns
+        elif kind == K["kPresentSubmit"]:
+            presenter_values.add(v)
+        elif kind == K["kGpuBegin"]:
+            screen_begin[v] = ns
+        elif kind == K["kGpuEnd"]:
+            screen_end[v] = ns
+        elif kind == K["kGpuBeginSubmit"]:
+            begin_carry[ns] = v
+        elif kind == K["kGpuEndSubmit"]:
+            end_carry[ns] = v
+    for span in submits.values():  # (the call began `us` before it returned)
+        span[0] = span[1] - 1000 * us_at.get(span[1], 0)
+
+    def in_win(ns):
+        return lo <= ns <= hi
+
+    width_ns = max(hi - lo, 1)
+    width_us = width_ns / 1000.0
+
+    # the spans: a begin and an end of one value
+    spans, unpaired = [], 0
+    for v, b in begin.items():
+        e = end.get(v)
+        if e is None or e < b:
+            unpaired += in_win(b)
+        else:
+            spans.append((b, e, v))
+    unpaired += sum(1 for v, e in end.items() if v not in begin and in_win(e))
+    spans.sort()
+    span_of = {v: (b, e) for b, e, v in spans}
+    sub_in_win = [v for v, (_, returned) in submits.items() if in_win(returned)]
+    with_span = sum(1 for v in sub_in_win if v in span_of)
+    submits_info = {"n": len(sub_in_win), "with_span": with_span, "without_span": len(sub_in_win) - with_span, "unpaired": unpaired}
+
+    # the union of the spans, and the gaps between them with the span that began each interval after one
+    merged = []  # [begin, end, index of the span that began it]
+    for i, (b, e, _) in enumerate(spans):
+        if merged and b <= merged[-1][1]:
+            merged[-1][1] = max(merged[-1][1], e)
+        else:
+            merged.append([b, e, i])
+    busy_us = sum(max(0, min(e, hi) - max(b, lo)) for b, e, _ in merged) / 1000.0
+    gaps = [(m0[1], m1[0], spans[m1[2]]) for m0, m1 in zip(merged, merged[1:]) if m1[0] > m0[1]]
+    clipped = [(max(g0, lo), min(g1, hi), g0, g1, ender) for g0, g1, ender in gaps if g1 > lo and g0 < hi]
+    sizes = [(c1 - c0) / 1000.0 for c0, c1, _, _, _ in clipped]
+    hist = []
+    for i, (edge, label) in enumerate(HIST_BINS):
+        top = HIST_BINS[i + 1][0] if i + 1 < len(HIST_BINS) else float("inf")
+        inside = [x for x in sizes if edge <= x < top]
+        hist.append((label, len(inside), sum(inside)))
+    idle_disjoint = [[c0, c1] for c0, c1, _, _, _ in clipped]
+    idle_per_frame = []
+    if frame_marks:
+        for a, b in zip(frame_marks, frame_marks[1:]):
+            idle_per_frame.append(_overlap(idle_disjoint, a, b) / 1000.0)
+    gap_total = sum(sizes)
+    gaps_info = {"n": len(clipped), "total_us": gap_total, "pct": 100.0 * gap_total / (width_us or 1.0), "hist": hist,
+                 "sizes": _stats(sizes), "per_frame": _stats(idle_per_frame)}
+
+    # what ended each gap: a submission that was already submitted when the gap began waited (for a semaphore at its start, or for the
+    # queue); one submitted after had not been given to the GPU: it had nothing to run
+    waited, not_waited, unknown, held = [0, 0.0], [0, 0.0], [0, 0.0], 0.0
+    by_presenter, by_renderer = [0, 0.0], [0, 0.0]
+    for c0, c1, g0, g1, (sb, se, value) in clipped:
+        dur = (c1 - c0) / 1000.0
+        if value in presenter_values:
+            by_presenter[0] += 1
+            by_presenter[1] += dur
+        else:
+            by_renderer[0] += 1
+            by_renderer[1] += dur
+        call = submits.get(value)
+        if call is None:
+            unknown[0] += 1
+            unknown[1] += dur
+        elif call[0] <= g0:
+            waited[0] += 1
+            waited[1] += dur
+            s_seen = seen.get(value, sb)
+            held += max(0, min(c1, sb) - max(c0, s_seen)) / 1000.0
+        else:
+            not_waited[0] += 1
+            not_waited[1] += dur
+    enders = {"waited": tuple(waited), "not_waited": tuple(not_waited), "unknown": tuple(unknown), "held_us": held,
+              "by_presenter": tuple(by_presenter), "by_renderer": tuple(by_renderer)}
+
+    # the time inside the spans, by owner (each span clipped to the window; the spans of one owner can overlap each other a little)
+    owner_us = {"presenter": 0.0, "renderer": 0.0}
+    for b, e, v in spans:
+        owner_us["presenter" if v in presenter_values else "renderer"] += max(0, min(e, hi) - max(b, lo)) / 1000.0
+    owners = {"presenter_us": owner_us["presenter"], "renderer_us": owner_us["renderer"],
+              "presenter_pct": 100.0 * owner_us["presenter"] / (width_us or 1.0),
+              "renderer_pct": 100.0 * owner_us["renderer"] / (width_us or 1.0)}
+
+    # the presenter's composition on the GPU: per submission and per game frame
+    mine = [(b, e) for b, e, v in spans if v in presenter_values]
+    per_span = [(e - b) / 1000.0 for b, e in mine if in_win(b)]
+    pres_merged = _merge([[b, e] for b, e in mine])
+    per_frame = []
+    if frame_marks:
+        for a, b in zip(frame_marks, frame_marks[1:]):
+            per_frame.append(_overlap(pres_merged, a, b) / 1000.0)
+    presenter = {"spans": _stats(per_span), "per_frame": _stats(per_frame)}
+
+    # the wait at the start of a submission: the GPU had seen it, and it was not free to start
+    waits = {"renderer": [], "presenter": []}
+    for b, _, v in spans:
+        if in_win(b) and v in seen:
+            waits["presenter" if v in presenter_values else "renderer"].append(max(0, b - seen[v]) / 1000.0)
+    start_wait = {key: _stats(vals) for key, vals in waits.items()}
+
+    # the check of section 6's pairing, from outside it: a screen's Begin is a command of the submission its kGpuBeginSubmit names, and
+    # its End of the one kGpuEndSubmit names, so each must lie inside the span of that submission
+    n = inside = end_n = end_inside = 0
+    for seq, b in screen_begin.items():
+        value = begin_carry.get(b)
+        if not in_win(b) or value not in span_of:
+            continue
+        n += 1
+        s0, s1 = span_of[value]
+        inside += s0 - SCREEN_CHECK_TOL_NS <= b <= s1 + SCREEN_CHECK_TOL_NS
+        e = screen_end.get(seq)
+        evalue = end_carry.get(e) if e is not None else None
+        if evalue in span_of:
+            end_n += 1
+            e0, e1 = span_of[evalue]
+            end_inside += e0 - SCREEN_CHECK_TOL_NS <= e <= e1 + SCREEN_CHECK_TOL_NS
+    screen_check = {"n": n, "inside": inside, "end_n": end_n, "end_inside": end_inside}
+    return {"submits": submits_info, "busy_us": busy_us, "busy_pct": 100.0 * busy_us / (width_us or 1.0), "gaps": gaps_info,
+            "enders": enders, "owners": owners, "presenter": presenter, "start_wait": start_wait, "screen_check": screen_check}
+
+
 def analyze(entries, from_s=None, to_s=None, from_frame=None, to_frame=None):
     """The numbers of the report, over a window of the run (seconds since the first mark).
 
@@ -517,6 +678,7 @@ def analyze(entries, from_s=None, to_s=None, from_frame=None, to_frame=None):
     lim["sleep_sum_us"] = sum(v for _, v in by.get(K["kSleep"], []))
     r["game"] = {"queue_wait": qw, "idle": idle, "limiter": lim}
     r["gpu"] = analyze_gpu(entries, lo, hi, frame_marks) if GPU_KINDS & counts_all.keys() else None
+    r["spans"] = analyze_spans(entries, lo, hi, frame_marks) if SPAN_KINDS & counts_all.keys() else None
     return r
 
 
@@ -561,7 +723,8 @@ def format_report(r):
         L.append(f"  {name:<20} {r['counts'].get(kind, 0):>8} / {r['counts_all'][kind]:<8} {THREADS.get(name, '?')}")
     present = {_kind_name(k) for k in r["counts_all"]}
     # (the GPU timeline's kinds are named as absent only in a trace that has some of them: before them, this line was the same)
-    absent = [n for k, n in KINDS.items() if n not in present and (r["gpu"] is not None or k not in GPU_KINDS)]
+    absent = [n for k, n in KINDS.items() if n not in present and (r["gpu"] is not None or k not in GPU_KINDS) and
+              (r["spans"] is not None or k not in SPAN_KINDS)]
     L.append("  kinds absent from the file: " + (", ".join(absent) if absent else "none"))
     L.append("")
     v = r["vblank"]
@@ -656,6 +819,9 @@ def format_report(r):
     if r["gpu"] is not None:
         L.append("")
         L.extend(_format_gpu(r["gpu"], w))
+    if r["spans"] is not None:
+        L.append("")
+        L.extend(_format_spans(r["spans"]))
     return "\n".join(L) + "\n"
 
 
@@ -740,6 +906,71 @@ def _format_gpu(g, w):
         if pr_["fence"]["n"]:
             L.append(f"    sync-file exports (kFenceSubmit): n={pr_['fence']['n']}  p50={_f(pr_['fence']['p50_us'])} us  "
                      f"max={_f(pr_['fence']['max_us'])} us")
+    return L
+
+
+def _format_spans(g):
+    """Section 7: every submission's span on the GPU (analyze_spans), as lines."""
+    L = ["7. EVERY SUBMISSION ON THE GPU (kSubmitGpuSeen, kSubmitGpuBegin, kSubmitGpuEnd of each submission to the queue, on the CPU's "
+         "clock; a span runs from the moment the GPU was free to start the submission, its waits passed and the work before it done, "
+         "to its last command)"]
+    sb = g["submits"]
+    L.append(f"  submissions to the queue in the window: {sb['n']}; with a span: {sb['with_span']}; without one: {sb['without_span']} "
+             f"(none should lack one: a full ring, or a span still being read at the end); span marks without their pair: {sb['unpaired']}")
+    L.append(f"  GPU busy by the union of the submissions' spans: {_f(g['busy_us'])} us = {g['busy_pct']:.1f} % of the window "
+             "(section 6's screens are inside them)")
+    gp = g["gaps"]
+    if gp["n"] == 0:
+        L.append("  idle gaps between the spans: none in the window")
+    else:
+        L.append(f"  idle gaps between the spans: n={gp['n']}  total {_f(gp['total_us'])} us = {gp['pct']:.1f} % of the window; "
+                 f"gap p50={_f(gp['sizes']['p50'])} us  p95={_f(gp['sizes']['p95'])} us  max={_f(gp['sizes']['max'])} us")
+    pf = gp["per_frame"]
+    if pf["n"]:
+        L.append(f"  idle per game frame (the gaps inside it): p50={_f(pf['p50'])} us  p95={_f(pf['p95'])} us  max={_f(pf['max'])} us  "
+                 f"({pf['n']} frames)")
+    else:
+        L.append("  idle per game frame: absent (no frame marks in the window)")
+    L.append("  gap sizes:")
+    for label, n, us in gp["hist"]:
+        L.append(f"    {label:>11} {n:>7} gaps {_f(us):>10} us")
+    e = g["enders"]
+    total = gp["total_us"] or 1.0
+    L.append("  what ended each gap, by the submission whose span began after it (a gap is put with that submission):")
+    for key, label in (("waited", "already submitted before the gap began (it waited: a semaphore at its start, or the queue)"),
+                       ("not_waited", "submitted after the gap began (the GPU had nothing to run)"),
+                       ("unknown", "no kGpuSubmit mark for it")):
+        n, us = e[key]
+        L.append(f"    {label}: {n} gaps, {_f(us)} us = {100.0 * us / total:.1f} % of the idle time")
+    if e["waited"][0]:
+        L.append(f"    of the time of the gaps that waited, {_f(e['held_us'])} us lies between the GPU seeing the submission "
+                 "(kSubmitGpuSeen) and its start (kSubmitGpuBegin): held at its own start")
+    for key, label in (("by_presenter", "the presenter's composition"), ("by_renderer", "a renderer submission")):
+        n, us = e[key]
+        L.append(f"    ended by {label}: {n} gaps, {_f(us)} us = {100.0 * us / total:.1f} % of the idle time")
+    o = g["owners"]
+    L.append(f"  time inside the spans: the presenter's composition {_f(o['presenter_us'])} us = {o['presenter_pct']:.1f} % of the "
+             f"window; the renderer's submissions {_f(o['renderer_us'])} us = {o['renderer_pct']:.1f} % (a submission is the presenter's "
+             "when its value is a kPresentSubmit's)")
+    p = g["presenter"]
+    if p["spans"]["n"] == 0:
+        L.append("  the presenter's composition on the GPU: no span in the window")
+    else:
+        L.append(f"  the presenter's composition on the GPU: per submission p50={_f(p['spans']['p50'])} us  p95={_f(p['spans']['p95'])} us  "
+                 f"max={_f(p['spans']['max'])} us (n={p['spans']['n']}); per game frame p50={_f(p['per_frame']['p50'])} us  "
+                 f"p95={_f(p['per_frame']['p95'])} us ({p['per_frame']['n']} frames)")
+    for key, label in (("renderer", "the renderer's"), ("presenter", "the presenter's")):
+        w = g["start_wait"][key]
+        if w["n"]:
+            L.append(f"  wait at the start (kSubmitGpuBegin - kSubmitGpuSeen), {label}: n={w['n']}  p50={_f(w['p50'])} us  "
+                     f"p95={_f(w['p95'])} us  max={_f(w['max'])} us")
+    c = g["screen_check"]
+    if c["n"] == 0:
+        L.append("  screens with a begin and its carrier's span: none in the window")
+    else:
+        L.append(f"  screens whose begin lies inside the span of the submission kGpuBeginSubmit names: {c['inside']} of {c['n']}; "
+                 f"whose end lies inside the span of the one kGpuEndSubmit names: {c['end_inside']} of {c['end_n']} "
+                 "(a screen's pairing in section 6 is right when these are all)")
     return L
 
 
