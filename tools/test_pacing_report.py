@@ -408,5 +408,238 @@ class CliTests(unittest.TestCase):
         self.assertNotEqual(rc, 0)
 
 
+# ---- the GPU's timeline (0067) ------------------------------------------------------------------------------------------
+
+GPU_SUBMIT, SUBMIT_US, GPU_BEGIN, GPU_END, PACE_IN, PACE_OUT = 64, 65, 66, 67, 68, 69
+PRESENT_SUBMIT, PRESENT_WAIT, PQ_IN, PQ_HELD, PQ_OUT, FENCE_SUBMIT, BEGIN_SUBMIT, END_SUBMIT = 70, 71, 72, 73, 74, 75, 76, 77
+MS = 1_000_000
+
+
+def ms(x):
+    return BASE + int(round(x * MS))
+
+
+def screen(seq, submit, begin, end, us=100, carry=True):
+    """The marks of one renderer screen: its submission (the time the call returned and how long it took, us) and its GPU begin
+    and end (times in ms since BASE). With `carry`, the marks that name the submission that carried each."""
+    e = [(ms(submit), GPU_SUBMIT, seq), (ms(submit), SUBMIT_US, us), (ms(begin), GPU_BEGIN, seq), (ms(end), GPU_END, seq)]
+    if carry:
+        e += [(ms(begin), BEGIN_SUBMIT, seq), (ms(end), END_SUBMIT, seq)]
+    return e
+
+
+def gpu_scenario(carry=True):
+    """Four screens: the GPU idle 2.0 ms between A and B (B was submitted before A ended: a stall), 2.3 ms between B and C (C was
+    submitted when the GPU was idle and began 0.3 ms after) and 6.0 ms between C and D (D was submitted during the gap and began 3 ms
+    after). Game frames at 0, 20 and 40 ms."""
+    e = []
+    e += screen(1, 0.0, 0.2, 10.0, carry=carry)
+    e += screen(2, 9.0, 12.0, 18.0, carry=carry)
+    e += screen(3, 20.0, 20.3, 30.0, carry=carry)
+    e += screen(4, 33.0, 36.0, 40.0, carry=carry)
+    e += [(ms(t), SWAP_APPLIED, 0) for t in (0.0, 20.0, 40.0)]
+    return sorted(e, key=lambda x: x[0])
+
+
+class GpuAbsentTests(unittest.TestCase):
+    def test_an_old_trace_has_no_gpu_section_and_the_same_absent_list(self):
+        r = pr.analyze(grid_trace(MIX), from_s=0.0)
+        self.assertIsNone(r["gpu"])
+        text = pr.format_report(r)
+        self.assertNotIn("THE GPU'S TIMELINE", text)
+        self.assertNotIn("kGpu", text)
+        self.assertNotIn("kPace", text)
+        # the absent list is the one of the 63 kinds of before
+        line = [x for x in text.splitlines() if x.startswith("  kinds absent from the file:")][0]
+        listed = line.split(": ", 1)[1].split(", ")
+        self.assertEqual(len(listed), len(set(listed)))
+        self.assertTrue(all(pr.K[n] <= 63 for n in listed))
+        self.assertIn("kGuestSleepFrom", listed)
+
+    def test_the_sections_are_the_five_of_before(self):
+        text = pr.format_report(pr.analyze(grid_trace(MIX), from_s=0.0))
+        heads = [x[:2] for x in text.splitlines() if len(x) > 2 and x[0].isdigit() and x[1] == "."]
+        self.assertEqual(heads, ["1.", "2.", "3.", "4.", "5."])
+
+    def test_a_trace_with_the_new_kinds_lists_them_in_its_counts(self):
+        text = pr.format_report(pr.analyze(grid_trace(MIX, extras=screen(1, 1.0, 1.5, 3.0)), from_s=0.0))
+        self.assertIn("kGpuBegin", text)
+        self.assertIn("THE GPU'S TIMELINE", text)
+
+
+class GpuBusyAndGapsTests(unittest.TestCase):
+    def setUp(self):
+        self.r = pr.analyze(gpu_scenario(), from_s=0.0)
+        self.g = self.r["gpu"]
+
+    def test_screens_busy_time_and_its_share(self):
+        self.assertEqual(self.g["screens"], 4)
+        self.assertEqual(self.g["unpaired"], 0)
+        # 9.8 + 6.0 + 9.7 + 4.0 ms of the 40 ms window
+        self.assertAlmostEqual(self.g["busy_us"], 29500.0, places=0)
+        self.assertAlmostEqual(self.g["busy_pct"], 100.0 * 29.5 / 40.0, places=1)
+
+    def test_overlapping_screens_are_one_busy_interval(self):
+        e = screen(1, 0.0, 1.0, 5.0) + screen(2, 0.5, 4.0, 9.0) + [(ms(0), SWAP_APPLIED, 0), (ms(10), SWAP_APPLIED, 0)]
+        g = pr.analyze(sorted(e), from_s=0.0)["gpu"]
+        self.assertAlmostEqual(g["busy_us"], 8000.0, places=0)  # 1..9 ms, not 4 + 5
+        self.assertEqual(g["gaps"]["n"], 0)
+
+    def test_the_gaps_and_their_size_histogram(self):
+        gaps = self.g["gaps"]
+        self.assertEqual(gaps["n"], 3)
+        self.assertAlmostEqual(gaps["total_us"], 10300.0, places=0)
+        self.assertAlmostEqual(gaps["pct"], 100.0 * 10.3 / 40.0, places=1)
+        hist = {label: (n, us) for label, n, us in gaps["hist"]}
+        self.assertEqual(sum(n for n, _ in hist.values()), 3)
+        self.assertEqual(hist["2-5 ms"][0], 2)
+        self.assertEqual(hist["5-10 ms"][0], 1)
+        self.assertAlmostEqual(hist["5-10 ms"][1], 6000.0, places=0)
+        self.assertEqual(hist["< 0.1 ms"][0], 0)
+
+    def test_idle_time_per_game_frame(self):
+        pf = self.g["idle_per_frame"]
+        self.assertEqual(pf["n"], 2)
+        # frame 0..20 ms: 4.0 ms of gap (2.0 before B, and 2.0 of the 2.3 before C); 20..40: 0.3 + 6.0
+        self.assertAlmostEqual(pf["p50"], 5150.0, places=0)
+        self.assertAlmostEqual(pf["max"], 6300.0, places=0)
+
+    def test_the_report_names_the_numbers(self):
+        text = pr.format_report(self.r)
+        self.assertIn("6. THE GPU'S TIMELINE", text)
+        self.assertIn("idle gaps", text)
+        self.assertIn("2-5 ms", text)
+
+
+class GpuGapCauseTests(unittest.TestCase):
+    def check(self, carry):
+        c = pr.analyze(gpu_scenario(carry), from_s=0.0)["gpu"]["gaps"]["causes"]
+        self.assertEqual(c["stalled"][0], 1)  # B was submitted before the gap began, and did not start for 2 ms
+        self.assertAlmostEqual(c["stalled"][1], 2000.0, places=0)
+        self.assertEqual(c["nothing_submitted"][0], 1)  # C: the GPU had nothing, and began within 0.5 ms of its submission
+        self.assertAlmostEqual(c["nothing_submitted"][1], 2300.0, places=0)
+        self.assertEqual(c["other"][0], 1)  # D: submitted during the gap but begun 3 ms later
+        self.assertAlmostEqual(c["other"][1], 6000.0, places=0)
+
+    def test_with_the_submission_each_begin_names(self):
+        self.check(True)
+
+    def test_without_them_by_the_times(self):
+        self.check(False)
+
+    def test_the_causes_say_what_they_are_in_the_report(self):
+        text = pr.format_report(pr.analyze(gpu_scenario(), from_s=0.0))
+        self.assertIn("nothing submitted yet", text)
+        self.assertIn("already submitted, not started", text)
+        self.assertIn("other", text)
+
+
+class GpuSubmissionLatencyTests(unittest.TestCase):
+    def test_from_the_call_that_returned_to_the_begin(self):
+        lat = pr.analyze(gpu_scenario(), from_s=0.0)["gpu"]["latency"]
+        self.assertEqual(lat["n"], 4)
+        self.assertAlmostEqual(lat["p50_us"], 1650.0, places=0)  # 200, 300, 3000, 3000
+        self.assertAlmostEqual(lat["max_us"], 3000.0, places=0)
+        self.assertEqual(lat["before_submit"], 0)
+
+    def test_a_begin_before_its_submission_began_is_counted_and_said(self):
+        # the begin 2 ms before the call that carried it was even made: the conversion is off by more than that
+        e = screen(1, 10.0, 7.0, 12.0, us=500) + [(ms(0), SWAP_APPLIED, 0), (ms(20), SWAP_APPLIED, 0)]
+        r = pr.analyze(sorted(e), from_s=0.0)
+        lat = r["gpu"]["latency"]
+        self.assertEqual(lat["before_submit"], 1)
+        self.assertAlmostEqual(lat["worst_before_us"], 2500.0, places=0)  # (the call began 0.5 ms before it returned)
+        self.assertIn("BEFORE ITS SUBMISSION", pr.format_report(r))
+
+    def test_submit_calls_and_their_time(self):
+        s = pr.analyze(gpu_scenario(), from_s=0.0)["gpu"]["submits"]
+        self.assertEqual(s["n"], 4)
+        self.assertEqual(s["us"]["p50"], 100)
+
+
+class GpuPaceTests(unittest.TestCase):
+    def test_the_gpu_state_during_the_renderers_waits(self):
+        e = gpu_scenario() + [
+            (ms(10.5), PACE_IN, 2), (ms(11.5), PACE_OUT, 2),  # inside the gap before B: the GPU is idle
+            (ms(22.0), PACE_IN, 3), (ms(25.0), PACE_OUT, 3),  # inside C: the GPU is busy
+        ]
+        r = pr.analyze(sorted(e), from_s=0.0)
+        p = r["gpu"]["pace"]
+        self.assertEqual(p["n"], 2)
+        self.assertAlmostEqual(p["sum_us"], 4000.0, places=0)
+        self.assertAlmostEqual(p["idle_us"], 1000.0, places=0)
+        self.assertAlmostEqual(p["idle_pct"], 25.0, places=1)
+        self.assertEqual(p["mostly_idle"], 1)
+        self.assertIn("the GPU was idle for 25.0 % of it", pr.format_report(r))
+
+    def test_the_awaited_submission_is_looked_up_by_its_value(self):
+        e = gpu_scenario() + [(ms(10.5), PACE_IN, 2), (ms(11.5), PACE_OUT, 2)]
+        p = pr.analyze(sorted(e), from_s=0.0)["gpu"]["pace"]
+        # value 2 was submitted at 9.0 ms: the wait began 1.5 ms after it and ended 2.5 ms after it
+        self.assertAlmostEqual(p["since_submit_in"]["p50_us"], 1500.0, places=0)
+        self.assertAlmostEqual(p["since_submit_out"]["p50_us"], 2500.0, places=0)
+
+    def test_an_unclosed_wait_is_not_counted(self):
+        e = gpu_scenario() + [(ms(10.5), PACE_IN, 2)]
+        self.assertEqual(pr.analyze(sorted(e), from_s=0.0)["gpu"]["pace"]["n"], 0)
+
+    def test_no_waits_is_said(self):
+        text = pr.format_report(pr.analyze(gpu_scenario(), from_s=0.0))
+        self.assertIn("kPaceIn/kPaceOut: absent", text)
+
+
+class GpuPresenterTests(unittest.TestCase):
+    def test_the_presenters_submissions_waits_and_hold_of_the_queue(self):
+        e = gpu_scenario() + [
+            (ms(11.0), PRESENT_WAIT, 1), (ms(11.0), PRESENT_SUBMIT, 5),  # a composition, in the gap before B
+            (ms(30.0), PQ_IN, 7), (ms(30.5), PQ_HELD, 7), (ms(33.5), PQ_OUT, 7),  # it holds the queue for 3 ms
+        ]
+        p = pr.analyze(sorted(e), from_s=0.0)["gpu"]["presenter"]
+        self.assertEqual(p["submits"], 1)
+        self.assertEqual(p["waits"], 1)
+        self.assertEqual(p["hold"]["n"], 1)
+        self.assertAlmostEqual(p["hold"]["p50_us"], 3000.0, places=0)
+        self.assertAlmostEqual(p["lock_wait"]["p50_us"], 500.0, places=0)
+        # the 3 ms hold lies inside the gap before D (30..36 ms), and the composition was submitted in the one before B
+        self.assertEqual(p["gaps_with_submit"][0], 1)
+        self.assertAlmostEqual(p["hold_in_gaps_us"], 3000.0, places=0)
+
+    def test_no_presenter_marks_is_said(self):
+        text = pr.format_report(pr.analyze(gpu_scenario(), from_s=0.0))
+        self.assertIn("presenter: no kPresentSubmit", text)
+
+
+class GpuWindowTests(unittest.TestCase):
+    def test_gaps_and_busy_are_clipped_to_the_window(self):
+        r = pr.analyze(gpu_scenario(), from_s=0.011, to_s=0.025)  # 11..25 ms
+        g = r["gpu"]
+        # busy: B 12..18 = 6.0, C 20.3..25 = 4.7; gaps: 11..12 (1.0 of the 2.0), 18..20.3 (2.3)
+        self.assertAlmostEqual(g["busy_us"], 10700.0, places=0)
+        self.assertAlmostEqual(g["gaps"]["total_us"], 3300.0, places=0)
+        self.assertEqual(g["gaps"]["n"], 2)
+
+    def test_a_begin_with_no_end_is_unpaired(self):
+        e = gpu_scenario() + [(ms(41.0), GPU_BEGIN, 99)]
+        self.assertEqual(pr.analyze(sorted(e), from_s=0.0)["gpu"]["unpaired"], 1)
+
+
+class GpuCliTests(unittest.TestCase):
+    def test_the_report_of_a_file_and_the_dump_name_the_new_kinds(self):
+        with tempfile.TemporaryDirectory() as d:
+            path = os.path.join(d, "t.bin")
+            with open(path, "wb") as f:
+                f.write(pack(gpu_scenario()))
+            buf = io.StringIO()
+            with redirect_stdout(buf):
+                rc = pr.main([path, "--from-s", "0"])
+            self.assertEqual(rc, 0)
+            self.assertIn("6. THE GPU'S TIMELINE", buf.getvalue())
+            buf = io.StringIO()
+            with redirect_stdout(buf):
+                pr.main([path, "--dump-s", "0", "--dump-len", "0.05"])
+            self.assertIn("kGpuBegin", buf.getvalue())
+            self.assertIn("kGpuSubmit", buf.getvalue())
+
+
 if __name__ == "__main__":
     unittest.main()

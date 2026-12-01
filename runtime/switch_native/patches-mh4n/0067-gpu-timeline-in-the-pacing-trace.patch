@@ -1,0 +1,675 @@
+S7-05 / 0067 (new in this folder; applies after 0066): the pacing trace gets the GPU's own timeline: when each batch of GPU work is submitted, when each renderer screen begins and ends on the GPU, and what the renderer and the presenter wait for.
+What. 14 new kinds of mark in native/include/mh4n/pacing_trace.h, appended after 63 (nothing renumbered), all marked only when MH4N_PACING_TRACE is on:
+  kGpuSubmit 64 / kGpuSubmitUs 65: every submission to the shared queue, as the call returned, and how long it took with the wait for the submit lock in it (core/submit.cpp, SubmitRecorder: the renderer's lists and the presenter's composition both pass there);
+  kGpuBegin 66 / kGpuEnd 67 / kGpuBeginSubmit 76 / kGpuEndSubmit 77: the two timestamps of each renderer screen (the FrameMark Begin and End of 0062), read where HarvestFrames reads them already, marked at their converted CLOCK_MONOTONIC time with MarkAt. The value of Begin and End is the screen's sequence (it pairs them); that of the two others, the timeline value of the submission that carried each, which is the value of one kGpuSubmit;
+  kPaceIn 68 / kPaceOut 69: around the WaitIdle of PaceGpu (native_gpu.cpp); the value is the timeline value it waits for;
+  kPresentSubmit 70 / kPresentWait 71: the presenter's composition (present/compositor.cpp, Compositor::Submit) and each wait it holds on the renderer's timeline;
+  kPresentQueueIn 72 / Held 73 / Out 74: the presenter taking the queue for its signalling submission and vkQueuePresentKHR (swapchain/vk_swapchain.cpp), so that the time it keeps the renderer out of the queue shows; kFenceSubmit 75: the empty submission that exports a sync file (shared/shared_images.cpp).
+  New: gpu/backend/sync/gpu_clock.h and gpu_clock.cpp, GpuClock, a pure class (no Vulkan, no clock of its own); pacing::g_submit_begin_ns, an inline thread_local of pacing_trace.h. tools/pacing_report.py (and its tests) reads them.
+Why (E114, E115). In the village at 3x every game frame lasts 2 or 3 VBlanks and the renderer thread is busy 99.9 % of the time, its waits included. With the CPU 75 % faster (I2) its CPU fell from 30 to 19.6 ms and its wait in PaceGpu grew to 23 ms: the frame rate stayed at 23 fps. With the GPU 33 % faster (I1) it rose to 26.7. The GPU is the limit, and yet its own timestamps say it is busy 64 % of the frame. Either it sits idle between submissions or it does work the timestamps do not cover. The trace had no way to tell them apart, because the GPU's times were only summed (kRenderGpu), never placed in time.
+How. The GPU's ticks are put on CLOCK_MONOTONIC, the clock of every other mark, by GpuClock. Nothing is assumed of the clock but that the counter behind the ticks and the CPU's clock run at one rate: CPU time = tick * period + offset, the period being the one the renderer already uses (Capabilities::timestamp_period, 0062's correction), the offset a constant. Hypothesis, NOT verified: 614.4 MHz = 32 x 19.2 MHz, and 19.2 MHz is the ARM system counter that CLOCK_MONOTONIC reads on Horizon, so the constant is exact. The offset is measured, not taken from that: each frame read gives, for its Begin and for its End, a raw tick and two CPU times that enclose the moment the GPU wrote it (before: the later of when the Begin was recorded and when the call that submitted the work that writes the tick began, which SubmitRecorder leaves in a thread-local, pacing::g_submit_begin_ns, for the on_submit hooks it runs; after: when the frame was seen to have passed), so the offset lies in [before - tick * period, after - tick * period]. The tightest lower bound against the tightest upper bound over all the samples is the bracket, and its middle is the offset. It only narrows. If it closes (the lower bound passes the upper one: the period is a little off and the counter drifts against the clock, or the two clocks are not one) it starts again from the sample that closed it, and counts a restart; the marks are then as good as the bracket since the restart. A counter of fewer valid bits is unwrapped against the last tick. The bracket is logged as "GPU timeline: offset X ns, known within +-Y us over N samples", once after 50 samples (RHI), and at 60 s and at the end beside the GPU clock check of 0062 (HorizonDisplay); above 1 ms it says the marks are coarse. 0062's CpuNs() now reads CLOCK_MONOTONIC by name (pacing::NowNs), the clock of the trace, instead of steady_clock, which is the same clock on Linux and Horizon, so that the marks and the samples cannot be of two clocks.
+Cost. Off (no MH4N_PACING_TRACE): a load and a test at each place, no clock read, no sample. On: one clock read before and after each submission, the samples and the conversion in the harvest the frames have there already, nothing waits for the GPU. The GPU marks need the timestamps (MH4N_GPU_COUNTERS, GpuSpans); without them only the submissions, the waits and the presenter's marks come.
+Reader (tools/pacing_report.py, tools/test_pacing_report.py: 62 cases, 39 of before). Section 6, only in a trace that has one of the new kinds: the busy time (the union of the screens), the idle gaps (per game frame p50/p95, share of the window, a histogram of their sizes), why each gap was idle (nothing submitted yet, already submitted but not started, other: by the submission that each begin names, or by the times when a trace has no such marks), the submission latency (the call that carried a screen's first work, to its begin), a warning when a screen began before its own submission, the renderer's waits for the GPU with the GPU's state during them, and the presenter's submissions, waits and holds of the queue. A trace made before the new kinds reports exactly as before: the four real console traces of E114 and E115 (consola-6 and consola-7's I1, I2 and I3) give byte-identical reports before and after.
+Verified on the PC (Docker, lavapipe; nothing ran on the console):
+  tests/measure_test.cpp: 7 new cases of GpuClock (a counter that shares the CPU's source converts within its bracket, the bracket only narrows, lavapipe's 1 ns tick, a 32-bit counter across its wrap and with junk above its bits, a period 0.05 % off closes the bracket and restarts it, a pair out of order, the log line) were written first and seen to FAIL against a stub (22 cases, 7 failed); with GpuClock 22 of 22 pass (18438 assertions). Two expectations of mine were wrong and were corrected after the code, not the code: an offset outside the first bracket in the "only narrows" case, and ticks asked for more than half a wrap from the last sample in the wrapped case.
+  tools/test_pacing_report.py: 23 new cases on synthetic traces (busy union, gaps and their histogram, per-frame idle, the three causes with and without the submission each begin names, the latency and a begin before its submission, the waits with the GPU's state, the presenter, the window's edges, the CLI) were written first and 22 of 62 failed; with the reader 62 of 62 pass. The reports of the four real console traces are byte-identical before and after (cmp), and an old-style synthetic trace has the same sections, no kind of 64 or more in its counts and the same "kinds absent" list.
+  Batteries (clang 19, libc++, mh4g-s7pc:/w/build-tests, lavapipe), built with 0 warnings: gpu_backend_sync_test 14/14, gpu_backend_core_test 56/56 (1 skipped), gpu_backend_readback_test 14/14, gpu_backend_targets_test 37/37, display_mem_test 18/18, options_test 8/8, env_option_test 5/5, swapchain_test 46/46, present_test 23/23, present_contract_test 8/8. gpu_queue_test 29/30 and gpu_pipeline_test 13/14: the failing cases are queue/guest_pointer_is_withheld_from_the_renderer_thread (an RHI owner-rule check) and pipeline/a_forced_miss_draws_the_same_image_through_the_ubershader_and_the_cache_round_trips (the driver cache leaves no file under lavapipe); E99 and E105 report them failing before this series' latest patches, and they touch nothing 0067 changes, but they were NOT run on a base build here.
+  G1 deterministic, 1700 frames, two runs: svc 083bb72d, ipc 221f8e01, state 3263684a, byte-identical to S6-09b (the runner built with 0 warnings).
+  One PC run (tools/s7_view_pc.sh: G2 to frame 2700, SCALE=3, --render-thread on --screens-zero-copy on, MH4N_GPU_COUNTERS=60, MH4N_PACING_TRACE): exit 0, 221,153 marks (3.4 MB; 22.2 of the new ones per game frame, 82.6 in all). Whole file: kGpuSubmit and kGpuSubmitUs 15080, kGpuBegin, kGpuEnd, kGpuBeginSubmit and kGpuEndSubmit 5345 each, kPaceIn and kPaceOut 748, kPresentSubmit 3188, kPresentWait 3183 (kPresentQueue* and kFenceSubmit come only with a swapchain and a sync file, which the offscreen PC run has not). All 5345 screens pair (no end before its begin), every carrying submission is found among the kGpuSubmit, and no screen begins before the call that carried it returned. The log has "GPU timeline: offset 173729 ns, known within +-195 us over 50 samples" (RHI), and the same at 60 s and at the end with 3602 and 10792 samples, 0 restarts (lavapipe's tick is CLOCK_MONOTONIC in ns, so the true offset is 0: it lies inside the bracket). A call to the queue took p50 2 us, p95 17 us. The GPU there is the CPU: its gaps mean nothing.
+  The series 0001-0067 applies with git apply to a fresh `git archive cd1b36ed mh4n` export (core.autocrlf=false) and gives the volume's tree (only tools/recomp/__pycache__ of the volume differs).
+  The console NRO (runner-nro view, the code of g1rt with the PICA table of 0066: "the link names pica_native_table"): 0 warnings, the symbol and the log strings are in it.
+NOT verified: everything on the console. Whether the GPU's clock and CNTPCT share a source (that is what the bracket will say: a closed bracket, restarts, or a screen that begins before its submission, would say they do not); how wide the bracket is there; what the marks cost on the console; the real timeline of the village. On the PC the GPU is the CPU (lavapipe), so its gaps mean nothing: the run only shows that the marks appear, pair up and sit where they should.
+Section 7: native/include/mh4n/pacing_trace.h (khorne-hub's header) and native/src/gpu/backend/core/submit.cpp, native/src/gpu/backend/shared/shared_images.cpp, native/src/gpu/backend/sync/{CMakeLists.txt,impl.h,sync.h,timestamps.cpp}, native/src/gpu/native/native_gpu.cpp, native/src/present/compositor.cpp and native/src/swapchain/vk_swapchain.cpp are files of khorne-hub's mh4n/ tree; native/src/horizon_display/horizon_display.cpp (0054), gpu/backend/sync/gpu_clock.{h,cpp} and the cases in tests/measure_test.cpp are ours. The tree built from this folder is a MODIFIED version of his material, under GPL-3.0-or-later with the additional terms of section 7 (ADDITIONAL-TERMS in this folder): it is not the official version and it is not made or endorsed by khorne-hub. Checklist: README.md.
+--- a/native/include/mh4n/pacing_trace.h
++++ b/native/include/mh4n/pacing_trace.h
+@@ -89,6 +89,25 @@
+     kGuestIdle = 61,      // the scheduler's thread has no guest thread to run and waits (value: 1 in, 0 out)
+     kGuestSleep = 62,     // a guest thread called SleepThread (value: the time asked for, us)
+     kGuestSleepFrom = 63, // ... from this guest address (its return address, lr)
++    // the GPU's own timeline (S7-05, 0067): when each batch of GPU work is submitted and when it begins and ends on the GPU
++    kGpuSubmit = 64,      // a submission to the shared queue was made, the renderer's or the presenter's composition (value: the low 32
++                          // bits of the timeline value it signals; marked when the call returned)
++    kGpuSubmitUs = 65,    // ... and the time that call took, the wait for the submit lock included (marked with it; value: us)
++    kGpuBegin = 66,       // a renderer screen's work began on the GPU (marked at the GPU's own time converted to CLOCK_MONOTONIC, when
++                          // its timestamps were read, so it comes late in the file; value: the screen's sequence, low 32 bits)
++    kGpuEnd = 67,         // ... and ended (the same sequence pairs them)
++    kPaceIn = 68,         // PaceGpu starts waiting for the GPU (value: the low 32 bits of the timeline value it waits for)
++    kPaceOut = 69,        // ... and is done
++    kPresentSubmit = 70,  // the presenter's composition was submitted (value: the low 32 bits of its timeline value; it is also a
++                          // kGpuSubmit)
++    kPresentWait = 71,    // ... and it waits for this value of the renderer's timeline (value: its low 32 bits; one mark per wait)
++    kPresentQueueIn = 72, // the presenter goes to take the queue for its signal and its present (value: the present id, low 32 bits)
++    kPresentQueueHeld = 73,  // ... it has the queue
++    kPresentQueueOut = 74,   // ... vkQueuePresentKHR returned and the queue is let go
++    kFenceSubmit = 75,    // the empty submission that exports a sync file of the queue's work (value: us it took, the lock's included)
++    kGpuBeginSubmit = 76, // marked with kGpuBegin: the timeline value (low 32 bits) of the submission that carried that Begin, which is
++                          // the value of one kGpuSubmit
++    kGpuEndSubmit = 77,   // ... and with kGpuEnd: the submission that carried the End
+ };
+ 
+ struct Entry {
+@@ -190,6 +209,10 @@
+ // a game frame (MH4N_PASS_TRACE=f<frame>,<n>); 0 before the first frame and on runners without the hooks.
+ inline std::atomic<std::uint32_t> g_game_frame{0};
+ 
++// The CLOCK_MONOTONIC time at which this thread began its last submission to the GPU's queue (core/submit.cpp, SubmitRecorder, when the
++// trace is on; 0 otherwise), for the hooks that run right after it on the same thread: the GPU cannot have run that work before.
++inline thread_local std::uint64_t g_submit_begin_ns = 0;
++
+ inline void Mark(Kind kind, std::uint32_t value = 0) {
+     Trace& t = Trace::Get();
+     if (t.On()) {
+--- a/native/src/gpu/backend/core/submit.cpp
++++ b/native/src/gpu/backend/core/submit.cpp
+@@ -9,6 +9,7 @@
+ #include "gpu/backend/driver_hooks.h"
+ #include "mh4n/assert.h"
+ #include "mh4n/log.h"
++#include "mh4n/pacing_trace.h"
+ 
+ namespace mh4n::gpu::rhi {
+ 
+@@ -274,6 +275,11 @@
+     const ::plume::RenderCommandList** list = lists;
+ 
+     TimelineValue value = 0;
++    // S7-05 (0067): the pacing trace's kGpuSubmit, when the call that hands the work to the queue returned, and how long it took with
++    // the wait for the lock in it (every submission to the shared queue, the presenter's composition's included, passes here)
++    const bool traced = pacing::Trace::Get().On();
++    const u64 submit_begin_ns = traced ? pacing::NowNs() : 0;
++    pacing::g_submit_begin_ns = submit_begin_ns;  // (for the hooks below: the GPU timestamps' bracket)
+     {
+         std::lock_guard submit_lock(backend.submit_mutex);
+         value = ++backend.last_submitted;
+@@ -317,6 +323,11 @@
+         }
+     }
+ 
++    if (traced) {
++        const u64 submit_end_ns = pacing::NowNs();
++        pacing::MarkAt(pacing::kGpuSubmit, static_cast<u32>(value), submit_end_ns);
++        pacing::MarkAt(pacing::kGpuSubmitUs, static_cast<u32>((submit_end_ns - submit_begin_ns) / 1000), submit_end_ns);
++    }
+     {
+         std::lock_guard lock(backend.list_mutex);
+         backend.in_flight_lists.push_back(InFlightList{value, std::move(r.list)});
+--- a/native/src/gpu/backend/shared/shared_images.cpp
++++ b/native/src/gpu/backend/shared/shared_images.cpp
+@@ -15,6 +15,7 @@
+ #include "gpu/backend/core/impl.h"
+ #include "gpu/backend/vulkan_access.h"
+ #include "mh4n/log.h"
++#include "mh4n/pacing_trace.h"
+ 
+ #if defined(__ANDROID__)
+ #include <android/hardware_buffer.h>
+@@ -546,10 +547,14 @@
+     }
+     // An empty submission with the fence: it signals once all the work submitted before it has finished.
+     VkResult result;
++    const u64 submit_begin_ns = pacing::Trace::Get().On() ? pacing::NowNs() : 0;
+     {
+         QueueLock lock(*s.backend);
+         result = vkQueueSubmit(s.handles.queue, 0, nullptr, s.fence);
+     }
++    if (submit_begin_ns != 0) {  // (S7-05, 0067: a submission to the shared queue too)
++        pacing::Mark(pacing::kFenceSubmit, static_cast<u32>((pacing::NowNs() - submit_begin_ns) / 1000));
++    }
+     int fd = -1;
+     if (result == VK_SUCCESS) {
+         VkFenceGetFdInfoKHR info = {};
+--- a/native/src/gpu/backend/sync/CMakeLists.txt
++++ b/native/src/gpu/backend/sync/CMakeLists.txt
+@@ -6,6 +6,7 @@
+ # It keeps its per-backend state in the slot core/impl.h reserves (Backend::Impl::sync) and never edits core/.
+ mh4n_module(
+     SOURCES
++        gpu_clock.cpp
+         pipeline_cache.cpp
+         submit.cpp
+         tick_rate.cpp
+--- /dev/null
++++ b/native/src/gpu/backend/sync/gpu_clock.cpp
+@@ -0,0 +1,92 @@
++// The GPU's timestamps on the CPU's clock (MH4 Genesis S7-05, 0067): see gpu_clock.h.
++#include "gpu/backend/sync/gpu_clock.h"
++
++#include <algorithm>
++#include <cmath>
++
++#include <fmt/format.h>
++
++namespace mh4n::gpu::rhi::sync {
++
++GpuClock::GpuClock(double ns_per_tick, u32 valid_bits)
++    : mask_(valid_bits == 0 ? 0 : (valid_bits >= 64 ? ~u64{0} : (u64{1} << valid_bits) - 1)), period_(ns_per_tick) {}
++
++namespace {
++
++// The step from the tick before to this one, as a signed number of ticks: forward up to half the counter's range, back beyond it.
++double Step(u64 from, u64 to, u64 mask) {
++    const u64 forward = (to - from) & mask;
++    if (forward <= mask / 2) {
++        return static_cast<double>(forward);
++    }
++    return -static_cast<double>((from - to) & mask);
++}
++
++}  // namespace
++
++void GpuClock::Add(u64 raw_tick, u64 not_before_ns, u64 not_after_ns) {
++    if (mask_ == 0) {
++        return;
++    }
++    if (not_after_ns < not_before_ns) {
++        ++rejected_;
++        return;
++    }
++    const u64 raw = raw_tick & mask_;
++    if (samples_ != 0) {
++        const double rel = rel_ticks_ + Step(last_raw_, raw, mask_);
++        const double low = std::max(low_, static_cast<double>(not_before_ns) - rel * period_);
++        const double high = std::min(high_, static_cast<double>(not_after_ns) - rel * period_);
++        if (low <= high) {
++            low_ = low;
++            high_ = high;
++            rel_ticks_ = rel;
++            last_raw_ = raw;
++            ++samples_;
++            return;
++        }
++        ++restarts_;  // the bracket closed: this sample and the ones before it are not of one offset
++    }
++    samples_ = 1;
++    origin_raw_ = raw;
++    last_raw_ = raw;
++    rel_ticks_ = 0.0;
++    low_ = static_cast<double>(not_before_ns);
++    high_ = static_cast<double>(not_after_ns);
++}
++
++u64 GpuClock::ToMonoNs(u64 raw_tick) const {
++    if (samples_ == 0) {
++        return 0;
++    }
++    const double rel = rel_ticks_ + Step(last_raw_, raw_tick & mask_, mask_);
++    const double mono = (low_ + high_) / 2.0 + rel * period_;
++    return mono < 1.0 ? 1 : static_cast<u64>(std::llround(mono));
++}
++
++GpuClock::Bracket GpuClock::Get() const {
++    Bracket b;
++    b.valid = samples_ != 0;
++    b.samples = samples_;
++    b.restarts = restarts_;
++    b.rejected = rejected_;
++    if (b.valid) {
++        // CPU time = (origin_raw + rel) * period + offset, and the middle of the bracket is the CPU time of the origin tick
++        b.offset_ns = (low_ + high_) / 2.0 - static_cast<double>(origin_raw_) * period_;
++        b.half_width_ns = (high_ - low_) / 2.0;
++    }
++    return b;
++}
++
++std::string GpuTimelineLine(const GpuClock::Bracket& b) {
++    if (!b.valid) {
++        return fmt::format("GPU timeline: no samples ({} restarts, {} rejected): the GPU marks are not placed on the CPU's clock",
++                           b.restarts, b.rejected);
++    }
++    return fmt::format("GPU timeline: offset {} ns, known within \xC2\xB1{} us over {} samples{}{}",
++                       static_cast<long long>(std::llround(b.offset_ns)), static_cast<long long>(std::llround(b.half_width_ns / 1000.0)),
++                       b.samples, b.restarts > 0 ? fmt::format(", {} restarts", b.restarts) : std::string(),
++                       b.half_width_ns > 1e6 ? " (more than 1 ms: the GPU marks are coarse)" : "");
++}
++
++}  // namespace mh4n::gpu::rhi::sync
+--- /dev/null
++++ b/native/src/gpu/backend/sync/gpu_clock.h
+@@ -0,0 +1,64 @@
++// The GPU's timestamps on the CPU's clock (MH4 Genesis S7-05, 0067), so that when a batch of GPU work begins and ends can be laid
++// beside the marks of the pacing trace (CLOCK_MONOTONIC). Pure: no Vulkan and no clock of its own.
++//
++// The model. If the counter behind the GPU's timestamps and the CPU's clock come from one source (the console's guess: 614.4 MHz is
++// 32 x 19.2 MHz, the ARM system counter), then the CPU time of a tick is `tick * period + offset` with a CONSTANT offset, and the
++// period is the one the renderer already uses (Capabilities::timestamp_period). That is not assumed: the offset is measured, and
++// what it is known within is reported (and a model that does not hold shows as a bracket that closes and starts again).
++//
++// The bracket. A sample is a raw tick and two CPU times that enclose the moment the GPU wrote it (`not_before_ns`: the work that
++// holds it had not been submitted before; `not_after_ns`: it had been seen to have passed by then). Each bounds the offset between
++// `not_before - tick * period` and `not_after - tick * period`. The offset is in all of them, so the bracket is the tightest lower
++// bound against the tightest upper bound, over every sample, and the offset taken is its middle. It only narrows. When it closes
++// (the lower bound passes the upper one: the period is a little off and the counter drifts against the clock, or the clocks are
++// not one) it starts again from the sample that closed it, and `restarts` counts that.
++//
++// A counter of fewer valid bits is unwrapped against the last tick seen: a step of less than half its range is taken as forward and
++// more as backward, so a gap of less than half a wrap is safe.
++#pragma once
++
++#include <string>
++
++#include "mh4n/types.h"
++
++namespace mh4n::gpu::rhi::sync {
++
++class GpuClock {
++public:
++    // `ns_per_tick`: the period of the ticks given to Add and ToMonoNs. `valid_bits`: the queue family's timestampValidBits (0: no
++    // timestamps; nothing is taken).
++    explicit GpuClock(double ns_per_tick = 1.0, u32 valid_bits = 64);
++
++    // A sample: see above. A pair with not_after < not_before is wrong and is not taken.
++    void Add(u64 raw_tick, u64 not_before_ns, u64 not_after_ns);
++
++    // The CPU time of a tick, with the offset as it is known now; 0 while there is no sample. Never moves the bracket.
++    u64 ToMonoNs(u64 raw_tick) const;
++
++    struct Bracket {
++        bool valid = false;       // at least one sample since the last restart
++        double offset_ns = 0.0;   // CPU time = tick * period + offset_ns (the middle of the bracket)
++        double half_width_ns = 0.0;  // the offset is within this much of it, if the model holds
++        u64 samples = 0;          // since the last restart
++        u64 restarts = 0;
++        u64 rejected = 0;         // pairs with not_after < not_before
++    };
++    Bracket Get() const;
++
++private:
++    u64 mask_ = 0;
++    double period_ = 1.0;
++    u64 samples_ = 0;
++    u64 restarts_ = 0;
++    u64 rejected_ = 0;
++    u64 last_raw_ = 0;
++    u64 origin_raw_ = 0;
++    double rel_ticks_ = 0.0;  // the unwrapped ticks of the last sample, from the first one since the last restart
++    double low_ = 0.0;        // the bracket, as the CPU time of the first sample's tick
++    double high_ = 0.0;
++};
++
++// The log line of a bracket: the offset, how well it is known and over how many samples; it says so when that is over 1 ms.
++std::string GpuTimelineLine(const GpuClock::Bracket& bracket);
++
++}  // namespace mh4n::gpu::rhi::sync
+--- a/native/src/gpu/backend/sync/impl.h
++++ b/native/src/gpu/backend/sync/impl.h
+@@ -28,6 +28,8 @@
+     bool abandoned = false;         // a newer Begin came before the End, or the End's recorder was dropped
+     bool dropped = false;           // the Begin's recorder was dropped: the reset and the write never ran
+     u64 recorded_ns = 0;            // the CPU's time when the Begin was recorded (S7-05: tick_rate.h)
++    u64 begin_submit_ns = 0;        // when the call that submitted the Begin's work began (0067; pacing trace only, 0 otherwise)
++    u64 end_submit_ns = 0;          // ... and the End's
+ };
+ 
+ struct SyncData {
+@@ -51,6 +53,8 @@
+     u64 last_end_ns = 0;
+     u64 total_ns = 0;  // the GPU time of every frame read so far (Backend::FrameGpuTimeTotalNs)
+     sync::TickRate tick_rate;  // made with the queue's timestampValidBits when the timestamps are checked (S7-05)
++    sync::GpuClock gpu_clock;  // the same ticks on the CPU's clock, for the pacing trace only (S7-05, 0067)
++    bool gpu_clock_logged = false;  // the line "GPU timeline: ..." of the first frames
+ };
+ 
+ SyncData& SyncState(Backend::Impl& backend);
+--- a/native/src/gpu/backend/sync/sync.h
++++ b/native/src/gpu/backend/sync/sync.h
+@@ -9,6 +9,7 @@
+ #include <string>
+ 
+ #include "gpu/backend/rhi.h"
++#include "gpu/backend/sync/gpu_clock.h"
+ #include "gpu/backend/sync/tick_rate.h"
+ 
+ namespace mh4n::gpu::rhi::sync {
+@@ -40,6 +41,9 @@
+ TickRateCheck CheckTickRate(Backend& backend);
+ // Frames that hold a query pool at this moment (begun and not yet read, or being read).
+ size_t FramesInFlight(Backend& backend);
++// The bracket of the GPU's ticks on the CPU's clock (gpu_clock.h), which the pacing trace's GPU marks use; invalid (no samples)
++// when the trace is off. Any thread.
++GpuClock::Bracket GpuTimelineBracket(Backend& backend);
+ 
+ // The pipeline-cache blob check as a pure function: "" when the blob's header is a Vulkan pipeline-cache header
+ // of version one for this vendor, device and pipelineCacheUUID, else the reason it is refused.
+--- a/native/src/gpu/backend/sync/timestamps.cpp
++++ b/native/src/gpu/backend/sync/timestamps.cpp
+@@ -11,12 +11,14 @@
+ // S7-05 (0062): each frame read also gives TickRate (tick_rate.h) the raw tick of its Begin and two CPU times around it: when the
+ // Begin was recorded and when its End was seen to have passed. Both are a clock read on the path that records and reads the
+ // frames already: nothing else is read, and nothing waits.
++#include <algorithm>
+ #include <chrono>
+ 
+ #include <fmt/format.h>
+ 
+ #include "gpu/backend/sync/impl.h"
+ #include "mh4n/log.h"
++#include "mh4n/pacing_trace.h"
+ 
+ namespace mh4n::gpu::rhi {
+ 
+@@ -24,9 +26,10 @@
+ 
+ constexpr size_t kSparePools = 8;
+ 
++// CLOCK_MONOTONIC, the clock of the pacing trace (S7-05, 0067; steady_clock on the targets, here by name so that the GPU marks of the
++// trace and these times cannot be of two clocks)
+ u64 CpuNs() {
+-    return static_cast<u64>(
+-        std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now().time_since_epoch()).count());
++    return pacing::NowNs();
+ }
+ 
+ bool TimestampsUsable(Backend::Impl& backend, SyncData& data) {
+@@ -38,6 +41,7 @@
+         vkGetPhysicalDeviceQueueFamilyProperties(backend.physical_device, &count, families.data());
+         const u32 valid_bits = backend.queue_family < count ? families[backend.queue_family].timestampValidBits : 0;
+         data.tick_rate = sync::TickRate(valid_bits);
++        data.gpu_clock = sync::GpuClock(backend.caps.timestamp_period, valid_bits);
+         data.timestamps_usable = valid_bits > 0 && backend.caps.timestamp_period > 0.0f;
+         if (!data.timestamps_usable) {
+             MH4N_LOG(Warning, "RHI", "rhi: the queue family has no timestamps: FrameGpuTimeNs() will be 0");
+@@ -76,7 +80,23 @@
+             const VkResult r = vkGetQueryPoolResults(backend.device->vk, static_cast<::plume::VulkanQueryPool*>(frame.pool.get())->vk,
+                                                      0, 2, sizeof written, written, sizeof(u64), VK_QUERY_RESULT_64_BIT);
+             if (r == VK_SUCCESS) {
+-                data.tick_rate.Add(written[0], frame.recorded_ns, CpuNs());  // (after `completed` was read: the Begin had run)
++                const u64 seen_ns = CpuNs();  // (after `completed` was read: the Begin had run)
++                data.tick_rate.Add(written[0], frame.recorded_ns, seen_ns);
++                if (pacing::Trace::Get().On()) {
++                    // The frame's two ticks on the CPU's clock, marked at those times (0067). Each lies after the call that submitted
++                    // the work that writes it began (or, with no such time, after the Begin was recorded) and before now. The
++                    // bracket gets the Begin and the End before either is converted.
++                    data.gpu_clock.Add(written[0], std::max(frame.recorded_ns, frame.begin_submit_ns), seen_ns);
++                    data.gpu_clock.Add(written[1], std::max(frame.recorded_ns, frame.end_submit_ns), seen_ns);
++                    pacing::MarkAt(pacing::kGpuBegin, static_cast<u32>(frame.id), data.gpu_clock.ToMonoNs(written[0]));
++                    pacing::MarkAt(pacing::kGpuEnd, static_cast<u32>(frame.id), data.gpu_clock.ToMonoNs(written[1]));
++                    pacing::MarkAt(pacing::kGpuBeginSubmit, static_cast<u32>(frame.begin_value), data.gpu_clock.ToMonoNs(written[0]));
++                    pacing::MarkAt(pacing::kGpuEndSubmit, static_cast<u32>(frame.end_value), data.gpu_clock.ToMonoNs(written[1]));
++                    if (!data.gpu_clock_logged && data.gpu_clock.Get().samples >= 50) {
++                        data.gpu_clock_logged = true;
++                        MH4N_LOG(Info, "RHI", "{}", sync::GpuTimelineLine(data.gpu_clock.Get()));
++                    }
++                }
+                 frame.pool->queryResults();
+                 const u64* ticks = frame.pool->getResults();
+                 data.last_begin_ns = ticks[0];
+@@ -123,6 +143,12 @@
+     return check;
+ }
+ 
++GpuClock::Bracket GpuTimelineBracket(Backend& backend) {
++    SyncData& data = SyncState(backend.impl());
++    std::lock_guard lock(data.frame_mutex);
++    return data.gpu_clock.Get();
++}
++
+ size_t FramesInFlight(Backend& backend) {
+     SyncData& data = SyncState(backend.impl());
+     std::lock_guard lock(data.frame_mutex);
+@@ -188,6 +214,7 @@
+                 }
+             } else {
+                 f->begin_value = value;
++                f->begin_submit_ns = pacing::g_submit_begin_ns;  // (0067: the GPU runs the Begin after this)
+             }
+         });
+         return;
+@@ -214,6 +241,7 @@
+             f->abandoned = true;
+         } else {
+             f->end_value = value;
++            f->end_submit_ns = pacing::g_submit_begin_ns;
+         }
+     });
+ }
+--- a/native/src/gpu/native/native_gpu.cpp
++++ b/native/src/gpu/native/native_gpu.cpp
+@@ -4107,7 +4107,9 @@
+             if (backend_->CompletedValue() < oldest) {
+                 const u64 start = NowUs();
+                 const auto wait_start = std::chrono::steady_clock::now();
++                pacing::Mark(pacing::kPaceIn, static_cast<u32>(oldest));  // (S7-05, 0067: what the renderer waits for)
+                 backend_->WaitIdle(oldest);
++                pacing::Mark(pacing::kPaceOut, static_cast<u32>(oldest));
+                 frame_.pace_us += NowUs() - start;
+                 waited |= std::chrono::steady_clock::now() - wait_start > std::chrono::microseconds(500);
+             }
+--- a/native/src/horizon_display/horizon_display.cpp
++++ b/native/src/horizon_display/horizon_display.cpp
+@@ -158,6 +158,13 @@
+     if (s.stats_file != nullptr) {
+         std::fprintf(s.stats_file, "%s\n", line.c_str());
+     }
++    if (pacing::Trace::Get().On()) {  // (S7-05, 0067: the GPU marks of the pacing trace, on the CPU's clock, and how well)
++        const std::string timeline = rhi::sync::GpuTimelineLine(rhi::sync::GpuTimelineBracket(*s.backend));
++        MH4N_LOG(Info, kLog, "{}", timeline);
++        if (s.stats_file != nullptr) {
++            std::fprintf(s.stats_file, "%s\n", timeline.c_str());
++        }
++    }
+ }
+ 
+ void StatsLoop(Runtime* rt, double period_seconds) {
+--- a/native/src/present/compositor.cpp
++++ b/native/src/present/compositor.cpp
+@@ -7,6 +7,7 @@
+ 
+ #include "gpu/backend/targets/upload.h"
+ #include "mh4n/log.h"
++#include "mh4n/pacing_trace.h"
+ #include "present/shader_compile.h"
+ 
+ namespace mh4n::present {
+@@ -466,7 +467,12 @@
+ 
+ rhi::TimelineValue Compositor::Submit(rhi::Recorder&& recorder, ComposeResult&& result) {
+     State& s = *state_;
++    // S7-05 (0067): the pacing trace's view of the presenter's own work on the GPU's queue (kGpuSubmit marks it too, in the backend)
++    for (const rhi::Wait& wait : result.waits) {
++        pacing::Mark(pacing::kPresentWait, static_cast<u32>(wait.value));
++    }
+     const rhi::TimelineValue value = s.backend->Submit(std::move(recorder), result.waits);
++    pacing::Mark(pacing::kPresentSubmit, static_cast<u32>(value));
+     s.last_value = std::max(s.last_value, value);
+     for (ComposeResult::CpuTexture* texture : result.cpu_textures_) {
+         texture->busy_until = value;
+--- a/native/src/swapchain/vk_swapchain.cpp
++++ b/native/src/swapchain/vk_swapchain.cpp
+@@ -13,6 +13,7 @@
+ #include <fmt/format.h>
+ 
+ #include "mh4n/log.h"
++#include "mh4n/pacing_trace.h"
+ #include "swapchain/policy.h"
+ 
+ namespace mh4n::swapchain::detail {
+@@ -326,7 +327,14 @@
+     {
+         // The queue is shared with the renderer thread: both calls under the backend's submit lock. Nothing in this
+         // scope submits through the backend (Backend::Submit takes the same lock).
++        // (S7-05, 0067: the pacing trace's marks of how long the presenter keeps the renderer's queue)
++        pacing::Mark(pacing::kPresentQueueIn, static_cast<u32>(params.present_id));
+         rhi::QueueLock lock(*backend_);
++        pacing::Mark(pacing::kPresentQueueHeld, static_cast<u32>(params.present_id));
++        struct Out {
++            u32 id;
++            ~Out() { pacing::Mark(pacing::kPresentQueueOut, id); }
++        } out{static_cast<u32>(params.present_id)};  // (it ends before `lock` does: declared after it)
+         result = vkQueueSubmit(handles_.queue, 1, &submit, VK_NULL_HANDLE);
+         if (result != VK_SUCCESS) {
+             MH4N_LOG(Error, kLog, "vkQueueSubmit (the present's signal) failed with {}", static_cast<int>(result));
+--- a/native/tests/measure_test.cpp
++++ b/native/tests/measure_test.cpp
+@@ -1,5 +1,6 @@
+ // MH4 Genesis S7-05 (0062): what the console's status line measures with, on the PC and without a device:
+ //   - TickRate: how long a GPU timestamp tick lasts, from synthetic ticks and CPU times;
++//   - GpuClock (0067): a GPU tick on the CPU's clock, with the bracket the offset is known within;
+ //   - host_thread_cpu: the CPU time of another thread, and that no Read uses a thread that has gone;
+ //   - the fields the status line ends with.
+ // The period each device uses (core::TimestampPeriodUsed) is in gpu_backend_core_test.
+@@ -14,12 +15,15 @@
+ #include <thread>
+ #include <vector>
+ 
++#include "gpu/backend/sync/gpu_clock.h"
+ #include "gpu/backend/sync/tick_rate.h"
+ #include "horizon_display/view_fields.h"
+ #include "mh4n/host_thread_cpu.h"
+ 
+ using namespace mh4n;
+ using gpu::rhi::sync::ClockCheckLine;
++using gpu::rhi::sync::GpuClock;
++using gpu::rhi::sync::GpuTimelineLine;
+ using gpu::rhi::sync::TickRate;
+ 
+ namespace {
+@@ -248,6 +252,149 @@
+     CHECK(line.find("using 1.6276, driver says 1.0000") != std::string::npos);
+ }
+ 
++// ---- the GPU's ticks on the CPU's clock (0067) --------------------------------------------------------------------
++
++namespace {
++
++// A GPU whose counter is `offset_ns` behind the CPU's clock and runs at `ns_per_tick`: the tick it writes at CPU time `t`.
++u64 TickAt(u64 t, double ns_per_tick, double offset_ns, u64 mask = ~u64{0}) {
++    return static_cast<u64>((static_cast<double>(t) - offset_ns) / ns_per_tick) & mask;
++}
++
++// Frames every 35 to 55 ms from `start_ns` for `seconds`, as the renderer harvests them: each Begin recorded up to `early_ns`
++// before the GPU wrote it (its tick is the truth at `t`) and seen to have passed up to `late_ns` after it.
++void FeedClock(GpuClock& clock, Random& random, double ns_per_tick, double offset_ns, u64 start_ns, double seconds, u64 early_ns,
++               u64 late_ns, u64 mask = ~u64{0}) {
++    const u64 end_ns = start_ns + static_cast<u64>(seconds * 1e9);
++    for (u64 t = start_ns; t <= end_ns; t += 35 * kMs + random.Below(20 * kMs)) {
++        clock.Add(TickAt(t, ns_per_tick, offset_ns, mask), t - random.Below(early_ns + 1), t + random.Below(late_ns + 1));
++    }
++}
++
++}  // namespace
++
++TEST_CASE("gpu_clock: a counter that shares the CPU's source converts to it, within the bracket it reports") {
++    for (const u64 seed : {1, 2, 3}) {
++        Random random{seed};
++        GpuClock clock(kTegraNs, 64);
++        const double offset = -135792468.0;  // (the GPU's counter began a little after the CPU's)
++        FeedClock(clock, random, kTegraNs, offset, 100 * kSecond, 20.0, 3 * kMs, 4 * kMs);
++        const GpuClock::Bracket b = clock.Get();
++        REQUIRE(b.valid);
++        CHECK(b.restarts == 0);
++        CHECK(b.samples > 300);
++        CHECK(b.half_width_ns > 0.0);
++        CHECK(b.half_width_ns <= 3.5 * kMs);  // (at most the widest span, and many samples narrow it)
++        // the truth is inside the bracket (the period is exact here)
++        CHECK(std::abs(b.offset_ns - offset) <= b.half_width_ns + 1.0);
++        // a tick converts to its CPU time, as close as the bracket says
++        for (const u64 t : {100 * kSecond + 7 * kMs, 105 * kSecond, 119 * kSecond + 3 * kMs}) {
++            const double err = std::abs(static_cast<double>(clock.ToMonoNs(TickAt(t, kTegraNs, offset))) - static_cast<double>(t));
++            CHECK(err <= b.half_width_ns + 2.0);
++        }
++    }
++}
++
++TEST_CASE("gpu_clock: the bracket only narrows, and one sample gives its own span") {
++    GpuClock clock(1.0, 64);
++    CHECK_FALSE(clock.Get().valid);
++    CHECK(clock.ToMonoNs(12345) == 0);
++    clock.Add(5000, 1'000'000, 1'004'000);  // tick 5000 happened between 1.000000 and 1.004000 ms: offset in [995000, 999000]
++    GpuClock::Bracket b = clock.Get();
++    REQUIRE(b.valid);
++    CHECK(b.offset_ns == doctest::Approx(997000.0));
++    CHECK(b.half_width_ns == doctest::Approx(2000.0));
++    CHECK(clock.ToMonoNs(5000) == 1'002'000);
++    CHECK(clock.ToMonoNs(6000) == 1'003'000);  // (1 ns a tick)
++    double width = b.half_width_ns;
++    Random random{4};
++    for (u64 t = 2'000'000; t < 400'000'000; t += 3'000'000 + random.Below(1'000'000)) {
++        clock.Add(t - 998'000, t - random.Below(3'000'000), t + random.Below(3'000'000));  // (the offset stays 998 000, inside the first bracket)
++        const double now = clock.Get().half_width_ns;
++        CHECK(now <= width + 1e-9);
++        width = now;
++    }
++    CHECK(clock.Get().restarts == 0);
++    CHECK(width < 1'600'000.0);
++}
++
++TEST_CASE("gpu_clock: on a GPU whose tick is the CPU's nanosecond (lavapipe) the offset is near 0") {
++    Random random{8};
++    GpuClock clock(1.0, 64);
++    FeedClock(clock, random, 1.0, 0.0, 50 * kSecond, 10.0, 2 * kMs, 2 * kMs);
++    const GpuClock::Bracket b = clock.Get();
++    REQUIRE(b.valid);
++    CHECK(std::abs(b.offset_ns) <= b.half_width_ns + 1.0);
++    CHECK(b.half_width_ns <= 2.0 * kMs);
++}
++
++TEST_CASE("gpu_clock: a counter of fewer bits is unwrapped, across its wrap and with junk above its bits") {
++    Random random{6};
++    const u32 bits = 32;  // 7 s
++    const u64 mask = (u64{1} << bits) - 1;
++    GpuClock clock(kTegraNs, bits);
++    const double offset = 5.0e9;  // a counter 5 s ahead of the CPU's: it wraps within the run
++    FeedClock(clock, random, kTegraNs, offset, 20 * kSecond, 30.0, 2 * kMs, 2 * kMs, mask);
++    const GpuClock::Bracket b = clock.Get();
++    REQUIRE(b.valid);
++    CHECK(b.restarts == 0);
++    CHECK(b.half_width_ns <= 2.0 * kMs);
++    for (const u64 t : {49 * kSecond + 900 * kMs, 49 * kSecond + 500 * kMs, 49 * kSecond}) {  // (the last frames: a step of less than half a wrap)
++        const double err = std::abs(static_cast<double>(clock.ToMonoNs(TickAt(t, kTegraNs, offset, mask))) - static_cast<double>(t));
++        CHECK(err <= b.half_width_ns + 2.0);
++    }
++    GpuClock dirty(kTegraNs, bits);
++    for (u64 t = kSecond, junk = 1; t < 5 * kSecond; t += 50 * kMs, ++junk) {
++        dirty.Add(TickAt(t, kTegraNs, 0.0, mask) | (junk << bits), t - kMs, t + kMs);
++    }
++    CHECK(dirty.Get().restarts == 0);
++    CHECK(dirty.Get().half_width_ns <= kMs + 2.0);
++}
++
++TEST_CASE("gpu_clock: a period a little off makes the bracket close, and it starts again instead of lying") {
++    Random random{2};
++    // the counter really runs 0.05 % faster than the period the clock was given: over 20 s that is 10 ms of drift
++    const double real = kTegraNs / 1.0005;
++    GpuClock clock(kTegraNs, 64);
++    FeedClock(clock, random, real, 1.0e6, 10 * kSecond, 20.0, kMs, kMs);
++    const GpuClock::Bracket b = clock.Get();
++    REQUIRE(b.valid);
++    CHECK(b.restarts >= 1);
++    // after a restart the bracket is of the samples since it, and a tick converts to within a few ms of its time
++    const u64 t = 30 * kSecond - 100 * kMs;
++    const double err = std::abs(static_cast<double>(clock.ToMonoNs(TickAt(t, real, 1.0e6))) - static_cast<double>(t));
++    CHECK(err <= 3.0 * kMs);
++}
++
++TEST_CASE("gpu_clock: a pair out of order is not taken, and a counter without timestamps takes nothing") {
++    GpuClock clock(1.0, 64);
++    clock.Add(10, 2000, 1000);
++    CHECK_FALSE(clock.Get().valid);
++    CHECK(clock.Get().rejected == 1);
++    GpuClock none(1.0, 0);
++    none.Add(10, 1000, 2000);
++    CHECK_FALSE(none.Get().valid);
++    CHECK(none.ToMonoNs(10) == 0);
++}
++
++TEST_CASE("gpu_clock: the line gives the offset, how well it is known and over how many samples, and says so above 1 ms") {
++    GpuClock::Bracket b;
++    b.valid = true;
++    b.offset_ns = -135792468.0;
++    b.half_width_ns = 84'200.0;
++    b.samples = 1180;
++    b.restarts = 2;
++    std::string line = GpuTimelineLine(b);
++    CHECK(line.find("GPU timeline: offset -135792468 ns, known within \xC2\xB1" "84 us over 1180 samples") == 0);
++    CHECK(line.find("2 restarts") != std::string::npos);
++    CHECK(line.find("coarse") == std::string::npos);
++    b.half_width_ns = 1'500'000.0;
++    line = GpuTimelineLine(b);
++    CHECK(line.find("\xC2\xB1" "1500 us") != std::string::npos);
++    CHECK(line.find("coarse") != std::string::npos);
++    CHECK(GpuTimelineLine(GpuClock::Bracket{}).find("GPU timeline: no samples") == 0);
++}
++
+ // ---- the CPU time of another thread -----------------------------------------------------------------------------
+ 
+ TEST_CASE("host_thread_cpu: the milliseconds a frame, and no division by zero") {
