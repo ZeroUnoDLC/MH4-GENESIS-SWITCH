@@ -1,0 +1,272 @@
+S7-05 / 0068 (new in this folder; applies after 0067): the renderer's submission threshold, chosen with an environment variable: MH4N_DRAWS_PER_SUBMIT=N.
+What. The renderer records its draws into one command buffer and submits it at the first draw that breaks the open pass once the recording holds a soft threshold of draws, and at a hard limit whatever it breaks (native_gpu.cpp: SubmitAtPassBreak, EnsureRoom). The two were constants, 256 and 512. The soft one now comes from MH4N_DRAWS_PER_SUBMIT. Without the variable it is 256 and nothing changes, on the PC and on the console; the hard limit stays 512.
+  New: native/include/mh4n/submit_threshold.h (header only), with two pure functions the PC can test: ParseDrawsPerSubmit(const char*), which says what a value means, and HardDrawsPerRecording(soft), max(512, soft). native/tests/submit_threshold_test.cpp (5 cases).
+  Meaning of a value: not set or empty: 256, silent. A decimal integer (digits, an optional '-'): inside 16..512 it is taken as it is; outside it is CLAMPED to 16 or 512 (a negative or a huge number is an integer, outside the range), and a warning says so. Anything else ("abc", "12x", "1.5", " 64", "+64", "0x40") is IGNORED: 256 is used, and a warning says so. A value that is taken and is not 256 is logged at Info: "NativeGpu: the renderer submits every N draws (MH4N_DRAWS_PER_SUBMIT)". The variable is read once (function-local statics, as the file's other variables are) and logged once. Since the hard limit is max(512, soft) and the soft one never passes 512, it stays 512.
+  Not touched: the pass rule (MH4N_SUBMIT_AT_PASS), the rings' check in EnsureRoom, the entry (the console's NRO passes `--env NAME=VALUE` since 0065). tools/s7_view_pc.sh passes MH4N_DRAWS_PER_SUBMIT and MH4N_SUBMIT_AT_PASS to the run.
+Why (E116, E117). On the console, in the village at 3x, the GPU sits idle ~16 ms of each game frame while the renderer records the scene's big GX list (~300 draws, ~22 ms of CPU). The renderer submits only at 256 draws, so the first work of that list reaches the GPU ~19 ms after it starts. E117 showed that the pass rule is not what delays it (MH4N_SUBMIT_AT_PASS=0 changed nothing: it held ~2 draws a frame at 256), and that the threshold itself is left. The test is to submit more often, so that the GPU starts the scene while the renderer goes on recording. The Switch's GPU (NVIDIA Maxwell) is not a tiler, so splitting a pass is cheap, and one submission call costs ~120 us of CPU (E116). The threshold has to be a measurement and not a new constant: the console decides which N is worth its calls.
+How. See What. Only the two constants of native_gpu.cpp become functions (MaxDrawsPerRecording(), MaxDrawsPerRecordingHard()); their callers are the same four places.
+A finding that changes how to use it, from the PC run below: the pass rule holds the submission while the next draws go on in the open pass, from the soft threshold up to the hard limit. At 256 it holds ~0.3 draws a frame in this scene (the whole run), but at 64 it holds ~187 a frame in the window and the submissions stay where they were (5.00 a game frame, both). With MH4N_SUBMIT_AT_PASS=0 too the submissions go up. So a threshold under the number of draws of one pass changes nothing by itself while the pass rule is on, in the PC's scene at least; whether the console's list is one pass is NOT verified.
+Verified on the PC (Docker, lavapipe; nothing ran on the console):
+  tests/submit_threshold_test.cpp was written first, with a stub (the default for every input, a hard limit of 512 always): 4 of 5 cases failed (203 assertions, 135 failed). With the implementation 5 of 5 pass (203 assertions).
+  Batteries (clang 19, libc++, mh4g-s7pc:/w/build-tests, lavapipe), native_gpu.cpp rebuilt with 0 warnings: submit_threshold_test 5/5, env_option_test 5/5, display_mem_test 18/18, gpu_backend_core_test 56/56 (1 skipped), gpu_backend_sync_test 14/14, gpu_backend_readback_test 14/14, gpu_backend_targets_test 37/37, measure_test 22/22, options_test 8/8, present_test 23/23, present_contract_test 8/8, swapchain_test 46/46, runtime_test 30/30. gpu_queue_test 29/30 and gpu_pipeline_test 13/14: the two that were failing before (queue/guest_pointer_is_withheld_from_the_renderer_thread, pipeline/a_forced_miss_draws_the_same_image_through_the_ubershader_and_the_cache_round_trips). common_test also fails here, in its two subprocess cases ("a failed MH4N_ASSERT logs at Critical and aborts", "MH4N_UNREACHABLE logs and aborts": the test case CRASHED with SIGABRT): it links nothing this patch changes, but it was NOT run on a base build, so whether it failed before is not known.
+  G1 deterministic, 1700 frames, two runs (the runner built with 0 warnings): svc 083bb72d, ipc 221f8e01, state 3263684a, byte-identical to S6-09b.
+  Three runs with tools/s7_view_pc.sh, G2 to frame 2700, SCALE=3, --render-thread on --screens-zero-copy on, MH4N_GPU_COUNTERS=60, the window from game frame 2400 (~290 game frames; the summary of tools/s7_console_summary.sh): all exit 0.
+    default (256):                     5.00 submits a game frame, 23.0 render passes, 19.0 pass begins, 627 draws; the log has no line of the threshold.
+    MH4N_DRAWS_PER_SUBMIT=64:          5.00 submits, 23.0 render passes, 19.0 pass begins; the log says "the renderer submits every 64 draws (MH4N_DRAWS_PER_SUBMIT)"; submits_deferred ~187 draws a game frame in the window (0.3 a frame over the default's whole run).
+    64 and MH4N_SUBMIT_AT_PASS=0:      8.03 submits (+3.0), 26.2 render passes, 22.2 pass begins; submits_deferred 0.
+  Lavapipe's timing means nothing (the GPU is the CPU: 19.0, 19.0 and 16.3 game frames/s); only the counts do.
+  The series 0001-0068 applies with git apply to a fresh `git archive cd1b36ed mh4n` export (core.autocrlf=false) and gives the volume's tree.
+  The console NRO (runner-nro view, the code of g1rt with the PICA table of 0066: "has the PICA table: the link names pica_native_table"): 0 warnings; the variable's name and the log line are in it.
+NOT verified: everything on the console. Whether the village's big list is one pass (then a threshold under its size changes nothing without MH4N_SUBMIT_AT_PASS=0); whether submitting every 128, 64 or 32 draws starts the GPU sooner and raises the frame rate; what each submission costs the CPU there beyond the ~120 us of E116; whether a Maxwell GPU pays for the extra pass breaks (it should not: it is not a tiler).
+Section 7: native/src/gpu/native/native_gpu.cpp is a file of khorne-hub's mh4n/ tree; native/include/mh4n/submit_threshold.h and native/tests/submit_threshold_test.cpp are new files of ours. The tree built from this folder is a MODIFIED version of his material, under GPL-3.0-or-later with the additional terms of section 7 (ADDITIONAL-TERMS in this folder): it is not the official version and it is not made or endorsed by khorne-hub. Checklist: README.md.
+--- /dev/null
++++ b/native/include/mh4n/submit_threshold.h
+@@ -0,0 +1,82 @@
++// (MH4 Genesis S7-05, 0068) How many draws the native renderer records before it submits them to the GPU.
++//
++// The renderer (gpu/native/native_gpu.cpp) submits its recording at the first draw that breaks the open pass once it holds
++// "the soft threshold" draws, and at the hard limit whatever it breaks. The soft threshold was the constant 256. On the console, in
++// the village, the scene's list is ~300 draws and ~22 ms of CPU: the GPU idles while it is recorded, because the first work of the
++// list reaches it only at the 256th draw (E116, E117). MH4N_DRAWS_PER_SUBMIT=N makes the threshold a measurement: a smaller N
++// gives the GPU its first work sooner at the price of one more submission call (~120 us measured, E116) for each N draws.
++//
++// What the variable means is decided here, by pure functions the PC can test (tests/submit_threshold_test.cpp):
++//   - not set, or empty: 256, the value before 0068; nothing is said;
++//   - a decimal integer (digits, with an optional '-'): inside 16..512 it is taken as it is; outside, it is CLAMPED to 16 or 512
++//     (a negative or a huge number is still an integer: it is outside the range);
++//   - anything else ("abc", "12x", "1.5", " 64", "+64", "0x40"): IGNORED, 256 is used, and the message says so.
++// A message is given whenever the value is not the default (taken, clamped or ignored), so that a run's log says what it measured;
++// `problem` tells a clamped or ignored one (a warning) from a taken one (information).
++#pragma once
++
++#include <string>
++
++namespace mh4n {
++
++constexpr unsigned kDefaultDrawsPerSubmit = 256;
++constexpr unsigned kMinDrawsPerSubmit = 16;
++constexpr unsigned kMaxDrawsPerSubmit = 512;
++constexpr unsigned kHardDrawsPerRecording = 512;  // the limit before 0068; it grows only if the soft threshold is allowed past it
++
++struct DrawsPerSubmit {
++    unsigned value = kDefaultDrawsPerSubmit;
++    bool problem = false;  // the text was clamped or ignored
++    std::string message;   // empty when the value is the default and nothing was wrong
++};
++
++// `text` is getenv("MH4N_DRAWS_PER_SUBMIT"): nullptr when it is not set.
++inline DrawsPerSubmit ParseDrawsPerSubmit(const char* text) {
++    DrawsPerSubmit out;
++    if (text == nullptr || *text == '\0') {
++        return out;
++    }
++    const std::string name = "MH4N_DRAWS_PER_SUBMIT";
++    const char* p = text;
++    const bool negative = *p == '-';
++    if (negative) {
++        ++p;
++    }
++    bool digits = *p != '\0';
++    unsigned long long n = 0;
++    for (const char* q = p; *q != '\0'; ++q) {
++        if (*q < '0' || *q > '9') {
++            digits = false;
++            break;
++        }
++        if (n <= 1'000'000ULL) {  // past this the number is out of the range anyway: it stops growing, so it cannot wrap
++            n = n * 10 + static_cast<unsigned>(*q - '0');
++        }
++    }
++    if (!digits) {
++        out.problem = true;
++        out.message = name + "='" + text + "' is not an integer: ignored, the renderer submits every " +
++                      std::to_string(kDefaultDrawsPerSubmit) + " draws";
++        return out;
++    }
++    if (negative || n < kMinDrawsPerSubmit || n > kMaxDrawsPerSubmit) {
++        out.value = (negative || n < kMinDrawsPerSubmit) ? kMinDrawsPerSubmit : kMaxDrawsPerSubmit;
++        out.problem = true;
++        out.message = name + "=" + text + " is outside " + std::to_string(kMinDrawsPerSubmit) + ".." +
++                      std::to_string(kMaxDrawsPerSubmit) + ": clamped, the renderer submits every " + std::to_string(out.value) +
++                      " draws";
++        return out;
++    }
++    out.value = static_cast<unsigned>(n);
++    if (out.value != kDefaultDrawsPerSubmit) {
++        out.message = "the renderer submits every " + std::to_string(out.value) + " draws (" + name + ")";
++    }
++    return out;
++}
++
++// The hard limit (a recording is submitted at it whatever the pass): 512, or the soft threshold if that is ever past it.
++inline unsigned HardDrawsPerRecording(unsigned soft) {
++    return soft > kHardDrawsPerRecording ? soft : kHardDrawsPerRecording;
++}
++
++}  // namespace mh4n
+--- a/native/src/gpu/native/native_gpu.cpp
++++ b/native/src/gpu/native/native_gpu.cpp
+@@ -81,6 +81,7 @@
+ #include "gpu/vertex/vertex_loader.h"
+ #include "mh4n/log.h"
+ #include "mh4n/registry.h"
++#include "mh4n/submit_threshold.h"
+ #include "mh4n/host_thread_name.h"
+ 
+ namespace mh4n::gpu::native {
+@@ -156,9 +157,28 @@
+     return kb;
+ }
+ // A recording is submitted after this many draws, at the first draw that does not go on in the open pass (EnsureRoom,
+-// gpu4), and after kMaxDrawsPerRecordingHard whatever it breaks.
+-constexpr u32 kMaxDrawsPerRecording = 256;
+-constexpr u32 kMaxDrawsPerRecordingHard = 512;
++// gpu4), and after MaxDrawsPerRecordingHard() whatever it breaks. 256 unless MH4N_DRAWS_PER_SUBMIT says another (16..512; a value
++// out of the range is clamped, one that is not an integer is ignored: mh4n/submit_threshold.h), read once and logged once when it
++// is not the default (S7-05, 0068: the GPU idles while the renderer records the village's ~300 draws, because the first work of
++// the list is submitted at the 256th).
++u32 MaxDrawsPerRecording() {
++    static const u32 soft = [] {
++        const mh4n::DrawsPerSubmit d = mh4n::ParseDrawsPerSubmit(std::getenv("MH4N_DRAWS_PER_SUBMIT"));
++        if (!d.message.empty()) {
++            if (d.problem) {
++                MH4N_LOG(Warning, kLog, "{}", d.message);
++            } else {
++                MH4N_LOG(Info, kLog, "{}", d.message);
++            }
++        }
++        return static_cast<u32>(d.value);
++    }();
++    return soft;
++}
++u32 MaxDrawsPerRecordingHard() {
++    static const u32 hard = mh4n::HardDrawsPerRecording(MaxDrawsPerRecording());
++    return hard;
++}
+ constexpr u32 kVsUniformAllocation = 2048;  // PicaUniformData (1,616) padded to 1,792, then VertexUniformData (32)
+ 
+ enum class ColorFormat : u32 { RGBA8 = 0, RGB8 = 1, RGB5A1 = 2, RGB565 = 3, RGBA4 = 4 };
+@@ -1870,7 +1890,7 @@
+         u64 ps1_made = 0, ps1_us = 0;  // PS1 style's smaller copies made (Ps1Small) and the time it took (decode, average, upload)
+         u64 ps1_geometry_draws = 0;    // draws with PS1 style's geometry (SetPs1Geometry: affine, snapped)
+         u64 uploads_ahead = 0;  // ... of them, uploaded in the recording's prelude (UploadFace: no pass broken, gpu4)
+-        u64 submits_deferred = 0;  // draws past kMaxDrawsPerRecording that went on in the open pass (SubmitAtPassBreak)
++        u64 submits_deferred = 0;  // draws past MaxDrawsPerRecording() that went on in the open pass (SubmitAtPassBreak)
+         // where the time goes (MH4N_GPU_COUNTERS): the CPU vertex path, submits, write-backs (a wait on the GPU) and loads
+         u64 cpu_gs = 0, cpu_immediate = 0, cpu_refused = 0, cpu_untranslated = 0, cpu_vertices = 0, cpu_us = 0;
+         u64 pass_begins = 0, pace_us = 0;
+@@ -2229,10 +2249,10 @@
+         });
+     }
+ 
+-    // Submits the recording when the rings that hold its data would run out, or when it has kMaxDrawsPerRecordingHard
++    // Submits the recording when the rings that hold its data would run out, or when it has MaxDrawsPerRecordingHard()
+     // draws.
+     void EnsureRoom(u64 vertex_bytes) {
+-        if (rec_ && (draws_in_recording_ >= kMaxDrawsPerRecordingHard ||
++        if (rec_ && (draws_in_recording_ >= MaxDrawsPerRecordingHard() ||
+                      vertex_bytes_in_recording_ + 2 * vertex_bytes > kVertexRingBytes / 2)) {
+             FlushRecording();
+         }
+@@ -2249,18 +2269,18 @@
+     }
+     bool OpenLateOn() const { return OpenLateEnv() && !AbOffFor("openlate") && !AbOffFor("opt101"); }
+ 
+-    // At a draw's start: the recording is submitted once it has kMaxDrawsPerRecording draws, but not while the draw most
++    // At a draw's start: the recording is submitted once it has MaxDrawsPerRecording() draws, but not while the draw most
+     // likely goes on in the open pass (the same colour and depth buffers as the last draw recorded, and that pass still
+     // open): a submission ends the pass, and on a tiler the pass after it loads what the first half stored (the village's
+     // HUD pass at 3x on a wide screen, 4.7 MB stored and loaded again; a scene of more than 256 draws, its depth too,
+-    // gpu4). It waits for the first draw that breaks the pass anyway, up to kMaxDrawsPerRecordingHard (EnsureRoom).
++    // gpu4). It waits for the first draw that breaks the pass anyway, up to MaxDrawsPerRecordingHard() (EnsureRoom).
+     // MH4N_SUBMIT_AT_PASS=0: at the 256th draw, as before.
+     void SubmitAtPassBreak(const pica::PicaState& state) {
+         static const bool on = [] {
+             const char* v = std::getenv("MH4N_SUBMIT_AT_PASS");
+             return v == nullptr || *v != '0';
+         }();
+-        if (!rec_ || draws_in_recording_ < kMaxDrawsPerRecording) {
++        if (!rec_ || draws_in_recording_ < MaxDrawsPerRecording()) {
+             return;
+         }
+         if (on && !AbOffFor("submit") && last_draw_target_.valid) {
+--- /dev/null
++++ b/native/tests/submit_threshold_test.cpp
+@@ -0,0 +1,77 @@
++// mh4n/submit_threshold.h: how many draws the renderer records before it submits (MH4 Genesis S7-05, 0068). MH4N_DRAWS_PER_SUBMIT
++// is read by a pure function, so that the PC can test what a value means. Synthetic data only.
++#include <doctest/doctest.h>
++
++#include <algorithm>
++#include <string>
++
++#include "mh4n/submit_threshold.h"
++
++using mh4n::DrawsPerSubmit;
++using mh4n::HardDrawsPerRecording;
++using mh4n::ParseDrawsPerSubmit;
++
++TEST_CASE("submit_threshold: without the variable the threshold is 256 and nothing is said") {
++    for (const char* text : {static_cast<const char*>(nullptr), "", "256"}) {
++        CAPTURE(text == nullptr ? "(unset)" : text);
++        const DrawsPerSubmit d = ParseDrawsPerSubmit(text);
++        CHECK(d.value == 256);
++        CHECK_FALSE(d.problem);
++        CHECK(d.message.empty());
++    }
++    CHECK(mh4n::kDefaultDrawsPerSubmit == 256);
++}
++
++TEST_CASE("submit_threshold: an integer inside 16..512 is taken as it is and logged once") {
++    for (const unsigned n : {16u, 17u, 32u, 64u, 128u, 255u, 257u, 511u, 512u}) {
++        const std::string text = std::to_string(n);
++        CAPTURE(text);
++        const DrawsPerSubmit d = ParseDrawsPerSubmit(text.c_str());
++        CHECK(d.value == n);
++        CHECK_FALSE(d.problem);
++        CHECK(d.message == "the renderer submits every " + text + " draws (MH4N_DRAWS_PER_SUBMIT)");
++    }
++}
++
++TEST_CASE("submit_threshold: a number outside the range is clamped to it, and the message says so") {
++    struct Case { const char* text; unsigned want; };
++    for (const Case c : {Case{"0", 16}, Case{"1", 16}, Case{"15", 16}, Case{"513", 512}, Case{"1000", 512},
++                         Case{"-5", 16}, Case{"-0", 16}, Case{"007", 16}, Case{"99999999999999999999", 512},
++                         Case{"4294967296", 512}, Case{"4294967295", 512}}) {
++        CAPTURE(c.text);
++        const DrawsPerSubmit d = ParseDrawsPerSubmit(c.text);
++        CHECK(d.value == c.want);
++        CHECK(d.problem);
++        CHECK(d.message.find(std::string("MH4N_DRAWS_PER_SUBMIT=") + c.text) != std::string::npos);
++        CHECK(d.message.find("clamped") != std::string::npos);
++        CHECK(d.message.find("every " + std::to_string(c.want) + " draws") != std::string::npos);
++    }
++}
++
++TEST_CASE("submit_threshold: a value that is not an integer is ignored: 256, with the message") {
++    for (const char* text : {"abc", "12x", "x12", "1.5", "64.0", " 64", "64 ", "0x40", "+64", "-", "+", "1e2", "6 4", "64\n", "\xC3\xA9"}) {
++        CAPTURE(text);
++        const DrawsPerSubmit d = ParseDrawsPerSubmit(text);
++        CHECK(d.value == 256);
++        CHECK(d.problem);
++        CHECK(d.message.find(std::string("MH4N_DRAWS_PER_SUBMIT='") + text + "'") != std::string::npos);
++        CHECK(d.message.find("ignored") != std::string::npos);
++        CHECK(d.message.find("every 256 draws") != std::string::npos);
++    }
++}
++
++TEST_CASE("submit_threshold: the hard limit stays at 512 and never under the soft one") {
++    CHECK(mh4n::kHardDrawsPerRecording == 512);
++    CHECK(mh4n::kMinDrawsPerSubmit == 16);
++    CHECK(mh4n::kMaxDrawsPerSubmit == 512);
++    for (const unsigned soft : {16u, 64u, 256u, 512u}) CHECK(HardDrawsPerRecording(soft) == 512);
++    CHECK(HardDrawsPerRecording(513) == 513);
++    CHECK(HardDrawsPerRecording(5000) == 5000);
++    // whatever the text, the soft threshold the parser gives is inside the range and the hard limit holds it
++    for (const char* text : {static_cast<const char*>(nullptr), "", "1", "16", "256", "512", "9999", "-3", "zzz"}) {
++        const DrawsPerSubmit d = ParseDrawsPerSubmit(text);
++        CHECK(d.value >= mh4n::kMinDrawsPerSubmit);
++        CHECK(d.value <= mh4n::kMaxDrawsPerSubmit);
++        CHECK(HardDrawsPerRecording(d.value) >= d.value);
++    }
++}
