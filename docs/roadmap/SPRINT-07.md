@@ -71,7 +71,7 @@ El híbrido sigue siendo la versión jugable y el NRO de producción, hasta que 
 >        - **la CPU del *renderer* (31 ms, cerca del límite), para llegar a 30 parejos:**
 >          - el [perfil de la PC](../research/s7-05-cpu-renderer.md) propuso cuatro recortes, y el director aprobó los tres primeros (opción A, 1 de diciembre);
 >          - **hechos en la PC (E125):** `0072`–`0074` no cambian la imagen, vienen encendidos por defecto y cada uno tiene un interruptor que lo apaga. En la PC bajan la CPU del hilo un 4–5 %;
->          - **falta la [sesión 14](../testing/s7-05-consola-14.md):** Q1 con los tres encendidos contra Q2 con los tres apagados;
+>          - **la [sesión 14](../testing/s7-05-consola-14.md) se hizo (E126),** con cuatro corridas en orden ABBA. En la consola, los tres recortes devuelven **~0,85 ms de CPU por cuadro** (31,2 → 30,4), menos de lo estimado. Las texturas (`0072`) explican ~0,5 ms. `vtx_us` sube 0,22 ms, por `0073` o `0074`, sin saber cuál. El ritmo y la imagen no cambian;
 >        - **después:** la propuesta 4 si hace falta, y la medida contra el híbrido (S7-06);
 >        - **pedido del director para la interfaz (1 de diciembre):** la pantalla principal ocupando toda la Switch, con las partes importantes de la de abajo superpuestas donde hacen falta, como `onescreen` de 4u-native. Ya figuraba en S7-06. Necesita la tabla de piezas del juego, generada en local y privada, el presentador y la entrada táctil. Se hace cuando el ritmo esté estable;
 >   4. **director, cuando pueda:** escuchar `village_game.wav` en los cuatro lugares de E106;

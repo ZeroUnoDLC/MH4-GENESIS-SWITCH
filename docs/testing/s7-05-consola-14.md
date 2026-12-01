@@ -1,6 +1,6 @@
 # S7-05, sesión de consola 14: tres recortes de CPU del hilo del *renderer*
 
-Estado: **pendiente.** Los parches `0072`, `0073` y `0074` (opción A de [`s7-05-cpu-renderer.md`](../research/s7-05-cpu-renderer.md), aprobada el 1 de diciembre) se probaron sólo en la PC.
+Estado: **hecha el 1 de diciembre ([E126](../EXPERIMENTOS.md)).** Los parches `0072`, `0073` y `0074` (opción A de [`s7-05-cpu-renderer.md`](../research/s7-05-cpu-renderer.md), aprobada el 1 de diciembre) se habían probado sólo en la PC. El resultado está al final, en [Resultado](#resultado).
 
 Una sola pregunta: **¿cuánta CPU del hilo `mh4n-render` devuelven los tres recortes en la aldea a 3×, con la pantalla de abajo a 1×?** Lo que se sabe:
 
@@ -99,6 +99,24 @@ Desde el cuadro 2400 (`tools/s7_console_summary.sh --from 2400 <registro>`), com
 - **Lo que no se sabe todavía:** cuánto rinde cada uno por separado en la consola (esta sesión los mide juntos: encendidos contra apagados). Si hiciera falta, una corrida con un solo interruptor (por ejemplo, sólo `--env MH4N_GX_FAST=0`) la dice. Queda para después, si hay diferencia y hay que saber de quién es.
 
 El agente anota el resultado como el experimento siguiente de [`EXPERIMENTOS.md`](../EXPERIMENTOS.md), con las líneas de contadores de Q1 y Q2 y las de arranque de cada registro.
+
+## Resultado
+
+Se hicieron cuatro corridas en orden ABBA: Q1 y Q2 como dice la guía, y después la repetición, Q2b y Q1b, porque la diferencia era de menos de 1 ms. Cada una tuvo su arranque en frío. Los interruptores andan: Q2 y Q2b traen las tres líneas, y Q1 y Q1b ninguna.
+
+| Desde el cuadro 2400 | Q1 | Q1b | Q2 | Q2b | Encendidos − apagados |
+|---|---|---|---|---|---|
+| `render_cpu`, media de cada segundo | 30,36 | 30,42 | 31,14 | 31,34 | **−0,85 ms** |
+| `render_cpu` p50 / p95 | 30,4 / 31,2 | 30,4 / 31,3 | 31,3 / 31,7 | 31,4 / 32,3 | −0,95 / −0,75 |
+| `tex_us` | 1,99 | 1,99 | 2,35 | 2,38 | −0,37 (−16 %) |
+| `decode_us` | 0,57 | 0,56 | 0,68 | 0,70 | −0,12 |
+| `vtx_us` | 8,40 | 8,44 | 8,16 | 8,23 | **+0,22** |
+| `compose_us` / GPU p50 | 6,68 / 18,4 | 6,66 / 18,3 | 6,63 / 18,4 | 6,66 / 18,4 | ≈ 0 |
+| Cuadros/s | 29,9 | 29,6 | 29,2 | 30,0 | ≈ 0 |
+
+- **Confirma el parche, con menos de lo estimado:** ~0,85 ms de CPU por cuadro, contra los 1,9–2,7 ms que estimaba la nota. Las texturas (`0072`) explican ~0,5 ms.
+- **`vtx_us` sube 0,22 ms con los recortes**, en las dos parejas. Falta saber si es `0073` o `0074`: lo dice una corrida con un solo interruptor.
+- **El ritmo y la imagen no cambian.** El director no vio nada raro. La impresión de que Q1 iba más rápido no se sostiene, porque Q2b, apagada, dio 30,0 cuadros/s.
 
 ## Privacidad (PLAN §18)
 
