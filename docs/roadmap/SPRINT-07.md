@@ -77,7 +77,9 @@ El híbrido sigue siendo la versión jugable y el NRO de producción, hasta que 
 >          - **El estudio en la PC se hizo (E127, [nota](../research/s7-06-onescreen.md)).** La tabla del árbol sirve para el juego del director, así que no hay que generar una propia.
 >          - **La mitad del juego no se activa con nuestra biblioteca de código,** porque no trae la tabla de direcciones de su versión.
 >          - **Faltan tres cosas en Horizon:** que el presentador avise que la pantalla de abajo está escondida, el tacto según el diseño y una forma de traer la pantalla de abajo.
->          - **Falta que el director elija** una de las opciones de la nota;
+>          - **El director eligió B paso a paso** (la pantalla única como 4u-native, con los recortes).
+>          - **Paso 1, hecho en la PC (E128):** `0075` reconoce la versión del juego y traduce las direcciones del puerto, y `0076` agrega el crédito de Heavenfall. G1 no se mueve. En G2, con `MH4U_SINGLE_SCREEN=1`, la lista de «Elegir personaje» pasa arriba. NRO `5d1591dd…`. Falta la [sesión 1](../testing/s7-06-consola-1.md), y que el director decida sobre `bow_aim`, que con `0075` empieza a actuar;
+>          - **después:** el paso 2 (esconder la de abajo y el tacto según el diseño), el 3 (`--onescreen` y el gesto de la esquina) y el 4 (los recortes);
 >   4. **director, cuando pueda:** escuchar `village_game.wav` en los cuatro lugares de E106;
 >   5. abiertos: por qué D1 presentó 58 cuadros por segundo y C2b 20, con las mismas opciones; y la falla de imagen de C2.
 > - **Regla de medición:** el audio y el ritmo se miden sin `--shots`.

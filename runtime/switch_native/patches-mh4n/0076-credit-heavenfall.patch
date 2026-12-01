@@ -1,0 +1,19 @@
+S7-06 / 0076 (new in this folder; applies after 0075): the credits at start name Heavenfall, whose single-screen arrangement of the menus the port uses.
+What. PrintCredits (native/runner/switch_entry.cpp, ours since 0030; it prints to stdout and run.txt before any other line) gets one line more, in the style of the others:
+  credits: the single-screen mode (MH4U_SINGLE_SCREEN) places the menus where Heavenfall's single-screen mode puts them, by popzol and BlitzWOLF (GPL-3.0, https://github.com/popzol/4u-heavenfall-mod-beta), without Heavenfall's changes to the game
+Why. The arrangement of which menu goes where and at what scale (config/onescreen.json, port/src/onescreen_table.h, port/src/onescreen.cpp) is Heavenfall's (Heavenfall Beta by popzol and BlitzWOLF, GPL-3.0, commit 7eebb7a33638), taken by 4u-native "without Heavenfall's changes to the game"; 4u-native's README ("Credits") says it in the words above, and asks for its own credits to be kept as they are (ADDITIONAL-TERMS, a): the line is added, none is changed. Until now no build of ours could use the arrangement (E127: the mode stayed off with our code library); with 0075 it can, so the credit goes in with it (docs/research/s7-06-onescreen.md section 8). The line is printed on every start, whether or not the option is on, like the others. The repository is the one the `source` field of config/onescreen.json names. No legal review: this is our reading of the text, as in the README of this folder.
+How. native/runner/switch_entry.cpp: one Say() in PrintCredits, after the line that names MH4UltimateDC and Azahar and before the one that offers the source. README.md of this folder: the table row of 0076 and a row in the checklist ("Créditos de terceros"); the page "Créditos y licencias" (S7-03) is still pending, as for the others.
+Verified: PrintCredits is in the Horizon entry, which the PC does not build (no test can run it: nothing in it is logic); the line is checked in the NRO (the string is in the binary, and the series applies and compiles with 0 warnings); the PC runner does not print the credits (as before).
+The console NRO (runner-nro view, 0075 and 0076 on top of 0074): 0 compiler warnings; the credit line is a string of the binary (140 589 253 bytes, SHA-256 5d1591dd...).
+NOT verified: the line on the console's screen and in run.txt (the NRO was not run); the future page of credits.
+Section 7: native/runner/switch_entry.cpp is ours (new in 0030), not a file of khorne-hub's. The tree built from this folder is a MODIFIED version of his material, under GPL-3.0-or-later with the additional terms of section 7 (ADDITIONAL-TERMS in this folder): it is not the official version and it is not made or endorsed by khorne-hub. Checklist: README.md.
+--- a/native/runner/switch_entry.cpp
++++ b/native/runner/switch_entry.cpp
+@@ -353,6 +353,7 @@ void PrintCredits() {
+     Say("credits: based on the work of khorne-hub (GPL-3.0-or-later with the additional terms of section 7), official page https://github.com/khorne-hub/4u-native\n");
+     Say("credits: this is a MODIFIED version (ported to Horizon by MH4 Genesis): it is not the official version and it was not made or endorsed by khorne-hub\n");
+     Say("credits: also derived from MH4UltimateDC's native runtime and the Azahar emulator; licenses and terms: LICENSE, ADDITIONAL-TERMS and THIRD_PARTY_NOTICES of the source\n");
++    Say("credits: the single-screen mode (MH4U_SINGLE_SCREEN) places the menus where Heavenfall's single-screen mode puts them, by popzol and BlitzWOLF (GPL-3.0, https://github.com/popzol/4u-heavenfall-mod-beta), without Heavenfall's changes to the game\n");
+     Say("credits: the complete corresponding source of this build is offered with every copy (runtime/switch_native/patches-mh4n/README.md)\n");
+ }
+ }  // namespace

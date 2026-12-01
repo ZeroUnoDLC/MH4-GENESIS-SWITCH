@@ -1,0 +1,705 @@
+S7-06 / 0075 (new in this folder; applies after 0074): when the code library carries no version of the game, the runner takes it from the program it loaded and translates the port's addresses with the port's own map; --game-version KEY|none|auto.
+What. The port's native code (hooks.cpp, onescreen.cpp, gather.cpp, hunt_aids.cpp, weapon_tree.cpp, presence.cpp, swkbd_bridge.cpp) names the game's functions and data by USA v1.3.0's addresses (port/src/game_addr.h, config/port_addresses.txt: 139 distinct ones today). A code library made by 4u-native's tools/build_game.py carries the version it was made for (rc_game_version) and each address in it (rc_port_addr_*), and StartedStep installs that table before the hooks. The library of this project is made from our own C (S1), and so is the code linked into the NRO: neither carries a version nor a table. So on the director's game (EUR v1.1.0, where the code moved by 0x20 to 0x54 bytes in most of the text) every address stayed USA's (a GameAddr with an empty table is "known" and is its own value). Now, in StartedStep (platform_native.cpp), once, before the hooks are installed:
+  - a library that carries its own version, or its own table (rc_port_addr_count > 0), keeps priority and the code runs as before (the library's table, the port's copy of its map for the addresses it lacks, the same two log lines): nothing of this patch acts;
+  - otherwise the version is `--game-version KEY` (a key of config/versions.json: usa_v130, eur_v110, usa_v010, eur_v100); `--game-version none` leaves every address USA v1.3.0's, as before this patch; `auto`, the default, detects it;
+  - detected: the loaded program's id (the exheader's, read by Loader; the update's title id 0004000E00126100 counts as the base game's 0004000000126100, code_patch::ModId's rule) and the size of its text segment (the exheader's) are looked up in a table of the known versions (platform/game_version_pick.h, kKnownVersions: usa_v130 0004000000126300/0xCEC734, eur_v110 0004000000126100/0xCEC784, usa_v010 0004000000126300/0xCEC0C4, eur_v100 0004000000126100/0xCEC0EC), which is config/versions.json's program_id and segments.text[1] (a test compares the two);
+  - the port's addresses then take the port's own copy of that version's map (game_shifts.h, from config/shifts/eur_v110.txt, "31364/31409 listed functions mapped"): the address the tools would have put in the library, by ShiftedAddress and the same SetGameAddresses that already completes a library's table. SetGameAddresses gets a defaulted last parameter, from_map_only, so that an empty table plus a version fills the table from the map; without it nothing changes for any other caller.
+The log, at the start (Info, or Warning when the version is not known), ONE line with the version and why, for every library that carries no version:
+  game version: eur_v110 (the code library has no rc_game_version; the program 0004000000126100 has a text of 0x00CEC784 bytes, as config/versions.json says of eur_v110): 139 of the port's addresses translated with the port's map of eur_v110 (config/shifts)
+  game version: eur_v110 (--game-version eur_v110): 139 of the port's addresses translated with the port's map of eur_v110 (config/shifts)
+  game version: none (--game-version none): the port's addresses stay USA v1.3.0's, as before
+  game version: usa_v130 (...): the port's own addresses, nothing to translate
+  game version: not known (the code library has no rc_game_version and the program 0004000000ABCD00 has a text of 0x00001234 bytes, which no version lists): the port's addresses stay USA v1.3.0's; --game-version KEY (a key of config/versions.json) says it
+  game version: not a version (--game-version eur_v11 is not a version; the ones that exist are usa_v130, eur_v110, usa_v010, eur_v100, and none and auto): the port's addresses stay USA v1.3.0's
+  game version: eur_v100 (...): the port has no address map for it (config/shifts), so the port's addresses stay USA v1.3.0's
+and, only if the map lacks addresses the port names, a second line (Warning) that lists them (USA v1.3.0's): "game version: the map of eur_v110 has no address for N of the port's (USA v1.3.0's: 00102D36 ...): what needs them stays off". Such an address keeps its USA value and GameAddr::Known() says false, as game_addr.h already did for a library that lacks one.
+Why (E127, docs/research/s7-06-onescreen.md section 6.2). The experiment of E127 (G2 to frame 2300, with and without MH4U_SINGLE_SCREEN=1): the 46 shots were identical, no "one screen: on" line, and "effects: uEffect's vtable 00e6b990 holds 00affd04 where 00affcb4 was expected (another version of the game)", "gather everything in one press: off with this code library: it has no function at 005B95B0" in both: the port's addresses were USA's on an EUR game, GameFunctionsKnown() (= !effects_unknown, hooks.cpp:2299) was false, and OneScreen::Frame(ctx, options.single_screen && GameFunctionsKnown(), ...) did nothing. The same came out of the console in session 14 (Q1). Why the program and not something else: it is what the runner already holds and what the code library was matched against (CodeLibrary::Matches checks the loaded text's base, size and CRC-32 against the library's: the runtime does not start otherwise, so the program the version is read from IS the code the library runs); the exheader is the one loaded from the game folder in both runners (the PC's dynamic .so and the NRO's static code come through the same CodeLibrary, and StartedStep runs for both); a program id plus a text size tells apart the four versions config/versions.json lists (the sizes differ in each); nothing is hashed (no game hash is added to this tree), nothing is read from the SD that was not read already, and a code mod that changes the text's size (Heavenfall's) is "not known" and leaves the addresses as before instead of being taken for the base version.
+Does the map cover what the port needs? Checked on config/shifts/eur_v110.txt through game_shifts.h (tests/game_version_pick_test.cpp, "the port's map of EUR v1.1.0 covers the five addresses that one screen needs"): FN_GROUP_CHANGED 00ae655c -> 00ae65b0, FN_PANE_REDRAW 00ae6b78 -> 00ae6bcc, FN_ROOM_MORE 005deb68 -> 005deb90, PROMPT_OWNER 0109cdc8 and SMHLAYOUT_INSTANCE 01057534 (data: they do not move); the effects' render 00affcb4 -> 00affd04 (the address E127's line expected); and all 139 distinct addresses of the port's files (every GameAddr in port/src) have an address in the map: the run's line says 139 of 139 and no second line.
+What becomes effective on the director's game (it is the point, and it changes behaviour: announce it). Before this patch the features of the port that read or call the game by those addresses either did nothing (the effects' check: "the Effects option does nothing"; gather: "off with this code library"; one screen: off) or ran with USA's addresses on EUR's code. After it they use EUR's. By the code's defaults (hooks.cpp Options, no mh4u.ini in the user folder): effects (on: the normal drawing; the check now passes), dlc_flags (on: acts only with the DLC installed; the console's log says "DLC titles: none"), bow_aim (on: acts only with a bow in a hunt) and whatever other hook the options leave on and that reads the game by these addresses (not audited one by one); every other option of the port is off by default and keeps its value: single_screen (MH4U_SINGLE_SCREEN), the gather/QoL ones, hunt aids, quick_items, wide_render. NO default option of the port is changed here.
+How.
+  1. port/src/game_addr.h (khorne-hub's): SetGameAddresses(..., from_map_only = false); with it, an empty library table plus a version is filled from the port's map.
+  2. native/src/platform/game_version_pick.h (new, ours), pure and header-only: kKnownVersions, Inputs, Choose (the decision and its reason), Apply (calls SetGameAddresses and writes the lines).
+  3. native/src/platform/platform_native.cpp (khorne-hub's): the option --game-version KEY|none|auto; StartedStep builds the Inputs from the library (GameVersion(), PortAddresses().size()) and Runtime::Image() (program id, text size), calls Apply and logs its lines; with a library that carries its version the old block runs as it was (re-indented under an else).
+  4. native/tests/game_version_pick_test.cpp (new, ours).
+  The two address tables are separate: mh4n::SetGameAddresses (cpu.h, runtime.cpp) feeds only mh4n::GameAddress, which dsp_dsp.cpp uses for one DATA address (the frame counter, which does not move in any version): it is not touched.
+Verified on the PC (Docker, lavapipe; nothing ran on the console), strict TDD:
+  tests/game_version_pick_test.cpp (14 cases) was written first against a stub (Choose returning an empty choice, Apply installing nothing, an empty table of versions) and seen to FAIL: 14 of 14 cases, 46 of 74 assertions (three REQUIREs stop their case early); with the code 14 of 14 cases, 105 assertions. What it pins down: a library without version and the EUR v1.1.0 program (0004000000126100, text 0xCEC784) gives GameAddress(0x00affcb4) == 0x00affd04 (and back by UsaAddress), the data stays put (00e6b990), the address that falls in a gap of the map is reported and stays unknown (Known() false); the five addresses of one screen (the map covers them: 00ae655c -> 00ae65b0, 00ae6b78 -> 00ae6bcc, 005deb68 -> 005deb90, 0109cdc8 and 01057534 unmoved); the update's title id counts as the base game's; a library with its own version, or with its own table and no version, keeps priority and its installed table is untouched, even against --game-version; an unknown program (and a known program with another text size, and the right size of another program) leaves USA's addresses and says so in one line; USA v1.3.0 is recognised and nothing is translated; --game-version eur_v110 wins over what the program says and over an EUR program told usa_v130; --game-version none keeps today's behaviour (empty table, every address known as USA's); auto is the detection; a key that is not a version names the valid ones; a version with no map (eur_v100) is named and installs nothing; a SYNTHETIC GAME FOLDER (an exheader with EUR v1.1.0's segment sizes and a code.bin of zeros, written to a temp folder) read by Loader::OpenGameFolder gives the program id and text size the detection takes, and the addresses; and the table of versions equals config/versions.json's program ids and text sizes (read beside native/ when it is there).
+  G1 deterministic, 1700 frames, two runs (the runner built from the tree with 0075, the code library as before): svc 083bb72d, ipc 221f8e01, state 3263684a (1 082 146 SVC, 21 threads, 18 933 IPC, 1701 state lines), byte-identical to S6-09b. G1 is --gpu null and --deterministic, and the hooks do not act there, so a moved hash would have meant the translation reached the game's execution: it did not. The run's log has the version line above (139 of 139, no second line).
+  G2 at 3x on the PC (tools/s7_view_pc.sh, the E127 command with SCALE=3, EXTRA_ARGS="--render-thread off --screens-zero-copy off --gpu-bottom-1x on", MH4N_SCREEN_WAIT=1, the playbase user folder and the G2 village input, 2300 frames, a shot of each screen every 100 frames = 22 + 22; Docker, lavapipe, the code library as before; MH4U_SINGLE_SCREEN=1 MH4N_ONESCREEN_TRACE=1 for the run "on"):
+    the log of the run "on": "game version: eur_v110 (the code library has no rc_game_version; the program 0004000000126100 has a text of 0x00CEC784 bytes, as config/versions.json says of eur_v110): 139 of the port's addresses translated with the port's map of eur_v110 (config/shifts)" (no second line: none missing), "effects: the game's particle effects drawn (6 classes)", "one screen: on (327 groups placed by 72 rules)" and "one screen: screens ..." lines. The run without the option has the first two and no "one screen" line. In both, NO "effects: uEffect's vtable 00e6b990 holds 00affd04 where 00affcb4 was expected (another version of the game)" and NO "gather everything in one press: off ... no function at 005B95B0" (E127's two lines). With --game-version none the log has "game version: none (--game-version none): the port's addresses stay USA v1.3.0's, as before" and E127's two lines again, word for word: the A/B of the option.
+    the shots (44 each; compare, counts of differing pixels): option off, twice: 44 of 44 identical (the synchronous configuration is deterministic); option off with the translation (auto) against --game-version none: 44 of 44 identical (the translation alone changes no pixel of G2); option on against option off: 18 identical and 26 different. The 26: the "choose a character" screens (frames 1000 to 1700) and the title's "press A" prompt (800, 900) on both screens, as intended, and from the loading (1800 to 2000) and the village (2100, 2200) the top screen only, 7 135 to 16 167 pixels of 864 000: the diff mask is the animated things only (the felyne next to the fire, the flames, the pennants and the cloth: the animations are a few frames apart, since the screens before the village last a different time with the option on); the bottom screens of the village (the map and the buttons) are identical from frame 2000 on, and the village's static scene is the same. Looking at the shots: with the option on the save list of "choose a character" (three boxes: the saved game's data and two "no data") is on the TOP screen, on the left, whole, and the bottom screen has only the help text and the Accept and Back buttons on black; without the option the list is on the bottom; the title's bottom screen is black with the option (its "press A" is not on it, and the two captures of the top screen show no prompt either: it may blink) and has the prompt without it.
+    The renderer's counters and speed were not measured (this is not a speed test: G2 here is the synchronous PC configuration).
+  The series 0001-0076 applies with git apply to a fresh `git archive cd1b36ed mh4n` export (core.autocrlf=false) and gives the volume's tree.
+  The console NRO (runner-nro view, with the PICA table of 0066; built with 0075 and 0076, 0 compiler warnings in the whole build): 140 589 253 bytes, SHA-256 5d1591dd...: the option --game-version and the lines of the version are in it. Not run on the console.
+NOT verified: everything on the console (that the NRO prints the version line with the director's game and the effects' check passes there; that a version of the director's game other than the one in the tests, v1.1.0 of EUR, is what he runs; the behaviour of the hooks that now get EUR's addresses beyond the village: hunts, rewards, the item box, the quest and menu panels; the cost of the hooks that now run); that every address in the map is RIGHT for the game (the map is the port's, made by tools/version_map.py from both dumps: "233989 branches and code pointers cross-checked"; this patch trusts it); the other versions' maps (usa_v010 has one and is selectable with --game-version; eur_v100 has none); a game folder of a version that is not in config/versions.json (it is left "not known": --game-version KEY says it).
+Section 7: port/src/game_addr.h and native/src/platform/platform_native.cpp are files of khorne-hub's mh4n/ tree (with the additions of our earlier patches); native/src/platform/game_version_pick.h and native/tests/game_version_pick_test.cpp are ours (new here). The tree built from this folder is a MODIFIED version of his material, under GPL-3.0-or-later with the additional terms of section 7 (ADDITIONAL-TERMS in this folder): it is not the official version and it is not made or endorsed by khorne-hub. Checklist: README.md.
+--- /dev/null
++++ b/native/src/platform/game_version_pick.h
+@@ -0,0 +1,208 @@
++// Which version of the game the port's addresses are translated for, when the code library does not say (MH4 Genesis S7-06, 0075).
++//
++// The port's native code (hooks.cpp, onescreen.cpp, gather.cpp...) names the game's functions and data by USA v1.3.0's addresses
++// (game_addr.h). A code library made by 4u-native's tools/build_game.py carries the version it was made for (rc_game_version) and
++// each address in it (rc_port_addr_*), and the runtime installs that table. The library of this project was made from our own C
++// (S1), so it carries neither, and on the director's game (EUR v1.1.0) every address stayed USA's: the effects' check found
++// "uEffect's vtable 00e6b990 holds 00affd04 where 00affcb4 was expected", GameFunctionsKnown() was false and one screen stayed off.
++//
++// What this does, once, at the start of the game (platform_native.cpp's StartedStep), for the dynamic library of the PC runner and
++// for the code linked into the Horizon NRO alike (both come through CodeLibrary, and neither carries a version):
++//   - a library that carries its own version (or its own table) keeps priority, unchanged: nothing here is installed;
++//   - otherwise the version is `--game-version KEY` (a key of config/versions.json; `none` leaves the addresses as they were before
++//     this patch; `auto`, the default, detects it);
++//   - detected, it is the one whose program id and text size match the loaded program's (the exheader's program id, the update's
++//     title id 0004000E... counting as the base game's, and the size of the text segment, which Loader reads from the same
++//     exheader): both are in config/versions.json, and the code library has been checked against that very text by its CRC-32
++//     (CodeLibrary::Matches: the runtime does not start otherwise), so the version cannot be another game's than the code that runs;
++//   - the port's addresses then take the port's own copy of that version's map (game_shifts.h, config/shifts): the same address the
++//     tools would have put in a library, so the same translation game_addr.h already did for a library made before an address was
++//     listed;
++//   - fail-safe: a program no table lists, a key that is not a version, a version the port has no map for: nothing is installed and
++//     every address stays USA v1.3.0's, as before this patch (the effects' own check on the game's memory still keeps what it
++//     guards off); an address the map lacks stays unknown (GameAddr::Known() false, which keeps what needs it off); each case is ONE log
++//     line, with the version and why.
++//
++// Pure and header-only so that the PC tests it (tests/game_version_pick_test.cpp, synthetic data only). It includes the port's
++// game_addr.h, which platform_native.cpp and the tests already see.
++#pragma once
++
++#include <cstddef>
++#include <cstdint>
++#include <cstdio>
++#include <iterator>
++#include <string>
++#include <utility>
++#include <vector>
++
++#include "game_addr.h"
++
++namespace mh4n::platform::gameversion {
++
++enum class Source {
++    Library,   // the code library carries its own version or table: keeps priority
++    Option,    // --game-version KEY
++    Detected,  // the program's id and text size
++    Off,       // --game-version none
++    Unknown,   // not detected, or not a version: nothing is installed
++};
++
++// config/versions.json's program_id and segments.text[1] of each version the port knows (tests/game_version_pick_test.cpp compares
++// this table with that file). `usa_v130` is the port's own addresses: the one with nothing to translate.
++struct KnownVersion {
++    const char* key;
++    std::uint64_t program_id;  // the base game's (the update's title id 0004000E... is mapped to it)
++    std::uint32_t text_size;   // the exheader's text size, bytes
++};
++inline constexpr KnownVersion kKnownVersions[] = {
++    {"usa_v130", 0x0004000000126300ull, 0x00CEC734u},
++    {"eur_v110", 0x0004000000126100ull, 0x00CEC784u},
++    {"usa_v010", 0x0004000000126300ull, 0x00CEC0C4u},
++    {"eur_v100", 0x0004000000126100ull, 0x00CEC0ECu},
++};
++inline constexpr std::size_t kKnownVersionCount = std::size(kKnownVersions);
++
++struct Inputs {
++    std::string option;           // --game-version's value; empty or "auto": detect
++    std::string library_version;  // the code library's rc_game_version, empty when it has none
++    std::size_t library_addresses = 0;  // how many of the port's addresses the library carries (rc_port_addr_count)
++    std::uint64_t program_id = 0;       // the loaded program's (the exheader's)
++    std::uint32_t text_size = 0;        // its text segment's size
++};
++
++struct Choice {
++    Source source = Source::Unknown;
++    std::string key;     // config/versions.json's key to translate for; empty: install nothing
++    std::string reason;  // for the log line
++};
++
++namespace detail {
++
++// The update's title id (0004000E...) is the base game's (0004000000...): code_patch::ModId's rule.
++inline std::uint64_t BaseProgramId(std::uint64_t id) {
++    constexpr std::uint64_t kType = 0x000000ff'00000000ull, kUpdate = 0x0000000e'00000000ull;
++    return (id & kType) == kUpdate ? id & ~kType : id;
++}
++
++inline std::string Hex(std::uint64_t value, int digits) {
++    char text[32];
++    std::snprintf(text, sizeof text, "%0*llX", digits, static_cast<unsigned long long>(value));
++    return text;
++}
++
++inline std::string Keys() {
++    std::string list;
++    for (const KnownVersion& k : kKnownVersions) list += std::string(list.empty() ? "" : ", ") + k.key;
++    return list;
++}
++
++// Does the port have a map of that version (game_shifts.h)?
++inline bool HasMap(const std::string& key) {
++    for (const Port::GameShifts& map : Port::kGameShifts) {
++        if (key == map.key) return true;
++    }
++    return false;
++}
++
++inline bool IsKnownKey(const std::string& key) {
++    for (const KnownVersion& k : kKnownVersions) {
++        if (key == k.key) return true;
++    }
++    return false;
++}
++
++}  // namespace detail
++
++inline Choice Choose(const Inputs& in) {
++    Choice c;
++    const bool given = !in.option.empty() && in.option != "auto";
++    if (!in.library_version.empty() || in.library_addresses != 0) {
++        c.source = Source::Library;
++        c.key = in.library_version;
++        c.reason = in.library_version.empty() ? "the code library brings its own table of the port's addresses"
++                                              : "the code library's own rc_game_version";
++        if (given) c.reason += "; --game-version " + in.option + " is left out, it is for a library that has no version";
++        return c;
++    }
++    if (in.option == "none") {
++        c.source = Source::Off;
++        c.reason = "--game-version none";
++        return c;
++    }
++    if (given) {
++        if (!detail::IsKnownKey(in.option)) {
++            c.source = Source::Unknown;
++            c.reason = "--game-version " + in.option + " is not a version; the ones that exist are " + detail::Keys() +
++                       ", and none and auto";
++            return c;
++        }
++        c.source = Source::Option;
++        c.key = in.option;
++        c.reason = "--game-version " + in.option;
++        return c;
++    }
++    const std::uint64_t program = detail::BaseProgramId(in.program_id);
++    const std::string what = "the program " + detail::Hex(in.program_id, 16) + " has a text of 0x" +
++                             detail::Hex(in.text_size, 8) + " bytes";
++    for (const KnownVersion& k : kKnownVersions) {
++        if (k.program_id == program && k.text_size == in.text_size) {
++            c.source = Source::Detected;
++            c.key = k.key;
++            c.reason = "the code library has no rc_game_version; " + what + ", as config/versions.json says of " + k.key;
++            return c;
++        }
++    }
++    c.source = Source::Unknown;
++    c.reason = "the code library has no rc_game_version and " + what + ", which no version lists";
++    return c;
++}
++
++struct Applied {
++    Choice choice;
++    bool installed = false;          // the port's map of the version was applied
++    std::size_t translated = 0;      // the port's distinct addresses the table now holds
++    std::vector<std::uint32_t> missing;  // USA v1.3.0's addresses of the port's the map has none for (unknown now)
++    std::string line;                // the one line for the log at the start; empty when the library's own table is used
++    std::string missing_line;        // the one line for what the map lacks; empty when nothing
++};
++
++// Decides, installs the table (Port::SetGameAddresses, which also translates every GameAddr) and writes the lines. With a library that
++// carries its own version or table it does nothing: the runtime installs that one, as before.
++inline Applied Apply(const Inputs& in) {
++    Applied a;
++    a.choice = Choose(in);
++    if (a.choice.source == Source::Library) return a;
++
++    const std::string& key = a.choice.key;
++    const bool own = key == "usa_v130";  // the port's addresses are this version's: nothing to translate
++    const bool map = !key.empty() && !own && detail::HasMap(key);
++    std::vector<std::pair<std::uint32_t, std::uint32_t>> from_map;
++    a.missing = Port::SetGameAddresses(nullptr, nullptr, 0, map ? key.c_str() : nullptr, &from_map, true);
++    a.installed = map;
++    a.translated = Port::GameAddressTable().size();
++
++    const std::string stays = "the port's addresses stay USA v1.3.0's";
++    if (a.choice.source == Source::Off) {
++        a.line = "game version: none (" + a.choice.reason + "): " + stays + ", as before";
++    } else if (key.empty()) {
++        const bool bad_key = a.choice.reason.rfind("--game-version", 0) == 0;
++        a.line = std::string("game version: ") + (bad_key ? "not a version" : "not known") + " (" + a.choice.reason + "): " + stays +
++                 (bad_key ? "" : "; --game-version KEY (a key of config/versions.json) says it");
++    } else if (own) {
++        a.line = "game version: " + key + " (" + a.choice.reason + "): the port's own addresses, nothing to translate";
++    } else if (!map) {
++        a.line = "game version: " + key + " (" + a.choice.reason + "): the port has no address map for it (config/shifts), so " + stays;
++    } else {
++        a.line = "game version: " + key + " (" + a.choice.reason + "): " + std::to_string(a.translated) +
++                 " of the port's addresses translated with the port's map of " + key + " (config/shifts)";
++        if (!a.missing.empty()) {
++            a.missing_line = "game version: the map of " + key + " has no address for " + std::to_string(a.missing.size()) +
++                             " of the port's (USA v1.3.0's:";
++            for (const std::uint32_t usa : a.missing) a.missing_line += " " + detail::Hex(usa, 8);
++            a.missing_line += "): what needs them stays off";
++        }
++    }
++    return a;
++}
++
++}  // namespace mh4n::platform::gameversion
+--- a/native/src/platform/platform_native.cpp
++++ b/native/src/platform/platform_native.cpp
+@@ -18,6 +18,7 @@
+ 
+ #include "../common/utf8.h"
+ #include "game_addr.h"
++#include "game_version_pick.h"
+ #include "hooks.h"
+ #include "mh4n/clock.h"
+ #include "mh4n/cpu.h"
+@@ -60,6 +61,12 @@ MH4N_OPTION("runner", "--options", "FILE",
+             "the host's own settings in the layout of mh4u-app.ini ([Section] lines, key = value lines); "
+             "aspect_ratio is the one the hooks read and set");
+ 
++MH4N_OPTION("runner", "--game-version", "KEY|none|auto",
++            "which version of the game the port's addresses are for when the code library does not carry its version "
++            "(rc_game_version): auto, the default, takes it from the program that loaded (its program id and text size); "
++            "a key of config/versions.json such as eur_v110 says it; none leaves them USA v1.3.0's. "
++            "A library that carries its version is not affected");
++
+ // Names of the aspect ratios the hooks may set (the port's Settings::AspectRatio names, as
+ // platform_azahar.cpp lists them).
+ constexpr const char* kAspectRatios[] = {"default", "16:9", "4:3", "21:9", "16:10", "stretch"};
+@@ -627,27 +634,49 @@ void StartedStep(Runtime& runtime) {
+         return;
+     }
+     if (const CodeLibrary* library = runtime.GetCodeHost().Library()) {
+-        // the port's addresses in the library's game version (game_addr.h), before the hooks use them
+-        std::vector<u32> usa, here;
+-        for (const auto& [u, h] : library->PortAddresses()) {
+-            usa.push_back(u);
+-            here.push_back(h);
+-        }
+-        // (a library made by older tools lacks the addresses listed since: the port's copy of its version's map gives
+-        // them, game_addr.h)
+-        std::vector<std::pair<u32, u32>> from_map;
+-        const std::vector<u32> missing = Port::SetGameAddresses(usa.data(), here.data(), static_cast<u32>(usa.size()),
+-                                                                library->GameVersion().c_str(), &from_map);
+-        if (!from_map.empty()) {
+-            std::string list;
+-            for (const auto& [u, h] : from_map) list += fmt::format(" {:08X}>{:08X}", u, h);
+-            MH4N_LOG(Info, kLog, "the code library (made before the port listed them) has no address for {} of the port's "
+-                     "addresses: taken from the port's copy of the {} map (config/shifts):{}", from_map.size(),
+-                     library->GameVersion(), list);
++        // (0075) a library that carries no version nor table (the project's own, made from its C, and the code linked into the NRO)
++        // takes the game's from the program that loaded: platform/game_version_pick.h
++        gameversion::Inputs which;
++        which.option = runtime.GetOptions().GetString("--game-version");
++        which.library_version = library->GameVersion();
++        which.library_addresses = library->PortAddresses().size();
++        if (const ProcessImage* image = runtime.Image()) {
++            which.program_id = image->program_id;
++            which.text_size = image->text_size;
+         }
+-        for (const u32 address : missing) {
+-            MH4N_LOG(Warning, kLog, "the code library has no address for the port's 0x{:08X} (config/port_addresses.txt): "
+-                     "USA v1.3.0's is used", address);
++        const gameversion::Applied picked = gameversion::Apply(which);
++        if (picked.choice.source != gameversion::Source::Library) {
++            if (picked.choice.source == gameversion::Source::Unknown) {
++                MH4N_LOG(Warning, kLog, "{}", picked.line);
++            } else {
++                MH4N_LOG(Info, kLog, "{}", picked.line);
++            }
++            if (!picked.missing_line.empty()) {
++                MH4N_LOG(Warning, kLog, "{}", picked.missing_line);
++            }
++        } else {
++            // the port's addresses in the library's game version (game_addr.h), before the hooks use them
++            std::vector<u32> usa, here;
++            for (const auto& [u, h] : library->PortAddresses()) {
++                usa.push_back(u);
++                here.push_back(h);
++            }
++            // (a library made by older tools lacks the addresses listed since: the port's copy of its version's map gives
++            // them, game_addr.h)
++            std::vector<std::pair<u32, u32>> from_map;
++            const std::vector<u32> missing = Port::SetGameAddresses(usa.data(), here.data(), static_cast<u32>(usa.size()),
++                                                                    library->GameVersion().c_str(), &from_map);
++            if (!from_map.empty()) {
++                std::string list;
++                for (const auto& [u, h] : from_map) list += fmt::format(" {:08X}>{:08X}", u, h);
++                MH4N_LOG(Info, kLog, "the code library (made before the port listed them) has no address for {} of the port's "
++                         "addresses: taken from the port's copy of the {} map (config/shifts):{}", from_map.size(),
++                         library->GameVersion(), list);
++            }
++            for (const u32 address : missing) {
++                MH4N_LOG(Warning, kLog, "the code library has no address for the port's 0x{:08X} (config/port_addresses.txt): "
++                         "USA v1.3.0's is used", address);
++            }
+         }
+         InstallHooks(library->Info());
+     }
+--- /dev/null
++++ b/native/tests/game_version_pick_test.cpp
+@@ -0,0 +1,340 @@
++// platform/game_version_pick.h: which version of the game the port's addresses are translated for when the code library does not
++// say (MH4 Genesis S7-06, 0075). The library of this project was made from our own C, not by 4u-native's tools/build_game.py, so it
++// has no rc_game_version and no rc_port_addr_*; the runner then takes the version from the program it loaded (the exheader's program
++// id and the text segment's size) and translates the port's USA v1.3.0 addresses through the port's own map (game_shifts.h).
++//
++// Synthetic data only: the game folder written here is an exheader of the real segment sizes with a code.bin of zeros. The expected
++// addresses are worked out from config/shifts/eur_v110.txt (the map is the port's, not the game's).
++#include <doctest/doctest.h>
++
++#include <algorithm>
++#include <cstdint>
++#include <cstring>
++#include <filesystem>
++#include <fstream>
++#include <sstream>
++#include <string>
++#include <vector>
++
++#include "mh4n/loader.h"
++#include "platform/game_version_pick.h"
++
++using namespace mh4n;
++namespace gv = mh4n::platform::gameversion;
++
++namespace {
++
++// The addresses the port's files name, as GameAddr objects of this file (the registry is what SetGameAddresses reaches).
++Port::GameAddr k_effect_render{0x00affcb4};  // hooks.cpp: the render of uEffect, uMhEffect and uMhStageEft (the vtable check)
++Port::GameAddr k_effect_vtable{0x00e6b990};  // uEffect's vtable (in the data: it does not move)
++// onescreen.cpp's five:
++Port::GameAddr k_group_changed{0x00ae655c};   // FN_GROUP_CHANGED
++Port::GameAddr k_pane_redraw{0x00ae6b78};     // FN_PANE_REDRAW
++Port::GameAddr k_room_more{0x005deb68};       // FN_ROOM_MORE
++Port::GameAddr k_prompt_owner{0x0109cdc8};    // PROMPT_OWNER (data)
++Port::GameAddr k_layout_instance{0x01057534}; // SMHLAYOUT_INSTANCE (data)
++// An address in a gap of the EUR map (between two listed intervals: the function there has no counterpart).
++Port::GameAddr k_in_a_gap{0x00102d36};
++
++constexpr std::uint64_t kEurProgram = 0x0004000000126100;
++constexpr std::uint32_t kEurText = 0x00CEC784;
++constexpr std::uint64_t kUsaProgram = 0x0004000000126300;
++constexpr std::uint32_t kUsaText = 0x00CEC734;
++
++gv::Inputs Eur() {
++    gv::Inputs in;
++    in.program_id = kEurProgram;
++    in.text_size = kEurText;
++    return in;
++}
++
++}  // namespace
++
++TEST_CASE("game_version_pick: a library without version and an EUR v1.1.0 program: the effects' address is EUR's") {
++    const gv::Applied a = gv::Apply(Eur());
++    CHECK(a.choice.source == gv::Source::Detected);
++    CHECK(a.choice.key == "eur_v110");
++    CHECK(a.installed);
++    // the address the effects check of hooks.cpp expects, and where the render of uEffect is in EUR v1.1.0
++    CHECK(Port::GameAddress(0x00affcb4) == 0x00affd04);
++    CHECK(static_cast<std::uint32_t>(k_effect_render) == 0x00affd04);
++    CHECK(k_effect_render.Known());
++    // the data does not move
++    CHECK(Port::GameAddress(0x00e6b990) == 0x00e6b990);
++    CHECK(static_cast<std::uint32_t>(k_effect_vtable) == 0x00e6b990);
++    CHECK(Port::UsaAddress(0x00affd04) == 0x00affcb4);
++    CHECK(a.translated > 0);
++    // the one this file put in a gap of the map is reported (the runner's own objects, if linked, are all in the map)
++    CHECK(std::find(a.missing.begin(), a.missing.end(), 0x00102d36u) != a.missing.end());
++}
++
++TEST_CASE("game_version_pick: the port's map of EUR v1.1.0 covers the five addresses that one screen needs") {
++    const gv::Applied a = gv::Apply(Eur());
++    REQUIRE(a.choice.key == "eur_v110");
++    for (const Port::GameAddr* known : {&k_group_changed, &k_pane_redraw, &k_room_more, &k_prompt_owner, &k_layout_instance}) {
++        CHECK_MESSAGE(known->Known(), "usa " << std::hex << known->Usa());
++    }
++    CHECK(static_cast<std::uint32_t>(k_group_changed) == 0x00ae65b0);
++    CHECK(static_cast<std::uint32_t>(k_pane_redraw) == 0x00ae6bcc);
++    CHECK(static_cast<std::uint32_t>(k_room_more) == 0x005deb90);
++    CHECK(static_cast<std::uint32_t>(k_prompt_owner) == 0x0109cdc8);
++    CHECK(static_cast<std::uint32_t>(k_layout_instance) == 0x01057534);
++}
++
++TEST_CASE("game_version_pick: the update's title id counts as the base game's") {
++    gv::Inputs in = Eur();
++    in.program_id = 0x0004000E00126100;
++    const gv::Applied a = gv::Apply(in);
++    CHECK(a.choice.source == gv::Source::Detected);
++    CHECK(a.choice.key == "eur_v110");
++    CHECK(Port::GameAddress(0x00affcb4) == 0x00affd04);
++}
++
++TEST_CASE("game_version_pick: a library that carries its own version keeps priority and nothing is installed here") {
++    // a table the library brought (0x1000 > 0x2000), as the runtime installed it
++    const std::uint32_t usa[] = {0x1000}, here[] = {0x2000};
++    Port::SetGameAddresses(usa, here, 1);
++    gv::Inputs in = Eur();
++    in.library_version = "eur_v110";
++    in.library_addresses = 1;
++    const gv::Applied a = gv::Apply(in);
++    CHECK(a.choice.source == gv::Source::Library);
++    CHECK(a.choice.key == "eur_v110");
++    CHECK_FALSE(a.installed);
++    CHECK(Port::GameAddress(0x1000) == 0x2000);       // its table is untouched
++    CHECK(Port::GameAddress(0x00affcb4) == 0x00affcb4);  // and this map was not applied
++    // a table without a version (impossible from the tools, but the table is the library's) is the library's too
++    gv::Inputs table_only = Eur();
++    table_only.library_addresses = 3;
++    CHECK(gv::Choose(table_only).source == gv::Source::Library);
++}
++
++TEST_CASE("game_version_pick: the option --game-version does not move a library that carries its version") {
++    gv::Inputs in = Eur();
++    in.library_version = "eur_v110";
++    in.option = "usa_v130";
++    const gv::Choice c = gv::Choose(in);
++    CHECK(c.source == gv::Source::Library);
++    CHECK(c.key == "eur_v110");
++    CHECK(c.reason.find("--game-version usa_v130") != std::string::npos);  // it says it was left out
++}
++
++TEST_CASE("game_version_pick: an unknown program leaves the addresses as they are, with one line that says so") {
++    gv::Inputs in;
++    in.program_id = 0x0004000000ABCD00;
++    in.text_size = 0x1234;
++    const gv::Applied a = gv::Apply(in);
++    CHECK(a.choice.source == gv::Source::Unknown);
++    CHECK(a.choice.key.empty());
++    CHECK_FALSE(a.installed);
++    CHECK(Port::GameAddress(0x00affcb4) == 0x00affcb4);  // USA v1.3.0's, as today
++    CHECK(a.line.rfind("game version: ", 0) == 0);
++    CHECK(a.line.find("not known") != std::string::npos);
++    CHECK(a.line.find("0004000000ABCD00") != std::string::npos);
++    CHECK(a.line.find("--game-version") != std::string::npos);
++    CHECK(a.line.find('\n') == std::string::npos);
++    // a known program with an unknown size (a build of the game this table does not list)
++    gv::Inputs other_size = Eur();
++    other_size.text_size = kEurText + 0x10;
++    CHECK(gv::Choose(other_size).source == gv::Source::Unknown);
++    // the right size of another program
++    gv::Inputs other_program = Eur();
++    other_program.program_id = 0x0004000000126000;
++    CHECK(gv::Choose(other_program).source == gv::Source::Unknown);
++}
++
++TEST_CASE("game_version_pick: USA v1.3.0 is the port's own addresses: recognised, nothing to translate") {
++    gv::Inputs in;
++    in.program_id = kUsaProgram;
++    in.text_size = kUsaText;
++    const gv::Applied a = gv::Apply(in);
++    CHECK(a.choice.source == gv::Source::Detected);
++    CHECK(a.choice.key == "usa_v130");
++    CHECK_FALSE(a.installed);
++    CHECK(Port::GameAddress(0x00affcb4) == 0x00affcb4);
++    CHECK(k_effect_render.Known());
++    CHECK(a.line.find("usa_v130") != std::string::npos);
++}
++
++TEST_CASE("game_version_pick: --game-version KEY wins over what the program says") {
++    gv::Inputs in;  // a program no table knows
++    in.program_id = 0x0004000000ABCD00;
++    in.text_size = 0x1234;
++    in.option = "eur_v110";
++    const gv::Applied a = gv::Apply(in);
++    CHECK(a.choice.source == gv::Source::Option);
++    CHECK(a.choice.key == "eur_v110");
++    CHECK(Port::GameAddress(0x00affcb4) == 0x00affd04);
++    CHECK(a.line.find("--game-version eur_v110") != std::string::npos);
++    // over an EUR program told to be USA's
++    gv::Inputs usa = Eur();
++    usa.option = "usa_v130";
++    const gv::Applied b = gv::Apply(usa);
++    CHECK(b.choice.source == gv::Source::Option);
++    CHECK(b.choice.key == "usa_v130");
++    CHECK(Port::GameAddress(0x00affcb4) == 0x00affcb4);
++}
++
++TEST_CASE("game_version_pick: --game-version none keeps today's behaviour; auto is the detection") {
++    gv::Inputs in = Eur();
++    in.option = "none";
++    const gv::Applied a = gv::Apply(in);
++    CHECK(a.choice.source == gv::Source::Off);
++    CHECK(a.choice.key.empty());
++    CHECK_FALSE(a.installed);
++    CHECK(Port::GameAddress(0x00affcb4) == 0x00affcb4);
++    CHECK(a.line.find("none") != std::string::npos);
++    CHECK(k_effect_render.Known());  // an empty table: every address reads as USA's, as before this patch
++
++    in.option = "auto";
++    const gv::Applied b = gv::Apply(in);
++    CHECK(b.choice.source == gv::Source::Detected);
++    CHECK(b.choice.key == "eur_v110");
++    CHECK(Port::GameAddress(0x00affcb4) == 0x00affd04);
++}
++
++TEST_CASE("game_version_pick: a key that is not a version says which are, and installs nothing") {
++    gv::Inputs in = Eur();
++    in.option = "eur_v11";
++    const gv::Applied a = gv::Apply(in);
++    CHECK(a.choice.source == gv::Source::Unknown);
++    CHECK_FALSE(a.installed);
++    CHECK(Port::GameAddress(0x00affcb4) == 0x00affcb4);
++    CHECK(a.line.find("eur_v11") != std::string::npos);
++    CHECK(a.line.find("eur_v110") != std::string::npos);
++    CHECK(a.line.find("none") != std::string::npos);
++}
++
++TEST_CASE("game_version_pick: an address the map lacks stays unknown, and one line names it") {
++    const gv::Applied a = gv::Apply(Eur());
++    REQUIRE(a.installed);
++    CHECK_FALSE(k_in_a_gap.Known());
++    CHECK(static_cast<std::uint32_t>(k_in_a_gap) == 0x00102d36);  // USA's value, which is not this version's code
++    CHECK(k_effect_render.Known());
++    REQUIRE(std::find(a.missing.begin(), a.missing.end(), 0x00102d36u) != a.missing.end());
++    CHECK(a.missing_line.rfind("game version: ", 0) == 0);
++    CHECK(a.missing_line.find("00102D36") != std::string::npos);
++    CHECK(a.missing_line.find('\n') == std::string::npos);
++    CHECK(a.line.find('\n') == std::string::npos);
++}
++
++TEST_CASE("game_version_pick: a version the port has no map for is named, and nothing is installed") {
++    gv::Inputs in;
++    in.program_id = kEurProgram;
++    in.text_size = 0x00CEC0EC;  // EUR v1.0.0 (config/versions.json): playable only with the update, and has no map yet
++    const gv::Applied a = gv::Apply(in);
++    CHECK(a.choice.key == "eur_v100");
++    CHECK_FALSE(a.installed);
++    CHECK(Port::GameAddress(0x00affcb4) == 0x00affcb4);
++    CHECK(a.line.find("no address map") != std::string::npos);
++}
++
++namespace {
++
++void Put32(std::vector<std::uint8_t>& b, std::size_t at, std::uint32_t v) {
++    for (int i = 0; i < 4; ++i) b[at + i] = static_cast<std::uint8_t>(v >> (8 * i));
++}
++void Put64(std::vector<std::uint8_t>& b, std::size_t at, std::uint64_t v) {
++    Put32(b, at, static_cast<std::uint32_t>(v));
++    Put32(b, at + 4, static_cast<std::uint32_t>(v >> 32));
++}
++
++// An exheader with the segment sizes of EUR v1.1.0 (config/versions.json) and nothing else of the game.
++std::vector<std::uint8_t> SyntheticExheader(std::uint64_t program_id, std::uint32_t text_size) {
++    std::vector<std::uint8_t> b(0x800, 0);
++    std::memcpy(b.data(), "SYNTH", 5);
++    b[0x0D] = 1;
++    Put32(b, 0x10, 0x00100000), Put32(b, 0x14, 0xCED), Put32(b, 0x18, text_size);
++    Put32(b, 0x1C, 0x4000);
++    Put32(b, 0x20, 0x00DED000), Put32(b, 0x24, 0xD3), Put32(b, 0x28, 0x000D2D90);
++    Put32(b, 0x30, 0x00EC0000), Put32(b, 0x34, 0x1C2), Put32(b, 0x38, 0x001C1B84);
++    Put32(b, 0x3C, 0x0009B5A4);
++    Put64(b, 0x200, program_id);
++    Put32(b, 0x208, 2);
++    b[0x20C] = 3;
++    b[0x20D] = 1;
++    b[0x20E] = static_cast<std::uint8_t>(1 | (2 << 2) | (2 << 4));
++    b[0x20F] = 0x30;
++    std::vector<std::uint32_t> caps = {0xFC000000u | 0x23A, 0xFE000000u | 0x200};
++    caps.resize(28, 0xFFFFFFFFu);
++    for (std::size_t i = 0; i < 28; ++i) Put32(b, 0x370 + 4 * i, caps[i]);
++    return b;
++}
++
++}  // namespace
++
++TEST_CASE("game_version_pick: a synthetic game folder of EUR v1.1.0 goes through the loader to the addresses") {
++    namespace fs = std::filesystem;
++    const fs::path dir = fs::temp_directory_path() / "mh4n_game_version_pick_folder";
++    fs::remove_all(dir);
++    fs::create_directories(dir);
++    const auto exheader = SyntheticExheader(kEurProgram, kEurText);
++    const std::vector<std::uint8_t> code((0xCEDull + 0xD3 + 0x1C2) * 0x1000, 0);
++    std::ofstream(dir / "exheader.bin", std::ios::binary)
++        .write(reinterpret_cast<const char*>(exheader.data()), static_cast<std::streamsize>(exheader.size()));
++    std::ofstream(dir / "code.bin", std::ios::binary)
++        .write(reinterpret_cast<const char*>(code.data()), static_cast<std::streamsize>(code.size()));
++    std::string error;
++    auto loader = Loader::OpenGameFolder(dir.string(), &error);
++    fs::remove_all(dir);
++    REQUIRE_MESSAGE(loader, error);
++
++    gv::Inputs in;  // the library says nothing; the program is the loader's image
++    in.program_id = loader->Image().program_id;
++    in.text_size = loader->Image().text_size;
++    CHECK(in.program_id == kEurProgram);
++    CHECK(in.text_size == kEurText);
++    const gv::Applied a = gv::Apply(in);
++    CHECK(a.choice.key == "eur_v110");
++    CHECK(Port::GameAddress(0x00affcb4) == 0x00affd04);
++}
++
++namespace {
++
++// The text between `from` and the next `"key"` (an entry of config/versions.json), and the field in it, without a JSON library.
++std::string Field(const std::string& entry, const std::string& name) {
++    const auto at = entry.find("\"" + name + "\"");
++    if (at == std::string::npos) return {};
++    const auto colon = entry.find(':', at);
++    const auto first = entry.find('"', colon);
++    const auto last = entry.find('"', first + 1);
++    return entry.substr(first + 1, last - first - 1);
++}
++
++}  // namespace
++
++TEST_CASE("game_version_pick: the table is config/versions.json's program ids and text sizes") {
++    namespace fs = std::filesystem;
++    // the tree: native/tests/<this file> -> ../../config/versions.json
++    const fs::path path = fs::path(__FILE__).parent_path().parent_path().parent_path() / "config" / "versions.json";
++    std::ifstream file(path);
++    if (!file) {
++        MESSAGE("no config/versions.json beside native/: the table is not compared");
++        return;
++    }
++    std::stringstream text;
++    text << file.rdbuf();
++    const std::string json = text.str();
++    std::size_t entries = 0;
++    for (std::size_t at = json.find("\"key\""); at != std::string::npos;) {
++        const std::size_t next = json.find("\"key\"", at + 5);
++        const std::string entry = json.substr(at, next == std::string::npos ? std::string::npos : next - at);
++        at = next;
++        const std::string key = Field(entry, "key");
++        const std::string program = Field(entry, "program_id");
++        const auto text_at = entry.find("\"text\"");
++        if (key.empty() || program.empty() || text_at == std::string::npos) continue;  // (no addresses yet: jpn_mh4g)
++        const auto comma = entry.find(',', text_at);
++        const auto first = entry.find('"', comma);
++        const auto last = entry.find('"', first + 1);
++        const std::uint32_t size = static_cast<std::uint32_t>(std::stoul(entry.substr(first + 1, last - first - 1), nullptr, 16));
++        ++entries;
++        const auto it = std::find_if(std::begin(gv::kKnownVersions), std::end(gv::kKnownVersions),
++                                     [&](const gv::KnownVersion& k) { return key == k.key; });
++        REQUIRE_MESSAGE(it != std::end(gv::kKnownVersions), key);
++        CHECK_MESSAGE(it->program_id == std::stoull(program, nullptr, 16), key);
++        CHECK_MESSAGE(it->text_size == size, key);
++    }
++    CHECK(entries == 4);
++    CHECK(gv::kKnownVersionCount == entries);
++}
+--- a/port/src/game_addr.h
++++ b/port/src/game_addr.h
+@@ -114,14 +114,18 @@ private:
+ // map (ShiftedAddress), and goes into `from_map` as (usa, here). Returns the USA v1.3.0 addresses of the GameAddrs still
+ // unknown (0 stays 0): an address missing from config/port_addresses.txt, or one no map has; each keeps its USA v1.3.0
+ // value and Known() says false.
++// `from_map_only` (MH4 Genesis, 0075): the whole table comes from the port's map of `version` even though the library
++// brought none (count 0): the runner knows the game's version by other means (platform/game_version_pick.h) when the
++// code library carries none. Without it a table that is empty stays empty, as before.
+ inline std::vector<std::uint32_t> SetGameAddresses(const std::uint32_t* usa, const std::uint32_t* here,
+                                                    std::uint32_t count, const char* version = nullptr,
+-                                                   std::vector<std::pair<std::uint32_t, std::uint32_t>>* from_map = nullptr) {
++                                                   std::vector<std::pair<std::uint32_t, std::uint32_t>>* from_map = nullptr,
++                                                   bool from_map_only = false) {
+     auto& table = GameAddressTable();
+     table.clear();
+     for (std::uint32_t i = 0; i < count; ++i) table.emplace_back(usa[i], here[i]);
+     std::sort(table.begin(), table.end());
+-    if (!table.empty() && version && *version) {
++    if ((!table.empty() || from_map_only) && version && *version) {
+         std::vector<std::pair<std::uint32_t, std::uint32_t>> more;
+         for (const GameAddr* a : GameAddr::Registry()) {
+             const std::uint32_t u = a->Usa();
