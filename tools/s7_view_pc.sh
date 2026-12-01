@@ -24,7 +24,10 @@
 # picture of each screen instead of showing the last one again, so that the pictures do not depend on the GPU's timing),
 # MH4N_PICA_NATIVE (off: the PICA interpreter only; check: the compiled programs and the interpreter, compared; default on) and
 # MH4N_GPU_COUNTERS (=N: every N top-screen VBlanks, 4u-native's renderer logs its frame counters, and it times its parts
-# only then: display_mem.cpp) for run and png; and
+# only then: display_mem.cpp) for run and png;
+# MH4N_PACING_TRACE (=<file name>, e.g. trace.bin: the runner writes 4u-native's pacing trace into the run's folder, and the
+# run stage copies it to /out/<file name>; read it with tools/pacing_report.py) and MH4N_PACING_TRACE_MB (its buffer; default
+# 16) for run; and
 #   VIEW=a tools/s7_view_pc.sh compare b   # the shots and the composed dumps of /w/a and /w/b of the same name: pixels that
 #                                          # differ per file (counts only), into /out/compare-a-b.txt
 set -euo pipefail
@@ -45,7 +48,8 @@ if [ -z "${INSIDE:-}" ]; then
         -e SCALE="${SCALE:-}" -e EXTRA_ARGS="${EXTRA_ARGS:-}" -e VIEW="${VIEW:-view}" -e OTHER="${2:-}" \
         -e DUMP_EVERY="${DUMP_EVERY:-30}" -e DUMP_KEEP="${DUMP_KEEP:-}" -e STATS_FROM="${STATS_FROM:-0}" \
         -e MH4N_SCREEN_WAIT="${MH4N_SCREEN_WAIT:-}" -e MH4N_GPU_COUNTERS="${MH4N_GPU_COUNTERS:-}" \
-        -e MH4N_PICA_NATIVE="${MH4N_PICA_NATIVE:-}" \
+        -e MH4N_PICA_NATIVE="${MH4N_PICA_NATIVE:-}" -e MH4N_PACING_TRACE="${MH4N_PACING_TRACE:-}" \
+        -e MH4N_PACING_TRACE_MB="${MH4N_PACING_TRACE_MB:-}" \
         -v mh4g-s7pc:/w -v mh4g-s7:/s7:ro -v mh4g-s609:/s609:ro \
         -v "$PWD":/mh4g:ro -v "$PWD/$out":/out "$IMG_PC" bash /mh4g/tools/s7_view_pc.sh "$stage"
     exit 0
@@ -87,6 +91,10 @@ stage_run() {
     # shellcheck disable=SC2206
     [ -n "${EXTRA_ARGS:-}" ] && extra+=($EXTRA_ARGS)
     echo "view run: ${VIEW:-view}, frames ${FRAMES:-1700}, extra arguments: ${extra[*]:-none}"
+    # the pacing trace: a file name from the host side becomes a file in the run's folder (copied to /out below)
+    local trace_name=${MH4N_PACING_TRACE:-}
+    if [ -n "$trace_name" ]; then export MH4N_PACING_TRACE="$d/$(basename "$trace_name")"; else unset MH4N_PACING_TRACE; fi
+    [ -n "${MH4N_PACING_TRACE_MB:-}" ] || unset MH4N_PACING_TRACE_MB
     # The runner does not exit by itself on this image once the renderer has run: its last line ("N keys known", the pipeline cache's)
     # comes out, then the process hangs in its static destructors (observed in a runner with no --display too, and with
     # MH4N_DECODE_THREADS=0 it exits in 15 s: the pool's detached decode threads, gpu/texture/decode.cpp, wait for work for ever, which
@@ -115,6 +123,10 @@ stage_run() {
     grep -E "device:|Vulkan|pipeline check|the renderer|screens|shot" "$d/stderr.txt" "$d/stdout.txt" | head -20 | cut -c1-220 || true
     tail -3 "$d/stderr.txt" | cut -c1-220
     prune_dumps "$d/display"
+    if [ -n "$trace_name" ]; then
+        cp "$MH4N_PACING_TRACE" "/out/$(basename "$trace_name")" &&
+            echo "view run: pacing trace $(stat -c %s "$MH4N_PACING_TRACE") bytes to /out/$(basename "$trace_name")"
+    fi
     # the stats line of each second (horizon_display): medians of the game's frames a second and of the GPU's time a frame,
     # over the seconds from game frame STATS_FROM on (default 0)
     local fps gpu
