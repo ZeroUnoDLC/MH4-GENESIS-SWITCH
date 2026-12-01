@@ -1,6 +1,6 @@
 # S7-05, sesión de consola 7: qué reloj sube el ritmo
 
-Estado: **preparado; nada corrió todavía.**
+Estado: **hecha el 1 de diciembre ([E115](../EXPERIMENTOS.md)):** la GPU mueve el ritmo y la CPU no. MAILBOX tampoco cambia nada. La GPU sólo llegó a 614,4 MHz.
 
 **Es una prueba de diagnóstico, no una configuración para jugar:** la meta sigue siendo 30 cuadros/s con los relojes de portátil (CPU 1020 MHz, GPU 460,8 MHz).
 
