@@ -1,6 +1,6 @@
 # S7-05, sesión de consola 4: los valores por defecto nuevos y dónde gasta el *renderer*
 
-Estado: **preparado; nada corrió todavía.** El NRO `view` es `d52e66bd…`, con la serie `0001`–`0065` ([E109](../EXPERIMENTOS.md)).
+Estado: **hecha el 1 de diciembre ([E110](../EXPERIMENTOS.md)); los resultados, al final.** El NRO `view` es `d52e66bd…`, con la serie `0001`–`0065` ([E109](../EXPERIMENTOS.md)).
 
 Es una sesión corta, de dos corridas en la aldea a 3×, que busca dos respuestas:
 1. **¿El NRO sin opciones rinde como C3 y D2?** Desde `0064`, el hilo del *renderer* y la copia cero vienen encendidos por defecto en la consola ([E107](../EXPERIMENTOS.md)). Hasta ahora sólo se probó en la PC.
@@ -49,3 +49,17 @@ Usa `tools/s7_console_summary.sh` desde el cuadro 2400.
 | **Dónde gasta el *renderer*** | Las líneas `counters sum:` de E1: los ms por cuadro de cada parte (`prep_us`, `vtx_us`, `tex_us`, `compose_us`, `pace_us`…) y lo que queda fuera de los dibujos. **Esos tiempos son de reloj, no de CPU** (E109): un tramo incluye lo que se bloquea dentro de él. Se comparan con `render_cpu` de la misma ventana. Si `draw_us` lo supera, hay esperas adentro |
 
 **Lo que esta sesión no prueba:** otras escenas con los valores por defecto nuevos, ni la causa de las repeticiones del audio (E106).
+
+## Resultados (1 de diciembre, [E110](../EXPERIMENTOS.md))
+
+Las tres corridas terminaron con `EXIT status=0`. Hubo una tercera, **E3**, que agregó el director: E1 más `--env MH4N_GPU_FRAMES=3`. Entre E2 y E1 la consola cambió de IP, y dos envíos fallaron hasta que la pantalla del cargador mostró la nueva.
+
+1. **Los valores por defecto funcionan:** E2, sin opciones, da 23,1 cuadros/s y 28,1 ms de GPU, igual que C3. Las dos líneas del registro aparecen.
+2. **Medir no molesta:** E1 da 23,0 cuadros/s y 35,3 ms de CPU del *renderer*, contra 23,1 y 34,5 en E2.
+3. **Dónde se va el cuadro (E1, por cuadro):**
+   - CPU del *renderer*: 35,3 ms. Los vértices se llevan ~18 (`vtx_us` 10,1 y `cpu_us` 8,2), la composición 6,3 y la preparación de fragmentos 2,9;
+   - espera de la GPU (`pace_us`): 6,8 ms.
+   Los programas de PICA se interpretan: la biblioteca de código no los trae compilados.
+4. **`MH4N_GPU_FRAMES=3` (E3) no mejora el ritmo:** la espera baja, pero el camino de la CPU sube lo mismo.
+
+**Siguiente:** los programas de PICA compilados (`tools/pica_native.py` de 4u-native) en la biblioteca de código.

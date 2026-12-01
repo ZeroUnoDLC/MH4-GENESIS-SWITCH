@@ -28,7 +28,7 @@
 #     took), the ones whose `frame=` is inside the window: each summed timer in ms per game frame (the total over the total frames
 #     of those lines), the biggest first, the main counts per game frame, and how many lines and frames they cover. Gauges are
 #     not in the sums (levels such as targets_mb), and the lines before 0065's NRO have none. A log with no such lines prints
-#     exactly what it did before.
+#     exactly what it did before. The variables of `--env` (not in the `args:` line) are one more option, "env", all together.
 # A run with --shots disturbs its own timing and audio (E104): it is said, and such logs are not for measuring.
 set -euo pipefail
 
@@ -101,6 +101,9 @@ FNR == 1 { f++; name[f] = name_of(FILENAME) }
 /screens zero-copy: (on|off)/ { match($0, /screens zero-copy: (on|off)/); zero_copy_line[f] = substr($0, RSTART + 19, RLENGTH - 19) }
 
 /stream sink: target [0-9]+ ms/ { match($0, /target [0-9]+ ms/); option[f, "audio-target"] = substr($0, RSTART + 7, RLENGTH - 7) }
+
+# (0065) the variables `--env` set: the entry takes them out of the `args:` line, and its own lines are their record
+/mh4n-switch: env MH4N_[A-Za-z0-9_]+=/ { e = substr($0, index($0, "env MH4N_") + 4); env_line[f] = env_line[f] (env_line[f] == "" ? "" : " ") e }
 
 /^view: t=/ {
     frame = $6 + 0
@@ -202,6 +205,7 @@ END {
     for (i = 1; i <= f; i++) {
         if (i in thread_line) option[i, "render-thread"] = "on"
         if (i in zero_copy_line) option[i, "zero-copy"] = zero_copy_line[i]
+        option[i, "env"] = (i in env_line) ? env_line[i] : "none"
     }
     for (i = 1; i <= f; i++) {
         printf "== %s\n", name[i]
@@ -209,6 +213,7 @@ END {
             option_of(i, "zero-copy"), option_of(i, "render-thread"), option_of(i, "scale"), option_of(i, "audio-target"),
             (option_of(i, "shots") == "?" ? " (no args: line in this log)" : "")
         if (option_of(i, "shots") == "yes") print "   WARNING: this run took screenshots: they disturb its timing and its audio (E104)"
+        if (i in env_line) printf "   env (--env, not in the args: line): %s\n", env_line[i]
         if (!(i in lines)) { printf "   no view: line from game frame %d on: nothing in the window\n", from; print_sums(i); continue }
         seconds = t_last[i] - t_first[i]
         printf "   window: game frames %d to %d, %d s, %d lines\n", frame_first[i], frame_last[i], seconds, lines[i]
@@ -252,7 +257,7 @@ END {
         printf "   WHOLE RUN (the boot and the loads too, not the window):%s\n", (i in whole) ? whole[i] : " no end lines in this log"
     }
     if (f > 1) print "NOTE: the logs do not say which NRO ran nor how warm the pipeline cache was: check both before comparing"
-    n_keys = split("shots zero-copy render-thread scale audio-target other", keys, " ")
+    n_keys = split("shots zero-copy render-thread scale audio-target env other", keys, " ")
     for (i = 1; i <= f; i++) for (j = i + 1; j <= f; j++) {
         differ = 0; which = ""
         for (k = 1; k <= n_keys; k++) if (option_of(i, keys[k]) != option_of(j, keys[k])) { differ++; which = which (which == "" ? "" : ", ") keys[k] }

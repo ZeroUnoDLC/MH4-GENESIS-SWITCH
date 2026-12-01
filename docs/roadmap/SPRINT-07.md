@@ -52,7 +52,12 @@ El híbrido sigue siendo la versión jugable y el NRO de producción, hasta que 
 >      - después, perfilar la CPU del hilo del *renderer*, que tiene que bajar de 42 a menos de 33 ms por cuadro:
 >        - en la PC (E108, corregida en E109), los contadores de 4u-native resultaron ser de reloj, no de CPU;
 >        - **hecho en la PC (E109):** `0065` le da al NRO `--env` y las sumas de esos contadores. NRO `d52e66bd…`;
->        - **director, en la consola:** la [sesión 4](../testing/s7-05-consola-4.md), ~12 min, dos corridas. Verifica `0064` y mide dónde gasta el *renderer*;
+>        - **la [sesión 4](../testing/s7-05-consola-4.md) se hizo (E110):**
+>          - `0064` y `0065` funcionan en la consola;
+>          - el *renderer* gasta 35 ms de CPU por cuadro, más 7 de espera de la GPU;
+>          - los vértices se llevan ~18 ms, y los programas de PICA se interpretan;
+>          - `MH4N_GPU_FRAMES=3` no mejora;
+>        - **agente, en la PC (el director eligió A):** los programas de PICA compilados en la biblioteca de código;
 >   4. **director, cuando pueda:** escuchar `village_game.wav` en los cuatro lugares de E106;
 >   5. abiertos: por qué D1 presentó 58 cuadros por segundo y C2b 20, con las mismas opciones; y la falla de imagen de C2.
 > - **Regla de medición:** el audio y el ritmo se miden sin `--shots`.
