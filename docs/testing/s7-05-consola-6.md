@@ -1,6 +1,6 @@
 # S7-05, sesión de consola 6: el registro de tiempos (quién espera a quién)
 
-Estado: **pendiente.**
+Estado: **hecha el 1 de diciembre ([E114](../EXPERIMENTOS.md)):** cuadros de exactamente 2 o 3 VBlanks (40 % y 60 %), y el hilo del *renderer* ocupado el 99,8 % del tiempo.
 
 El NRO es el de la sesión 5 (`1e4ac184…`, [E111](../EXPERIMENTOS.md)), el mismo que ya está en la consola. **No hay NRO nuevo.** El NRO es privado, porque lleva código generado a partir del juego.
 
