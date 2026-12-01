@@ -1,0 +1,457 @@
+S7-05 / 0071 (new in this folder; applies after 0070): --gpu-bottom-1x is on by default on Horizon when the bottom screen is shown at 1x or smaller, and the renderer says at its start which value it took and why.
+What. The option of 0070 (--gpu-bottom-1x on|off, --gpu-bottom-1x-from N, default 3) had a fixed default, off. Now, when --gpu-bottom-1x is not given:
+  - on Horizon (__SWITCH__) it is ON when the bottom screen's DISPLAYED scale (its rectangle in the composed picture against the 3DS's 320x240, the part of the screen it shows when the layout crops it) is at most 1.0 in BOTH directions, and the renderer's internal scale is at least --gpu-bottom-1x-from (3 by default; and above 1);
+  - otherwise it is OFF (shown above 1x in either direction; internal scale below the start scale, or 1x; the layout does not show the bottom screen; no --display, so the size is not known);
+  - elsewhere (the PC builds) it is OFF, as in 0070.
+An explicit --gpu-bottom-1x on or off ALWAYS wins, on every platform, whatever the layout (a hidden bottom screen still wins over 1x inside the renderer, 0070: the hidden rule is not touched). The renderer logs ONE line at its start with the value and the reason, for example:
+  gpu bottom 1x: on (the default on Horizon: the bottom screen is shown at 0.67x)
+  gpu bottom 1x: off (the default: the bottom screen is shown at 1.50x, above 1x)
+  gpu bottom 1x: on (--gpu-bottom-1x on)
+  gpu bottom 1x: off (the default outside Horizon)
+  gpu bottom 1x: off (the default: the internal scale is 2x, below --gpu-bottom-1x-from 3)
+  gpu bottom 1x: off (the default: the bottom screen is not shown by this layout; its draws are left out already)
+  gpu bottom 1x: off (the default: the size of the bottom screen on the display is not known, no --display)
+Why (E122, E75, E120, 0053/0054). E122 (console, village at 3x): the bottom screen drawn at 1x took the game from 23.0 to 29.1 and 29.6 frames a second and the GPU from 28.1 to 18.4 ms a frame; the director looked at the bottom screen and found it fine. The hybrid made its equivalent the default from 3x (E75). The director's layout ("large", 0053 and 0054, horizon_display and screen_layout) shows the bottom screen at about 0.67x, so its pixels above 1x are never seen; the director approved making 1x the default (option A, 1 December 2026), without making it blurrier than the panel in a layout that shows the bottom screen larger (stacked 1.50x, side 1.78x), and the future one-screen layout overlays the bottom screen's pieces, also small.
+How.
+  1. native/include/mh4n/bottom_1x.h (ours, 0070), pure: `Shown` (how the presenter shows the bottom screen: known, visible, x and y against the 3DS's 320x240), `Decide(given, given_on, horizon, shown, scale, from)` returning the value and the text of the log line, and `ShownHint()`, the one value the display leaves for the renderer. The rule in the order it is decided: explicit; not Horizon; the internal scale (1, or below `from`); the size not known; the bottom screen not shown; the shown scale (at most 1.0 + 1e-9 in both directions: on).
+  2. native/src/horizon_display/bottom_scale.h (new, ours), pure: `LayoutInputs` builds screen_layout's Inputs from the display's options (the presenter's window, 1280x720: Target::Window and Target::Offscreen of StartPresenter), and `BottomShown` calls screen_layout::Compute, the function the presenter itself calls, and reads the bottom screen's rectangle (width over 320, height over 240, divided by the crop when the layout crops). No layout geometry is repeated: screen_layout (khorne-hub's file, untouched) computes it.
+  3. native/src/horizon_display/horizon_display.cpp: the boot step `horizon_display.backend` (Phase::Devices, which runs before `runtime.devices`, which makes the GPU) leaves BottomShown(LayoutInputs(--layout, --bottom-height, --bottom-corner, --large-ratio)) in ShownHint() right after it parses the display's options. Without --display nothing is left and the hint says "not known". The top screen's width (wide-screen hooks) is the 3DS's 400 at that point (the hooks come later): a wider top screen only makes the bottom screen smaller in `large`, `stacked` and `side`, so an `on` decided here stays right, and an `off` may be a little conservative.
+  4. native/src/gpu/native/native_gpu.cpp (the factory of `native` and `native-display`): `native.bottom_1x = Decide(...)` with `--gpu-bottom-1x` given or not (`options.Has`), the parsed value, __SWITCH__ or not, the hint, the clamped `--scale` and `--gpu-bottom-1x-from`; and the one log line `gpu bottom 1x: ...`. The renderer's own line of 0070 ("--gpu-bottom-1x on, from 3x: ...") and everything after it are unchanged: they see `options.bottom_1x` as before. native_gpu.h: the comment of NativeOptions::bottom_1x; the option's help text says the new default.
+  tools/s7_console_summary.sh (not in this patch) reads the effective value from that log line when the log has it, else from the args (absent: off, the old default), as it does for zero-copy since 0064.
+The displayed scale of the bottom screen under each layout, with its default options in the 1280x720 window (screen_layout::Compute, tests/bottom_scale_test.cpp), and the default at 3x on Horizon:
+  large (the default layout)  213x160 pixels, 0.67x   -> on
+  overlay (--bottom-height 160/720, corner br)  213x160, 0.67x   -> on
+  stacked  480x360, 1.50x  -> off
+  side  568x426, 1.78x  -> off
+  single  not shown (its rectangle is 960x720, but the layout does not show the bottom screen)  -> off: the draws of the hidden bottom screen are already left out (the hidden rule), so nothing changes
+  --layout large --large-ratio 2: 1.14x -> off; --large-ratio 8: 0.36x -> on; --layout overlay --bottom-height 0.5: 1.50x high -> off.
+Verified on the PC (Docker, lavapipe; nothing ran on the console):
+  tests/bottom_1x_test.cpp (6 new cases on top of 0070's 8; 14 cases, 232 assertions) and tests/bottom_scale_test.cpp (new, 6 cases, 28 assertions), written first against stubs (Decide returning "off" with no text, BottomShown returning zeros) and seen to FAIL: bottom_1x_test 5 of 14 cases and 93 of 232 assertions failed (the 5 new cases; 0070's 8 and the "hint is empty" case pass against a stub), bottom_scale_test 6 of 6 cases and 19 of 28 assertions; with the code 14 of 14 (232 of 232) and 6 of 6 (28 of 28). What they pin down: each layout's displayed bottom scale with its default options (large 0.67x, overlay 0.67x, stacked 1.50x, side 1.78x, single not shown) and what moves it (--large-ratio, --bottom-height); explicit on and off winning on and off Horizon, in every layout, at every scale, and with a hidden bottom screen; Horizon or not; the internal scale below, at and above `from` (1x; 2x against 3; 3x; 6x; from 2; from 5); exactly 1.0x being on and 1.01x off; the log text's start ("on (the default on Horizon", "off (", "--gpu-bottom-1x on", "Horizon", "not known", "not shown"). The first version of two expectations of bottom_scale_test was mine wrong (--large-ratio 8 and 2 give 0.36x and 1.14x, not 0.33x and 1.33x: the top screen's scale changes with the total width) and was fixed from the arithmetic of the layout before the code was written, not from its output.
+  Batteries (clang 19, libc++, mh4g-s7pc:/w/build-tests, lavapipe), 0 warnings in the build: bottom_1x_test 14/14, bottom_scale_test 6/6, display_mem_test 18/18, options_test 8/8, measure_test 31/31, submit_threshold_test 5/5, gpu_backend_core_test 56/56 (1 skipped), gpu_backend_sync_test 14/14, gpu_backend_readback_test 14/14, gpu_backend_targets_test 37/37, env_option_test 5/5, present_test 23/23, present_contract_test 8/8, swapchain_test 46/46, runtime_test 30/30, capture_player_test 37/37, shots_test 19/19, screen_layout_test 7/7. The known failures fail as before: gpu_queue_test 29/30, gpu_pipeline_test 13/14, common_test (its abort cases), gpu_compose_test 12/14, gpu_gx_test 50/52. (Three targets of `ninja` do not build and are not ours: the test data of determinism and codehost, which need Unicorn, and vkprobe_test.cpp:751, a structured binding of rhi::Capabilities with 31 names for 32 elements.)
+  G1 deterministic, 1700 frames, two runs: svc 083bb72d, ipc 221f8e01, state 3263684a, byte-identical to S6-09b (G1 is --gpu null: it never reaches the renderer).
+  A short run of G2 to frame 2400 at --scale 3 (tools/s7_view_pc.sh, the PC defaults), the renderer's line at its start:
+    without the option: "gpu bottom 1x: off (the default outside Horizon)", and none of the touch1x lines of 0070 (nothing of 0070 runs);
+    with --gpu-bottom-1x on: "gpu bottom 1x: on (--gpu-bottom-1x on)", then 0070's own lines ("--gpu-bottom-1x on, from 3x: the touch screen's turn is drawn at 1x (the internal scale has reached it)", "the touch screen's draws into 180d4800 go to its own 1x image", "the touch screen's 1x colour target 180d4800 256x512 fmt 0 made"). Both runs ended with exit 0.
+  The line on Horizon (the NRO, the layout `large`, at 3x) was not run, but its text is the one the tests pin: "gpu bottom 1x: on (the default on Horizon: the bottom screen is shown at 0.67x)".
+  The series 0001-0071 applies with git apply to a fresh `git archive cd1b36ed mh4n` export (core.autocrlf=false) and gives the volume's tree.
+  The console NRO (runner-nro view, with the PICA table of 0066: "has the PICA table: the link names pica_native_table"): 0 warnings; the log line and the new default are in it.
+NOT verified: everything on the console (that the NRO with no --gpu-bottom-1x argument takes the village at 3x to the ~29.5 frames a second of N1 and N1b, and that its log line says on); the layouts other than `large` on the panel (the rule is checked as arithmetic of screen_layout::Compute on the PC, not on the console's window, which is the same 1280x720 in handheld); a docked console (the presenter's window is 1280x720 in the code, as for the PC; whether the VI layer is scaled to 1080p there is not part of this); the wide-screen hooks, which widen the top screen after the boot step that decides this (see How 3: an off may then be conservative).
+Section 7: native/src/gpu/native/native_gpu.cpp and native/src/gpu/native/native_gpu.h are files of khorne-hub's mh4n/ tree (with the additions of our earlier patches); native/include/mh4n/bottom_1x.h, native/tests/bottom_1x_test.cpp, native/src/horizon_display/horizon_display.cpp (the horizon_display module is ours, 0054), native/src/horizon_display/bottom_scale.h and native/tests/bottom_scale_test.cpp are ours (the first two new in 0070, the last two new here). (screen_layout, khorne-hub's, which 0053 extended, is only called and not touched.) The tree built from this folder is a MODIFIED version of his material, under GPL-3.0-or-later with the additional terms of section 7 (ADDITIONAL-TERMS in this folder): it is not the official version and it is not made or endorsed by khorne-hub. Checklist: README.md.
+--- a/native/include/mh4n/bottom_1x.h
++++ b/native/include/mh4n/bottom_1x.h
+@@ -9,12 +9,14 @@
+ // rectangle the 3x one would have had.
+ //
+ // What is decided here is pure, so that the PC can test it (tests/bottom_1x_test.cpp):
+-//   - the option's two values (`--gpu-bottom-1x on|off`, default off; `--gpu-bottom-1x-from N`, 2 to 10, default 3);
++//   - the option's two values (`--gpu-bottom-1x on|off`, off unless given or (0071) the default below; `--gpu-bottom-1x-from N`, 2 to 10, default 3);
+ //   - whether the mode applies at the renderer's scale;
+ //   - which turn it is after a top screen's transfer (the same rule that already leaves the hidden touch screen's draws out);
+ //   - the scale and the size of a screen's picture.
+ #pragma once
+ 
++#include <cmath>
++#include <cstdio>
+ #include <string>
+ 
+ namespace mh4n::bottom1x {
+@@ -111,4 +113,75 @@
+     return PictureSize{output_height * scale, output_width * scale};
+ }
+ 
++
++// ---- (S7-05, 0071) the default of --gpu-bottom-1x ----------------------------------------------------------------------------------
++//
++// E122 (console, village at 3x): the touch screen at 1x took the game from 23.0 to ~29.5 frames a second and the director found it fine;
++// the hybrid made it the default from 3x (E75). So on Horizon, when --gpu-bottom-1x is not given, it is on when the presenter shows the
++// bottom screen at no more than its own size (1x of the 3DS's 320x240, in both directions) and the internal scale has reached
++// --gpu-bottom-1x-from: the 1x picture then never shows a blurrier picture than the panel does. An explicit on or off always wins.
++// Elsewhere (the PC builds) the default is off, as before.
++
++// How the presenter shows the bottom screen, as the display tells the renderer before it starts (the display's layout is not the
++// renderer's business, so it comes through ShownHint()).
++struct Shown {
++    bool known = false;   // false: nobody said (no --display): the size is not known
++    bool visible = true;  // false: the layout does not show the bottom screen at all (--layout single)
++    double x = 0.0;       // the bottom screen's width in the picture, over the 3DS's 320 (the part shown, if cropped)
++    double y = 0.0;       // its height over the 3DS's 240
++};
++
++// What "at most 1x" is: 1.0 of the 3DS's own size, with a little room for the float arithmetic.
++constexpr double kShownLimit = 1.0 + 1e-9;
++
++struct Decision {
++    bool on = false;
++    std::string text;  // the line the renderer logs: "on (the default on Horizon: the bottom screen is shown at 0.67x)"
++};
++
++// `given`: --gpu-bottom-1x was on the command line, with `given_on` its value (ParseOnOff). `horizon`: built for the console.
++// The text starts with the value, then says why in brackets; it is the line the renderer logs at its start.
++inline Decision Decide(bool given, bool given_on, bool horizon, const Shown& shown, unsigned scale, unsigned from) {
++    Decision d;
++    if (given) {
++        d.on = given_on;
++        d.text = given_on ? "on (--gpu-bottom-1x on)" : "off (--gpu-bottom-1x off)";
++        return d;
++    }
++    if (!horizon) {
++        d.text = "off (the default outside Horizon)";
++        return d;
++    }
++    if (scale <= 1 || scale < from) {
++        d.text = "off (the default: the internal scale is " + std::to_string(scale) + "x, below --gpu-bottom-1x-from " +
++                 std::to_string(from) + (scale <= 1 ? " and there is nothing to lower at 1x)" : ")");
++        return d;
++    }
++    if (!shown.known) {
++        d.text = "off (the default: the size of the bottom screen on the display is not known, no --display)";
++        return d;
++    }
++    if (!shown.visible) {
++        d.text = "off (the default: the bottom screen is not shown by this layout; its draws are left out already)";
++        return d;
++    }
++    char size[64];
++    if (std::fabs(shown.x - shown.y) < 0.005) {
++        std::snprintf(size, sizeof size, "%.2fx", shown.x);
++    } else {
++        std::snprintf(size, sizeof size, "%.2fx wide and %.2fx high", shown.x, shown.y);
++    }
++    d.on = shown.x <= kShownLimit && shown.y <= kShownLimit;
++    d.text = std::string(d.on ? "on (the default on Horizon: the bottom screen is shown at " : "off (the default: the bottom screen is shown at ") +
++             size + (d.on ? ")" : ", above 1x)");
++    return d;
++}
++
++// The one value the display leaves for the renderer, set once at boot (horizon_display's boot step, before the renderer is made, on
++// the boot thread) and read once when the renderer is made. Not known until the display says it.
++inline Shown& ShownHint() {
++    static Shown hint;
++    return hint;
++}
++
+ }  // namespace mh4n::bottom1x
+--- a/native/src/gpu/native/native_gpu.cpp
++++ b/native/src/gpu/native/native_gpu.cpp
+@@ -8829,8 +8829,9 @@
+ 
+ MH4N_OPTION("runner", "--gpu-bottom-1x", "on|off",
+             "--gpu native-display: the touch screen's turn drawn at scale 1 into its own image while the rest is at the internal scale "
+-            "(off, the default); with it on, the touch screen's picture is a 1x picture that the presenter scales into the place of the "
+-            "3x one. Applies from the internal scale of --gpu-bottom-1x-from (S7-05, 0070)");
++            "(off by default, but on Horizon when --display shows the bottom screen at 1x or less of the 3DS's size and the internal scale "
++            "has reached --gpu-bottom-1x-from; an explicit on or off always wins); on, the touch screen's picture is a 1x picture that the presenter scales into the place of the "
++            "3x one. Applies from the internal scale of --gpu-bottom-1x-from (S7-05, 0070, 0071)");
+ MH4N_OPTION("runner", "--gpu-bottom-1x-from", "N",
+             "--gpu native-display: the internal scale (2 to 10, default 3) from which --gpu-bottom-1x applies");
+ MH4N_OPTION("runner", "--lighting-fixup", "gs|vs|off|auto",
+@@ -8900,13 +8901,13 @@
+     }
+     native.scale = static_cast<u32>(scale);
+     native.lighting_fixup = options.GetString("--lighting-fixup", "auto");
+-    {  // (S7-05, 0070) the touch screen's turn at scale 1
++    {  // (S7-05, 0070) the touch screen's turn at scale 1; (0071) its default on Horizon
+         const std::string bottom = options.GetString("--gpu-bottom-1x", "");
+-        const bottom1x::Parsed parsed = bottom1x::ParseOnOff(options.Has("--gpu-bottom-1x") ? bottom.c_str() : nullptr);
++        const bool bottom_given = options.Has("--gpu-bottom-1x");
++        const bottom1x::Parsed parsed = bottom1x::ParseOnOff(bottom_given ? bottom.c_str() : nullptr);
+         if (parsed.problem) {
+             MH4N_LOG(Error, kLog, "{}", parsed.message);
+         }
+-        native.bottom_1x = parsed.on;
+         const std::string from = options.GetString("--gpu-bottom-1x-from", "");
+         bool problem = false;
+         native.bottom_1x_from = bottom1x::ParseFrom(options.Has("--gpu-bottom-1x-from") ? from.c_str() : nullptr, &problem);
+@@ -8914,6 +8915,17 @@
+             MH4N_LOG(Error, kLog, "--gpu-bottom-1x-from {}: {} to {}; {} is used", from, bottom1x::kMinFromScale,
+                      bottom1x::kMaxFromScale, bottom1x::kDefaultFromScale);
+         }
++        // Given on the command line, it wins. Not given: on Horizon when the display shows the bottom screen at 1x or less (the display
++        // left how it shows it in ShownHint() before this GPU was made), else off (bottom_1x.h, Decide).
++#if defined(__SWITCH__)
++        constexpr bool kHorizon = true;
++#else
++        constexpr bool kHorizon = false;
++#endif
++        const bottom1x::Decision decision = bottom1x::Decide(bottom_given, parsed.on, kHorizon, bottom1x::ShownHint(),
++                                                             std::clamp<u32>(native.scale, 1, kMaxScale), native.bottom_1x_from);
++        native.bottom_1x = decision.on;
++        MH4N_LOG(Info, kLog, "gpu bottom 1x: {}", decision.text);
+     }
+     return MakeNativeGpu(host, native);
+ });
+--- a/native/src/gpu/native/native_gpu.h
++++ b/native/src/gpu/native/native_gpu.h
+@@ -104,8 +104,9 @@
+     // Display transfers of a target the GPU is still drawing go to the GPU, with no wait (`--async-screens on|off`,
+     // scaled_screens.h; on by default with native-display, off for the capture player).
+     bool async_screens = false;
+-    // (MH4 Genesis S7-05, 0070) The touch screen's turn drawn at scale 1 while the rest is at `scale` (`--gpu-bottom-1x on|off`, default
+-    // off; `--gpu-bottom-1x-from N`, the scale it starts at, default 3; mh4n/bottom_1x.h).
++    // (MH4 Genesis S7-05, 0070) The touch screen's turn drawn at scale 1 while the rest is at `scale` (`--gpu-bottom-1x on|off`;
++    // `--gpu-bottom-1x-from N`, the scale it starts at, default 3; mh4n/bottom_1x.h). (0071) The factory sets it: what was asked, else on
++    // Horizon when the display shows the bottom screen at 1x or less, else off.
+     bool bottom_1x = false;
+     u32 bottom_1x_from = 3;
+     // The lighting fix-up of lit draws (`--lighting-fixup gs|vs|off|auto`; MH4N_LIGHTING_FIXUP overrides it, 0 is off): the
+--- a/native/src/horizon_display/horizon_display.cpp
++++ b/native/src/horizon_display/horizon_display.cpp
+@@ -51,6 +51,7 @@
+ #include "horizon_display/horizon_clocks.h"
+ #include "horizon_display/vi_surface.h"
+ #endif
++#include "horizon_display/bottom_scale.h"
+ #include "horizon_display/view_fields.h"
+ #include "mh4n/dsp_counters.h"
+ #include "mh4n/host_thread_cpu.h"
+@@ -353,6 +354,9 @@
+     if (!ParseConfig(options, &s.config, &error)) {
+         return Fail(rt, error);
+     }
++    // (S7-05, 0071) How big this layout shows the bottom screen, for the renderer's default of --gpu-bottom-1x (mh4n/bottom_1x.h): the
++    // renderer is made after this step (runtime.devices) and reads it then. The layout's own function gives it (bottom_scale.h).
++    bottom1x::ShownHint() = BottomShown(LayoutInputs(s.config.mode, s.config.overlay, s.config.large_ratio, 0));
+     const auto t0 = std::chrono::steady_clock::now();
+ #if defined(__SWITCH__)
+     // NVK refuses to make a device unless this is set (Dekopon does the same, vk_platform.cpp; the entry sets it too).
+--- /dev/null
++++ b/native/src/horizon_display/bottom_scale.h
+@@ -0,0 +1,54 @@
++// (MH4 Genesis S7-05, 0071) How big the presenter shows the bottom screen, from the layout's own options.
++//
++// The default of --gpu-bottom-1x on Horizon (mh4n/bottom_1x.h, Decide) depends on whether the 1x picture of the bottom screen would look
++// blurrier than the panel shows it: on when the screen is shown at 1x or less of the 3DS's 320x240. The layout is the presenter's, so it
++// is not guessed here: screen_layout::Compute, the function the presenter itself calls (swapchain's LayoutSource in StartPresenter), is
++// called with the same inputs, in the window the presenter makes (1280x720: the console's handheld size and the PC's offscreen target),
++// and the bottom screen's rectangle is read from its result. horizon_display's boot step does that before the renderer is made and leaves
++// the answer in bottom1x::ShownHint().
++#pragma once
++
++#include "mh4n/bottom_1x.h"
++#include "screen_layout/screen_layout.h"
++
++namespace mh4n::horizon_display {
++
++// The presenter's window (StartPresenter: swapchain::Target::Window(surface, 1280, 720) and Offscreen(1280, 720)).
++constexpr unsigned kWindowWidth = 1280;
++constexpr unsigned kWindowHeight = 720;
++
++// The layout's inputs from the display's options, as StartPresenter's LayoutSource builds them. `top_width`: the top screen's width at
++// its 240 rows; 0 is 400, as on a 3DS (the hooks that widen it come after the boot step that needs this).
++inline screen_layout::Inputs LayoutInputs(screen_layout::Mode mode, const Port::ScreenOverlay& overlay, float large_ratio,
++                                          unsigned top_width) {
++    screen_layout::Inputs in;
++    in.window_w = kWindowWidth;
++    in.window_h = kWindowHeight;
++    in.mode = mode;
++    in.top_width = top_width;
++    in.aspect_ratio = "default";
++    in.overlay = overlay;
++    in.large_ratio = large_ratio;
++    return in;
++}
++
++// How the layout shows the bottom screen: its rectangle in the composed picture against the 3DS's 320x240 (the part of the screen the
++// rectangle shows, when the layout crops it).
++inline bottom1x::Shown BottomShown(const screen_layout::Inputs& in) {
++    const screen_layout::Layout layout = screen_layout::Compute(in);
++    bottom1x::Shown shown;
++    shown.known = true;
++    shown.visible = layout.bottom_shown;
++    if (!layout.bottom_shown) {
++        return shown;
++    }
++    double crop_w = layout.bottom_crop.right - layout.bottom_crop.left;
++    double crop_h = layout.bottom_crop.bottom - layout.bottom_crop.top;
++    if (crop_w <= 0.0) crop_w = 1.0;
++    if (crop_h <= 0.0) crop_h = 1.0;
++    shown.x = layout.bottom.Width() / (320.0 * crop_w);
++    shown.y = layout.bottom.Height() / (240.0 * crop_h);
++    return shown;
++}
++
++}  // namespace mh4n::horizon_display
+--- a/native/tests/bottom_1x_test.cpp
++++ b/native/tests/bottom_1x_test.cpp
+@@ -116,3 +116,99 @@
+     CHECK(small.width * 3 == big.width);
+     CHECK(small.height * 3 == big.height);
+ }
++
++// ---- (0071) the default: on Horizon, when the bottom screen is shown at 1x or less -----------------------------------------------------
++
++namespace {
++Shown ShownAt(double x, double y) {
++    Shown s;
++    s.known = true;
++    s.visible = true;
++    s.x = x;
++    s.y = y;
++    return s;
++}
++bool Contains(const Decision& d, const char* word) {
++    return d.text.find(word) != std::string::npos;
++}
++}  // namespace
++
++TEST_CASE("bottom_1x default: an explicit on or off always wins, on Horizon or not, whatever the layout and the scale") {
++    const Shown small = ShownAt(0.67, 0.67), big = ShownAt(1.5, 1.5), none;
++    for (const bool horizon : {true, false}) {
++        for (const Shown& shown : {small, big, none}) {
++            for (const unsigned scale : {1u, 2u, 3u, 4u}) {
++                CAPTURE(horizon);
++                CAPTURE(shown.x);
++                CAPTURE(scale);
++                const Decision on = Decide(true, true, horizon, shown, scale, 3);
++                CHECK(on.on);
++                CHECK(Contains(on, "--gpu-bottom-1x on"));
++                const Decision off = Decide(true, false, horizon, shown, scale, 3);
++                CHECK_FALSE(off.on);
++                CHECK(Contains(off, "--gpu-bottom-1x off"));
++            }
++        }
++    }
++    // a hidden bottom screen does not change it either (the hidden rule, which wins over 1x, is the renderer's)
++    Shown hidden = ShownAt(0.0, 0.0);
++    hidden.visible = false;
++    CHECK(Decide(true, true, true, hidden, 3, 3).on);
++}
++
++TEST_CASE("bottom_1x default: on Horizon it is on when the bottom screen is shown at 1x or less in both directions and the scale has reached from") {
++    const Decision large = Decide(false, false, true, ShownAt(0.665625, 0.666667), 3, 3);
++    CHECK(large.on);
++    CHECK(large.text.rfind("on (the default on Horizon", 0) == 0);
++    CHECK(Contains(large, "0.67x"));
++    // exactly 1x is not blurrier than the panel: on
++    CHECK(Decide(false, false, true, ShownAt(1.0, 1.0), 3, 3).on);
++    CHECK(Decide(false, false, true, ShownAt(1.0, 0.5), 4, 3).on);
++    // above 1x in either direction: off, and the text says at what
++    const Decision wide = Decide(false, false, true, ShownAt(1.5, 0.67), 3, 3);
++    CHECK_FALSE(wide.on);
++    CHECK(wide.text.rfind("off (", 0) == 0);
++    CHECK(Contains(wide, "1.50x"));
++    CHECK_FALSE(Decide(false, false, true, ShownAt(0.67, 1.01), 3, 3).on);
++    CHECK_FALSE(Decide(false, false, true, ShownAt(1.78, 1.78), 3, 3).on);
++}
++
++TEST_CASE("bottom_1x default: below the scale it starts at, or at 1x, it is off; at it and above, the shown size decides") {
++    const Shown small = ShownAt(0.67, 0.67);
++    CHECK_FALSE(Decide(false, false, true, small, 1, 3).on);
++    CHECK_FALSE(Decide(false, false, true, small, 2, 3).on);
++    CHECK(Contains(Decide(false, false, true, small, 2, 3), "2x"));
++    CHECK(Decide(false, false, true, small, 3, 3).on);
++    CHECK(Decide(false, false, true, small, 6, 3).on);
++    // --gpu-bottom-1x-from 2 brings it down to 2x; a scale of 1 has nothing to lower whatever it says
++    CHECK(Decide(false, false, true, small, 2, 2).on);
++    CHECK_FALSE(Decide(false, false, true, small, 1, 2).on);
++    // from 5: 4x is below it
++    CHECK_FALSE(Decide(false, false, true, small, 4, 5).on);
++    CHECK(Decide(false, false, true, small, 5, 5).on);
++}
++
++TEST_CASE("bottom_1x default: off Horizon it is off (the PC builds are as before), and it says so") {
++    for (const unsigned scale : {1u, 3u, 4u}) {
++        const Decision d = Decide(false, false, false, ShownAt(0.67, 0.67), scale, 3);
++        CAPTURE(scale);
++        CHECK_FALSE(d.on);
++        CHECK(d.text.rfind("off (", 0) == 0);
++        CHECK(Contains(d, "Horizon"));
++    }
++}
++
++TEST_CASE("bottom_1x default: with no display, or a layout that does not show the bottom screen, the default is off with the reason") {
++    const Decision unknown = Decide(false, false, true, Shown{}, 3, 3);
++    CHECK_FALSE(unknown.on);
++    CHECK(Contains(unknown, "not known"));
++    Shown hidden = ShownAt(0.0, 0.0);
++    hidden.visible = false;
++    const Decision gone = Decide(false, false, true, hidden, 3, 3);
++    CHECK_FALSE(gone.on);
++    CHECK(Contains(gone, "not shown"));
++}
++
++TEST_CASE("bottom_1x default: the hint is empty until the display says something") {
++    CHECK_FALSE(ShownHint().known);
++}
+--- /dev/null
++++ b/native/tests/bottom_scale_test.cpp
+@@ -0,0 +1,79 @@
++// horizon_display/bottom_scale.h: how big the presenter shows the bottom screen under each layout's default options, and what the
++// renderer's default of --gpu-bottom-1x makes of it (MH4 Genesis S7-05, 0071). Pure arithmetic of screen_layout; synthetic data only.
++#include <doctest/doctest.h>
++
++#include <cmath>
++
++#include "horizon_display/bottom_scale.h"
++#include "mh4n/bottom_1x.h"
++
++using namespace mh4n;
++using screen_layout::Mode;
++
++namespace {
++// The runner's defaults (horizon_display.cpp ParseConfig): --bottom-height 160/720, corner br, opacity 1, --large-ratio 4.
++bottom1x::Shown Default(Mode mode, float large_ratio = 4.0f, float bottom_height = 160.0f / 720.0f) {
++    Port::ScreenOverlay overlay;
++    overlay.height = bottom_height;
++    overlay.opacity = 1.0f;
++    overlay.corner = Port::ScreenOverlay::Corner::BottomRight;
++    overlay = screen_layout::ClampOverlay(overlay);
++    return horizon_display::BottomShown(horizon_display::LayoutInputs(mode, overlay, large_ratio, 0));
++}
++bool Near(double a, double b) {
++    return std::fabs(a - b) < 0.01;
++}
++}  // namespace
++
++TEST_CASE("bottom_scale: the director's layout (large) shows the bottom screen at 0.67x") {
++    const bottom1x::Shown s = Default(Mode::Large);
++    CHECK(s.known);
++    CHECK(s.visible);
++    CHECK(Near(s.x, 0.67));
++    CHECK(Near(s.y, 0.67));
++}
++
++TEST_CASE("bottom_scale: overlay at its default height (160 of 720) shows it at 0.67x") {
++    const bottom1x::Shown s = Default(Mode::Overlay);
++    CHECK(s.known);
++    CHECK(s.visible);
++    CHECK(Near(s.x, 0.67));
++    CHECK(Near(s.y, 0.67));
++}
++
++TEST_CASE("bottom_scale: stacked and side show it above 1x") {
++    const bottom1x::Shown stacked = Default(Mode::Stacked);
++    CHECK(stacked.visible);
++    CHECK(Near(stacked.x, 1.5));
++    CHECK(Near(stacked.y, 1.5));
++    const bottom1x::Shown side = Default(Mode::Side);
++    CHECK(side.visible);
++    CHECK(side.x > 1.0);
++    CHECK(side.y > 1.0);
++    CHECK(Near(side.x, 1.78));
++}
++
++TEST_CASE("bottom_scale: single does not show the bottom screen") {
++    const bottom1x::Shown s = Default(Mode::Single);
++    CHECK(s.known);
++    CHECK_FALSE(s.visible);
++}
++
++TEST_CASE("bottom_scale: the layout's options move it: a larger --large-ratio is smaller, a taller overlay is larger") {
++    CHECK(Near(Default(Mode::Large, 8.0f).x, 0.36));  // (400 + 40) wide: 1280 / 440 = 2.91x for the top, the bottom 40 of it
++    CHECK(Near(Default(Mode::Large, 2.0f).x, 1.14));  // (400 + 160) wide: 2.29x, the bottom 160 of it: above 1x, off by default
++    CHECK(Near(Default(Mode::Overlay, 4.0f, 0.5f).y, 1.5));
++    CHECK(Near(Default(Mode::Overlay, 4.0f, 0.3333f).y, 1.0));
++}
++
++TEST_CASE("bottom_scale: what the default makes of each layout at 3x on Horizon (the table of the patch's header)") {
++    const auto on = [](const bottom1x::Shown& s) { return bottom1x::Decide(false, false, true, s, 3, 3).on; };
++    CHECK(on(Default(Mode::Large)));
++    CHECK(on(Default(Mode::Overlay)));
++    CHECK_FALSE(on(Default(Mode::Stacked)));
++    CHECK_FALSE(on(Default(Mode::Side)));
++    CHECK_FALSE(on(Default(Mode::Single)));
++    CHECK_FALSE(on(Default(Mode::Large, 2.0f)));
++    // and the PC is off whatever the layout
++    CHECK_FALSE(bottom1x::Decide(false, false, false, Default(Mode::Large), 3, 3).on);
++}

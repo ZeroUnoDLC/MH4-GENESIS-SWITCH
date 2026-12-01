@@ -11,7 +11,10 @@
 #     0064 turned them on by default on Horizon and the `args:` line no longer says so: render-thread is on when the log has the
 #     renderer's line "the renderer runs on its own thread" (old logs too), else what the args say (absent: off); screens-zero-copy
 #     is the one the line "screens zero-copy: on|off (...)" states when the log has it, else the args' (absent: off, the old
-#     default). After the logs, for each pair: what differs among
+#     default). (0071) The EFFECTIVE bottom-1x (--gpu-bottom-1x) too: the value the renderer's line "gpu bottom 1x: on|off (why)" states
+#     when the log has it (patch 0071 made it on by default on Horizon with the bottom screen at 1x or less), else the args' (absent:
+#     off, the old default); shown as ", bottom-1x=on" only when on, so the logs where it is off print what they printed before.
+#     After the logs, for each pair: what differs among
 #     those and "other" (the rest of the `args:` line, such as the route or --pipeline-wait). A pair that differs in more than one
 #     does not compare one change. The NRO is NOT in the logs, nor is how warm the pipeline cache was: check both by hand;
 #   - the game's frames a second: the frames between the window's first and last `view:` lines over their time, and the p5, p50
@@ -37,12 +40,12 @@ while [ $# -gt 0 ]; do
     case "$1" in
         --from) from=${2:?--from FRAME}; shift 2 ;;
         --to) to=${2:?--to FRAME}; shift 2 ;;
-        -h|--help) sed -n '2,32p' "$0"; exit 0 ;;
+        -h|--help) sed -n '2,35p' "$0"; exit 0 ;;
         -*) echo "unknown option $1" >&2; exit 2 ;;
         *) logs+=("$1"); shift ;;
     esac
 done
-[ ${#logs[@]} -gt 0 ] || { sed -n '2,32p' "$0"; exit 2; }
+[ ${#logs[@]} -gt 0 ] || { sed -n '2,35p' "$0"; exit 2; }
 for f in "${logs[@]}"; do [ -r "$f" ] || { echo "cannot read $f" >&2; exit 2; }; done
 case "$from$to" in *[!0-9]*) echo "--from and --to take game frame numbers" >&2; exit 2 ;; esac
 
@@ -90,8 +93,9 @@ FNR == 1 { f++; name[f] = name_of(FILENAME) }
     option[f, "zero-copy"] = match(args, / --screens-zero-copy [a-z]+ /) ? substr(args, RSTART + 21, RLENGTH - 22) : "off"
     option[f, "render-thread"] = match(args, / --render-thread [a-z]+ /) ? substr(args, RSTART + 17, RLENGTH - 18) : "off"
     option[f, "scale"] = match(args, / --scale [0-9]+ /) ? substr(args, RSTART + 9, RLENGTH - 10) : "1"
+    option[f, "bottom-1x"] = (match(args, / --gpu-bottom-1x [a-z0-9]+ /) && substr(args, RSTART + 17, RLENGTH - 18) ~ /^(on|1|true|yes)$/) ? "on" : "off"
     other = args
-    gsub(/ --(shots|shot-every|screens-zero-copy|render-thread|render-queue|scale|audio-latency|audio-record) [^ ]+/, "", other)
+    gsub(/ --(shots|shot-every|screens-zero-copy|render-thread|render-queue|scale|audio-latency|audio-record|gpu-bottom-1x) [^ ]+/, "", other)
     option[f, "other"] = other
 }
 
@@ -99,6 +103,9 @@ FNR == 1 { f++; name[f] = name_of(FILENAME) }
 # on its own thread, and the zero-copy line (kept apart from the args: the order of the lines in a log is not relied on)
 /the renderer runs on its own thread/ { thread_line[f] = 1 }
 /screens zero-copy: (on|off)/ { match($0, /screens zero-copy: (on|off)/); zero_copy_line[f] = substr($0, RSTART + 19, RLENGTH - 19) }
+# (0071) the effective bottom-1x: the one line the renderer logs at its start ("gpu bottom 1x: on (the default on Horizon: ..."), which is the
+# only place that says it when the option was not given and the default on Horizon decided
+/gpu bottom 1x: (on|off)/ { match($0, /gpu bottom 1x: (on|off)/); bottom_line[f] = substr($0, RSTART + 15, RLENGTH - 15) }
 
 /stream sink: target [0-9]+ ms/ { match($0, /target [0-9]+ ms/); option[f, "audio-target"] = substr($0, RSTART + 7, RLENGTH - 7) }
 
@@ -205,12 +212,13 @@ END {
     for (i = 1; i <= f; i++) {
         if (i in thread_line) option[i, "render-thread"] = "on"
         if (i in zero_copy_line) option[i, "zero-copy"] = zero_copy_line[i]
+        if (i in bottom_line) option[i, "bottom-1x"] = bottom_line[i]
         option[i, "env"] = (i in env_line) ? env_line[i] : "none"
     }
     for (i = 1; i <= f; i++) {
         printf "== %s\n", name[i]
-        printf "   options: shots=%s, screens-zero-copy=%s, render-thread=%s, scale=%s, audio target=%s%s\n", option_of(i, "shots"),
-            option_of(i, "zero-copy"), option_of(i, "render-thread"), option_of(i, "scale"), option_of(i, "audio-target"),
+        printf "   options: shots=%s, screens-zero-copy=%s, render-thread=%s, scale=%s, audio target=%s%s%s\n", option_of(i, "shots"),
+            option_of(i, "zero-copy"), option_of(i, "render-thread"), option_of(i, "scale"), option_of(i, "audio-target"), (option_of(i, "bottom-1x") == "on" ? ", bottom-1x=on" : ""),
             (option_of(i, "shots") == "?" ? " (no args: line in this log)" : "")
         if (option_of(i, "shots") == "yes") print "   WARNING: this run took screenshots: they disturb its timing and its audio (E104)"
         if (i in env_line) printf "   env (--env, not in the args: line): %s\n", env_line[i]
@@ -257,7 +265,7 @@ END {
         printf "   WHOLE RUN (the boot and the loads too, not the window):%s\n", (i in whole) ? whole[i] : " no end lines in this log"
     }
     if (f > 1) print "NOTE: the logs do not say which NRO ran nor how warm the pipeline cache was: check both before comparing"
-    n_keys = split("shots zero-copy render-thread scale audio-target env other", keys, " ")
+    n_keys = split("shots zero-copy render-thread scale bottom-1x audio-target env other", keys, " ")
     for (i = 1; i <= f; i++) for (j = i + 1; j <= f; j++) {
         differ = 0; which = ""
         for (k = 1; k <= n_keys; k++) if (option_of(i, keys[k]) != option_of(j, keys[k])) { differ++; which = which (which == "" ? "" : ", ") keys[k] }
