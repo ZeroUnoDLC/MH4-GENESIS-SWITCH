@@ -63,6 +63,10 @@
 #                   The game takes ~7-10 minutes with JOBS=14 (about 1 GB of RAM per job).
 #                     MSYS_NO_PATHCONV=1 docker run --rm -e JOBS=14 -v mh4g-s6:/work -v mh4g-s609a:/code -v "$W/tools:/tools:ro" \
 #                       -v mh4g-s608:/s608:ro -v mh4g-g04:/g04:ro $IMG bash /tools/s6_native.sh code-switch g1
+#                   S7-05: with PICA_ROMFS=/s609/game/romfs.bin (the volume mh4g-s609 mounted read-only at /s609) it also makes the game's
+#                   geometry shaders as C (tools/pica_native.py of the patched tree) and adds them to libcode.a as pica_native.o: the
+#                   PICA programs the renderer's CPU vertex path runs compiled. PRIVATE: the C stays in /code (pica-V/). The NRO
+#                   (runner-nro) then links the table (-Wl,-u,pica_native_table). Without PICA_ROMFS the member is taken out.
 #   runner-nro V    S6-09: native's runner as an NRO (patches 0030-0034) linking the archive of variant V
 #                   (-DMH4N_STATIC_CODE_LIBRARY; -DMH4N_PREEMPT_DIRECT for svc and g1rt). Build directory
 #                   /work/build-nro-V. To /out: mh4u_native_runner.nro, send/dekopon-game.nro (the one name every NRO
@@ -301,6 +305,36 @@ variant_of() {
     V_NAME=$1
 }
 
+# S7-05: the game's geometry shaders as C (4u-native's tools/pica_native.py, from the RomFS named by PICA_ROMFS: a game folder's
+# romfs.bin, mounted read-only) compiled with the flags of the code and added to libcode.a as its own member, pica_native.o. The
+# table it defines (pica_native_table, tools/recomp/runtime/pica_native.h) is what the renderer's CPU vertex path runs instead of
+# interpreting (CodeLibrary::Symbol, patch 0066). The C is made from the game's own code: it is written into the volume /code only
+# (pica-V/), PRIVATE, never into the repository or the artifacts. Without PICA_ROMFS the member is taken out (the interpreter only).
+# Called by stage_code_switch (it reads its locals: cc, ar, flags, od, lib, rt, code).
+pica_member() {
+    local pst=$code/$V_NAME/pica.stamp pdir=$code/pica-$V_NAME
+    if [ -z "${PICA_ROMFS:-}" ]; then
+        if [ -f "$pst" ]; then
+            "$ar" d "$lib" pica_native.o; rm -f "$pst" "$od/pica_native.o"
+            echo "code-switch $V_NAME: the PICA programs are out of $lib (no PICA_ROMFS)"
+        fi
+        return
+    fi
+    [ -f "$PICA_ROMFS" ] || { echo "code-switch: PICA_ROMFS $PICA_ROMFS is not a file (mount the volume mh4g-s609 at /s609)" >&2; exit 2; }
+    mkdir -p "$pdir"
+    python3 -B "$TREE/tools/pica_native.py" --romfs "$PICA_ROMFS" -o "$pdir/pica_native.c" | sed 's#^[^:]*pica_native.c:#pica_native.c:#' | tee "$code/pica-$V_NAME.log"
+    local pstamp
+    pstamp=$({ echo "${flags[*]}"; sha256sum "$pdir/pica_native.c" "$rt/pica_native.h"; } | sha256sum | cut -d' ' -f1)
+    if [ -f "$pst" ] && [ "$(cat "$pst")" = "$pstamp" ] && "$ar" t "$lib" | grep -qx pica_native.o; then
+        echo "code-switch $V_NAME: pica_native.o is up to date in $lib"
+        return
+    fi
+    "$cc" "${flags[@]}" -c "$pdir/pica_native.c" -o "$od/pica_native.o" || { echo "code-switch: pica_native.c does not compile" >&2; exit 1; }
+    "$ar" rcs "$lib" "$od/pica_native.o"
+    echo "$pstamp" > "$pst"
+    echo "code-switch $V_NAME: pica_native.o in $lib ($(stat -c %s "$od/pica_native.o") bytes)"
+}
+
 stage_code_switch() {
     variant_of "${1:-}"
     [ "$V_RENDERER" = OFF ] || { echo "code-switch: view has no code of its own: it links the one of g1rt" >&2; exit 2; }
@@ -319,9 +353,10 @@ stage_code_switch() {
     stamp=$({ echo "${flags[*]}"; sha256sum "$rt/recomp.h" "$rt/rc_dll.c"; (cd "$V_SRC" && ls -l --time-style=+ *.c | awk '{print $5, $6}'); } | sha256sum | cut -d' ' -f1)
     if [ "${FORCE:-0}" != 1 ] && [ -f "$lib" ] && [ -f "$code/$V_NAME/stamp" ] && [ "$(cat "$code/$V_NAME/stamp")" = "$stamp" ]; then
         echo "code-switch $V_NAME: $lib is up to date (stamp $stamp)"
+        pica_member
         return
     fi
-    rm -f "$od"/*.o "$od"/*.err "$lib" "$code/$V_NAME/stamp"
+    rm -f "$od"/*.o "$od"/*.err "$lib" "$code/$V_NAME/stamp" "$code/$V_NAME/pica.stamp"
     echo "code-switch $V_NAME: $($cc --version | head -n1); defs: $V_DEFS; JOBS=$JOBS"
     local t0=$SECONDS
     ls "$V_SRC"/*.c "$rt/rc_dll.c" | xargs -P "$JOBS" -I{} sh -c \
@@ -334,6 +369,7 @@ stage_code_switch() {
     "$ar" rcs "$lib" "$od"/*.o
     echo "$stamp" > "$code/$V_NAME/stamp"
     echo "libcode.a: $(stat -c %s "$lib") bytes; .text of the objects (sum of .text*): $("$size" -A "$od"/*.o | awk '/^\.text/ {s += $2} END {print s}') bytes"
+    pica_member
 }
 
 stage_runner_nro() {
@@ -343,7 +379,17 @@ stage_runner_nro() {
     [ -d "$TREE/native" ] || { echo "runner-nro: run prepare first" >&2; exit 2; }
     [ -f "$lib" ] || { echo "runner-nro: $lib not found (run code-switch $V_CODE first)" >&2; exit 2; }
     [ -d "$out" ] || { echo "runner-nro: $out is not mounted (the artifacts folder)" >&2; exit 2; }
-    local start=$SECONDS direct=() nxvk=()
+    local start=$SECONDS direct=() nxvk=() pica=()
+    # S7-05 (0066): the game's PICA programs in the archive (code-switch with PICA_ROMFS): CodeLibrary::Symbol refers to the table
+    # weakly, and a weak reference does not take pica_native.o out of the archive, so the link names the symbol. The flag goes in the
+    # RELEASE variable: CMAKE_EXE_LINKER_FLAGS holds the toolchain's (-specs, -L libnx) and a -D of it would replace them
+    # (-UCMAKE_EXE_LINKER_FLAGS puts a build directory that had it set back to the toolchain's)
+    if /opt/devkitpro/devkitA64/bin/aarch64-none-elf-nm "$lib" 2>/dev/null | grep -qE ' T pica_native_table$'; then
+        pica=(-DCMAKE_EXE_LINKER_FLAGS_RELEASE=-Wl,-u,pica_native_table)
+        echo "runner-nro: $lib has the PICA table: the link names pica_native_table"
+    else
+        echo "runner-nro: $lib has no PICA table: the CPU vertex path interprets every program"
+    fi
     [ "$V_DIRECT" = ON ] && direct=(-DMH4N_PREEMPT_DIRECT=ON)
     if [ "$V_RENDERER" = ON ]; then
         # S7-02: the Vulkan driver (NXVK, mounted as for `vkprobe`) and the renderer are linked into this NRO
@@ -355,7 +401,7 @@ stage_runner_nro() {
     fi
     run cmake -S "$TREE/native" -B "$b" -G Ninja -DCMAKE_TOOLCHAIN_FILE="$TOOLCHAIN" \
         -DCMAKE_BUILD_TYPE=Release -DMH4N_APP=OFF -DMH4N_TESTS=OFF -DMH4N_WERROR=OFF \
-        -DMH4N_STATIC_CODE_LIBRARY="$lib" "${direct[@]}" "${nxvk[@]}"
+        -DMH4N_STATIC_CODE_LIBRARY="$lib" "${direct[@]}" "${nxvk[@]}" "${pica[@]}" -UCMAKE_EXE_LINKER_FLAGS
     # The ELF takes the modules whole through link flags (runner/CMakeLists.txt, 0030 and 0055), so ninja has no edge from a
     # module's library to it: a rebuilt library left the old ELF and NRO, with the old hash (S7-04). The link takes seconds: redo it.
     rm -f "$b/bin/mh4u_native_runner_nx.elf" "$b/bin/mh4u_native_runner.nro"
@@ -370,6 +416,10 @@ stage_runner_nro() {
         echo "runner-nro: the program defines dlopen" >&2; exit 1
     fi
     /opt/devkitpro/devkitA64/bin/aarch64-none-elf-nm "$elf" | grep -E ' [TtDdBb] (rc_code_init|rc_build_mode|rc_preempt_word)$' || true
+    if [ ${#pica[@]} -gt 0 ]; then
+        /opt/devkitpro/devkitA64/bin/aarch64-none-elf-nm "$elf" | grep -E ' T pica_native_table$' ||
+            { echo "runner-nro: the archive has the PICA table and the program does not" >&2; exit 1; }
+    fi
     if [ "$V_RENDERER" = ON ]; then
         # the driver and the renderer are in the program: the loader's entry point, the GPU's registration (a static initialiser, so
         # checked by what it needs: the presenter and the renderer's entry), no sysconf left undefined

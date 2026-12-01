@@ -197,3 +197,24 @@ Hicieron falta cuatro parches nuevos, por fallas que sólo da la consola ([troub
 **Después de la sesión (E99):** `0059` arregla la cuenta de la lista de *pipelines*, con su prueba en `tests/gpu_pipeline_test.cpp`. Esa prueba se compila y corre en la imagen de la PC con `MH4N_TESTS=ON`, clang 19 y libc++, en `mh4g-s7pc:/w/build-tests` (objetivo `gpu_pipeline_test`; `VK_ICD_FILENAMES=/usr/share/vulkan/icd.d/lvp_icd.json` para los casos con Vulkan). El caso `a_forced_miss…` falla con lavapipe aun sin la serie nueva: la caché del *driver* no deja archivo.
 
 Los NRO con la serie completa (`0001`–`0059`, 36 parches) están en `artifacts/S7-04b-20261129/`: `g1` es `ce13a324…`, `g1rt` es `a5ea1c54…` y `view` es `6f196995…`, todos con 0 avisos.
+
+## S7-05: los programas de PICA compilados en la biblioteca de código (`0066`)
+
+**Qué es.** El camino de la CPU del *renderer* (vértices con *geometry shader*) interpretaba los programas de PICA: en la aldea de la consola, 74 198 pasos por cuadro (E110). 4u-native trae `tools/pica_native.py`, que lee `system/ltshader/LtShaderPackage.lfx` del RomFS del juego y escribe `pica_native.c`: una función en C por cada punto de entrada de *geometry shader* que sabe seguir (45) y una tabla `pica_native_table` (`tools/recomp/runtime/pica_native.h`, `PICA_NATIVE_VERSION` 1). Deja 47 puntos de entrada al intérprete (bucles, saltos, código fuera del binario). El *renderer* pide la tabla con `host_.CodeSymbol("pica_native_table")` y, si el hash de cada programa coincide, corre la función en vez de interpretar. `MH4N_PICA_NATIVE=off` apaga el uso, `=check` corre las dos y compara (cuenta `pica_native_checked` y `pica_native_differences`). El *log* dice «the code library has N PICA programs compiled».
+
+**Es privado.** `pica_native.c` sale del código del propio juego: **nunca** se commitea ni se copia a ficheros versionados. Los scripts lo generan en el momento de compilar, dentro de un volumen de Docker, desde el RomFS que ya está ahí (`mh4g-s609:/game/romfs.bin`). El NRO que lo enlaza también es privado (`artifacts/`).
+
+**PC.** `tools/s7_g1_pc.sh lib` (la biblioteca dinámica `/w/lib/g1-det/g1-det.so` que usa `tools/s7_view_pc.sh`) escribe `pica_native.c` en `/w/lib/g1-det/src/` antes de compilar; `python3 -m recomp.build` compila todos los `.c` de esa carpeta y la tabla sale exportada (`PN_EXPORT`), así que `dlsym` la encuentra sin tocar el cargador. `PICA=0` la deja fuera; `PICA_ROMFS` cambia el RomFS (por defecto `/s609/game/romfs.bin`). `tools/s7_view_pc.sh` pasa `MH4N_PICA_NATIVE` al contenedor.
+
+**Consola.** El código enlazado (`--code static`, `MH4N_STATIC_CODE`) no usa `dlopen`: `CodeLibrary::Symbol` sólo conocía `rc_code_init` y `rc_build_mode`. El parche `0066` agrega `pica_native_table` con una referencia **débil**, para que `g1` y `svc`, que no traen tabla, sigan enlazando. Una referencia débil no saca un objeto de un archivo `.a`, así que dos cambios en `tools/s6_native.sh`:
+- `code-switch V` con `PICA_ROMFS=/s609/game/romfs.bin` (y `-v mh4g-s609:/s609:ro`) genera `pica_native.c` en `/code/pica-V/` (el volumen `mh4g-s609a`), lo compila con las banderas del código y lo agrega a `libcode.a` como el miembro `pica_native.o`, con su propio sello. Sin `PICA_ROMFS` el miembro se quita. No recompila el resto del archivo si éste está al día;
+- `runner-nro V` mira con `nm` si el archivo define `pica_native_table` y, si es así, enlaza con `-Wl,-u,pica_native_table` (en `CMAKE_EXE_LINKER_FLAGS_RELEASE`; la variable sin sufijo guarda `-specs` y `-L` de libnx y un `-D` la reemplaza: falla con «cannot find -lnx»). Comprueba que el ELF define el símbolo.
+
+```
+W=$(pwd -W); IMG=mh4g-nxvk:a5841f80
+MSYS_NO_PATHCONV=1 docker run --rm -e BASE=mh4n -e JOBS=14 -e PICA_ROMFS=/s609/game/romfs.bin -v mh4g-s7:/work -v mh4g-s609a:/code \
+  -v mh4g-s609:/s609:ro -v "$W/tools:/tools:ro" -v mh4g-s608:/s608:ro -v mh4g-g04:/g04:ro $IMG bash /tools/s6_native.sh code-switch g1rt
+# después, runner-nro view como en S7-02 (la biblioteca es la de g1rt)
+```
+
+**Pruebas.** `tools/s7_static_symbol_test.sh` compila `code_library.cpp` con `-DMH4N_STATIC_CODE` contra una tabla sintética y contra ninguna: antes del cambio «con tabla» fallaba (`Symbol` daba nulo), ahora pasan las dos. En la PC: G2 en la aldea a 3× con `MH4N_PICA_NATIVE=check`, y G1 determinista (`083bb72d`, `221f8e01`, `3263684a`). Las cifras van en el registro de experimentos. **No probado en la consola.**

@@ -57,7 +57,8 @@ El híbrido sigue siendo la versión jugable y el NRO de producción, hasta que 
 >          - el *renderer* gasta 35 ms de CPU por cuadro, más 7 de espera de la GPU;
 >          - los vértices se llevan ~18 ms, y los programas de PICA se interpretan;
 >          - `MH4N_GPU_FRAMES=3` no mejora;
->        - **agente, en la PC (el director eligió A):** los programas de PICA compilados en la biblioteca de código;
+>        - **hecho en la PC (E111), falta la consola:** los programas de PICA compilados en la biblioteca de código, con `0066`. Hay 0 diferencias contra el intérprete y los pasos bajan un 97 %. NRO `1e4ac184…`;
+>        - **director, en la consola:** la [sesión 5](../testing/s7-05-consola-5.md), ~12 min, dos corridas con el mismo NRO: compilados contra el intérprete;
 >   4. **director, cuando pueda:** escuchar `village_game.wav` en los cuatro lugares de E106;
 >   5. abiertos: por qué D1 presentó 58 cuadros por segundo y C2b 20, con las mismas opciones; y la falla de imagen de C2.
 > - **Regla de medición:** el audio y el ritmo se miden sin `--shots`.

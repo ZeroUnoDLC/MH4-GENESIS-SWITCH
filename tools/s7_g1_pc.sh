@@ -12,7 +12,8 @@
 # (rc_build_mode 2), --opt O1.
 #
 #   JOBS=14 tools/s7_g1_pc.sh build      # the runner (clang, Release)
-#   JOBS=14 tools/s7_g1_pc.sh lib        # the game's C as a deterministic code library (~5 minutes)
+#   JOBS=14 tools/s7_g1_pc.sh lib        # the game's C as a deterministic code library (~5 minutes); S7-05: with the game's geometry
+#                                        # shaders compiled in (pica_native.c, made here from the RomFS; PICA=0 leaves it out)
 #   tools/s7_g1_pc.sh run                # G1, 2 runs from a fresh copy of the user folder
 #   tools/s7_g1_pc.sh compare            # hashes against E92 and the traces of S6-09b; the first difference if any
 #   tools/s7_g1_pc.sh all
@@ -58,6 +59,13 @@ stage_lib() {
     local d=$W/lib/g1-det
     rm -rf "$d"; mkdir -p "$d"
     cp -a "$GAME_SRC" "$d/src"
+    # S7-05: the game's geometry shaders as C beside the game's code (4u-native's tools/pica_native.py, from the RomFS of the game
+    # folder), so that the renderer's CPU vertex path runs them compiled. The file is made from the game's own code: it stays in this
+    # volume (/w/lib), never in the repository. PICA=0 leaves it out (the interpreter only).
+    if [ "${PICA:-1}" != 0 ]; then
+        python3 -B "$W/tools-tree/tools/pica_native.py" --romfs "${PICA_ROMFS:-/s609/game/romfs.bin}" -o "$d/src/pica_native.c" \
+            | tee "$W/logs/pica.log"
+    fi
     local t0=$SECONDS
     (cd "$W/tools-tree/tools" && python3 -m recomp.build "$d" --code-library --native --deterministic --opt O1 -j "$JOBS" -o g1-det.so) \
         > "$W/logs/lib.log" 2>&1

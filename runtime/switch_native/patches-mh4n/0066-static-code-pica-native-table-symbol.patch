@@ -1,0 +1,43 @@
+S7-05 / 0066 (new in this folder; applies after 0065): the linked-in code hands out the table of compiled PICA programs.
+What. native/src/cpu/code_library.cpp: with MH4N_STATIC_CODE (the console's NRO, 0013) CodeLibrary::Symbol found only two names,
+rc_code_init and rc_build_mode. It now also answers "pica_native_table" (PICA_NATIVE_TABLE_SYMBOL of tools/recomp/runtime/pica_native.h)
+with the function of that name in the linked code, and null when the linked code has none. The reference is weak, so the code of the
+g1 and svc variants, which carry no table, link as before. On the PC the library is loaded with dlopen and dlsym finds the symbol
+by itself: nothing changes there.
+Why (E110). On the console, in the village at 3x, the CPU vertex path interpreted 74,198 PICA steps a frame (8.2 ms of wall time) and the
+log had no line "the code library has N PICA programs compiled": host_.CodeSymbol(PICA_NATIVE_TABLE_SYMBOL) (native_gpu.cpp) is
+CodeLibrary::Symbol, and the static code could not name the table even if it were linked. 4u-native's tools/pica_native.py makes
+the table from the player's own shader package (never committed: it is made from the game's code); this patch is the lookup it needs.
+How. The weak declaration is in the extern "C" block that already declares rc_code_init; FindSymbol compares the name and takes the
+address only when it is defined. A weak reference does not make ld take the table's object out of libcode.a: the link of the NRO
+names the symbol with -Wl,-u,pica_native_table, which tools/s6_native.sh (runner-nro) passes only when the archive defines it.
+Test. tools/s7_static_symbol_test.sh compiles this file with -DMH4N_STATIC_CODE against stand-ins for the linked code, with and
+without a synthetic table: before the change "with a table" failed (Symbol returned null), after it both pass.
+Not verified: the NRO's own start-up on the console (the table's address is looked up when the renderer starts).
+Section 7: native/src/cpu/code_library.cpp is a file of khorne-hub's mh4n/ tree. The tree built from this folder is a MODIFIED
+version of his material, under GPL-3.0-or-later with the additional terms of section 7 (ADDITIONAL-TERMS in this folder): it is not the
+official version and it is not made or endorsed by khorne-hub. Checklist: README.md.
+--- a/native/src/cpu/code_library.cpp
++++ b/native/src/cpu/code_library.cpp
+@@ -35,6 +35,10 @@
+ extern "C" {
+ extern const u32 rc_build_mode;
+ int rc_code_init(const RHost* host, RCodeInfo* info);
++// MH4 Genesis S7-05 (0066): the game's compiled PICA programs (tools/pica_native.py, tools/recomp/runtime/pica_native.h) when the
++// linked code has them. A weak reference: the code of the g1 and svc variants has no table, and the program still links.
++// Its archive member is not pulled in by a weak reference: the link of the NRO names the symbol (-u, tools/s6_native.sh).
++const void* pica_native_table(unsigned* count, unsigned* version) __attribute__((weak));
+ }
+ #endif
+ 
+@@ -73,6 +77,10 @@
+     if (std::strcmp(name, "rc_build_mode") == 0) {
+         return const_cast<u32*>(&rc_build_mode);
+     }
++    // The renderer asks for the PICA table by this name (PICA_NATIVE_TABLE_SYMBOL): null when the linked code has none
++    if (std::strcmp(name, "pica_native_table") == 0 && pica_native_table != nullptr) {
++        return reinterpret_cast<void*>(&pica_native_table);
++    }
+     return nullptr;
+ }
+ 
