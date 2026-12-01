@@ -22,7 +22,13 @@
 #   - presented and dropped pictures a second, and the CPU of each thread and the clocks when the lines have them;
 #   - the audio's underruns, overflows and dropped frames INSIDE the window: between the last AUDIO line at or before its start and
 #     the last one in it (it says which). Nothing when no AUDIO line is there before it;
-#   - the end lines of the run, labelled WHOLE RUN: they include the boot and the loads, so they are not the window's.
+#   - the end lines of the run, labelled WHOLE RUN: they include the boot and the loads, so they are not the window's;
+#   - S7-05 (0065): when the log has the renderer's `counters sum:` lines (the NRO run with `--env MH4N_GPU_COUNTERS=N`: one line
+#     every N top-screen VBlanks with the SUMS of the renderer's per-frame counters over those VBlanks, and the game frames they
+#     took), the ones whose `frame=` is inside the window: each summed timer in ms per game frame (the total over the total frames
+#     of those lines), the biggest first, the main counts per game frame, and how many lines and frames they cover. Gauges are
+#     not in the sums (levels such as targets_mb), and the lines before 0065's NRO have none. A log with no such lines prints
+#     exactly what it did before.
 # A run with --shots disturbs its own timing and audio (E104): it is said, and such logs are not for measuring.
 set -euo pipefail
 
@@ -31,12 +37,12 @@ while [ $# -gt 0 ]; do
     case "$1" in
         --from) from=${2:?--from FRAME}; shift 2 ;;
         --to) to=${2:?--to FRAME}; shift 2 ;;
-        -h|--help) sed -n '2,28p' "$0"; exit 0 ;;
+        -h|--help) sed -n '2,32p' "$0"; exit 0 ;;
         -*) echo "unknown option $1" >&2; exit 2 ;;
         *) logs+=("$1"); shift ;;
     esac
 done
-[ ${#logs[@]} -gt 0 ] || { sed -n '2,28p' "$0"; exit 2; }
+[ ${#logs[@]} -gt 0 ] || { sed -n '2,32p' "$0"; exit 2; }
 for f in "${logs[@]}"; do [ -r "$f" ] || { echo "cannot read $f" >&2; exit 2; }; done
 case "$from$to" in *[!0-9]*) echo "--from and --to take game frame numbers" >&2; exit 2 ;; esac
 
@@ -130,9 +136,67 @@ FNR == 1 { f++; name[f] = name_of(FILENAME) }
     if (frame >= from && frame <= to) { end_frame[f] = frame; end_line[f] = $0 }
 }
 
+# (0065) the renderer'"'"'s sums: "counters sum: vblanks=60 frames=+22 frame=2412 through=1200 draw_us=... native_draws=..." (display_mem.cpp).
+# One line is the sums of the counters of EVERY top-screen VBlank of its group, so the totals over lines are totals of the window (the
+# `vblank N:` lines next to them are one VBlank in N: a sample, not used here). In the window when its own `frame=` is.
+/counters sum: vblanks=[0-9]+ / {
+    sum_rest = substr($0, index($0, "counters sum: ") + 14)
+    sum_n = split(sum_rest, sum_kv, " ")
+    sum_frame = -1
+    for (k = 1; k <= sum_n; k++) if (sum_kv[k] ~ /^frame=[0-9]+$/) sum_frame = substr(sum_kv[k], 7) + 0
+    if (sum_frame < from || sum_frame > to) next
+    sum_lines[f]++
+    for (k = 1; k <= sum_n; k++) {
+        eq = index(sum_kv[k], "=")
+        if (!eq) continue
+        key = substr(sum_kv[k], 1, eq - 1); val = substr(sum_kv[k], eq + 1); sub(/^\+/, "", val); val += 0
+        if (key == "frame" || key == "through") continue
+        if (key == "vblanks") { sum_vblanks[f] += val; continue }
+        if (key == "frames") { sum_frames[f] += val; continue }
+        if (!((f SUBSEP key) in sum_seen)) { sum_seen[f, key] = 1; sum_keys[f, ++sum_nkeys[f]] = key }
+        sum_total[f, key] += val
+    }
+    next
+}
+
 /GPU clock check:/ { clock_check[f] = clock_check[f] "\n      " substr($0, index($0, "GPU clock check:")); if (/MORE THAN 1 %/) clock_bad[f] = 1 }
 /scheduler thread CPU / || /^view: end:/ || /mh4n-switch: audio: stream queued/ || /mh4n-switch: audio: .*device late/ ||
 /events of the sources, whole run/ || /^EXIT status=/ || /--audio-record: .*\.(wav|txt):/ { whole[f] = whole[f] "\n      " $0 }
+
+# (0065) the sums of log i: each timer in ms per game frame (the total over the total frames of the lines), the biggest first, and
+# the main counts per game frame. Nothing when the log has no `counters sum:` line in the window.
+function print_sums(i,  k, n, key, nt, tk, tv, j, v, per, shown, other, nm, main) {
+    if (!(i in sum_lines)) return
+    printf "   renderer counters (MH4N_GPU_COUNTERS sums, 0065): %d lines, %d VBlanks, %d game frames\n", sum_lines[i], sum_vblanks[i], sum_frames[i]
+    if (sum_frames[i] <= 0) { print "      no game frames in these lines: no value per game frame"; return }
+    nt = 0
+    for (k = 1; k <= sum_nkeys[i]; k++) {
+        key = sum_keys[i, k]
+        if (key ~ /_us$/) { nt++; tk[nt] = key; tv[nt] = sum_total[i, key] / 1000 / sum_frames[i] }
+    }
+    for (j = 2; j <= nt; j++) {
+        v = tv[j]; key = tk[j]
+        for (k = j - 1; k >= 1 && tv[k] < v; k--) { tv[k + 1] = tv[k]; tk[k + 1] = tk[k] }
+        tv[k + 1] = v; tk[k + 1] = key
+    }
+    print "   timers, ms per game frame (the biggest first; they overlap: draw_us holds prep_us, vtx_us, tex_us, ...):"
+    print "   (WALL time, not CPU: a section holds what blocks in it. Above the CPU of the renderer thread in this window, they hold waits)"
+    if (!nt) print "      none in these lines"
+    for (k = 1; k <= nt; k++) printf "      %-20s %8.2f\n", tk[k], tv[k]
+    nm = split("native_draws cpu_path_draws pica_steps pica_decodes texture_uploads texture_binds submits vk_render_passes pass_begins writebacks pipeline_sync_builds pipeline_skipped fallback_draws tile_draws pingpongs cpu_vertices", main, " ")
+    print "   main counts, per game frame:"
+    shown = 0
+    for (k = 1; k <= nm; k++) if ((i SUBSEP main[k]) in sum_seen) { printf "      %-20s %8.2f\n", main[k], sum_total[i, main[k]] / sum_frames[i]; shown++ }
+    if (!shown) print "      none of the usual ones in these lines"
+    other = ""
+    for (k = 1; k <= sum_nkeys[i]; k++) {
+        key = sum_keys[i, k]
+        if (key ~ /_us$/) continue
+        for (j = 1; j <= nm; j++) if (main[j] == key) break
+        if (j > nm) other = other (other == "" ? "" : " ") key
+    }
+    if (other != "") printf "   other counts in these lines (not shown; their totals are in the log): %s\n", other
+}
 
 END {
     for (i = 1; i <= f; i++) {
@@ -145,7 +209,7 @@ END {
             option_of(i, "zero-copy"), option_of(i, "render-thread"), option_of(i, "scale"), option_of(i, "audio-target"),
             (option_of(i, "shots") == "?" ? " (no args: line in this log)" : "")
         if (option_of(i, "shots") == "yes") print "   WARNING: this run took screenshots: they disturb its timing and its audio (E104)"
-        if (!(i in lines)) { printf "   no view: line from game frame %d on: nothing in the window\n", from; continue }
+        if (!(i in lines)) { printf "   no view: line from game frame %d on: nothing in the window\n", from; print_sums(i); continue }
         seconds = t_last[i] - t_first[i]
         printf "   window: game frames %d to %d, %d s, %d lines\n", frame_first[i], frame_last[i], seconds, lines[i]
         n = sorted(i, "fps")
@@ -176,6 +240,7 @@ END {
         else print ""
         if ((i SUBSEP "gpu_min") in clock) printf "   clocks, MHz (least to most): CPU %s, GPU %s, memory %s\n", range(i, "cpu"), range(i, "gpu"), range(i, "mem")
         else print "   clocks: not in these lines"
+        print_sums(i)
 
         if ((i in base_line) && (i in end_line) && end_frame[i] > base_frame[i]) {
             printf "   audio in the window (AUDIO lines of frames %d to %d): underruns %d, overflows %d, dropped frames %d\n", base_frame[i], end_frame[i],

@@ -1,0 +1,509 @@
+S7-05 / 0065 (new in this folder; applies after 0064): `--env NAME=VALUE` in the Horizon entry, and the SUMS of the renderer's frame counters
+beside the sample that MH4N_GPU_COUNTERS already logs.
+What.
+1. The entry (native/runner/switch_entry.cpp, ours since 0030) takes `--env NAME=VALUE`, as many times as it is given, and calls
+   setenv for each before the runtime starts. The console's NRO receives arguments and no environment, and the runner's measurement
+   aids are variables (MH4N_GPU_COUNTERS=60, MH4N_PIPELINE_WAIT=1, ...). Only names that start with MH4N_ are accepted: a typo cannot
+   change TZ, which the entry sets for the golden runs, or the NVK variables it sets itself. A name that does not, an argument with
+   no '=', no name or a character other than letters, digits and '_' in the name, or `--env` as the last argument, ends the run at
+   once (status 2) with a line that says what is wrong. One line per variable that was set: "mh4n-switch: env NAME=VALUE".
+2. With MH4N_GPU_COUNTERS=N, display_mem also sums the counters of EVERY top-screen VBlank, and every N VBlanks logs one more line
+   next to 4u-native's own "vblank K: ..." one (which stays as it was):
+   "counters sum: vblanks=60 frames=+22 frame=2412 through=1200 draw_us=... prep_us=... native_draws=..." (only the sums that are
+   not zero). tools/s7_console_summary.sh (in this repository) reads it.
+Why (E106, E108). On the console, in the village at 3x with the renderer on its own thread, the renderer thread used 42 ms of CPU per
+game frame and was ~95 % busy (E106): that is the limit to 30 frames a second. 4u-native already times the parts of its renderer
+(MH4N_GPU_COUNTERS, NativeGpu::NowUs reads its clock only then), and a PC run showed their shape (E108). Two things stopped us from
+using it on the console: the NRO cannot be given a variable, and the line it logs holds the counters of ONE VBlank in every N, not
+their sum. It is a sample: in the PC run only 18 of the 94 lines of the village had draws at all. In the run below, with N = 60,
+41 of the 129 lines had draws, and together they held 13,697 of the 950,932 native draws of the run.
+How.
+- Entry: mh4n/env_option.h (new, header only): ParseEnvAssignment(const char*) is a pure function, so the PC can test what the
+  console's entry accepts (tests/env_option_test.cpp). The entry takes the option itself, in the loop that already takes `--play`,
+  `--view` and `--fresh-user`, so the runner's own option parser never sees `--env`. When the readers read: the ones this patch is
+  for (MH4N_GPU_COUNTERS in display_mem.cpp and in NativeGpu::NowUs, MH4N_GPU_TIME) are function-local statics, read at their first
+  use; a search for a getenv on a line that starts at column 0 (a namespace-scope initialiser, which would run before main) in
+  native/src, native/include and native/runner finds none. That is not a proof for the many other readers (an initialiser spread over
+  several lines would not show). The entry sets the variables before mh4u_runner_main and in the order given, so a later `--env`
+  of the same name wins.
+  The `args:` line does not show `--env` (the entry removes it); the "env" lines are the record.
+- Sums: display_mem.h gets IsGaugeCounter(name) and CounterSums; DisplayMemGpu::VBlank gives CounterSums the counters it already
+  takes from the inner GPU at every top-screen VBlank (and the GPU's time of MH4N_GPU_TIME=1 as gpu_us) and, at the VBlank that logs
+  4u-native's line, logs the sums and starts the next group. Nothing changes without MH4N_GPU_COUNTERS: the take is the same and the
+  sums are not made. The pacing-trace path (MarkCounter, and the take without MH4N_GPU_COUNTERS) is untouched.
+- Which thread and which value: VBlank runs on the thread that calls it, the renderer's thread when --render-thread is on (the
+  QueueGpu replays it there), and the sums are made there, in the DisplayMemGpu that thread owns (no lock). `frames` is the game's
+  frame counter, RuntimeLink::game_frame (an atomic that the frame callback of AttachStep stores on the scheduler thread), read at the
+  VBlank of the line, minus its value at the line before (the first group: at its first VBlank). On the renderer thread that is
+  the frame the game has reached when the renderer gets to the VBlank, up to the queue's depth (--render-queue, 2) ahead of the one
+  it draws. The same lead is at both ends of a group, so a group's frames are the game's, give or take the change of that lead
+  between its first and last VBlank. `frame` is the same counter at the line (for a window by game frame), `through` the number of
+  the last VBlank (the number 4u-native's own line shows), `vblanks` the VBlanks in the group.
+Which counters are summed and which are not (decided from the code that makes each one: NativeGpu's PeekCounters and
+TakeFrameCounters, DrawComposer::TakeFrameCounters, CachingProvider and DefaultPipelineProvider::TakeFrameCounters, not from the names).
+SUMMED, because each is an amount of the frame that is reset when it is taken: every timer (`*_us`: draw_us, prep_us, tex_us, vtx_us,
+tgt_us, compose_us, cpu_us, pace_us, ps1_us, writeback_us, decode_us, upload_us, load_us, create_us, materialize_us, pipeline_sync_us
+and the GPU's time of the screens finished since the last take, gpu_us: the difference of FrameGpuTimeTotalNs); the counts of
+NativeGpu::FrameCounters (draws as native_draws, cpu_path_*, texture_binds, texture_uploads, submits, writebacks, writeback_kb, loads,
+tile_*, target_*, stubbed:*, pingpongs, ...: `frame_ = FrameCounters{}` at the take); the pipeline provider's (pipeline_sync_builds,
+pipeline_forced_uber, pipeline_sync_waits, pipeline_async_builds, pipeline_pending, pipeline_skipped: `frame_ = Frame{}` at the take);
+pica_steps and pica_decodes (TakeDecodedWork exchanges them for 0); and the differences against the last take of rhi::Tally()
+(vk_render_passes, vk_transitions, ring_waits, ring_wait_us).
+NOT SUMMED, because a gauge is not an amount of the frame and the sum of its readings is not anything: ab_phase (the A/B phase now),
+stale_ranges and copied_entries (the sizes of the targets' lists at the take), texture_images and texture_entries (sizes), every
+`*_mb` (targets_mb, screens_mb, shared_screens_mb, target_buffers_mb, textures_mb, texture_pixels_mb: memory in use) and every
+`vma_*` (vma_blocks_mb, vma_allocations_mb, vma_allocations: the allocator's levels); and the running totals since the start, which
+nothing resets (the texture cache's stats: texture_spot_kb, texture_spotted, texture_rolled, texture_stale, texture_repixels,
+texture_swept, and textures_released; and pica_native_checked and pica_native_differences, which only appear with a check on): a sum
+of totals would count the same events again at every VBlank. The list is IsGaugeCounter; a new counter that a future 4u-native adds
+is summed unless it is added there: look at the list when the tree is rebased.
+Timers overlap (draw_us holds prep_us, vtx_us, tex_us, ...): they are not to be added to each other.
+Verified on the PC (Docker, the image of tools/s7_g1_pc.sh; nothing ran on the console). Strict TDD:
+- env_option_test.cpp (5 cases, 69 assertions) was written first and run against a stub that accepted everything: 0 of 5 cases
+  passed, 61 of the 69 assertions failed. With the function: 5 of 5, 69 of 69.
+- display_mem_test: 4 new cases written first, run against a stub (nothing a gauge, nothing summed): 14 of 18 cases passed, 187 of
+  216 assertions (29 failed). With the code: 18 of 18, 216 of 216. options_test: 8 of 8, 57 of 57.
+- Deterministic G1 (tools/s7_g1_pc.sh, 1700 frames, two runs): 1,082,146 SVC, 18,933 IPC, 1701 state lines; SVC 083bb72d, IPC
+  221f8e01, state 3263684a, byte-identical to the reference; the PC runner builds with 0 warnings.
+- The sums, in ONE run: G2 (the village, tools/inputs/g2-aldea.txt) to game frame 2700 at 3x, --render-thread on --screens-zero-copy
+  on, MH4N_GPU_COUNTERS=60, lavapipe. A scratch build of the same tree with one more log line of the counters of EVERY VBlank
+  ("S65 vblank K:"; not in this patch) gave the per-VBlank record of that same run: for each of the 129 sum lines (7,740 VBlanks;
+  the last 57 VBlanks make a group that is not printed) the sum of each counter over the VBlanks of its group, 4,230 values, is
+  the value of the line: 0 differences, timers included (the same readings), and no counter that is not a gauge is missing from a
+  line. The sampled lines of 4u-native in that run held 13,697 native draws, 9,143 CPU-path draws and 3 texture uploads; the sums,
+  950,932, 588,319 and 279.
+- Across runs the counts are NOT identical, so the sums of one run cannot be checked against the lines of another: with the same
+  input, scale and options, six runs (two of them with MH4N_SCREEN_WAIT=1) published 7,905, 7,840, 7,977, 7,919, 8,039 and 7,797
+  top-screen VBlanks for 2,700 game frames (the cause was not looked for: the VBlank at which a draw is counted, and so the VBlank
+  number at which the run's counts reach a given value, is not the same in two runs), and the CPU path's pica_steps per game
+  frame, over the printed groups, moved by up to 3.5 % between them (52,684, 52,155, 50,929, 51,743, 51,578 and 51,591). A first
+  comparison of a run with MH4N_GPU_COUNTERS=60 against one with =1, over the same first 7,800 VBlanks, differed by about 1 % in
+  every count (native_draws 953,209 against 943,648): the VBlanks were not the same ones. That is why the check above is made inside
+  one run.
+- tools/s7_console_summary.sh: with the "counters sum:" lines of such a run it prints each timer in ms per game frame (the total
+  over the total frames of the lines whose `frame=` is in the window), biggest first, and the main counts per game frame; the four
+  console logs of E104 and E106 (C2b, C3, D1, D2), which have no such lines, give the same output as before, byte for byte.
+- The `view` NRO (runner-nro view) builds with 0 warnings in the units this patch recompiles (switch_entry.cpp, display_mem.cpp;
+  the others are those of 0064's build, also 0 warnings): 140,355,781 bytes; it carries the strings of both changes.
+NOT verified: everything on the console. That `--env` reaches the readers there (the entry is built only for Horizon: its code ran
+nowhere, only the pure function it calls was tested, and the NRO was built); that the refusal lines reach nxlink; the cost of the
+timers on the console (NowUs reads the clock about ten times a draw when MH4N_GPU_COUNTERS is set, by the comment in
+native_gpu.cpp, over hundreds of draws a frame: that is not free on an A57, and the run that measures is itself slower by an amount
+that nobody has measured there); that the proportions of the PC (E108) hold on the console. THE TIMERS ARE WALL TIME, NOT CPU
+(found by the reviewer): NowUs reads a steady clock, so a section holds whatever blocks in it. In the run above, the renderer
+thread's own CPU in the village was 6.6 ms a game frame (render_cpu, 0062), while draw_us summed 45.8 and prep_us 40.9 ms a game
+frame: the prep section holds waits (lavapipe's GPU took 87 ms a frame), and E108's "prep is ~63 % of the draws" measured those
+waits, not CPU. On the console, compare the timers with render_cpu of the same window before reading them as CPU. The sums were checked with the
+renderer on its own thread on lavapipe; the lead of the game's frame counter over the picture the renderer draws was not measured.
+Section 7: display_mem.h, display_mem.cpp and display_mem_test.cpp are files of khorne-hub's mh4n/ tree. native/runner/switch_entry.cpp
+is ours (from 0030 and 0055; the runner's main.cpp, which khorne-hub changed, is not touched), and mh4n/env_option.h and
+tests/env_option_test.cpp are new files of ours. The tree built from this folder is a MODIFIED version of his material, under
+GPL-3.0-or-later with the additional terms of section 7 (ADDITIONAL-TERMS in this folder): it is not the official version and it is
+not made or endorsed by khorne-hub. Checklist: README.md.
+
+--- /dev/null
++++ b/native/include/mh4n/env_option.h
+@@ -0,0 +1,67 @@
++// (MH4 Genesis S7-05, 0065) What the Horizon entry takes from `--env NAME=VALUE`.
++//
++// The console's NRO receives only arguments, no environment variables, and the runner's measurement aids are read from the
++// environment (MH4N_GPU_COUNTERS, MH4N_PIPELINE_WAIT, ...). The entry (runner/switch_entry.cpp, console only) takes `--env NAME=VALUE`
++// as many times as it is given and calls setenv before the runtime starts. What it accepts is decided here, by a pure function the
++// PC can test (tests/env_option_test.cpp):
++//   - the argument is NAME=VALUE: a name, a '=', and the value, which is everything after the first '=' and may be empty;
++//   - the name starts with MH4N_ and goes on with letters, digits and '_' only. So a typo cannot change TZ, which the entry sets
++//     for the golden runs, or the variables of the Vulkan driver that it sets itself, or anything else that is not the runner's.
++// An argument that is not accepted ends the run at once (the entry's job): a variable that silently was not set would make a
++// measurement mean something else.
++#pragma once
++
++#include <string>
++#include <string_view>
++
++namespace mh4n {
++
++struct EnvAssignment {
++    bool ok = false;
++    std::string name;
++    std::string value;
++    std::string error;  // when !ok: what is wrong, with the argument as it was given
++};
++
++// `text` is the argument after `--env`, or nullptr when `--env` was the last argument.
++inline EnvAssignment ParseEnvAssignment(const char* text) {
++    constexpr std::string_view kPrefix = "MH4N_";
++    EnvAssignment out;
++    if (text == nullptr) {
++        out.error = "--env needs an argument NAME=VALUE (the name starts with MH4N_), and it was the last one";
++        return out;
++    }
++    const std::string_view argument(text);
++    const std::string quoted = "'" + std::string(argument) + "'";
++    const std::size_t equals = argument.find('=');
++    if (equals == std::string_view::npos) {
++        out.error = "--env " + quoted + ": the argument is NAME=VALUE and has no '='";
++        return out;
++    }
++    const std::string_view name = argument.substr(0, equals);
++    if (name.empty()) {
++        out.error = "--env " + quoted + ": the argument is NAME=VALUE and has no name";
++        return out;
++    }
++    if (name.substr(0, kPrefix.size()) != kPrefix) {
++        out.error = "--env " + quoted + ": only variables of the runner are set, and their names start with MH4N_";
++        return out;
++    }
++    if (name.size() == kPrefix.size()) {
++        out.error = "--env " + quoted + ": the name is only the prefix MH4N_";
++        return out;
++    }
++    for (const char c : name) {
++        const bool allowed = (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '_';
++        if (!allowed) {
++            out.error = "--env " + quoted + ": a name has letters, digits and '_' only";
++            return out;
++        }
++    }
++    out.ok = true;
++    out.name = std::string(name);
++    out.value = std::string(argument.substr(equals + 1));
++    return out;
++}
++
++}  // namespace mh4n
+--- a/native/runner/switch_entry.cpp
++++ b/native/runner/switch_entry.cpp
+@@ -15,6 +15,11 @@
+ //     device and controls (native/src/horizon_devices); without it the runner's defaults (null audio, script input) stand;
+ //   - `--view` (entry only, S7-02): shorthand for `--gpu native-display --display`, the renderer on the console's screen
+ //     (native/src/horizon_display; only in an NRO built with the Vulkan driver, MH4N_NXVK);
++//   - `--env NAME=VALUE` (entry only, S7-05, repeatable): the NRO receives arguments and no environment, and the runner's
++//     measurement aids are variables (MH4N_GPU_COUNTERS=60...). Each one is set with setenv here, in the order given and before the
++//     runtime starts, so before anything reads it (the readers are function-local statics, read at their first use). Only names
++//     that start with MH4N_ (mh4n/env_option.h): a typo cannot change TZ or the driver's variables set by the entry itself. A name
++//     or an argument that is not accepted ends the run at once (status 2). One line per variable: "mh4n-switch: env NAME=VALUE";
+ //   - the folders of --shots, --pipeline-dir, --present-log and --audio-record are made with mkdir (S7-02), the cache of
+ //     pipelines and the screenshots being the first files of the runner that std::filesystem would have to create on fsdev;
+ //   - every host thread that names itself (SetHostThreadName: the renderer's, the presenter's, the timers') also leaves core 2;
+@@ -57,6 +62,7 @@
+ #include <vector>
+ 
+ #include "../src/common/horizon_affinity.h"
++#include "mh4n/env_option.h"
+ #include "mh4n/host_thread_name.h"
+ 
+ // S7-04: libnx gives a thread made without a stack size 128 KiB (__syscall_thread_create), and every std::thread is made so
+@@ -391,6 +397,19 @@
+             args.insert(args.end(), {kOptGpu, kNativeDisplay, kOptDisplay});
+             continue;
+         }
++        if (std::strcmp(argv[i], "--env") == 0) {
++            // (S7-05, 0065) set here, before the runner starts: the entry takes the option, so the runner's parser never sees it
++            const mh4n::EnvAssignment env = mh4n::ParseEnvAssignment(i + 1 < argc ? argv[i + 1] : nullptr);
++            if (!env.ok) {
++                Say("mh4n-switch: %s\n", env.error.c_str());
++                std::fflush(stdout);
++                return 2;
++            }
++            ::setenv(env.name.c_str(), env.value.c_str(), 1);
++            Say("mh4n-switch: env %s=%s\n", env.name.c_str(), env.value.c_str());
++            i += 1;
++            continue;
++        }
+         if (std::strcmp(argv[i], "--fresh-user") == 0 && i + 2 < argc) {
+             const auto t0 = std::chrono::steady_clock::now();
+             std::error_code ec;
+--- a/native/src/display_mem/display_mem.cpp
++++ b/native/src/display_mem/display_mem.cpp
+@@ -7,6 +7,7 @@
+ 
+ #include <algorithm>
+ #include <chrono>
++#include <string_view>
+ #include <utility>
+ 
+ #include "gpu/native/scaled_screens.h"
+@@ -192,7 +193,8 @@
+     if (screen == 0 && counters_every > 0) {
+         if (auto* debug = dynamic_cast<gpu::GpuDebug*>(inner_.get())) {
+             std::string line;
+-            for (const gpu::Counter& c : debug->TakeFrameCounters()) {
++            std::vector<gpu::Counter> taken = debug->TakeFrameCounters();
++            for (const gpu::Counter& c : taken) {
+                 MarkCounter(c);
+                 if (c.value != 0) {
+                     line += fmt::format(" {}={}", c.name, c.value);
+@@ -203,10 +205,19 @@
+             if (gpu_time) {
+                 if (const std::optional<u64> ns = debug->TakeFrameGpuTimeNs()) {
+                     line += fmt::format(" gpu_us={}", *ns / 1000);
++                    taken.push_back(gpu::Counter{"gpu_us", *ns / 1000});
+                 }
+             }
++            // (MH4 Genesis S7-05, 0065) the counters of EVERY VBlank are summed, and the line above is one VBlank of N. This runs
++            // on the thread that calls VBlank (the renderer's when it has one of its own), and so does the game's frame counter's
++            // read: the frame the game is at when this VBlank gets to run, which on the renderer thread is up to --render-queue
++            // frames ahead of the one it draws. It is the same lead at both ends of a group, so the frames of a group are the
++            // game's, give or take the change of that lead between its first and last VBlank.
++            const u32 game_frame = link_ != nullptr ? link_->game_frame.load() : 0;
++            counter_sums_.Add(taken, game_frame);
+             if (++counter_vblanks_ % counters_every == 0) {
+                 MH4N_LOG(Info, kLog, "vblank {}:{}", counter_vblanks_, line);
++                MH4N_LOG(Info, kLog, "{}", counter_sums_.Line(game_frame, counter_vblanks_));
+             }
+         }
+     }
+@@ -664,6 +675,55 @@
+     return std::string(state) + (horizon ? " (the default on Horizon)" : " (the default, which is off except on Horizon)");
+ }
+ 
++// (MH4 Genesis S7-05, 0065) see display_mem.h: the names of the counters that are levels, sizes or running totals.
++bool IsGaugeCounter(const std::string& name) {
++    static const char* const kGauges[] = {
++        "ab_phase",        "stale_ranges",    "copied_entries",  "texture_images",  "texture_entries",
++        "texture_spot_kb", "texture_spotted", "texture_rolled",  "texture_stale",   "texture_repixels",
++        "texture_swept",   "textures_released", "pica_native_checked", "pica_native_differences",
++    };
++    for (const char* gauge : kGauges) {
++        if (name == gauge) {
++            return true;
++        }
++    }
++    constexpr std::string_view kLevelSuffix = "_mb";  // targets_mb, screens_mb, textures_mb, ... (a level of memory, in MB)
++    const bool in_mb = name.size() > kLevelSuffix.size() && name.compare(name.size() - kLevelSuffix.size(), kLevelSuffix.size(), kLevelSuffix) == 0;
++    return in_mb || name.rfind("vma_", 0) == 0;  // the allocator's blocks and allocations
++}
++
++void CounterSums::Add(const std::vector<gpu::Counter>& counters, u32 game_frame) {
++    if (!have_base_) {
++        have_base_ = true;
++        base_frame_ = game_frame;
++    }
++    ++vblanks_;
++    for (const gpu::Counter& c : counters) {
++        if (c.value == 0 || IsGaugeCounter(c.name)) {
++            continue;
++        }
++        const auto at = std::find_if(sums_.begin(), sums_.end(), [&](const auto& sum) { return sum.first == c.name; });
++        if (at != sums_.end()) {
++            at->second += c.value;
++        } else {
++            sums_.emplace_back(c.name, c.value);
++        }
++    }
++}
++
++std::string CounterSums::Line(u32 game_frame, u64 through_vblank) {
++    const u32 frames = have_base_ ? game_frame - base_frame_ : 0;  // (u32 arithmetic: a wrapped counter still gives the difference)
++    std::string line = fmt::format("counters sum: vblanks={} frames=+{} frame={} through={}", vblanks_, frames, game_frame, through_vblank);
++    for (const auto& [name, value] : sums_) {
++        line += fmt::format(" {}={}", name, value);
++    }
++    vblanks_ = 0;
++    have_base_ = true;
++    base_frame_ = game_frame;
++    sums_.clear();
++    return line;
++}
++
+ void DisplayMemGpu::SetScreensZeroCopy(bool on) {
+     zero_copy_ = on;
+     if (on && scaled_ == nullptr) {
+--- a/native/src/display_mem/display_mem.h
++++ b/native/src/display_mem/display_mem.h
+@@ -40,10 +40,12 @@
+ #include <memory>
+ #include <optional>
+ #include <string>
++#include <utility>
+ #include <vector>
+ 
+ #include "gpu_capture/image.h"
+ #include "mh4n/gpu.h"
++#include "mh4n/gpu_debug.h"
+ #include "mh4n/present.h"
+ #include "mh4n/runtime.h"
+ 
+@@ -67,6 +69,37 @@
+ // The words the log gives for it, e.g. `on (the default on Horizon)` or `off (--screens-zero-copy off)`.
+ std::string DescribeOnOff(const OnOff& resolved, const std::string& option, const std::string& value, bool horizon);
+ 
++// (MH4 Genesis S7-05, 0065) MH4N_GPU_COUNTERS=N logs the inner GPU's frame counters of ONE top-screen VBlank in every N (4u-native's
++// own line, "vblank N: ..."): a sample. CounterSums keeps the counters of EVERY one of those VBlanks, and its Line is the sums over the
++// N of them, logged beside it. Only what is an amount of the frame may be summed: the timers (`*_us`) and the counts that the renderer
++// resets when it hands them over. A gauge (a level, a size, a running total) is not an amount of the frame: the sum of 60 readings of
++// "targets_mb" is not anything. IsGaugeCounter says which names are gauges; the list was made from the code that produces each
++// counter (native_gpu.cpp's PeekCounters and TakeFrameCounters, the composer's and the pipeline providers'), not from the names:
++//   levels:         ab_phase, stale_ranges, copied_entries, texture_images, texture_entries, every `*_mb` (targets_mb, screens_mb,
++//                   shared_screens_mb, target_buffers_mb, textures_mb, texture_pixels_mb) and every `vma_*` (the allocator's levels);
++//   running totals since the start (the texture cache's stats, and counters nothing resets): texture_spot_kb, texture_spotted,
++//                   texture_rolled, texture_stale, texture_repixels, texture_swept, textures_released, pica_native_checked,
++//                   pica_native_differences.
++bool IsGaugeCounter(const std::string& name);
++
++class CounterSums {
++public:
++    // The counters of one top-screen VBlank, and the game's frame counter then. The first VBlank of a group fixes where its frames
++    // are counted from (the first group: that frame; the next ones: the frame of the line before).
++    void Add(const std::vector<gpu::Counter>& counters, u32 game_frame);
++    // "counters sum: vblanks=60 frames=+22 frame=2412 through=1200 draw_us=... native_draws=..." (only the sums that are not zero, in
++    // the order they first came), and the next group begins. `frames` is the game's frames since the last line, `frame` the game's
++    // frame counter now, `through` the number of the last VBlank (the one 4u-native's own line shows).
++    std::string Line(u32 game_frame, u64 through_vblank);
++    u64 Vblanks() const { return vblanks_; }
++
++private:
++    u64 vblanks_ = 0;
++    bool have_base_ = false;
++    u32 base_frame_ = 0;
++    std::vector<std::pair<std::string, u64>> sums_;
++};
++
+ // What the GPU learns from the runtime once the `display_mem.attach` boot step has run.
+ struct RuntimeLink {
+     Runtime* runtime = nullptr;
+@@ -123,6 +156,7 @@
+     gpu::ScaledScreens* scaled_ = nullptr;  // the inner GPU's, when it renders above 1x
+     u32 scale_ = 1;
+     u64 counter_vblanks_ = 0;
++    CounterSums counter_sums_;  // (S7-05, 0065) MH4N_GPU_COUNTERS: the sums of every VBlank's counters
+     gpu_capture::DisplayShadow shadow_;
+     std::vector<present::ScreenSink*> sinks_;
+     bool shared_wanted_ = false;  // every sink shows shared pictures
+--- a/native/tests/display_mem_test.cpp
++++ b/native/tests/display_mem_test.cpp
+@@ -337,3 +337,66 @@
+     CHECK(DescribeOnOff(ResolveOnOff("on", false), opt, "on", false) == "on (--screens-zero-copy on)");
+     CHECK(DescribeOnOff(ResolveOnOff("1", true), opt, "1", true) == "on (--screens-zero-copy 1)");
+ }
++
++// ---- (MH4 Genesis S7-05, 0065) the sums of MH4N_GPU_COUNTERS: every VBlank's counters, not the one in N that gets logged ----
++
++namespace {
++std::vector<gpu::Counter> Counters(std::initializer_list<std::pair<const char*, u64>> list) {
++    std::vector<gpu::Counter> out;
++    for (const auto& [name, value] : list) {
++        out.push_back(gpu::Counter{name, value});
++    }
++    return out;
++}
++}  // namespace
++
++TEST_CASE("display_mem: the gauges are the levels and the running totals, and the amounts of the frame are not") {
++    // levels, sizes and running totals: a sum of them would be nothing
++    for (const char* gauge : {"ab_phase", "stale_ranges", "copied_entries", "targets_mb", "screens_mb", "shared_screens_mb",
++                              "target_buffers_mb", "textures_mb", "texture_pixels_mb", "texture_images", "texture_entries",
++                              "texture_spot_kb", "texture_spotted", "texture_rolled", "texture_stale", "texture_repixels",
++                              "texture_swept", "textures_released", "vma_blocks_mb", "vma_allocations_mb", "vma_allocations",
++                              "pica_native_checked", "pica_native_differences"}) {
++        CAPTURE(gauge);
++        CHECK(display_mem::IsGaugeCounter(gauge));
++    }
++    // the timers and the counts the renderer resets when it hands them over
++    for (const char* amount : {"draw_us", "prep_us", "tex_us", "vtx_us", "tgt_us", "compose_us", "cpu_us", "pace_us", "gpu_us",
++                               "writeback_us", "ring_wait_us", "pipeline_sync_us", "native_draws", "cpu_path_draws", "pica_steps",
++                               "pica_decodes", "texture_uploads", "submits", "vk_render_passes", "writeback_kb", "load_kb", "loads",
++                               "pipeline_pending", "pipeline_skipped", "pipeline_async_builds", "target_pictures", "stubbed:fixup"}) {
++        CAPTURE(amount);
++        CHECK_FALSE(display_mem::IsGaugeCounter(amount));
++    }
++}
++
++TEST_CASE("display_mem: the sums add the amounts of every VBlank and leave the gauges out") {
++    display_mem::CounterSums sums;
++    sums.Add(Counters({{"native_draws", 10}, {"draw_us", 900}, {"targets_mb", 40}, {"texture_images", 12}}), 100);
++    sums.Add(Counters({{"native_draws", 0}, {"draw_us", 0}, {"targets_mb", 40}, {"texture_images", 13}}), 100);
++    sums.Add(Counters({{"native_draws", 7}, {"draw_us", 650}, {"prep_us", 400}, {"targets_mb", 41}, {"vma_blocks_mb", 64}}), 101);
++    CHECK(sums.Vblanks() == 3);
++    // the first group counts its frames from the frame of its first VBlank (100); only what is not zero is listed, in the order it came
++    CHECK(sums.Line(103, 180) == "counters sum: vblanks=3 frames=+3 frame=103 through=180 native_draws=17 draw_us=1550 prep_us=400");
++}
++
++TEST_CASE("display_mem: after a line the next group starts from zero, and its frames from the line's") {
++    display_mem::CounterSums sums;
++    sums.Add(Counters({{"draw_us", 100}}), 10);
++    sums.Add(Counters({{"draw_us", 200}}), 11);
++    CHECK(sums.Line(12, 2) == "counters sum: vblanks=2 frames=+2 frame=12 through=2 draw_us=300");
++    CHECK(sums.Vblanks() == 0);
++    sums.Add(Counters({{"native_draws", 5}}), 12);
++    sums.Add(Counters({{"native_draws", 4}}), 14);
++    // the frames since the line before (12), not since this group's first VBlank
++    CHECK(sums.Line(15, 4) == "counters sum: vblanks=2 frames=+3 frame=15 through=4 native_draws=9");
++    // a group in which nothing was an amount (nor a frame passed): still a line
++    sums.Add(Counters({{"targets_mb", 3}}), 15);
++    CHECK(sums.Line(15, 5) == "counters sum: vblanks=1 frames=+0 frame=15 through=5");
++}
++
++TEST_CASE("display_mem: the game's frame counter wraps like the u32 it is") {
++    display_mem::CounterSums sums;
++    sums.Add(Counters({{"draw_us", 1}}), 0xFFFFFFFFu);
++    CHECK(sums.Line(3, 1) == "counters sum: vblanks=1 frames=+4 frame=3 through=1 draw_us=1");
++}
+--- /dev/null
++++ b/native/tests/env_option_test.cpp
+@@ -0,0 +1,65 @@
++// mh4n/env_option.h: the Horizon entry's `--env NAME=VALUE` (MH4 Genesis S7-05, 0065). The entry is built only for the console;
++// what it accepts is decided here, by a pure function, so that the PC can test it. Synthetic data only.
++#include <doctest/doctest.h>
++
++#include <string>
++
++#include "mh4n/env_option.h"
++
++using mh4n::EnvAssignment;
++using mh4n::ParseEnvAssignment;
++
++TEST_CASE("env_option: NAME=VALUE with a name of MH4N_ is taken") {
++    const EnvAssignment a = ParseEnvAssignment("MH4N_GPU_COUNTERS=60");
++    REQUIRE(a.ok);
++    CHECK(a.name == "MH4N_GPU_COUNTERS");
++    CHECK(a.value == "60");
++    CHECK(a.error.empty());
++    const EnvAssignment b = ParseEnvAssignment("MH4N_PIPELINE_WAIT=1");
++    REQUIRE(b.ok);
++    CHECK(b.name == "MH4N_PIPELINE_WAIT");
++    CHECK(b.value == "1");
++}
++
++TEST_CASE("env_option: the value is everything after the first '=', and may be empty") {
++    const EnvAssignment equals = ParseEnvAssignment("MH4N_TEXTURE_PACKS=a=b=c");
++    REQUIRE(equals.ok);
++    CHECK(equals.name == "MH4N_TEXTURE_PACKS");
++    CHECK(equals.value == "a=b=c");
++    const EnvAssignment empty = ParseEnvAssignment("MH4N_HD_DUMP=");
++    REQUIRE(empty.ok);
++    CHECK(empty.name == "MH4N_HD_DUMP");
++    CHECK(empty.value.empty());
++    const EnvAssignment path = ParseEnvAssignment("MH4N_DUMP_SPIRV=switch/mh4g/native/spirv dumps");
++    REQUIRE(path.ok);
++    CHECK(path.value == "switch/mh4g/native/spirv dumps");
++}
++
++TEST_CASE("env_option: a name that does not start with MH4N_ is refused, so TZ and the driver's variables stay the entry's") {
++    for (const char* text : {"TZ=UTC0", "NVK_I_WANT_A_BROKEN_VULKAN_DRIVER=0", "PATH=/", "HOME=x", "MH4N=1", "MH4NX_A=1",
++                             "mh4n_gpu_counters=60", "XMH4N_A=1", "_MH4N_A=1"}) {
++        CAPTURE(text);
++        const EnvAssignment a = ParseEnvAssignment(text);
++        CHECK_FALSE(a.ok);
++        CHECK(a.error.find("MH4N_") != std::string::npos);
++        CHECK(a.error.find(text) != std::string::npos);
++    }
++}
++
++TEST_CASE("env_option: a malformed argument is refused, with the argument in the message") {
++    for (const char* text : {"", "MH4N_GPU_COUNTERS", "=60", "MH4N_=1", "MH4N_A B=1", "MH4N_A-B=1", "MH4N_A.B=1", "MH4N_\xC3\x89=1"}) {
++        CAPTURE(text);
++        const EnvAssignment a = ParseEnvAssignment(text);
++        CHECK_FALSE(a.ok);
++        CHECK_FALSE(a.error.empty());
++        CHECK(a.error.find(text) != std::string::npos);
++    }
++    // a name with a '=' only in its value is split at the first one: this one has no name
++    CHECK_FALSE(ParseEnvAssignment("=MH4N_A=1").ok);
++}
++
++TEST_CASE("env_option: --env at the end of the command line has no argument to take") {
++    const EnvAssignment a = ParseEnvAssignment(nullptr);
++    CHECK_FALSE(a.ok);
++    CHECK(a.error.find("NAME=VALUE") != std::string::npos);
++}
