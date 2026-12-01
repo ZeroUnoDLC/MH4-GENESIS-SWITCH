@@ -1,0 +1,867 @@
+S7-05 / 0070 (new in this folder; applies after 0069): the touch (bottom) screen's turn can be drawn at scale 1 while everything else is drawn at the internal scale: --gpu-bottom-1x on|off (default off) and --gpu-bottom-1x-from N (default 3).
+What. MH4U draws both screens into one render target, in turns: the top screen's draws, its display transfer, the touch screen's draws, its transfer (a transfer to a 240x320 framebuffer), and again. NoteScreenTransfer already knows when the touch screen's turn begins and ends (the transfers alternate, 4 or more in a row, and the touch screen's last transfer read a known target) and, with the touch screen hidden, leaves that turn's draws out. With --gpu-bottom-1x on and the internal scale at or above --gpu-bottom-1x-from, the same turn is drawn instead into a PRIVATE 1x image (Impl::touch1x_color_, and touch1x_depth_ for its depth) that is NOT in targets_, so FindTarget never finds it, no other target is written back or marked stale for it, and the one-target-per-address rules hold. The top screen's target is not touched. The picture the touch screen's transfer makes from that image is a 1x picture (320x240 for the touch screen's 240x320 framebuffer, upright), and the presenter stretches it into the rectangle the 3x one (960x720) would have had. Off, or at a scale under --gpu-bottom-1x-from (or at 1x), nothing runs that did not run before.
+Why (E120, E73-E75, E54). E120: in the village at 3x on the console, not drawing the touch screen (MH4N_TOUCH_HIDDEN=1) gave 30.8 game frames a second against 22.8; drawing it every other frame gave 26.3 but flickers; the touch screen at 3x costs ~11 ms of GPU a frame. With the director's layout ("large", 0053) the touch screen is shown at 0.67x, so its pixels above 1x are never seen. The hybrid did this (mh4g_bottom_1x, E73-E75: -15 % GPU at 3x, the bottom pass 9.04 -> 1.19 ms, and remaking the surface every frame cost CPU at 2x, hence "from 3"). E54: the hybrid's first attempt failed because the touch screen shares the top's scene target by turns, which is why the design (docs/research/s7-05-mejoras-gpu-nativo.md, section 3.3, option A) reuses the turn detection and keeps the 1x image out of targets_ instead of making a second target of scale 1 at the same address (option B, discarded: it breaks "one target per address", FindTarget, UseTarget's write-back of the other, DirtyOverlaps and MarkStale, and every change of turn would cost a write-back, a GPU wait).
+How (section 3.3, with what had to be added to make it work):
+  1. native/include/mh4n/bottom_1x.h (new, pure, tested): the option's two values (ParseOnOff, ParseFrom: 2..10, default 3, anything else the default with a message), Applies (on, scale > 1 and scale >= from), IsTouchOutput (240x320), TurnAfterTopTransfer (Normal, LeftOut or OneX; the old hidden rule is the same, hidden wins over 1x), PictureScale and UprightPictureSize.
+  2. NoteScreenTransfer: touch_phase_ (left out) and the new touch1x_phase_ (drawn at 1x) come from TurnAfterTopTransfer; touch_turn_1x_ remembers the decision for the touch screen's own transfer, as touch_turn_hidden_ does.
+  3. DrawImpl: a draw into touch_source_ in the 1x turn has draw_scale 1 (as a shadow map's) and its colour and depth targets come from UseTouchTarget (made the first time and when the address, format or size change; loaded from guest memory where stale, as any target is; the draws then mark it dirty, drawn, area, pass boxes as any target's). A shadow-write draw is never taken for it.
+  4. DrawScaledScreen: the touch screen's transfer of a 1x turn takes touch1x_color_ as its source (n = 1; the snapshot for the framebuffer's memory, the async path's, is a plain 1x copy); every other transfer looks in targets_ at the renderer's scale as always. ScaledScreen gets `scale` (the picture's own), which ReadScaledScreen, ReadSharedScreen, ReadImageScreen and PutExtraPixel use instead of scale_; ScaledScreens::ScreenScaleOf(paddr) (default ScreenScale()) tells the display, and DisplayMemGpu::BuildScaledScreen sizes the CPU pixels with it. The image and shared forms already carry their own region. present/ and swapchain/ needed no change: the compositor samples each screen by its own size and draws it into the layout's rectangle.
+  5. What the memory and the other paths need, because the 1x targets are not in targets_: the GX handler writes them back where a command reads their memory (the sync path: the touch screen's transfer reads the 1x image's write-back, not the shared target's), and marks them stale where a command writes it (a fill of the area); TryAsyncTransfer counts the touch screen's transfer of a 1x turn as reading newer pixels; WriteBackAll, WriteBackOverlapping and MarkAllStale reach them; ReleaseTouch1x clears their "drawn since the last write-back" once the touch screen's transfer has taken the picture, so that a later write-back of everything does not put the touch screen's picture over the memory the top screen's target is written to. The pass boxes rotate at each transfer for them too.
+  6. TargetAsTexture: MH4U's touch screen has one draw a frame that samples its own target (a ping-pong: the colour target as a texture, drawn into its twin). In the 1x turn that texture is the 1x image, not the shared target (which holds the top screen's picture): found = touch1x_color_, with no other target's tiles copied or written back for it (they are 3x and not that image). The first version of this patch wrote the 1x image back to guest memory for that draw (a GPU wait each frame: writebacks=36 per 18 frames, 728 KB a frame on the PC); now there are none (below).
+  7. Counters (MH4N_GPU_COUNTERS): touch1x_draws (draws of the turn into the 1x image), touch1x_pictures (screen pictures made from it), touch1x_loads (times it was loaded from memory), touch1x_self_sampled (draws that sample their own 1x target). Off, none appears.
+  8. The options --gpu-bottom-1x and --gpu-bottom-1x-from (MH4N_OPTION "runner"), NativeOptions::bottom_1x and bottom_1x_from; the log says at the start what was asked and whether it applies, and at the first 1x turn which target and size it made.
+Departures from section 3.3, and why. (a) The option has no `auto` (the brief: on|off; the layout is not known to the renderer). (b) A 1x DEPTH target too: the turn's draws use the same depth address as the top's, and a 1x colour image cannot be drawn with a 3x depth image. (c) The ping-pong draw above, which the design did not foresee. (d) presenter.cpp is not changed (the design listed it "to check"): the compositor takes each screen's size from its own image. (e) ScreenScale() stays one number for the renderer; ScreenScaleOf(paddr) is the per-screen one (the design offered either).
+Verified on the PC (Docker, lavapipe; nothing ran on the console):
+  tests/bottom_1x_test.cpp (8 cases, 102 assertions): written first against a stub (a header with no behaviour) and seen to FAIL: 7 of 8 cases failed, 53 of the 102 assertions (the eighth, "the 1x picture takes the same place as the 3x one", passes against a stub that returns zeros, which is true of zero); with the code 8 of 8, 102 of 102.
+  Batteries (clang 19, libc++, mh4g-s7pc:/w/build-tests, lavapipe), built with 0 warnings: bottom_1x_test 8/8, display_mem_test 18/18, options_test 8/8, measure_test 31/31, submit_threshold_test 5/5, gpu_backend_core_test 56/56 (1 skipped), gpu_backend_sync_test 14/14, gpu_backend_readback_test 14/14, gpu_backend_targets_test 37/37, env_option_test 5/5, present_test 23/23, present_contract_test 8/8, swapchain_test 46/46, runtime_test 30/30, capture_player_test 37/37, shots_test 19/19. The four that were failing before fail the same way: gpu_queue_test 29/30 (queue/guest_pointer_is_withheld_from_the_renderer_thread), gpu_pipeline_test 13/14 (pipeline/a_forced_miss_draws_the_same_image_through_the_ubershader_and_the_cache_round_trips), common_test (its two subprocess cases CRASHED with SIGABRT, the rest pass), gpu_compose_test 12/14 (the same two cases, 4 assertions: unchanged by this patch). Also seen, not in the list of before: gpu_gx_test 50/52 (two assertions on guest memory after a fill and a copy, gpu_gx_test.cpp:291 and :1282): it fails the same two on a build of the tree WITHOUT this patch (the four source files of this patch put back to those of 0069), so it is not this patch's.
+  G1 deterministic, 1700 frames, two runs: svc 083bb72d, ipc 221f8e01, state 3263684a, byte-identical to S6-09b; and one more run with --gpu-bottom-1x on --gpu-bottom-1x-from 3 --scale 3: the same three hashes (G1 is --gpu null, so it never reaches the renderer: the option is only accepted).
+  The picture (tools/s7_view_pc.sh, G2 to frame 2700 = the village from frame 2100, SCALE=3, MH4N_SCREEN_WAIT=1, a shot every 100 frames and the composed dumps; option off against on):
+   - --render-thread off --screens-zero-copy off (the shots are then those of exact game frames): the TOP screen is identical byte for byte in all 26 shots (0 of 864000 pixels differ in each; `compare`: 26 of 26 top shots the same), and the composed 1280x720 dumps differ only inside the bottom screen's rectangle (x 1066-1278, y 280-439, 213x160 pixels); outside it, none. The BOTTOM: 320x240 against 960x720. The 1x picture against the 3x one sampled at the middle of each 3x3 block (the sample a write-back takes): identical in the title and the loading (frames 100-700: 0 pixels), in the village (frames 2000-2600) 144-145 of 76800 pixels differ (0.19 %), largest channel difference 107, 7-8 pixels over 32 (all at the edges of drawn shapes, where a 1x and a 3x rasteriser cover different pixels; 2 of them in the corner blocks of E103's caveat, which are 2x2 pixels at 1x); the 1x picture enlarged by nearest against the 3x one differs in 47 % of the pixels with a mean difference of 8.7 of 255 (a 3x picture has detail a 1x one does not: the expected loss, and what the layout never shows). A few crops looked at: the map, its icons, the text and the buttons are all there, in their places, softer.
+   - --render-thread on --screens-zero-copy on (the Horizon defaults): the same 1x picture and the same pixels of the bottom as above up to the animation's phase; the top screen is NOT byte-identical in the village (~90-125k of 864000 pixels, up to 255), and neither are two runs with the option OFF against each other (the control: 86-126k pixels, mean difference 2.7-5.7, against 97-107k, mean 3.7-5.4 for off against on): the shots then show whatever the render thread had published, a frame or two apart in the animation. That is E100's and E103's "equal to the eye, not in bytes", and not this option.
+  Counters in the village (off against on, 60 game frames, --render-thread off): touch1x_draws 3360 (56 draws a frame into the 1x image), touch1x_pictures 60 (one 1x picture a frame), touch1x_self_sampled 60 (the ping-pong draw, once a frame), touch1x_loads 0, writebacks 0, pingpongs 180 in both (the draw is a ping-pong in the 1x image as it was in the shared target); native_draws 37530 in both; first_draw_clears 720 -> 780 (the 1x image's first draw each frame); the renderer's GPU time on lavapipe (where the GPU is the CPU, so only the direction means anything) 2.94 -> 2.36 s per 60 frames. Off, no touch1x counter appears and the log has no line of this patch.
+  The series 0001-0070 applies with git apply to a fresh `git archive cd1b36ed mh4n` export (core.autocrlf=false) and gives the volume's tree.
+  The console NRO (runner-nro view, the code of g1rt with the PICA table of 0066: "has the PICA table: the link names pica_native_table"): 0 warnings; the options are in it.
+NOT verified: everything on the console. Whether the touch screen at 1x gives back the ~11 ms of E120 (the game frame rate, the GPU time per frame); how the 1x touch screen looks on the console's panel at the director's layout (softer is expected: the director must look at it); whether the turn's ping-pong draw and the framebuffer's snapshot (a plain 1x copy) cost anything there; the sync path (--async-screens off), where the touch screen's transfer reads the 1x image's write-back (a GPU wait; it is the old path's price and it is not the default with native-display, and it was not run); the shared-screens form (SetSharedScreens: Android), which uses the same sizes and was not run; a title or a menu where the touch turn's draws differ (only the village, the title and the loading were run); the mode with the touch screen hidden by the app (hidden wins and leaves the draws out: tested as a pure decision, not run); 2x (from 2 is allowed and was not measured: E74 lost ~5 % there).
+Section 7: native/src/gpu/native/native_gpu.cpp, native/src/gpu/native/native_gpu.h, native/src/gpu/native/scaled_screens.h and native/src/display_mem/display_mem.cpp are files of khorne-hub's mh4n/ tree (display_mem.cpp and scaled_screens.h with the additions of our earlier patches); native/include/mh4n/bottom_1x.h and native/tests/bottom_1x_test.cpp are new files of ours. (horizon_display and switch_entry, which are ours, are not touched.) The tree built from this folder is a MODIFIED version of his material, under GPL-3.0-or-later with the additional terms of section 7 (ADDITIONAL-TERMS in this folder): it is not the official version and it is not made or endorsed by khorne-hub. Checklist: README.md.
+--- /dev/null
++++ b/native/include/mh4n/bottom_1x.h
+@@ -0,0 +1,114 @@
++// (MH4 Genesis S7-05, 0070) The touch (bottom) screen's turn drawn at scale 1 while the rest is drawn at the internal scale.
++//
++// MH4U draws both screens into one render target, in turns: the top screen's draws, its display transfer, the touch screen's draws, its
++// transfer (a transfer to a 240x320 framebuffer), and again. In the village at 3x the touch screen's turn cost ~11 ms of the GPU a frame
++// (E120: not drawing it gave 30.8 game frames a second against 22.8), and with the director's layout ("large") the touch screen is shown
++// at 0.67x, so its pixels above 1x are never seen. `--gpu-bottom-1x on` draws that turn into a private image at scale 1 that is not in
++// the renderer's list of targets (gpu/native/native_gpu.cpp, Impl::touch1x_color_), so the one-target-per-address assumptions hold and
++// the top screen's target is not touched. The picture the transfer makes from it is a 1x picture; the presenter scales it into the
++// rectangle the 3x one would have had.
++//
++// What is decided here is pure, so that the PC can test it (tests/bottom_1x_test.cpp):
++//   - the option's two values (`--gpu-bottom-1x on|off`, default off; `--gpu-bottom-1x-from N`, 2 to 10, default 3);
++//   - whether the mode applies at the renderer's scale;
++//   - which turn it is after a top screen's transfer (the same rule that already leaves the hidden touch screen's draws out);
++//   - the scale and the size of a screen's picture.
++#pragma once
++
++#include <string>
++
++namespace mh4n::bottom1x {
++
++constexpr unsigned kDefaultFromScale = 3;
++constexpr unsigned kMinFromScale = 2;
++constexpr unsigned kMaxFromScale = 10;  // the renderer's kMaxScale
++
++// What the draws after a top screen's transfer, into the target the touch screen's transfer reads, are:
++//   Normal   drawn as always, at the renderer's scale
++//   LeftOut  the touch screen is hidden: not drawn (NoteScreenTransfer's rule since 1.0.2)
++//   OneX     the touch screen's turn, drawn into the 1x image
++enum class Turn { Normal, LeftOut, OneX };
++
++struct Parsed {
++    bool on = false;
++    bool problem = false;  // the text was not one of the words: off is used
++    std::string message;   // what to log when there was a problem
++};
++
++// `text` is the option's value: nullptr when it is not given.
++inline Parsed ParseOnOff(const char* text) {
++    Parsed out;
++    if (text == nullptr) {
++        return out;
++    }
++    const std::string v = text;
++    if (v == "on" || v == "1" || v == "true" || v == "yes") {
++        out.on = true;
++    } else if (!v.empty() && v != "off" && v != "0" && v != "false" && v != "no") {
++        out.problem = true;
++        out.message = "--gpu-bottom-1x " + v + ": on or off; off is used";
++    }
++    return out;
++}
++
++// `text` is the value of --gpu-bottom-1x-from: nullptr or empty is the default; a decimal integer in 2..10 is taken; anything else is the
++// default, and `problem` is set.
++inline unsigned ParseFrom(const char* text, bool* problem) {
++    *problem = false;
++    if (text == nullptr || *text == '\0') {
++        return kDefaultFromScale;
++    }
++    unsigned n = 0;
++    for (const char* p = text; *p != '\0'; ++p) {
++        if (*p < '0' || *p > '9' || n > 1000) {
++            *problem = true;
++            return kDefaultFromScale;
++        }
++        n = n * 10 + static_cast<unsigned>(*p - '0');
++    }
++    if (n < kMinFromScale || n > kMaxFromScale) {
++        *problem = true;
++        return kDefaultFromScale;
++    }
++    return n;
++}
++
++// The mode applies when it is on and the renderer's scale has reached `from`; at a scale of 1 there is nothing to lower.
++inline bool Applies(bool on, unsigned scale, unsigned from) {
++    return on && scale > 1 && scale >= from;
++}
++
++// A display transfer is the touch screen's when its output is 240 wide and 320 high (the top screen's is 240 by 400).
++inline bool IsTouchOutput(unsigned output_width, unsigned output_height) {
++    return output_width == 240 && output_height == 320;
++}
++
++// The turn the draws are in after a display transfer. `touch_transfer`: the transfer that just came is the touch screen's (it ends its
++// turn). `alternations`: how many transfers in a row went to the other screen than the one before (the turns must have kept alternating:
++// 4 or more); `touch_source`: the address of the target the touch screen's last transfer read (0: not known yet). Hidden wins over 1x.
++inline Turn TurnAfterTopTransfer(bool applies, bool hidden, bool touch_transfer, unsigned alternations, unsigned touch_source) {
++    if (touch_transfer || alternations < 4 || touch_source == 0) {
++        return Turn::Normal;
++    }
++    if (hidden) {
++        return Turn::LeftOut;
++    }
++    return applies ? Turn::OneX : Turn::Normal;
++}
++
++// The scale of the picture a transfer makes: the renderer's, or 1 for the touch screen's of a turn drawn at 1x.
++inline unsigned PictureScale(bool touch_one_x, unsigned scale) {
++    return touch_one_x ? 1u : scale;
++}
++
++struct PictureSize {
++    unsigned width = 0, height = 0;
++};
++
++// The upright picture of a transfer whose output is `output_width` x `output_height` (a framebuffer is stored by columns): the
++// output's height across and its width down, times the picture's scale.
++inline PictureSize UprightPictureSize(unsigned output_width, unsigned output_height, unsigned scale) {
++    return PictureSize{output_height * scale, output_width * scale};
++}
++
++}  // namespace mh4n::bottom1x
+--- a/native/src/display_mem/display_mem.cpp
++++ b/native/src/display_mem/display_mem.cpp
+@@ -543,8 +543,10 @@ std::optional<present::ScreenImage> DisplayMemGpu::BuildScaledScreen(u32 screen)
+         return std::nullopt;
+     }
+     present::ScreenImage result;
+-    result.width = rows * scale_;
+-    result.height = stride / bpp * scale_;
++    // (S7-05, 0070) the picture's own scale: 1 for the touch screen's when its turn is drawn at 1x (the presenter scales it)
++    const u32 picture_scale = std::max<u32>(scaled_->ScreenScaleOf(address), 1);
++    result.width = rows * picture_scale;
++    result.height = stride / bpp * picture_scale;
+     LastScaled& last = last_scaled_[screen];
+     const bool last_fits = last.image && last.image->width == result.width && last.image->height == result.height;
+     auto pixels = std::make_shared<std::vector<u8>>();
+--- a/native/src/gpu/native/native_gpu.cpp
++++ b/native/src/gpu/native/native_gpu.cpp
+@@ -79,6 +79,7 @@
+ #include "gpu/texture/decode.h"
+ #include "gpu/texture/texture_regs.h"
+ #include "gpu/vertex/vertex_loader.h"
++#include "mh4n/bottom_1x.h"
+ #include "mh4n/log.h"
+ #include "mh4n/registry.h"
+ #include "mh4n/submit_threshold.h"
+@@ -636,6 +637,7 @@ struct ScaledScreen {
+     u32 bytes = 0;             // the bytes it wrote there
+     u32 format = 0;            // its output format (gx::PixelFormat, the display's numbering)
+     u32 width = 0, height = 0; // its output at 1x: pixels per framebuffer row, rows
++    u32 scale = 0;             // (S7-05, 0070) N: the picture's scale, the renderer's, or 1 for a touch screen drawn at 1x; 0: not made yet
+     std::shared_ptr<rhi::Image> image;     // (height x N) x (width x N), upright
+     std::shared_ptr<rhi::Buffer> readback; // the image's pixels, rows packed
+     rhi::TimelineValue ready = 0;          // the submission that filled `readback`
+@@ -872,11 +874,16 @@ class Impl final : public NativeGpu, public pica::Backend, public ScaledScreens
+ public:
+     Impl(Host& host, const NativeOptions& options)
+         : host_(host), options_(options), gx_(host), processor_(host, *this), registry_(&fragment::FeatureRegistry::Global()),
+-          scale_(std::clamp<u32>(options.scale, 1, kMaxScale)), async_(options.async_screens) {
++          scale_(std::clamp<u32>(options.scale, 1, kMaxScale)), async_(options.async_screens),
++          bottom_1x_(bottom1x::Applies(options.bottom_1x, std::clamp<u32>(options.scale, 1, kMaxScale), options.bottom_1x_from)) {
+         processor_.SetRegisterWriteLog(options.register_write_log);
+         if (scale_ > 1) {
+             MH4N_LOG(Info, kLog, "internal resolution {}x", scale_);
+         }
++        if (options.bottom_1x) {
++            MH4N_LOG(Info, kLog, "--gpu-bottom-1x on, from {}x: the touch screen's turn is drawn at 1x {}", options.bottom_1x_from,
++                     bottom_1x_ ? "(the internal scale has reached it)" : "(not at this internal scale: nothing changes)");
++        }
+         // An asynchronous display transfer (TryAsyncTransfer) asks the engine to leave its blit out.
+         gx_.SetDisplayTransferHook([this](const gx::TransferRegs&) {
+             const bool skip = skip_blit_;
+@@ -971,10 +978,19 @@ public:
+                 }
+                 t->pass_index = 0;
+             }
++            for (Target* t : {touch1x_color_.get(), touch1x_depth_.get()}) {  // (0070)
++                if (t != nullptr && t->pass_index != 0) {
++                    t->pass_boxes_before2 = std::move(t->pass_boxes_before);
++                    t->pass_boxes_before = std::move(t->pass_boxes);
++                    t->pass_boxes.clear();
++                }
++                if (t != nullptr) t->pass_index = 0;
++            }
+         }
+         // --async-screens: a display transfer of a target the GPU is still drawing goes to the GPU, with no wait.
+         if (async_ && !all && (command.words[0] & 0xFF) == static_cast<u32>(gx::CommandId::DisplayTransfer) &&
+             TryAsyncTransfer(command)) {
++            ReleaseTouch1x(command);
+             return;
+         }
+         const CauseScope cause(*this, WritebackCause::Gx);
+@@ -994,6 +1010,13 @@ public:
+                     WriteBack(*t);  // (a target written in part keeps the rest)
+                 }
+             }
++            for (Target* t : {touch1x_color_.get(), touch1x_depth_.get()}) {  // (0070: the touch screen's 1x targets, the same)
++                if (t == nullptr) continue;
++                bool touched = false;
++                for (const auto& [begin, end] : ranges.reads) touched |= DirtyOverlaps(*t, begin, end);
++                for (const auto& [begin, end] : ranges.writes) touched |= DirtyOverlaps(*t, begin, end);
++                if (touched) WriteBack(*t);
++            }
+         }
+         if (scale_ > 1) {
+             // Scaled: only the rows of tiles the command writes are loaded again (a load of anything else would bring back
+@@ -1026,6 +1049,17 @@ public:
+                     }
+                 }
+             }
++            // (0070) what the command wrote is newer than the touch screen's 1x targets too
++            if (writes.all || !ranged) {
++                for (Target* t : {touch1x_color_.get(), touch1x_depth_.get()}) {
++                    if (t != nullptr) {
++                        t->stale = true;
++                        NoteStale(*t);
++                    }
++                }
++            } else {
++                for (const auto& [begin, end] : writes.ranges) TouchTargetsWritten(begin, end);
++            }
+         } else {
+             if (async_) {
+                 ForgetScaledScreens(WritesOf(command));  // the GPU's pictures of the framebuffers it writes
+@@ -1052,6 +1086,26 @@ public:
+                 for (const auto& [begin, end] : ranges.writes) texture_cache_->OnGpuWrite(begin, end - begin);
+             }
+         }
++        ReleaseTouch1x(command);
++    }
++
++    // (S7-05, 0070) The touch screen's transfer of a turn drawn at 1x has taken its picture (and, on the CPU path, written the 1x image
++    // to guest memory first): what the turn drew is delivered. The 1x targets are no longer "drawn since the last write-back", so a
++    // later write-back of everything (the CPU's flush) does not put the touch screen's picture over the memory the top screen's target
++    // is about to be written back to. (The shared target is never written back for the touch screen's sake: it holds the top screen's.)
++    void ReleaseTouch1x(const GxCommand& command) {
++        if (!touch_turn_1x_ || (command.words[0] & 0xFF) != static_cast<u32>(gx::CommandId::DisplayTransfer)) {
++            return;
++        }
++        if (!bottom1x::IsTouchOutput(command.words[4] & 0xFFFF, command.words[4] >> 16)) {
++            return;
++        }
++        for (Target* t : {touch1x_color_.get(), touch1x_depth_.get()}) {
++            if (t != nullptr) {
++                t->gpu_dirty = false;
++                t->dirty_first = t->dirty_last = 0;
++            }
++        }
+     }
+ 
+     // The physical ranges a GX command reads and writes (GxEngine::Execute's word layout), generous where its size
+@@ -1192,6 +1246,14 @@ public:
+ 
+     // ---- ScaledScreens ----
+     u32 ScreenScale() const override { return scale_; }
++    u32 ScreenScaleOf(u32 paddr) const override {
++        for (const ScaledScreen& s : scaled_screens_) {
++            if (s.valid && s.address == paddr && s.scale != 0) {
++                return s.scale;  // (S7-05, 0070: 1 for the touch screen's picture of a turn drawn at 1x)
++            }
++        }
++        return scale_;
++    }
+     bool HasScreens() const override { return scale_ > 1 || async_; }
+ 
+     ScreenRead ReadScaledScreen(u32 paddr, u32 format, u32 stride, u32 rows, std::vector<u8>& rgba, bool wait,
+@@ -1221,9 +1283,10 @@ public:
+             if (sequence != nullptr) {
+                 *sequence = s.ready;  // (timeline values grow with each submission)
+             }
+-            const u64 image_width = static_cast<u64>(s.height) * scale_;  // the upright image: framebuffer rows across
+-            const u64 image_height = static_cast<u64>(s.width) * scale_;
+-            const u64 out_width = static_cast<u64>(rows) * scale_;
++            const u64 n = s.scale != 0 ? s.scale : scale_;  // (the picture's own: 1 for the touch screen's at 1x, 0070)
++            const u64 image_width = static_cast<u64>(s.height) * n;  // the upright image: framebuffer rows across
++            const u64 image_height = static_cast<u64>(s.width) * n;
++            const u64 out_width = static_cast<u64>(rows) * n;
+             s.readback->Invalidate(0, image_width * image_height * 4);
+             const u8* data = s.readback->Mapped().data();
+             rgba.resize(out_width * image_height * 4);
+@@ -1235,7 +1298,7 @@ public:
+                 }
+             }
+             if (rows == s.height) {
+-                PutExtraPixel(paddr + stride * rows, format, rows, rgba);
++                PutExtraPixel(paddr + stride * rows, format, rows, rgba, static_cast<u32>(n));
+             }
+             return ScreenRead::Ready;
+         }
+@@ -1245,7 +1308,7 @@ public:
+     // The display's read-out takes its last column's top pixel from one pixel past the framebuffer (gpu_capture's
+     // DisplayShadow::BuildScreen, Azahar's index): past what the transfer wrote, so the picture has black there. The same
+     // pixel from guest memory, as on the memory path, unless a framebuffer still owed covers it (then black stays).
+-    void PutExtraPixel(u32 paddr, u32 format, u32 rows, std::vector<u8>& rgba) {
++    void PutExtraPixel(u32 paddr, u32 format, u32 rows, std::vector<u8>& rgba, u32 scale) {
+         const u32 bpp = gx::BytesPerPixel(format);
+         for (const ScaledScreen& s : scaled_screens_) {
+             if (s.deferred && s.address < paddr + bpp && paddr < s.address + s.bytes) {
+@@ -1268,9 +1331,9 @@ public:
+         case 3: rgb[0] = c5((v >> 11) & 0x1F), rgb[1] = c5((v >> 6) & 0x1F), rgb[2] = c5((v >> 1) & 0x1F); break;
+         default: rgb[0] = c4((v >> 12) & 0xF), rgb[1] = c4((v >> 8) & 0xF), rgb[2] = c4((v >> 4) & 0xF); break;
+         }
+-        const u64 width = u64{rows} * scale_;
+-        for (u64 y = 0; y < scale_; ++y) {
+-            for (u64 x = width - scale_; x < width; ++x) {
++        const u64 width = u64{rows} * scale;
++        for (u64 y = 0; y < scale; ++y) {
++            for (u64 x = width - scale; x < width; ++x) {
+                 u8* out = rgba.data() + (y * width + x) * 4;
+                 out[0] = rgb[0], out[1] = rgb[1], out[2] = rgb[2], out[3] = 0xFF;
+             }
+@@ -1351,11 +1414,21 @@ public:
+         const bool hidden = touch_forced_hidden_ || TouchDutyHidden() ||
+                             (touch_skip_enabled_.load(std::memory_order_relaxed) && !touch_shown_.load(std::memory_order_relaxed));
+         if (!touch) touch_turn_hidden_ = hidden;  // (the touch screen's transfer that ends the turn goes by it)
+-        touch_phase_ = hidden && !touch && transfer_alternations_ >= 4 && touch_source_ != 0;
++        // (S7-05, 0070) The turn that follows a top screen's transfer: left out when the touch screen is hidden (as always), or drawn
++        // at 1x into its own image when --gpu-bottom-1x applies (mh4n/bottom_1x.h). Hidden wins.
++        const bottom1x::Turn turn =
++            bottom1x::TurnAfterTopTransfer(bottom_1x_, hidden, touch, transfer_alternations_, touch_source_);
++        touch_phase_ = turn == bottom1x::Turn::LeftOut;
++        touch1x_phase_ = turn == bottom1x::Turn::OneX;
++        if (!touch) touch_turn_1x_ = touch1x_phase_;  // (the touch screen's transfer that ends the turn goes by it, like the hidden one)
+         if (touch_phase_ && !touch_phase_told_) {
+             touch_phase_told_ = true;
+             MH4N_LOG(Info, kLog, "the touch screen's draws into {:08x} are left out while it is hidden", touch_source_);
+         }
++        if (touch1x_phase_ && !touch1x_phase_told_) {
++            touch1x_phase_told_ = true;
++            MH4N_LOG(Info, kLog, "the touch screen's draws into {:08x} go to its own 1x image (--gpu-bottom-1x)", touch_source_);
++        }
+     }
+ 
+     ScreenRead ReadSharedScreen(u32 paddr, u32 format, u32 stride, u32 rows, SharedScreen& out) override {
+@@ -1392,7 +1465,7 @@ public:
+                 }
+             }
+             out.picture = s.picture;
+-            out.region = present::ImageRegion{0, 0, rows * scale_, s.width * scale_};
++            out.region = present::ImageRegion{0, 0, rows * (s.scale != 0 ? s.scale : scale_), s.width * (s.scale != 0 ? s.scale : scale_)};
+             out.sequence = s.ready;
+             return ScreenRead::Ready;
+         }
+@@ -1428,7 +1501,7 @@ public:
+             // The display's last column takes its top pixel from one pixel past the framebuffer (PutExtraPixel): the image
+             // has black there, as the shared screens' pictures have.
+             out.image = s.image;
+-            out.region = present::ImageRegion{0, 0, rows * scale_, s.width * scale_};
++            out.region = present::ImageRegion{0, 0, rows * (s.scale != 0 ? s.scale : scale_), s.width * (s.scale != 0 ? s.scale : scale_)};
+             out.timeline_value = s.ready;
+             out.sequence = s.ready;
+             return ScreenRead::Ready;
+@@ -1751,6 +1824,10 @@ public:
+         add("pull_draws", frame_.pull_draws);
+         add("pull_vertices", frame_.pull_vertices);
+         add("touch_skipped", frame_.touch_skipped);
++        add("touch1x_draws", frame_.touch1x_draws);  // (S7-05, 0070) draws of the touch screen's turn into its 1x image
++        add("touch1x_pictures", frame_.touch1x_pictures);  // the touch screen's pictures made from it (1x pictures)
++        add("touch1x_loads", frame_.touch1x_loads);  // times a 1x target was brought up to guest memory (a load)
++        add("touch1x_self_sampled", frame_.touch1x_self_sampled);  // draws of the turn that sample their own 1x target (ping-pong or copy)
+         add("target_pictures", frame_.target_pictures);
+         add("target_write_handovers", frame_.target_write_handovers);
+         add("target_vblank_handovers", frame_.target_vblank_handovers);
+@@ -1788,6 +1865,9 @@ public:
+                     }
+                 }
+             }
++            for (const Target* t : {touch1x_color_.get(), touch1x_depth_.get()}) {  // (0070)
++                if (t != nullptr) targets += mb(t->image.get()) + mb(t->upload.get()) + mb(t->twin.get());
++            }
+             for (const ScaledScreen& s : scaled_screens_) {
+                 screens += mb(s.image.get());
+                 for (const auto& spare : s.spare_images) screens += mb(spare.get());  // (image screens, S7-05)
+@@ -1907,6 +1987,7 @@ private:
+         u64 fixup_draws = 0;  // draws with the lighting fix-up's geometry stage
+         u64 pull_draws = 0, pull_vertices = 0;  // ... with it in the vertex stage, and their vertices
+         u64 touch_skipped = 0;                  // draws of the hidden touch screen left out (NoteScreenTransfer)
++        u64 touch1x_draws = 0, touch1x_pictures = 0, touch1x_loads = 0, touch1x_self_sampled = 0;  // --gpu-bottom-1x (0070)
+         // screen targets (gpu3): pictures that were the target's own image; hand-overs at a write, at a VBlank and at a
+         // ping-pong; the pixels they copied and owed; owed pixels taken back (the expected clear did not come) and owed
+         // ones a clear wrote; transfers that drew the upright copy after costly hand-overs or for want of a free image;
+@@ -2707,6 +2788,8 @@ private:
+         for (auto& t : targets_) {
+             WriteBack(*t);
+         }
++        if (touch1x_color_ != nullptr) WriteBack(*touch1x_color_);  // (0070)
++        if (touch1x_depth_ != nullptr) WriteBack(*touch1x_depth_);
+     }
+ 
+     void WriteBackOverlapping(u32 paddr, u32 size, bool stale) {
+@@ -2720,6 +2803,16 @@ private:
+                 }
+             }
+         }
++        for (Target* t : {touch1x_color_.get(), touch1x_depth_.get()}) {  // (0070: the touch screen's 1x targets)
++            if (t != nullptr && t->Overlaps(paddr, paddr + size)) {
++                if (DirtyOverlaps(*t, paddr, paddr + size)) {
++                    WriteBack(*t);
++                }
++                if (stale) {
++                    if (t->depth) t->stale = true; else MarkStale(*t, paddr, paddr + size);
++                }
++            }
++        }
+     }
+ 
+     void MarkAllStale() {
+@@ -2727,6 +2820,12 @@ private:
+             t->stale = true;
+             NoteStale(*t);
+         }
++        for (Target* t : {touch1x_color_.get(), touch1x_depth_.get()}) {  // (0070)
++            if (t != nullptr) {
++                t->stale = true;
++                NoteStale(*t);
++            }
++        }
+     }
+ 
+     // The target a draw uses: written back and stale-marked where another target overlaps, loaded when stale.
+@@ -2757,6 +2856,60 @@ private:
+         return t;
+     }
+ 
++    // (S7-05, 0070) The private 1x image of the touch screen's turn (--gpu-bottom-1x): the colour or the depth target a draw of that turn
++    // uses, made the first time and again when the surface the game names has another address, format or size. It is NOT in targets_,
++    // so no other target is written back or marked stale for it and FindTarget never finds it; it is brought up to guest memory where
++    // it is stale as any target is (Refresh). Null when its image cannot be made.
++    Target* UseTouchTarget(bool depth, u32 paddr, u32 format, u32 width, u32 height, std::pair<u32, u32> rows) {
++        std::unique_ptr<Target>& slot = depth ? touch1x_depth_ : touch1x_color_;
++        if (slot == nullptr || slot->paddr != paddr || slot->format != format || slot->width != width || slot->height != height) {
++            rhi::ImageDesc desc;
++            desc.format = depth ? DepthImageFormat(format) : rhi::Format::Rgba8Unorm;
++            desc.width = width;  // (scale 1)
++            desc.height = height;
++            desc.name = depth ? "pica depth buffer (touch 1x)" : "pica colour buffer (touch 1x)";
++            rhi::Result<std::shared_ptr<rhi::Image>> image = backend_->CreateImage(desc);
++            if (!image.ok()) {
++                MH4N_LOG(Error, kLog, "the touch screen's 1x target {}x{}: {}", width, height, image.error());
++                return nullptr;
++            }
++            if (slot != nullptr) {
++                RetireTouchTarget(*slot);
++            }
++            slot = std::make_unique<Target>();
++            slot->image = *image;
++            slot->scale = 1;
++            slot->depth = depth;
++            slot->paddr = paddr;
++            slot->format = format;
++            slot->width = width;
++            slot->height = height;
++            slot->bytes = width * height * (depth ? DepthBytesPerPixel(format) : ColorBytesPerPixel(format));
++            MH4N_LOG(Info, kLog, "the touch screen's 1x {} target {:08x} {}x{} fmt {} made", depth ? "depth" : "colour", paddr, width,
++                     height, format);
++        }
++        Target* t = slot.get();
++        const u32 first = std::min(rows.first, t->height), last = std::min(rows.second, t->height);
++        const u64 loads = frame_.loads;
++        Refresh(*t, first, last);
++        frame_.touch1x_loads += frame_.loads - loads;
++        return t;
++    }
++
++    void RetireTouchTarget(Target& t) {
++        FlushRecording();  // (its image may be in the open recording)
++        backend_->Retire(t.image, last_submit_);
++        if (t.twin != nullptr) backend_->Retire(t.twin, last_submit_);
++        if (t.upload != nullptr) backend_->Retire(t.upload, last_submit_);
++    }
++
++    // What a GX command or the CPU did to guest memory [begin, end) as the touch screen's 1x targets are concerned: the same as
++    // MarkStale and a depth target's `stale` do to the targets in targets_.
++    void TouchTargetsWritten(u32 begin, u32 end) {
++        if (touch1x_color_ != nullptr) MarkStale(*touch1x_color_, begin, end);
++        if (touch1x_depth_ != nullptr && touch1x_depth_->Overlaps(begin, end)) touch1x_depth_->stale = true;
++    }
++
+     // The guest rows a draw rectangle (image pixels at `scale`) covers in a target of `height` rows, in whole rows of
+     // tiles (MarkDirty's rows).
+     static std::pair<u32, u32> RowsOf(u32 height, const rhi::Rect& scissor, u32 scale) {
+@@ -4023,6 +4176,12 @@ private:
+         for (const auto& t : targets_) {
+             dirty |= !t->depth && t->gpu_dirty && t->Overlaps(in, in + 1);
+         }
++        // (0070) the touch screen's transfer of a turn drawn at 1x reads that turn's own image (DrawScaledScreen), which is "newer than
++        // memory" for as long as the turn's draws have not been delivered
++        const bool one_x = touch_turn_1x_ && bottom1x::IsTouchOutput(regs.OutputWidth(), regs.OutputHeight());
++        if (one_x && touch1x_color_ != nullptr && touch1x_color_->Overlaps(in, in + 1)) {
++            dirty = true;
++        }
+         if (!dirty) {
+             return false;  // the source is in memory already: the CPU blit waits for nothing
+         }
+@@ -4412,13 +4571,23 @@ private:
+             return NoteUnscaledScreen(input, "its sizes or formats");
+         }
+         // The colour target it reads: the input's width and format, the input at the start of a row of tiles inside it.
++        // (S7-05, 0070) The touch screen's transfer of a turn drawn at 1x reads that turn's own 1x image, which is not among the
++        // targets, and makes a 1x picture of it; every other transfer reads a target of the renderer's scale as always.
++        const bool one_x = touch_turn_1x_ && bottom1x::IsTouchOutput(width, height);
++        const u32 source_scale = one_x ? 1u : scale_;
++        std::vector<Target*> candidates;
++        if (one_x) {
++            if (touch1x_color_ != nullptr) candidates.push_back(touch1x_color_.get());
++        } else {
++            for (auto& t : targets_) candidates.push_back(t.get());
++        }
+         Target* source = nullptr;
+         u32 first_row = 0;
+         bool stale = false;
+         const Target* stale_target = nullptr;
+-        for (auto& t : targets_) {
+-            if (t->depth || t->scale != scale_ || t->width != regs.InputWidth() || ColorToTransferFormat(t->format) != in_format ||
+-                input < t->paddr || input >= t->paddr + t->bytes) {
++        for (Target* const t : candidates) {
++            if (t->depth || t->scale != source_scale || t->width != regs.InputWidth() ||
++                ColorToTransferFormat(t->format) != in_format || input < t->paddr || input >= t->paddr + t->bytes) {
+                 continue;
+             }
+             const u32 tile_row_bytes = t->width * 8 * ColorBytesPerPixel(t->format);
+@@ -4431,11 +4600,11 @@ private:
+             }
+             if (t->stale) {
+                 stale = true;
+-                stale_target = t.get();
++                stale_target = t;
+                 continue;
+             }
+             if (source == nullptr || t->drawn > source->drawn) {
+-                source = t.get();
++                source = t;
+                 first_row = row;
+             }
+         }
+@@ -4477,9 +4646,11 @@ private:
+             }
+             entry->address = output;
+         }
+-        const u32 n = scale_;
+-        const u32 image_width = height * n;  // upright: the framebuffer's rows across
+-        const u32 image_height = width * n;
++        const u32 n = bottom1x::PictureScale(one_x, scale_);  // (0070: 1 for the touch screen's picture of a turn drawn at 1x)
++        const bottom1x::PictureSize picture_size = bottom1x::UprightPictureSize(width, height, n);
++        const u32 image_width = picture_size.width;  // upright: the framebuffer's rows across
++        const u32 image_height = picture_size.height;
++        frame_.touch1x_pictures += one_x ? 1 : 0;
+         // Shared screens: the picture goes into a free buffer of the pool, and nothing is read back; else into the
+         // entry's own image, copied for the host.
+         // The hidden touch screen's picture is not drawn: nobody shows it (DisplayMemGpu does not build that screen while
+@@ -4567,6 +4738,7 @@ private:
+         entry->format = out_format;
+         entry->width = width;
+         entry->height = height;
++        entry->scale = n;
+         entry->bytes = width * height * gx::BytesPerPixel(out_format);
+ 
+         // No pass may be open on the source (the set's barrier): start from an empty recording.
+@@ -5410,7 +5582,14 @@ private:
+     // made now, before the draw. Null otherwise.
+     rhi::Image* TargetAsTexture(const pica::PicaState& state, const texture::TextureRef& ref, u32 unit = 0, bool plain_2d = false) {
+         Target* found = nullptr;
++        // (S7-05, 0070) In the touch screen's turn drawn at 1x the memory of the target it draws into is that turn's own 1x image
++        // (Impl::touch1x_color_), not the shared target in targets_, which holds the top screen's picture: a draw of the turn that
++        // samples its own target (MH4U's touch screen does it once a frame: a ping-pong draw) reads the 1x image.
++        const bool touch_turn = touch1x_phase_ && pica::BitsOf(state.regs[kRegColorAddress], 0, 28) * 8 == touch_source_;
+         for (auto& t : targets_) {
++            if (touch_turn && t->paddr == touch_source_) {
++                continue;
++            }
+             // (not a shadow map: its image holds what the shadow-write pass stored, not the texels of its memory)
+             if (!t->depth && !t->shadow && !t->stale && t->paddr == ref.paddr && t->width == ref.width &&
+                 t->height == ref.height &&
+@@ -5418,6 +5597,14 @@ private:
+                 found = t.get();
+             }
+         }
++        const Target* const touch = touch1x_color_.get();
++        const bool from_touch_turn = found == nullptr && touch_turn && touch != nullptr && !touch->stale && touch->paddr == ref.paddr &&
++                                     touch->width == ref.width && touch->height == ref.height &&
++                                     static_cast<u32>(ref.format) == touch->format;
++        if (from_touch_turn) {
++            found = touch1x_color_.get();
++            ++frame_.touch1x_self_sampled;
++        }
+         if (found == nullptr) {
+             return nullptr;
+         }
+@@ -5444,6 +5631,9 @@ private:
+         std::vector<Target*> copies;
+         std::vector<std::pair<u32, u32>> copied_bytes;
+         for (auto& other : targets_) {
++            if (from_touch_turn) {
++                break;  // (0070: the turn's 1x image is its own: no other target holds newer rows of it, and the shared one is not it)
++            }
+             if (other.get() != found && DirtyOverlaps(*other, read_begin, read_end)) {
+                 if (CanCopyTiles(*other, *found)) {
+                     copies.push_back(other.get());  // its tiles, copied after the refresh below (CopyTiles)
+@@ -6501,7 +6691,10 @@ private:
+             into_shadow_map |= t->shadow && !t->depth && t->paddr == color_address;
+             into_known_shadow_map |= t->shadow && !t->depth && t->paddr == color_address && t->width == width && t->height == height;
+         }
+-        const u32 draw_scale = into_shadow_map ? 1 : scale_;
++        // (S7-05, 0070) The touch screen's turn, drawn at 1x into its own image (--gpu-bottom-1x): the draws into the target its transfer
++        // reads, in the turn after a top screen's transfer (NoteScreenTransfer). Not a shadow map's.
++        const bool into_touch1x = touch1x_phase_ && color_address == touch_source_ && !into_shadow_map;
++        const u32 draw_scale = into_shadow_map || into_touch1x ? 1 : scale_;
+         const DrawGeometry geometry = MakeGeometry(state, width, height, flipped, draw_scale);
+ 
+         bool runner_saw = false;
+@@ -6877,12 +7070,15 @@ private:
+         section(frame_.vtx_us);
+         const std::pair<u32, u32> draw_rows = RowsOf(height, geometry.scissor, draw_scale);  // the rows the draw covers
+         Target* color = color_address == 0 ? nullptr
++                        : into_touch1x     ? UseTouchTarget(false, color_address, color_format, width, height, draw_rows)
+                         : shadow_write     ? UseTarget(false, color_address, static_cast<u32>(ColorFormat::RGBA8), width, height, true,
+                                                        draw_rows)
+                                            : UseTarget(false, color_address, color_format, width, height, false, draw_rows);
+         Target* depth = depth_address != 0 && wants_depth
+-                            ? UseTarget(true, depth_address, depth_format, width, height, false, draw_rows)
++                            ? (into_touch1x ? UseTouchTarget(true, depth_address, depth_format, width, height, draw_rows)
++                                            : UseTarget(true, depth_address, depth_format, width, height, false, draw_rows))
+                             : nullptr;
++        frame_.touch1x_draws += into_touch1x ? 1 : 0;
+         if (color == nullptr && depth == nullptr) {
+             return drop("no render target");
+         }
+@@ -8218,6 +8414,7 @@ private:
+     const fragment::FeatureRegistry* registry_;
+     const u32 scale_;  // the internal resolution, 1 to kMaxScale
+     const bool async_;  // --async-screens
++    const bool bottom_1x_;  // (S7-05, 0070) --gpu-bottom-1x on, and the internal scale has reached --gpu-bottom-1x-from
+     bool skip_blit_ = false;  // the next display transfer the engine runs is not blitted (TryAsyncTransfer)
+     WritebackCause writeback_cause_ = WritebackCause::Other;
+     // --exact-shaders (or MH4N_EXACT_SHADERS=1): the vertex programs' arithmetic to the PICA's last bit (the capture
+@@ -8398,6 +8595,15 @@ private:
+     bool touch_phase_ = false;          // the draws until the next transfer are the hidden touch screen's: left out
+     bool touch_phase_told_ = false;
+     bool touch_turn_hidden_ = false;    // (1.0.2) the touch screen was hidden at the last top screen's transfer
++    // (S7-05, 0070) --gpu-bottom-1x: the touch screen's turn drawn at scale 1 into a private image, not in targets_ (so FindTarget never
++    // finds it and the one-target-per-address rules hold; the top screen's target is not touched). `touch1x_phase_`: the draws until the
++    // next transfer are that turn's; `touch_turn_1x_`: the turn was decided so at the last top screen's transfer, which the touch screen's
++    // own transfer goes by. The colour image and the depth image of the turn, each at scale 1 and the shared target's address and size.
++    bool touch1x_phase_ = false;
++    bool touch_turn_1x_ = false;
++    bool touch1x_phase_told_ = false;
++    std::unique_ptr<Target> touch1x_color_;
++    std::unique_ptr<Target> touch1x_depth_;
+     std::vector<u32> touch_left_out_;   // (1.0.2) the framebuffers a turn that left its draws out wrote last (ScreenLeftOut)
+     bool touch_left_out_told_ = false;
+ 
+@@ -8621,6 +8827,12 @@ MH4N_OPTION("capture-player", "--async-screens", "on|off",
+             "--gpu native: display transfers on the GPU, their framebuffers written when read (default off: the player "
+             "judges the memory of every command)");
+ 
++MH4N_OPTION("runner", "--gpu-bottom-1x", "on|off",
++            "--gpu native-display: the touch screen's turn drawn at scale 1 into its own image while the rest is at the internal scale "
++            "(off, the default); with it on, the touch screen's picture is a 1x picture that the presenter scales into the place of the "
++            "3x one. Applies from the internal scale of --gpu-bottom-1x-from (S7-05, 0070)");
++MH4N_OPTION("runner", "--gpu-bottom-1x-from", "N",
++            "--gpu native-display: the internal scale (2 to 10, default 3) from which --gpu-bottom-1x applies");
+ MH4N_OPTION("runner", "--lighting-fixup", "gs|vs|off|auto",
+             "--gpu native: the quaternion fix-up of lit draws in a geometry stage (gs), in the vertex stage (vs), or none (off); "
+             "auto (the default): vs on every GPU (MH4N_LIGHTING_FIXUP overrides it)");
+@@ -8688,6 +8900,21 @@ MH4N_REGISTER(GpuFactory, "native", [](Host& host, const Options& options) -> st
+     }
+     native.scale = static_cast<u32>(scale);
+     native.lighting_fixup = options.GetString("--lighting-fixup", "auto");
++    {  // (S7-05, 0070) the touch screen's turn at scale 1
++        const std::string bottom = options.GetString("--gpu-bottom-1x", "");
++        const bottom1x::Parsed parsed = bottom1x::ParseOnOff(options.Has("--gpu-bottom-1x") ? bottom.c_str() : nullptr);
++        if (parsed.problem) {
++            MH4N_LOG(Error, kLog, "{}", parsed.message);
++        }
++        native.bottom_1x = parsed.on;
++        const std::string from = options.GetString("--gpu-bottom-1x-from", "");
++        bool problem = false;
++        native.bottom_1x_from = bottom1x::ParseFrom(options.Has("--gpu-bottom-1x-from") ? from.c_str() : nullptr, &problem);
++        if (problem) {
++            MH4N_LOG(Error, kLog, "--gpu-bottom-1x-from {}: {} to {}; {} is used", from, bottom1x::kMinFromScale,
++                     bottom1x::kMaxFromScale, bottom1x::kDefaultFromScale);
++        }
++    }
+     return MakeNativeGpu(host, native);
+ });
+ 
+--- a/native/src/gpu/native/native_gpu.h
++++ b/native/src/gpu/native/native_gpu.h
+@@ -66,6 +66,9 @@
+ // of N times the size, the viewport, the draw rectangle and the scissor are N times larger; a write-back downscales
+ // (ReadbackToGuest at scale N) and a load upscales (nearest), so guest memory keeps the 1x picture.
+ //
++// THE TOUCH SCREEN AT SCALE 1 (`--gpu-bottom-1x on`, 0070; mh4n/bottom_1x.h): the touch screen's turn is drawn into a private 1x image
++// that is not among the targets (Impl::touch1x_color_), and its screen picture is a 1x picture; nothing of the top screen changes.
++//
+ // LIGHTING FIX-UP (`--lighting-fixup`, NativeOptions::lighting_fixup): the quaternion flip of lit draws in the fixed
+ // geometry stage (fragment/lighting/fixup.h) or without one (shader/vertex_shader.h, `pull_fixup`): the draw's triangles
+ // with three different vertices go into the vertex ring as corners (each one's vertex and its triangle's first, after a
+@@ -101,6 +104,10 @@ struct NativeOptions {
+     // Display transfers of a target the GPU is still drawing go to the GPU, with no wait (`--async-screens on|off`,
+     // scaled_screens.h; on by default with native-display, off for the capture player).
+     bool async_screens = false;
++    // (MH4 Genesis S7-05, 0070) The touch screen's turn drawn at scale 1 while the rest is at `scale` (`--gpu-bottom-1x on|off`, default
++    // off; `--gpu-bottom-1x-from N`, the scale it starts at, default 3; mh4n/bottom_1x.h).
++    bool bottom_1x = false;
++    u32 bottom_1x_from = 3;
+     // The lighting fix-up of lit draws (`--lighting-fixup gs|vs|off|auto`; MH4N_LIGHTING_FIXUP overrides it, 0 is off): the
+     // fixed geometry stage (gs), the vertex stage reading its own vertices (vs, vertex_shader.h), none (off, the PICA's
+     // rasteriser's quaternion flip is lost); auto: vs on a Mali (whose geometry stage is slow) and on a device without
+--- a/native/src/gpu/native/scaled_screens.h
++++ b/native/src/gpu/native/scaled_screens.h
+@@ -71,6 +71,13 @@ public:
+ 
+     // The internal scale.
+     virtual u32 ScreenScale() const = 0;
++    // (MH4 Genesis S7-05, 0070) The scale of the picture the renderer has of the framebuffer at `paddr`: the internal scale, or 1 for the
++    // touch screen's when its turn is drawn at 1x (`--gpu-bottom-1x`). The pictures ReadScaledScreen, ReadSharedScreen and
++    // ReadImageScreen give for it are that much larger than the framebuffer.
++    virtual u32 ScreenScaleOf(u32 paddr) const {
++        (void)paddr;
++        return ScreenScale();
++    }
+     // The renderer makes screens (a scale above 1, or asynchronous screens); false: there is nothing to ask for.
+     virtual bool HasScreens() const = 0;
+ 
+--- /dev/null
++++ b/native/tests/bottom_1x_test.cpp
+@@ -0,0 +1,118 @@
++// mh4n/bottom_1x.h: the touch screen's turn drawn at scale 1 (MH4 Genesis S7-05, 0070). The decisions are pure functions, tested on the
++// PC without a device: when the mode applies, which turn it is, the scale and the size of each screen's picture. Synthetic data only.
++#include <doctest/doctest.h>
++
++#include "mh4n/bottom_1x.h"
++
++using namespace mh4n::bottom1x;
++
++TEST_CASE("bottom_1x: the option is off unless it says on, and a word it does not know is off with a message") {
++    CHECK_FALSE(ParseOnOff(nullptr).on);
++    CHECK_FALSE(ParseOnOff(nullptr).problem);
++    CHECK_FALSE(ParseOnOff("").on);
++    CHECK_FALSE(ParseOnOff("off").on);
++    CHECK_FALSE(ParseOnOff("off").problem);
++    CHECK_FALSE(ParseOnOff("0").on);
++    for (const char* yes : {"on", "1", "true", "yes"}) {
++        CAPTURE(yes);
++        CHECK(ParseOnOff(yes).on);
++        CHECK_FALSE(ParseOnOff(yes).problem);
++    }
++    const Parsed odd = ParseOnOff("maybe");
++    CHECK_FALSE(odd.on);
++    CHECK(odd.problem);
++    CHECK(odd.message.find("--gpu-bottom-1x maybe") != std::string::npos);
++    CHECK(odd.message.find("off is used") != std::string::npos);
++}
++
++TEST_CASE("bottom_1x: the scale from which it applies is 3 by default, 2 to 10 when given, anything else is the default with a message") {
++    bool problem = true;
++    CHECK(kDefaultFromScale == 3);
++    CHECK(ParseFrom(nullptr, &problem) == 3);
++    CHECK_FALSE(problem);
++    CHECK(ParseFrom("", &problem) == 3);
++    CHECK_FALSE(problem);
++    for (unsigned n = 2; n <= 10; ++n) {
++        const std::string text = std::to_string(n);
++        CAPTURE(text);
++        CHECK(ParseFrom(text.c_str(), &problem) == n);
++        CHECK_FALSE(problem);
++    }
++    for (const char* bad : {"0", "1", "11", "-3", "x", "3x", "2.5", " 4"}) {
++        CAPTURE(bad);
++        CHECK(ParseFrom(bad, &problem) == 3);
++        CHECK(problem);
++    }
++}
++
++TEST_CASE("bottom_1x: it applies only when it is on and the internal scale has reached the scale it starts at") {
++    CHECK_FALSE(Applies(false, 3, 3));
++    CHECK_FALSE(Applies(false, 10, 3));
++    CHECK(Applies(true, 3, 3));
++    CHECK(Applies(true, 4, 3));
++    CHECK(Applies(true, 10, 3));
++    CHECK_FALSE(Applies(true, 2, 3));
++    CHECK_FALSE(Applies(true, 1, 3));
++    // a start at 2 applies at 2; a scale of 1 has nothing to lower, whatever the start
++    CHECK(Applies(true, 2, 2));
++    CHECK_FALSE(Applies(true, 1, 2));
++    CHECK_FALSE(Applies(true, 1, 1));
++    CHECK_FALSE(Applies(true, 0, 3));
++}
++
++TEST_CASE("bottom_1x: a transfer is the touch screen's when its output is 240 by 320") {
++    CHECK(IsTouchOutput(240, 320));
++    CHECK_FALSE(IsTouchOutput(320, 240));
++    CHECK_FALSE(IsTouchOutput(240, 400));
++    CHECK_FALSE(IsTouchOutput(400, 240));
++    CHECK_FALSE(IsTouchOutput(0, 0));
++}
++
++TEST_CASE("bottom_1x: the turn after a top screen's transfer is the touch screen's at 1x only when everything allows it") {
++    const unsigned source = 0x180d4800;
++    // applies, shown, turns alternating, a source known: 1x
++    CHECK(TurnAfterTopTransfer(true, false, false, 4, source) == Turn::OneX);
++    CHECK(TurnAfterTopTransfer(true, false, false, 1000, source) == Turn::OneX);
++    // the old rule is untouched: hidden leaves it out, and it wins over the 1x
++    CHECK(TurnAfterTopTransfer(false, true, false, 4, source) == Turn::LeftOut);
++    CHECK(TurnAfterTopTransfer(true, true, false, 4, source) == Turn::LeftOut);
++    // not applied and not hidden: as before, nothing special
++    CHECK(TurnAfterTopTransfer(false, false, false, 4, source) == Turn::Normal);
++    // the turns have not kept alternating yet, or the touch screen's source is not known: nothing special, hidden or not
++    for (const unsigned alternations : {0u, 1u, 2u, 3u}) {
++        CAPTURE(alternations);
++        CHECK(TurnAfterTopTransfer(true, false, false, alternations, source) == Turn::Normal);
++        CHECK(TurnAfterTopTransfer(true, true, false, alternations, source) == Turn::Normal);
++    }
++    CHECK(TurnAfterTopTransfer(true, false, false, 4, 0) == Turn::Normal);
++    CHECK(TurnAfterTopTransfer(true, true, false, 4, 0) == Turn::Normal);
++    // the touch screen's own transfer ends the turn: the draws after it are not the touch screen's
++    CHECK(TurnAfterTopTransfer(true, false, true, 8, source) == Turn::Normal);
++    CHECK(TurnAfterTopTransfer(true, true, true, 8, source) == Turn::Normal);
++}
++
++TEST_CASE("bottom_1x: the picture of a screen has the internal scale, the touch screen's of a turn drawn at 1x has 1") {
++    CHECK(PictureScale(false, 3) == 3);
++    CHECK(PictureScale(false, 1) == 1);
++    CHECK(PictureScale(true, 3) == 1);
++    CHECK(PictureScale(true, 10) == 1);
++}
++
++TEST_CASE("bottom_1x: a picture is upright, its framebuffer's rows across and its columns down, times the picture's scale") {
++    // a transfer's output is 240 wide and 400 (top) or 320 (touch) high: the framebuffer's columns; the upright picture has the
++    // output's height across and its width down
++    CHECK(UprightPictureSize(240, 400, 3).width == 1200);
++    CHECK(UprightPictureSize(240, 400, 3).height == 720);
++    // the touch screen at 3x and at 1x
++    CHECK(UprightPictureSize(240, 320, 3).width == 960);
++    CHECK(UprightPictureSize(240, 320, 3).height == 720);
++    CHECK(UprightPictureSize(240, 320, 1).width == 320);
++    CHECK(UprightPictureSize(240, 320, 1).height == 240);
++}
++
++TEST_CASE("bottom_1x: the 1x picture takes the same place as the 3x one when it is scaled by 3") {
++    const auto big = UprightPictureSize(240, 320, PictureScale(false, 3));
++    const auto small = UprightPictureSize(240, 320, PictureScale(true, 3));
++    CHECK(small.width * 3 == big.width);
++    CHECK(small.height * 3 == big.height);
++}
