@@ -1,6 +1,6 @@
 # S7-06, sesión de consola 4: la línea de arriba (`0083`)
 
-Estado: **por hacer**. Guía del 2 de diciembre. El revisor repitió las pruebas de `0083` y la medida de filas en las capturas de la PC ([E134](../EXPERIMENTOS.md)); en la consola no se probó todavía.
+Estado: **hecha** (2 de diciembre, L1 y L2; [E135](../EXPERIMENTOS.md)). El director confirma que la línea desapareció de las dos pantallas y que el tacto cae bien. Guía del 2 de diciembre. El revisor repitió las pruebas de `0083` y la medida de filas en las capturas de la PC ([E134](../EXPERIMENTOS.md)); en la consola no se probó todavía.
 
 Hay una sola pregunta: **¿desapareció la línea fina de arriba, en las dos pantallas?** De dónde sale la pregunta:
 
