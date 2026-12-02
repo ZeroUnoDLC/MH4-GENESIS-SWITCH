@@ -1,0 +1,596 @@
+S7-06 / 0083 (new in this folder; applies after 0082): the display reads each framebuffer column from its TOP: the picture's row 0 is the column's own top pixel, the last row its bottom pixel, nothing is read past the framebuffer. Azahar's one-pixel-off read-out stays only as the named comparison mode of the capture tools.
+What. 4u-native reproduced on purpose Azahar's software renderer read-out (RendererSoftware::LoadFBToScreenInfo): the upright pixel (x, y) of a W-pixel column is the framebuffer pixel `x * W + W - y`. A column is stored bottom first, so the right index is `x * W + W - 1 - y`; with Azahar's, y = 0 reads the FIRST pixel of the NEXT column (the bottom of the neighbouring column), the whole picture sits one row low (one 3DS row: 3 px at 3x), the true bottom row is lost and the last column reads one pixel past the buffer. On the console that is the thin line at the top of the top screen (and of the bottom one), with and without widescreen. Now:
+  - native/src/gpu_capture/image.h/.cpp: new `enum class ReadOut { Display, Azahar }` and `DisplayShadow::BuildScreen(..., ReadOut)` (no default: every caller says which). Display: index `y * stride + stride - 1 - x`, never past the buffer. Azahar: today's index and the pixel past the buffer, unchanged, bit for bit.
+  - native/src/gpu_capture/player.cpp (the capture player compares with Azahar's own frames): ReadOut::Azahar. native/src/display_mem/display_mem.cpp: the slow path (MH4N_DISPLAY_CHECK) and the fast one (`DecodeFramebuffer`, which no longer takes the pixel past the buffer, nor hashes it, nor asks the renderer to prepare it) read ReadOut::Display.
+  - native/src/gpu/native/screen_readout.h (new): the scaled screen's mapping in one place: `MH4N_SCREEN_READOUT_GLSL` (the two shader statements, `fy = o.x`, `fx = w - 1 - o.y`: no divide, no `k`) and its CPU mirror `ScreenSourceOf` / `DisplayIndex1x`. native_gpu.cpp's kScreenFragmentGlsl splices the macro; `PutExtraPixel` (the black/last pixel patched in at the last column) is gone, nothing is read past the framebuffer. The comments of present.h (TargetLayout), scaled_screens.h and native_gpu.cpp say the new mapping. At N x each 1x pixel is its N x N block, consistently with the 1x path.
+  - no new option. Touch is not changed: it maps panel to bottom-screen coordinates, not the read-out (horizon_touch_test, screen_layout_test: same numbers).
+Why. S7-06 console session 3 (E133): the director sees a thin line at the top of the top screen; the PC reproduces it in the renderer's own shots (rows 0-2 of 720 have the colour of the last row). Option A of the diagnosis, approved by the director: correct what is shown, and keep Azahar's mode only where a comparison against Azahar's software renderer has to be bit-exact.
+Verified (PC). Tests, written first and failing against a BuildScreen that ignored the mode (display_mem_test 7 cases failed, 16 assertions; capture_player_test 1 case, 27 assertions): display_mem_test 19/19 (new case: row 0 = the column's top pixel, last row = its bottom, column 4's bottom is not column 3's row 0, the pixel past the buffer is not shown; the others' fixtures use the right index), capture_player_test 38/38 (the Azahar expectations unchanged, new case for the display mode: no read past the buffer, and the picture is the Azahar one a row up), screen_readout_test 3/3 (new: the shader text is the mirror; the scaled mapping at N = 1 and N = 3 equals the 1x display picture, each pixel its block; 2125 assertions). The shader itself is checked by the G2 runs below, not by a unit test (no CPU execution of it). The batteries that were failing stay as on the base: gpu_queue 29/30, gpu_pipeline 13/14, gpu_compose 12/14, gpu_gx 50/52, gpu_sampling 15/21, gpu_tev 22/31, platform_test 6 cases and a SIGSEGV, input_live_test 15/17 (also on the base); rooms_test (a timing test of the kick) fails on some runs of the base too. G1 (deterministic): svc 083bb72d, ipc 221f8e01, state 3263684a. G2 at 3x, --layout single --set 0:single_screen=on, without and with MH4U_WIDESCREEN=16:9 MH4U_WIDE_RENDER=1, 2300 frames: in shots/f0002200_top.png and display/last.png rows 0-2 are the colour of rows 3, 4... (|row2-row3| 4.15 and 3.92, as neighbouring rows; before 36.76 on the title and ~115 on the village) and not the last row's (|row0-row719| 36.8 / 34.7, the picture's real difference; before 3.3 and 8.5). The picture is one 3DS row (3 px) higher: the title of the old runs (S7-06d f900) against the new one (f1500) matches best with new[r] = old[r+3] (mean error 1.26 and 1.19 against 16.7 and 15.8 with no shift), in both runs. The new runs reach the title at frame 1500, not the village at 2200 (the loading is in real time and the runner is faster: the same input script lands 600 frames later), so rows are compared on the title. Default layout, bottom screen f2200: rows 0-2 equal each other, row 3 as a block boundary (4.16).
+NOT verified: on the console; on a 3DS (whether the line was there is not needed any more); the shader against the 1x path in a unit test (only by the G2 pictures and the CPU mirror).
+Section 7: native/src/gpu_capture/image.h, image.cpp, player.cpp, native/src/display_mem/display_mem.h and .cpp, native/src/gpu/native/native_gpu.cpp and scaled_screens.h, native/include/mh4n/present.h and the tests capture_player_test.cpp and display_mem_test.cpp are khorne-hub's (4u-native cd1b36ed; native_gpu.cpp and gpu_capture derived from Azahar), modified here; native/src/gpu/native/screen_readout.h and native/tests/screen_readout_test.cpp are new and ours. The tree built from this folder is a MODIFIED version of his material, under GPL-3.0-or-later with the additional terms of section 7 (ADDITIONAL-TERMS in this folder): it is not the official version and it is not made or endorsed by khorne-hub. Checklist: README.md.
+--- a/native/include/mh4n/present.h
++++ b/native/include/mh4n/present.h
+@@ -88,8 +88,8 @@
+ 
+ // A screen's picture as the render target its display transfer read holds it (SharedPicture::Target): the reader
+ // turns it upright itself, as the transfer and the display would (gpu/native's upright copy, kScreenFragmentGlsl).
+-// Upright pixel (x, y) of the screen at N x (x across, 0 <= x < rows; y down, 0 <= y < row_pixels), k = (y < N ? 1 : 0):
+-//   framebuffer row fy = x + k, column fx = row_pixels + N - 1 - y - k * row_pixels (the display's one-pixel shift);
++// Upright pixel (x, y) of the screen at N x (x across, 0 <= x < rows; y down, 0 <= y < row_pixels):
++//   framebuffer row fy = x, column fx = row_pixels - 1 - y (each column read from its top: 0083; gpu/native/screen_readout.h);
+ //   fy >= rows: black (past the framebuffer); else the transfer's input row r = (flip ? rows - 1 - fy : fy), which is
+ //   the buffer's pixel (fx, first - r): column fx, row first - r (row 0 first in memory).
+ // The colour is the buffer's R, G and B, each cut to `bits_in` bits and widened back, then cut to `bits_out` and widened
+--- a/native/src/display_mem/display_mem.cpp
++++ b/native/src/display_mem/display_mem.cpp
+@@ -375,7 +375,7 @@
+     const gpu_capture::PhysicalPointerFn memory = [this](u32 paddr, u32 size) -> const u8* {
+         return host_.PhysicalPointer(paddr, size);
+     };
+-    if (!shadow_.BuildScreen(screen, memory, image, &error)) {
++    if (!shadow_.BuildScreen(screen, memory, image, &error, gpu_capture::ReadOut::Display)) {
+         if (error != last_error_[screen]) {
+             MH4N_LOG(Warning, kLog, "screen {} is not shown: {}", screen, error);
+             last_error_[screen] = error;
+@@ -437,19 +437,14 @@
+     out[3] = 0xFF;
+ }
+ 
+-// DisplayShadow::BuildScreen's picture (RendererSoftware's reading order, Azahar's index y * stride + stride - x:
+-// for x = 0 the first pixel of the next column, past the buffer for the last one), as RGBA.
++// DisplayShadow::BuildScreen's picture with ReadOut::Display (index y * stride + stride - 1 - x: each column from its top,
++// nothing past the framebuffer), as RGBA.
+ template <u32 Format, u32 Bpp>
+-void DecodeFramebuffer(const u8* data, const u8* extra, u32 stride, u32 columns, u8* out) {
+-    static const u8 kZero[4] = {0, 0, 0, 0};
+-    const u64 stored = static_cast<u64>(columns) * stride;
++void DecodeFramebuffer(const u8* data, u32 stride, u32 columns, u8* out) {
+     for (u32 y = 0; y < columns; ++y) {
+-        const u64 first = static_cast<u64>(y) * stride + stride;  // x = 0
+-        const u8* p0 = first < stored ? data + first * Bpp : (extra ? extra : kZero);
+-        PutPixel<Format>(p0, out + static_cast<size_t>(y) * 4);
+         const u8* column = data + static_cast<u64>(y) * stride * Bpp;
+-        for (u32 x = 1; x < stride; ++x) {
+-            PutPixel<Format>(column + static_cast<size_t>(stride - x) * Bpp,
++        for (u32 x = 0; x < stride; ++x) {
++            PutPixel<Format>(column + static_cast<size_t>(stride - 1 - x) * Bpp,
+                              out + (static_cast<size_t>(x) * columns + y) * 4);
+         }
+     }
+@@ -480,14 +475,10 @@
+     if (data == nullptr) {
+         return std::nullopt;
+     }
+-    const u8* extra = host_.PhysicalPointer(address + static_cast<u32>(stored), bpp);
+-    // what the picture is made of: the registers and the bytes (the extra pixel too)
++    // what the picture is made of: the registers and the bytes
+     u64 key = XXH3_64bits(data, static_cast<size_t>(stored));
+-    const u32 params[6] = {address, format, stride, columns, scale_, extra != nullptr ? 1u : 0u};
++    const u32 params[5] = {address, format, stride, columns, scale_};
+     key = XXH3_64bits_withSeed(params, sizeof(params), key);
+-    if (extra != nullptr) {
+-        key = XXH3_64bits_withSeed(extra, bpp, key);
+-    }
+     LastScreen& last = last_screen_[screen];
+     if (last.valid && last.key == key) {
+         return last.image;  // unchanged: the same pixels, nothing decoded
+@@ -505,11 +496,11 @@
+     }
+     last.storage.reset();
+     switch (format) {
+-    case 0: DecodeFramebuffer<0, 4>(data, extra, stride, columns, pixels->data()); break;
+-    case 1: DecodeFramebuffer<1, 3>(data, extra, stride, columns, pixels->data()); break;
+-    case 2: DecodeFramebuffer<2, 2>(data, extra, stride, columns, pixels->data()); break;
+-    case 3: DecodeFramebuffer<3, 2>(data, extra, stride, columns, pixels->data()); break;
+-    default: DecodeFramebuffer<4, 2>(data, extra, stride, columns, pixels->data()); break;
++    case 0: DecodeFramebuffer<0, 4>(data, stride, columns, pixels->data()); break;
++    case 1: DecodeFramebuffer<1, 3>(data, stride, columns, pixels->data()); break;
++    case 2: DecodeFramebuffer<2, 2>(data, stride, columns, pixels->data()); break;
++    case 3: DecodeFramebuffer<3, 2>(data, stride, columns, pixels->data()); break;
++    default: DecodeFramebuffer<4, 2>(data, stride, columns, pixels->data()); break;
+     }
+     if (scale_ > 1) {
+         pixels = Enlarge(*pixels, result.width, result.height, scale_);
+@@ -750,8 +741,7 @@
+     const u32 fb = kFbConfigBase + kFbConfigWords * screen;
+     const u32 address = shadow_.GpuReg(fb + kFbActive) == 0 ? shadow_.GpuReg(fb + kFbAddressLeft1)
+                                                              : shadow_.GpuReg(fb + kFbAddressLeft2);
+-    const u32 bpp = std::max<u32>(gpu_capture::BytesPerPixel(shadow_.GpuReg(fb + kFbFormat) & 7), 1);
+-    const u64 bytes = u64{shadow_.GpuReg(fb + kFbStride)} * (shadow_.GpuReg(fb + kFbSize) >> 16) + bpp;  // (the extra pixel too)
++    const u64 bytes = u64{shadow_.GpuReg(fb + kFbStride)} * (shadow_.GpuReg(fb + kFbSize) >> 16);
+     scaled_->PrepareMemory(address, static_cast<u32>(std::min<u64>(bytes, 0xFFFFFFFFull - address)));
+ }
+ 
+--- a/native/src/display_mem/display_mem.h
++++ b/native/src/display_mem/display_mem.h
+@@ -4,7 +4,7 @@
+ // It keeps a gpu_capture::DisplayShadow of the display registers, loaded at start from the inner
+ // GPU's register file and updated by WriteReg, SetBufferSwap and SetColorFill as the capture player
+ // updates it. At VBlank(0) it builds both screens from the runtime host's physical memory with
+-// DisplayShadow::BuildScreen (what Azahar's software renderer shows, upright, at 1x) and publishes a
++// DisplayShadow::BuildScreen (ReadOut::Display: what the display shows, upright, at 1x, each column from its top) and publishes a
+ // present::DisplayFrame of CPU pixels (RGBA8) to its sinks. Nothing is built while there is no sink.
+ //
+ // The null GPU skips display transfers and texture copies, so the game's own screens stay as the
+--- a/native/src/gpu/native/native_gpu.cpp
++++ b/native/src/gpu/native/native_gpu.cpp
+@@ -6,7 +6,7 @@
+ // (mirrored when the framebuffer is flipped; FramebufferHelper's res_scale for --scale), the surfaces a draw uses, the
+ // register positions of the framebuffer block. The scaled screen's shader restates, at N x, what our gx/blitter and
+ // gpu_capture/image take from Azahar src/video_core/renderer_software/sw_blitter.cpp (the display transfer's flip and
+-// crop), renderer_software.cpp (the screen read out of the framebuffer, rotated, with its one-pixel shift) and
++// crop), renderer_software.cpp (the screen read out of the framebuffer, rotated; since 0083 each column from its top, not with Azahar's one-pixel shift) and
+ // src/common/color.h (Convert8To5 and kin, Convert5To8 and kin), and the GX command words of src/video_core/gpu.cpp.
+ // The rest (the targets, the write-back, the recorder and ring management, the counters, the scaled targets and the
+ // scaled screens of --scale) is ours.
+@@ -70,6 +70,7 @@
+ #include "gpu/native/memory_budget.h"
+ #include "gpu/native/process_memory.h"
+ #include "gpu/native/scaled_screens.h"
++#include "gpu/native/screen_readout.h"
+ #include "gpu/native/provider_select.h"
+ #include "gpu/native/vertex_input.h"
+ #include "gpu/pica/command_processor.h"
+@@ -712,9 +713,9 @@
+ )";
+ 
+ // One pixel (x, y) of the upright screen at N x. The display shows column x, row y of the screen from the framebuffer's
+-// pixel x * W + W - y (DisplayShadow::BuildScreen: W pixels per framebuffer row, the one-pixel shift included); at N x
+-// that is (x + 1) * W' - y + N - 1 with W' = W * N, so each 1x pixel becomes its N x N block. That framebuffer pixel
+-// (row fy, column fx) came from the transfer's input row fy (flipped: H' - 1 - fy) and column fx, and the transfer's input
++// pixel x * W + W - 1 - y (DisplayShadow::BuildScreen with ReadOut::Display: W pixels per framebuffer row, each column read
++// from its top; screen_readout.h); at N x that is row o.x, column W' - 1 - o.y with W' = W * N, so each 1x pixel becomes its
++// N x N block. That framebuffer pixel (row fy, column fx) came from the transfer's input row fy (flipped: H' - 1 - fy) and column fx, and the transfer's input
+ // row r is image row `first_row - r` of the target (the image is stored bottom up). The colour goes through the depths
+ // the 1x path keeps: the target's format (the write-back cuts each component to its bits, the transfer expands them, as
+ // Azahar's Convert8To5 and Convert5To8 do) and the transfer's output format (cut, then expanded by the display).
+@@ -747,12 +748,8 @@
+ void main() {
+     ivec2 o = ivec2(gl_FragCoord.xy);
+     int n = p.map.x, w = p.map.y, h = p.map.z;
+-    // index = (o.x + 1) * w - o.y + n - 1, fy = index / w, fx = index % w, without the divide (a long sequence on a
+-    // Mali): 0 <= o.y < w, so index / w is o.x, or o.x + 1 for the first n columns (o.y < n)
+-    int k = o.y < n ? 1 : 0;
+-    int fy = o.x + k;
+-    int fx = w + n - 1 - o.y - k * w;
+-    if (fy >= h) {
++    // (screen_readout.h: row o.x, column w - 1 - o.y; no divide, no read past the framebuffer)
++)" MH4N_SCREEN_READOUT_GLSL R"(    if (fy >= h) {
+         color = vec4(0.0, 0.0, 0.0, 1.0);
+         return;
+     }
+@@ -1310,49 +1307,11 @@
+                     std::memcpy(rgba.data() + y * out_width * 4, data + y * image_width * 4, out_width * 4);
+                 }
+             }
+-            if (rows == s.height) {
+-                PutExtraPixel(paddr + stride * rows, format, rows, rgba, static_cast<u32>(n));
+-            }
+             return ScreenRead::Ready;
+         }
+         return ScreenRead::None;
+     }
+ 
+-    // The display's read-out takes its last column's top pixel from one pixel past the framebuffer (gpu_capture's
+-    // DisplayShadow::BuildScreen, Azahar's index): past what the transfer wrote, so the picture has black there. The same
+-    // pixel from guest memory, as on the memory path, unless a framebuffer still owed covers it (then black stays).
+-    void PutExtraPixel(u32 paddr, u32 format, u32 rows, std::vector<u8>& rgba, u32 scale) {
+-        const u32 bpp = gx::BytesPerPixel(format);
+-        for (const ScaledScreen& s : scaled_screens_) {
+-            if (s.deferred && s.address < paddr + bpp && paddr < s.address + s.bytes) {
+-                return;
+-            }
+-        }
+-        const u8* p = bpp != 0 ? host_.PhysicalPointer(paddr, bpp) : nullptr;
+-        if (p == nullptr) {
+-            return;
+-        }
+-        u8 rgb[3];
+-        const u32 v = static_cast<u32>(p[0]) | (bpp > 1 ? static_cast<u32>(p[1]) << 8 : 0u);
+-        const auto c5 = [](u32 x) { return static_cast<u8>((x << 3) | (x >> 2)); };
+-        const auto c6 = [](u32 x) { return static_cast<u8>((x << 2) | (x >> 4)); };
+-        const auto c4 = [](u32 x) { return static_cast<u8>(x * 17); };
+-        switch (format) {
+-        case 0: rgb[0] = p[3], rgb[1] = p[2], rgb[2] = p[1]; break;  // RGBA8
+-        case 1: rgb[0] = p[2], rgb[1] = p[1], rgb[2] = p[0]; break;  // RGB8
+-        case 2: rgb[0] = c5((v >> 11) & 0x1F), rgb[1] = c6((v >> 5) & 0x3F), rgb[2] = c5(v & 0x1F); break;
+-        case 3: rgb[0] = c5((v >> 11) & 0x1F), rgb[1] = c5((v >> 6) & 0x1F), rgb[2] = c5((v >> 1) & 0x1F); break;
+-        default: rgb[0] = c4((v >> 12) & 0xF), rgb[1] = c4((v >> 8) & 0xF), rgb[2] = c4((v >> 4) & 0xF); break;
+-        }
+-        const u64 width = u64{rows} * scale;
+-        for (u64 y = 0; y < scale; ++y) {
+-            for (u64 x = width - scale; x < width; ++x) {
+-                u8* out = rgba.data() + (y * width + x) * 4;
+-                out[0] = rgb[0], out[1] = rgb[1], out[2] = rgb[2], out[3] = 0xFF;
+-            }
+-        }
+-    }
+-
+     void PrepareMemory(u32 paddr, u32 size) override {
+         FlushHeldCpuDraw();
+         if (renderer_ready_ && size != 0) {
+@@ -1511,8 +1470,6 @@
+             if (s.ready > backend_->LastSubmittedValue()) {
+                 FlushRecording();
+             }
+-            // The display's last column takes its top pixel from one pixel past the framebuffer (PutExtraPixel): the image
+-            // has black there, as the shared screens' pictures have.
+             out.image = s.image;
+             out.region = present::ImageRegion{0, 0, rows * (s.scale != 0 ? s.scale : scale_), s.width * (s.scale != 0 ? s.scale : scale_)};
+             out.timeline_value = s.ready;
+--- a/native/src/gpu/native/scaled_screens.h
++++ b/native/src/gpu/native/scaled_screens.h
+@@ -18,7 +18,7 @@
+ //   - a display transfer whose input is a render target the renderer holds (the transfer's input address, width and
+ //     format match a colour target that is not stale, its rows lie in the target, tiled to linear, no scaling) draws,
+ //     on the GPU, the picture that framebuffer will show: upright, N times the size, from the target's N x image, through
+-//     the same mapping the 1x path takes (the transfer's flip and crop, the display's rotation and its one-pixel shift)
++//     the same mapping the 1x path takes (the transfer's flip and crop, the display's rotation, each column read from its top: screen_readout.h)
+ //     and the same colour depths (the target's format, the transfer's output format), then copies it to a host buffer;
+ //   - at VBlank the display GPU asks for the framebuffer the shadow registers show; when the renderer has its picture
+ //     (no fill, CPU write, other transfer or draw has touched that framebuffer since, and the display's format, row
+--- /dev/null
++++ b/native/src/gpu/native/screen_readout.h
+@@ -0,0 +1,41 @@
++// (MH4 Genesis S7-06e, 0083) How the scaled screen (`--scale N`) reads the framebuffer out: one mapping, in one place, so that
++// the shader (native_gpu.cpp's kScreenFragmentGlsl) and its CPU mirror (the tests) say the same thing.
++//
++// A framebuffer is stored by columns: W pixels per stored row, a stored row being a column of the upright picture, whose pixel 0
++// is the BOTTOM of that column. The upright picture's pixel (x, y) (x across, y down, 0 <= y < W) is therefore the framebuffer's
++// pixel `x * W + W - 1 - y`: row x of the framebuffer, column W - 1 - y. Row 0 shows the column's top pixel and the last row its
++// bottom pixel; nothing is read past the framebuffer. (Azahar's software renderer reads `x * W + W - y`, one pixel off:
++// gpu_capture's ReadOut::Azahar, kept only for comparing with it. 4u-native reproduced that on purpose, which showed a line of the
++// neighbouring column's bottom at the picture's top and lost the true bottom row.)
++//
++// At N x each 1x pixel is its N x N block, so the same mapping at the scaled size (w = W * N pixels per row, o the pixel of the
++// N x picture) is: row o.x, column w - 1 - o.y. Within a block the column runs backwards (w - 1 - (y1 * N + j) is
++// (W - 1 - y1) * N + (N - 1 - j)), which is the block's own N columns, in the same block as the 1x pixel's.
++#pragma once
++
++#include <cstdint>
++
++// The statements of the shader's mapping, as text, so that the test can see the shader holds exactly the mirror below.
++#define MH4N_SCREEN_READOUT_GLSL \
++    "    int fy = o.x;\n"        \
++    "    int fx = w - 1 - o.y;\n"
++
++namespace mh4n::gpu::native {
++
++struct ScreenSource {
++    std::uint32_t row = 0;     // the framebuffer's row (a column of the upright picture), at N x
++    std::uint32_t column = 0;  // the pixel in that row, at N x
++    friend bool operator==(const ScreenSource&, const ScreenSource&) = default;
++};
++
++// The framebuffer pixel (at N x) of the upright picture's pixel (ox, oy) at N x; `row_pixels` is w = W * N.
++constexpr ScreenSource ScreenSourceOf(std::uint32_t ox, std::uint32_t oy, std::uint32_t row_pixels) {
++    return {ox, row_pixels - 1 - oy};
++}
++
++// The 1x framebuffer pixel index (`row * W + column`) of the upright pixel (x, y): what gpu_capture's ReadOut::Display reads.
++constexpr std::uint64_t DisplayIndex1x(std::uint32_t x, std::uint32_t y, std::uint32_t pixels_per_row) {
++    return static_cast<std::uint64_t>(x) * pixels_per_row + pixels_per_row - 1 - y;
++}
++
++}  // namespace mh4n::gpu::native
+--- a/native/src/gpu_capture/image.cpp
++++ b/native/src/gpu_capture/image.cpp
+@@ -395,7 +395,7 @@
+ }
+ 
+ bool DisplayShadow::BuildScreen(u32 screen, const PhysicalPointerFn& memory, Image& image,
+-                                std::string* error) const {
++                                std::string* error, ReadOut read_out) const {
+     if (screen > 1) {
+         return Fail(error, "no such screen");
+     }
+@@ -434,14 +434,16 @@
+         return Fail(error, fmt::format("the framebuffer at 0x{:08x} ({} bytes) is not in memory",
+                                        address, stored));
+     }
+-    // Azahar reads index (y * stride + stride - x), which for x = 0 is the first pixel of the
+-    // next column, and for the last column one pixel past the buffer. Read that pixel when the
+-    // memory has it, as zero otherwise.
+-    const u8* extra = memory(address + static_cast<u32>(stored), bpp);
++    // ReadOut::Display: the picture's row x of column y is the pixel y * stride + stride - 1 - x: each column from its
++    // top, and never past the framebuffer. ReadOut::Azahar: Azahar's index (y * stride + stride - x), which for x = 0 is
++    // the first pixel of the next column, and for the last column one pixel past the buffer: read when the memory has it,
++    // zero otherwise (for comparing with Azahar's software renderer only).
++    const bool azahar = read_out == ReadOut::Azahar;
++    const u8* extra = azahar ? memory(address + static_cast<u32>(stored), bpp) : nullptr;
+     static const u8 kZero[4] = {0, 0, 0, 0};
+     for (u32 y = 0; y < height; ++y) {
+         for (u32 x = 0; x < pixel_stride; ++x) {
+-            const u64 index = static_cast<u64>(y) * pixel_stride + pixel_stride - x;
++            const u64 index = static_cast<u64>(y) * pixel_stride + pixel_stride - (azahar ? 0u : 1u) - x;
+             const u8* pixel = index * bpp < stored ? data + index * bpp : (extra ? extra : kZero);
+             const Rgb c = DecodeDisplayPixel(format, pixel);
+             u8* out = &image.rgb[(static_cast<size_t>(x) * height + y) * 3];
+--- a/native/src/gpu_capture/image.h
++++ b/native/src/gpu_capture/image.h
+@@ -93,6 +93,16 @@
+ // ---- the displayed screens ------------------------------------------------------------------------
+ using PhysicalPointerFn = std::function<const u8*(u32 paddr, u32 size)>;
+ 
++// How the display reads a framebuffer out (the framebuffer is stored by columns, a column's pixel 0 at its bottom, so the
++// picture's row y of column c is the column's pixel `pixels_per_column - 1 - y`):
++//  - Display: that, exactly. Row 0 of the picture is the top pixel of the same column, the last row its bottom pixel, and
++//    nothing is read past the framebuffer. This is what a screen shows.
++//  - Azahar: RendererSoftware::LoadFBToScreenInfo's index (`c * pixels_per_column + pixels_per_column - y`), one pixel off:
++//    row 0 shows the first pixel of the NEXT column (the bottom of the neighbour), the whole picture sits one row low, the
++//    true bottom row is lost, and the last column reads one pixel past the framebuffer. It is kept only to compare with
++//    Azahar's software renderer (the capture player and its tests), where a comparison must be bit-exact.
++enum class ReadOut { Display, Azahar };
++
+ // The display registers as the capture's records leave them: Azahar keeps them in its register
+ // array, so a SWAP record changes them as GPU::SetBufferSwap does, a FILL record as
+ // GPU::SetColorFill, and an MMIO record as GPU::WriteReg.
+@@ -119,11 +129,11 @@
+         return index < kLcdRegWords ? lcd_[index] : 0;
+     }
+ 
+-    // Screen 0 is the top screen (left eye), 1 the bottom one. Builds the image the software
+-    // renderer shows at 1x, the same orientation as the reference PPMs: width = the number of
+-    // columns stored, height = the pixels per column.
+-    bool BuildScreen(u32 screen, const PhysicalPointerFn& memory, Image& image,
+-                     std::string* error) const;
++    // Screen 0 is the top screen (left eye), 1 the bottom one. Builds the 1x image the display shows,
++    // in the orientation of the reference PPMs: width = the number of columns stored, height = the
++    // pixels per column. `read_out` says how the framebuffer's pixels become the picture's rows.
++    bool BuildScreen(u32 screen, const PhysicalPointerFn& memory, Image& image, std::string* error,
++                     ReadOut read_out) const;
+ 
+ private:
+     std::array<u32, kGpuRegWords> gpu_{};
+--- a/native/src/gpu_capture/player.cpp
++++ b/native/src/gpu_capture/player.cpp
+@@ -1106,7 +1106,7 @@
+     const PhysicalPointerFn memory = [this](u32 address, u32 size) -> const u8* {
+         return host_.PhysicalPointer(address, size);
+     };
+-    if (!display_.BuildScreen(screen, memory, native, &error)) {
++    if (!display_.BuildScreen(screen, memory, native, &error, ReadOut::Azahar)) {
+         out.note = error;
+         return out;
+     }
+--- a/native/tests/capture_player_test.cpp
++++ b/native/tests/capture_player_test.cpp
+@@ -1043,7 +1043,7 @@
+     };
+     Image image;
+     std::string error;
+-    REQUIRE_MESSAGE(shadow.BuildScreen(0, fn, image, &error), error);
++    REQUIRE_MESSAGE(shadow.BuildScreen(0, fn, image, &error, ReadOut::Azahar), error);
+     CHECK(image.width == 3);  // the columns stored
+     CHECK(image.height == 2); // the pixels per column
+     // output (row x, column y) is memory pixel y * 2 + 2 - x
+@@ -1058,13 +1058,13 @@
+     }
+     // Memory that ends at the last column: the pixel past it is black.
+     memory.resize(6 * 4);
+-    REQUIRE(shadow.BuildScreen(0, fn, image, &error));
++    REQUIRE(shadow.BuildScreen(0, fn, image, &error, ReadOut::Azahar));
+     CHECK(image.rgb[(0 * 3 + 2) * 3] == 0);
+     CHECK(image.rgb[(1 * 3 + 2) * 3] == 15);
+ 
+     // A screen with its colour fill on is that colour, whatever the memory holds.
+     shadow.ApplyFill((1u << 24) | (0x30u << 16) | (0x20u << 8) | 0x10u);
+-    REQUIRE(shadow.BuildScreen(0, fn, image, &error));
++    REQUIRE(shadow.BuildScreen(0, fn, image, &error, ReadOut::Azahar));
+     for (size_t i = 0; i < image.rgb.size(); i += 3) {
+         CHECK(image.rgb[i] == 0x10);
+         CHECK(image.rgb[i + 1] == 0x20);
+@@ -1075,10 +1075,67 @@
+     info.active_fb = 1;
+     info.shown_fb = 1;
+     shadow.ApplySwap(0, info, 0x18000020, 0);
+-    CHECK_FALSE(shadow.BuildScreen(0, fn, image, &error)); // 0x18000020 is outside this memory
++    CHECK_FALSE(shadow.BuildScreen(0, fn, image, &error, ReadOut::Azahar)); // 0x18000020 is outside this memory
+     CHECK(error.find("not in memory") != std::string::npos);
+ }
+ 
++TEST_CASE("the displayed screen, read out for the display: each column from its top, nothing past the buffer") {
++    DisplayShadow shadow;
++    std::vector<u8> zeros_gpu(DisplayShadow::kGpuRegWords * 4, 0), zeros_lcd(DisplayShadow::kLcdRegWords * 4, 0);
++    shadow.Load(zeros_gpu.data(), zeros_lcd.data());
++    // 3 columns of 2 pixels, RGBA8; exactly 6 pixels of memory: there is no pixel past the last column to read.
++    shadow.WriteReg(DisplayShadow::kGpuBase + 0x400 + 0x17 * 4, (3u << 16) | 2u);
++    gpu::FrameBufferInfo info{0, 0x18000000, 0, 8, 0, 0, 0};
++    shadow.ApplySwap(0, info, 0x18000000, 0);
++    std::vector<u8> memory(6 * 4);
++    for (int i = 0; i < 6; ++i) {
++        memory[i * 4 + 3] = static_cast<u8>(10 + i); // R
++        memory[i * 4 + 2] = static_cast<u8>(20 + i); // G
++        memory[i * 4 + 1] = static_cast<u8>(30 + i); // B
++    }
++    u32 farthest = 0; // the end of the farthest byte asked for
++    auto fn = [&](u32 address, u32 size) -> const u8* {
++        const u32 base = 0x18000000;
++        if (address < base || address - base + size > memory.size()) return nullptr;
++        farthest = std::max(farthest, address - base + size);
++        return memory.data() + (address - base);
++    };
++    Image image;
++    std::string error;
++    REQUIRE_MESSAGE(shadow.BuildScreen(0, fn, image, &error, ReadOut::Display), error);
++    CHECK(image.width == 3);
++    CHECK(image.height == 2);
++    CHECK(farthest <= memory.size());
++    // row y of column c is the column's pixel (2 - 1 - y): row 0 its second (top) pixel, row 1 its first (bottom) one
++    const int expect[2][3] = {{1, 3, 5}, {0, 2, 4}};
++    for (u32 y = 0; y < 2; ++y) {
++        for (u32 c = 0; c < 3; ++c) {
++            const u8* p = &image.rgb[(static_cast<size_t>(y) * 3 + c) * 3];
++            CHECK(p[0] == 10 + expect[y][c]);
++            CHECK(p[1] == 20 + expect[y][c]);
++            CHECK(p[2] == 30 + expect[y][c]);
++        }
++    }
++    // The comparison mode is Azahar's, still (the test above): the same memory with a pixel more gives rows {2, 4, 6}, {1, 3, 5}.
++    memory.resize(7 * 4);
++    memory[6 * 4 + 3] = 16;
++    memory[6 * 4 + 2] = 26;
++    memory[6 * 4 + 1] = 36;
++    Image azahar;
++    REQUIRE(shadow.BuildScreen(0, fn, azahar, &error, ReadOut::Azahar));
++    CHECK(azahar.rgb != image.rgb);
++    CHECK(azahar.rgb[(0 * 3 + 2) * 3] == 16);  // row 0 of the last column: the pixel past the buffer
++    // The display's picture is the comparison mode's one a row up: row y of the first equals row y + 1 of the second,
++    // and the first's last row is the column's own bottom pixel, which the second lost.
++    for (u32 y = 0; y + 1 < 2; ++y) {
++        for (u32 c = 0; c < 3; ++c) {
++            for (u32 k = 0; k < 3; ++k) {
++                CHECK(image.rgb[(static_cast<size_t>(y) * 3 + c) * 3 + k] == azahar.rgb[(static_cast<size_t>(y) * 3 + c) * 3 + k] - 1);
++            }
++        }
++    }
++}
++
+ TEST_CASE("PPM files round-trip and refuse what they cannot read") {
+     TempDir dir;
+     Image image = Flat(5, 3, 7);
+--- a/native/tests/display_mem_test.cpp
++++ b/native/tests/display_mem_test.cpp
+@@ -69,8 +69,10 @@
+         at[1] = p.g;
+         at[2] = p.r;
+     }
+-    // The pixel at displayed (column, row) of a 240-row screen is stored at c * 240 + 240 - r.
+-    static u32 IndexOf(u32 column, u32 row) { return column * 240 + 240 - row; }
++    // The pixel at displayed (column, row) of a 240-row screen is stored at c * 240 + 239 - r: a column is stored from its
++    // bottom pixel up, so row 0 is the column's last pixel and row 239 its first (S7-06e, 0083; before it the display read
++    // Azahar's c * 240 + 240 - r, one pixel off).
++    static u32 IndexOf(u32 column, u32 row) { return column * 240 + 239 - row; }
+ 
+     // One VBlank(0) with a sink attached; the frame it published.
+     present::DisplayFrame Frame() {
+@@ -121,6 +123,28 @@
+     CHECK(frame.sequence == 0);
+ }
+ 
++TEST_CASE("display_mem: row 0 is the column's own top pixel, the last row its bottom pixel, and nothing is read past the framebuffer") {
++    Fixture f;
++    // Column 3: top pixel (stored last in the column) and bottom pixel (stored first). Column 4's first pixel is what the
++    // read-out of Azahar's software renderer showed at column 3's row 0, and the pixel past the whole framebuffer is what it
++    // showed at the last column's row 0.
++    f.PutRgb8(kTopDefault, 3 * 240 + 239, {11, 12, 13});  // column 3, the top
++    f.PutRgb8(kTopDefault, 3 * 240 + 0, {21, 22, 23});    // column 3, the bottom
++    f.PutRgb8(kTopDefault, 4 * 240 + 0, {99, 98, 97});    // column 4, the bottom: not column 3's
++    f.PutRgb8(kTopDefault, 399 * 240 + 239, {31, 32, 33});  // the last column, the top
++    f.PutRgb8(kTopDefault, 399 * 240 + 0, {41, 42, 43});    // the last column, the bottom
++    f.PutRgb8(kTopDefault, 400 * 240 + 0, {250, 251, 252}); // one pixel past the framebuffer
++    const present::DisplayFrame frame = f.Frame();
++    REQUIRE(frame.top.has_value());
++    const present::ScreenImage& top = *frame.top;
++    CHECK(Fixture::At(top, 3, 0) == Pixel{11, 12, 13});
++    CHECK(Fixture::At(top, 3, 239) == Pixel{21, 22, 23});
++    CHECK(Fixture::At(top, 399, 0) == Pixel{31, 32, 33});
++    CHECK(Fixture::At(top, 399, 239) == Pixel{41, 42, 43});
++    CHECK(Fixture::At(top, 4, 0) == Pixel{0, 0, 0});     // column 4's own top is blank here
++    CHECK(Fixture::At(top, 4, 239) == Pixel{99, 98, 97});
++}
++
+ TEST_CASE("display_mem: a SetBufferSwap moves the bottom screen to an RGB8 buffer elsewhere") {
+     Fixture f;
+     constexpr u32 kNewPaddr = kVramPaddr + 0x300000;
+--- /dev/null
++++ b/native/tests/screen_readout_test.cpp
+@@ -0,0 +1,98 @@
++// screen_readout_test.cpp - MH4 Genesis S7-06e, 0083.
++//
++// The scaled screen's read-out (gpu/native/screen_readout.h, the shader's mapping) against the 1x display read-out
++// (gpu_capture's DisplayShadow::BuildScreen with ReadOut::Display), at N = 1 and N = 3, on a SYNTHETIC framebuffer whose
++// every pixel is distinct. Nothing of the game is here.
++#include <doctest/doctest.h>
++
++#include <string>
++#include <vector>
++
++#include "gpu/native/screen_readout.h"
++#include "gpu_capture/image.h"
++
++using namespace mh4n;
++using namespace mh4n::gpu::native;
++using gpu_capture::DisplayShadow;
++using gpu_capture::Image;
++using gpu_capture::ReadOut;
++
++namespace {
++
++constexpr u32 kColumns = 7;  // the framebuffer's rows (the upright picture's width)
++constexpr u32 kW = 5;        // its pixels per row (the picture's height)
++
++// RGBA8 pixel i of the framebuffer: distinct colours (R = i, G = 2 i, B = 3 i), and the memory holds nothing past it.
++std::vector<u8> Framebuffer() {
++    std::vector<u8> memory(kColumns * kW * 4);
++    for (u32 i = 0; i < kColumns * kW; ++i) {
++        memory[i * 4 + 3] = static_cast<u8>(i);
++        memory[i * 4 + 2] = static_cast<u8>(2 * i);
++        memory[i * 4 + 1] = static_cast<u8>(3 * i);
++    }
++    return memory;
++}
++
++Image Display1x(const std::vector<u8>& memory) {
++    DisplayShadow shadow;
++    std::vector<u8> zeros_gpu(DisplayShadow::kGpuRegWords * 4, 0), zeros_lcd(DisplayShadow::kLcdRegWords * 4, 0);
++    shadow.Load(zeros_gpu.data(), zeros_lcd.data());
++    shadow.WriteReg(DisplayShadow::kGpuBase + 0x400 + 0x17 * 4, (kColumns << 16) | kW);
++    gpu::FrameBufferInfo info{0, 0x18000000, 0, kW * 4, 0, 0, 0};
++    shadow.ApplySwap(0, info, 0x18000000, 0);
++    const auto fn = [&](u32 address, u32 size) -> const u8* {
++        if (address < 0x18000000 || address - 0x18000000 + size > memory.size()) return nullptr;
++        return memory.data() + (address - 0x18000000);
++    };
++    Image image;
++    std::string error;
++    REQUIRE_MESSAGE(shadow.BuildScreen(0, fn, image, &error, ReadOut::Display), error);
++    return image;
++}
++
++}  // namespace
++
++TEST_CASE("screen_readout: the shader holds exactly the mapping the mirror has") {
++    CHECK(std::string(MH4N_SCREEN_READOUT_GLSL) == "    int fy = o.x;\n    int fx = w - 1 - o.y;\n");
++}
++
++TEST_CASE("screen_readout: the 1x display picture's row 0 is each column's top pixel and its last row the bottom pixel") {
++    const std::vector<u8> memory = Framebuffer();
++    const Image image = Display1x(memory);
++    REQUIRE(image.width == kColumns);
++    REQUIRE(image.height == kW);
++    for (u32 x = 0; x < kColumns; ++x) {
++        const u8* top = &image.rgb[(0 * kColumns + x) * 3];
++        const u8* bottom = &image.rgb[((kW - 1) * kColumns + x) * 3];
++        CHECK(top[0] == x * kW + kW - 1);  // the column's last stored pixel
++        CHECK(bottom[0] == x * kW);        // its first stored pixel
++    }
++}
++
++TEST_CASE("screen_readout: the scaled mapping at N = 1 and N = 3 is the 1x display picture, each pixel its N x N block") {
++    const std::vector<u8> memory = Framebuffer();
++    const Image image = Display1x(memory);
++    for (u32 n : {1u, 3u}) {
++        const u32 w = kW * n;  // the scaled framebuffer's pixels per row
++        const u32 width = kColumns * n, height = kW * n;
++        for (u32 oy = 0; oy < height; ++oy) {
++            for (u32 ox = 0; ox < width; ++ox) {
++                // the scaled framebuffer is the 1x one with each pixel as its N x N block
++                const ScreenSource s = ScreenSourceOf(ox, oy, w);
++                REQUIRE(s.row < width);
++                REQUIRE(s.column < w);
++                const u32 fb_row = s.row / n, fb_col = s.column / n;
++                const u32 index = fb_row * kW + fb_col;
++                const u8* shown = &image.rgb[(static_cast<size_t>(oy / n) * kColumns + ox / n) * 3];
++                CHECK(memory[index * 4 + 3] == shown[0]);
++                CHECK(memory[index * 4 + 2] == shown[1]);
++                CHECK(memory[index * 4 + 1] == shown[2]);
++                CHECK(index == DisplayIndex1x(ox / n, oy / n, kW));
++            }
++        }
++        // the first picture row is the columns' tops, the last row their bottoms, with nothing past the framebuffer
++        CHECK(ScreenSourceOf(0, 0, w).column == w - 1);
++        CHECK(ScreenSourceOf(0, height - 1, w).column == 0);
++        CHECK(ScreenSourceOf(width - 1, height - 1, w).row == width - 1);
++    }
++}
