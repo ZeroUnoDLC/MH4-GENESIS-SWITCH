@@ -1,0 +1,183 @@
+S7-06 / 0078 (new in this folder; applies after 0077): the Horizon entry's early exits end the socket service as the normal exit does: one guard, declared once the socket is up, runs "flush, socketExit" on every return of main(), once.
+What. native/runner/switch_entry.cpp (ours since 0030) starts the socket service (socketInitializeDefault) and nxlink's stdio, and only its normal exit ended with `Say("EXIT ..."); fflush; if (have_socket) socketExit(); return status;`. Four earlier returns went out without it: not enough memory (the console was not started in application mode), an `--env` that is not accepted (patch 0065), a failed `--fresh-user`, and no arguments for the runner. Now:
+  - new header native/include/mh4n/exit_cleanup.h: `mh4n::OnceCleanup`, an object that holds a function and runs it ONCE: from Run() or from its destructor, whichever comes first; a second call and the destructor after a Run() do nothing; not copyable. Pure C++, so the PC tests it.
+  - main() declares `OnceCleanup close_socket` right after nxlinkStdio(), with the same cleanup as before in a lambda (fflush stdout and stderr, then socketExit() if the service had started), and the normal exit becomes `Say("EXIT status=%d\n", status); return status;`: the destructor does the rest, in the same order (the last line goes out, then the service ends). Every early return gets the same cleanup with no change of its own.
+  - it does NOT close nxlink's duplicated descriptors (close(sock), or stdio after socketExit()): that is the fatal 2168-0002 of docs/troubleshooting/nxlink-stdio-fatal-2168-0002.md (closing a stdio stream after socketExit() reads a null device entry). The normal exit never did, and the early ones do not now either.
+Why. After a run that ended in one of the early returns (S7-06, session 1 of the console: an `--env MH4U_...` rejected by 0065 ended the NRO at once), leaving hbmenu is suspected of having brought Atmosphere down; the cause is NOT confirmed. What is certain is the difference between the paths: the early ones left the service of sockets open when the process ended, the normal one closed it. The patch makes them the same; whether that is the cause is what the next console session tests (an `--env` rejected on purpose, then leaving hbmenu).
+Verified (PC, doctest exit_cleanup_test, new): six cases that failed first against a Run() that did nothing (6 cases, 10 assertions) and pass now: an early return runs the action after what the path did; the normal return runs it once after the "EXIT" line; Run() and then the destructor run it once; a scope that never calls Run() runs it in the destructor; a return from nested scopes; an empty function. The entry is in the console's build only, which the PC does not compile: the change in main() is checked by the NRO's build (the series applies and compiles with 0 warnings).
+NOT verified: on the console; that the Atmosphere crash after an early exit goes away (or that this was its cause); the entry's behaviour in a case that no path of the console's session 1 took.
+Section 7: native/runner/switch_entry.cpp, native/include/mh4n/exit_cleanup.h and native/tests/exit_cleanup_test.cpp are ours (switch_entry.cpp new in 0030), not files of khorne-hub's. The tree built from this folder is a MODIFIED version of his material, under GPL-3.0-or-later with the additional terms of section 7 (ADDITIONAL-TERMS in this folder): it is not the official version and it is not made or endorsed by khorne-hub. Checklist: README.md.
+--- /dev/null
++++ b/native/include/mh4n/exit_cleanup.h
+@@ -0,0 +1,41 @@
++// (MH4 Genesis S7-06, 0078) A cleanup that runs ONCE, on every way out of a scope: the Horizon entry's close of the socket.
++//
++// The entry (runner/switch_entry.cpp, console only) starts the socket service and nxlink's stdio, and its normal exit prints the
++// "EXIT" line, flushes, and calls socketExit(). Its early exits (not enough memory, an `--env` that is not accepted, a failed
++// `--fresh-user`, no arguments) returned before that, leaving the service open as the process ended. The console's own crash when
++// leaving hbmenu after one of those runs is unconfirmed (docs/troubleshooting/nxlink-stdio-fatal-2168-0002.md is the related case),
++// but the paths should be the same: this guard is declared once the socket is up, and its destructor does what the normal exit does,
++// whichever return is taken. It is a pure header so that the PC can test it (tests/exit_cleanup_test.cpp).
++//
++// What it runs is the entry's own function, and only that: it does NOT close nxlink's duplicated descriptors (the fatal 2168-0002
++// is closing stdio after socketExit()); it ends the socket service the way the normal exit already did.
++#pragma once
++
++#include <functional>
++#include <utility>
++
++namespace mh4n {
++
++class OnceCleanup {
++public:
++    explicit OnceCleanup(std::function<void()> action) : action_(std::move(action)) {}
++    ~OnceCleanup() { Run(); }
++    OnceCleanup(const OnceCleanup&) = delete;
++    OnceCleanup& operator=(const OnceCleanup&) = delete;
++
++    // Runs the action now if it has not run (the normal exit does, so that its last line goes out before the process leaves);
++    // a second call, and the destructor after it, do nothing.
++    void Run() {
++        if (ran_) return;
++        ran_ = true;  // before the action: whatever it does, it is not asked twice
++        if (action_) action_();
++    }
++
++    bool ran() const { return ran_; }
++
++private:
++    std::function<void()> action_;
++    bool ran_ = false;
++};
++
++}  // namespace mh4n
+--- a/native/runner/switch_entry.cpp
++++ b/native/runner/switch_entry.cpp
+@@ -63,6 +63,7 @@ size_t __nx_heap_size = 0;
+ 
+ #include "../src/common/horizon_affinity.h"
+ #include "mh4n/env_option.h"
++#include "mh4n/exit_cleanup.h"
+ #include "mh4n/host_thread_name.h"
+ 
+ // S7-04: libnx gives a thread made without a stack size 128 KiB (__syscall_thread_create), and every std::thread is made so
+@@ -369,6 +370,16 @@ int main(int argc, char** argv) {
+     g_run_log = std::fopen(kRunLog, "w");
+     const bool have_socket = R_SUCCEEDED(socketInitializeDefault());
+     const int nxlink_fd = have_socket ? nxlinkStdio() : -1;
++    // (S7-06, 0078) Every way out of main from here on ends the socket service as the normal exit does (flush, then socketExit): the
++    // early returns below used to skip it. Nothing here closes nxlink's duplicated descriptors (fatal 2168-0002: closing stdio after
++    // socketExit()); the normal exit never did either.
++    mh4n::OnceCleanup close_socket([have_socket] {
++        std::fflush(stdout);
++        std::fflush(stderr);
++        if (have_socket) {
++            socketExit();
++        }
++    });
+     std::setvbuf(stdout, nullptr, _IOLBF, 1 << 14);
+     PrintCredits();
+     Say("mh4n-switch: S6-09 entry; nxlink stdio %s\n", nxlink_fd >= 0 ? "connected" : "NOT connected (output is lost)");
+@@ -509,11 +520,7 @@ int main(int argc, char** argv) {
+     }
+     Say("mh4n-switch: arena backing returned: %s\n", mh4n_horizon_arena_shutdown() ? "yes" : "NO");
+     Say("EXIT status=%d\n", status);
+-    std::fflush(stdout);
+-    if (have_socket) {
+-        socketExit();
+-    }
+-    return status;
++    return status;  // close_socket: flush, socketExit (as every early return above)
+ }
+ 
+ #endif  // __SWITCH__
+--- /dev/null
++++ b/native/tests/exit_cleanup_test.cpp
+@@ -0,0 +1,87 @@
++// mh4n/exit_cleanup.h: OnceCleanup, the Horizon entry's close of the socket on every way out (MH4 Genesis S7-06, 0078).
++#include <doctest/doctest.h>
++
++#include <string>
++#include <vector>
++
++#include "mh4n/exit_cleanup.h"
++
++using mh4n::OnceCleanup;
++
++namespace {
++// The entry's shape: a function with several returns after the socket is up; `path` picks which one is taken.
++int Entry(int path, std::vector<std::string>& events) {
++    OnceCleanup close_socket([&] { events.push_back("socketExit"); });
++    events.push_back("start");
++    if (path == 1) {
++        events.push_back("early return: not enough memory");
++        return 2;
++    }
++    if (path == 2) {
++        events.push_back("early return: --env rejected");
++        return 2;
++    }
++    events.push_back("EXIT status=0");
++    return 0;
++}
++}  // namespace
++
++TEST_CASE("exit_cleanup: an early return runs the cleanup, after what the return path did") {
++    for (int path : {1, 2}) {
++        std::vector<std::string> events;
++        CHECK(Entry(path, events) == 2);
++        REQUIRE(events.size() == 3);
++        CHECK(events[0] == "start");
++        CHECK(events[2] == "socketExit");
++    }
++}
++
++TEST_CASE("exit_cleanup: the normal return runs it once, after the EXIT line") {
++    std::vector<std::string> events;
++    CHECK(Entry(0, events) == 0);
++    CHECK(events == std::vector<std::string>{"start", "EXIT status=0", "socketExit"});
++}
++
++TEST_CASE("exit_cleanup: Run() then the destructor runs the action only once") {
++    int calls = 0;
++    {
++        OnceCleanup guard([&] { ++calls; });
++        CHECK_FALSE(guard.ran());
++        CHECK(calls == 0);
++        guard.Run();
++        CHECK(guard.ran());
++        CHECK(calls == 1);
++        guard.Run();
++        CHECK(calls == 1);
++    }
++    CHECK(calls == 1);
++}
++
++TEST_CASE("exit_cleanup: a scope that never calls Run() runs it in the destructor, once") {
++    int calls = 0;
++    { OnceCleanup guard([&] { ++calls; }); }
++    CHECK(calls == 1);
++}
++
++TEST_CASE("exit_cleanup: an action that returns early from nested scopes still runs once") {
++    int calls = 0;
++    auto f = [&](bool deep) {
++        OnceCleanup guard([&] { ++calls; });
++        if (deep) {
++            for (int i = 0; i < 3; ++i) {
++                if (i == 1) return i;
++            }
++        }
++        return -1;
++    };
++    CHECK(f(true) == 1);
++    CHECK(calls == 1);
++    CHECK(f(false) == -1);
++    CHECK(calls == 2);
++}
++
++TEST_CASE("exit_cleanup: no action is fine") {
++    OnceCleanup empty{std::function<void()>{}};
++    empty.Run();
++    CHECK(empty.ran());
++}

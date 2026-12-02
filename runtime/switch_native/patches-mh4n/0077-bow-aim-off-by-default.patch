@@ -1,0 +1,144 @@
+S7-06 / 0077 (new in this folder; applies after 0076): the bow's auto-aim (bow_aim) is OFF by default in our builds; mh4u.ini, MH4U_BOW_AIM (PC) and --set 0:bow_aim=on still turn it on. The director's decision (S7-06, session 1 of the console: the game played by hand needs the bow as the player aims it).
+What. 4u-native's port (port/src/hooks.cpp) has the option bow_aim (1.0.1.1): a bow's shot goes to the monster as it is let go (BowAimStep), and its default was ON ("on unless off"). Now:
+  - Options::bow_aim starts false and `bow_aim = <value>` is on only for 1, true, on, yes (IsOn); anything else, off. Before, any value but off/0/false/no meant on. The three ways to set it are unchanged: the key in mh4u.ini, the environment variable MH4U_BOW_AIM (PC; the console's NRO takes only MH4N_ names in --env, patch 0065, so there the way is `--set 0:bow_aim=on`, the runner's option, or the ini), and --set (bow_aim is in the list of options that can change while the game runs).
+  - The log of the hooks says the state at every start, one line: "bow auto-aim: off (bow_aim = on in mh4u.ini, or --set 0:bow_aim=on, turns it on)" or "bow auto-aim: on". The other options say nothing when they are at their default; this one is said because it changed from what the player may expect of 4u-native.
+  - New accessor Port::Hooks::BowAimOn() (hooks.h, like QuickItemsOn), which is what the test reads.
+Why. The aid moves the arrow of a shot to the monster; for a player who aims by hand it is a change of the game, not a convenience. The director asked for it off in our builds; the mode where the aid matters (one screen, where the aim is harder) is a choice to make on purpose. 4u-native's own default stays as it is in its tree; this series changes only ours.
+Verified (PC, doctest platform_test): four new cases, which failed first against the accessor that returned the old default (2 cases, 3 assertions) and pass now: the default is off with its log line; the ini with `bow_aim = on` gives on and `= off` gives off; `--set 0:bow_aim=on` gives on and logs "set bow_aim = on at 0 ms"; MH4U_BOW_AIM=on in the environment gives on. G1 deterministic with --gpu null (the code library of S7-05, 1700 frames, twice): svc 083bb72d, ipc 221f8e01, state 3263684a, as before. platform_test has 6 cases that fail on the base too (they run the game's frame hook, "bad guest memory access", and the network-sync case): the same 6 with and without this patch.
+NOT verified: on the console (the NRO was not run with this patch); that G1 reaches a bow's shot (it does not: the title and the menus), so G1 says only that the option's default did not move anything before the first quest.
+Section 7: port/src/hooks.cpp and hooks.h are khorne-hub's files, here MODIFIED (a default and a log line); native/tests/platform_test.cpp is his too, modified (four cases). The tree built from this folder is a MODIFIED version of his material, under GPL-3.0-or-later with the additional terms of section 7 (ADDITIONAL-TERMS in this folder): it is not the official version and it is not made or endorsed by khorne-hub. Checklist: README.md.
+--- a/native/tests/platform_test.cpp
++++ b/native/tests/platform_test.cpp
+@@ -104,6 +104,9 @@ private:
+     std::filesystem::path path_;
+ };
+ 
++// S7-06 (0077): a value for MH4U_BOW_AIM that the next Fixture puts in the environment (null: none)
++const char* g_bow_aim_env = nullptr;
++
+ struct Fixture {
+     ManualTimeSource* time = nullptr;
+     std::unique_ptr<Runtime> runtime;
+@@ -115,6 +118,8 @@ struct Fixture {
+         unsetenv("MH4U_REFRESH_RATE");
+         unsetenv("MH4U_NET_SYNC");
+         unsetenv("MH4U_NET_SYNC_SLACK");
++        unsetenv("MH4U_BOW_AIM");
++        if (g_bow_aim_env) setenv("MH4U_BOW_AIM", g_bow_aim_env, 1);  // (a test of the environment way, after the clean-up)
+ #endif
+         auto source = std::make_unique<ManualTimeSource>();
+         time = source.get();
+@@ -682,6 +687,49 @@ TEST_CASE("platform: fps=120 from mh4u.ini in --user reaches the VBlank period a
+     CHECK(state->NextVBlankTick() == first + 101 * kPeriod120);
+ }
+ 
++// S7-06 (0077): the bow's auto-aim (bow_aim) is off unless somebody turns it on; the log says which.
++TEST_CASE("platform: bow_aim is off by default, and the log says so") {
++    TempDir dir;
++    HookRun run({"--user", dir.Path()});
++    CHECK_FALSE(Port::Hooks::BowAimOn());
++    CHECK(run.f.Logged("hooks: bow auto-aim: off (bow_aim = on in mh4u.ini, or --set 0:bow_aim=on, turns it on)"));
++}
++
++TEST_CASE("platform: bow_aim = on in mh4u.ini turns it on, = off keeps it off") {
++    {
++        TempDir dir;
++        dir.WriteText("mh4u.ini", "bow_aim = on\n");
++        HookRun run({"--user", dir.Path()});
++        CHECK(Port::Hooks::BowAimOn());
++        CHECK(run.f.Logged("hooks: bow auto-aim: on"));
++        CHECK_FALSE(run.f.Logged("hooks: bow auto-aim: off"));
++    }
++    {
++        TempDir dir;
++        dir.WriteText("mh4u.ini", "bow_aim = off\n");
++        HookRun run({"--user", dir.Path()});
++        CHECK_FALSE(Port::Hooks::BowAimOn());
++    }
++}
++
++TEST_CASE("platform: --set 0:bow_aim=on turns it on at the start") {
++    TempDir dir;
++    HookRun run({"--user", dir.Path(), "--set", "0:bow_aim=on"});
++    CHECK(run.f.Logged("set bow_aim = on at 0 ms"));
++    CHECK(Port::Hooks::BowAimOn());
++}
++
++#if !defined(_WIN32)
++TEST_CASE("platform: MH4U_BOW_AIM=on in the environment turns it on (the PC's way)") {
++    TempDir dir;
++    g_bow_aim_env = "on";
++    HookRun run({"--user", dir.Path()});
++    g_bow_aim_env = nullptr;
++    unsetenv("MH4U_BOW_AIM");
++    CHECK(Port::Hooks::BowAimOn());
++}
++#endif
++
+ TEST_CASE("platform: --set 0:fps=120 is the same as fps = 120 in mh4u.ini") {
+     TempDir dir;
+     HookRun run({"--user", dir.Path(), "--set", "0:fps=120"});
+--- a/port/src/hooks.cpp
++++ b/port/src/hooks.cpp
+@@ -193,8 +193,8 @@ struct Options {
+                                   // part of slot n all the time (to check the drawing)
+     bool quick_items = false;     // quick_items / MH4U_QUICK_ITEMS (1.0.1.1): the quest's item shortcuts panel for
+                                   // the app to show on the main screen (GameState::items_slot)
+-    bool bow_aim = true;          // bow_aim / MH4U_BOW_AIM (1.0.1.1): a bow's shot goes to the monster as it is let go
+-                                  // (BowAimStep), on unless "off"
++    bool bow_aim = false;         // bow_aim / MH4U_BOW_AIM (1.0.1.1): a bow's shot goes to the monster as it is let go
++                                  // (BowAimStep). MH4 Genesis (0077): off unless set (4u-native's default was on)
+     bool hud_edges = true;  // hud_edges / MH4U_HUD_EDGES: with wide_render, HUD to the edges
+     float hud_anchor = 0;   // hud_anchor (the PC app's HUD anchor): the HUD's sides no further out than this aspect
+                             // ratio's width ("16:9", "21:9", "32:9"; 0, "whole": the picture's edges)
+@@ -417,7 +417,7 @@ void Set(Options& o, const std::string& key, const std::string& value) {
+     } else if (key == "quick_items") {
+         o.quick_items = IsOn(value);
+     } else if (key == "bow_aim") {
+-        o.bow_aim = !IsOff(value);
++        o.bow_aim = IsOn(value);
+     } else if (key == "quest_overlay_test") {
+         // a slot the map can start in: 0, 1, 3 or 4
+         const long slot = std::strtol(value.c_str(), nullptr, 10);
+@@ -3598,7 +3598,7 @@ void BowTrace(RCtx* ctx, u32 held) {
+             best ? std::sqrt(best_d) : -1.0f, lock_on.load(std::memory_order_relaxed) ? "on" : "off", hx, hz);
+ }
+ 
+-// ── A bow's shot to the monster (bow_aim, on unless off: 1.0's S15, the owner's "the bow as the bowguns: letting go of
++// ── A bow's shot to the monster (bow_aim, off unless on (0077; upstream's was on): 1.0's S15, the owner's "the bow as the bowguns: letting go of
+ // the shot aims at the monster by itself"). 1.0 did it only with the lock-on on and from a press of X, which with the
+ // game's Bow Controls at R (BowControlsR; the test saves' setting) is the aiming mode, not the draw.
+ // The game's own steps tell the shot, whatever the button, the Bow Controls or the controls (touch, a controller, keys):
+@@ -4109,6 +4109,9 @@ std::vector<std::string> Install(const RCodeInfo& info) {
+     if (!options.effects) {
+         log.push_back("the game's particle effects off");
+     }
++    // always said: the default is off (0077), and a player who expects the aid should see why it does nothing
++    log.push_back(options.bow_aim ? "bow auto-aim: on"
++                                  : "bow auto-aim: off (bow_aim = on in mh4u.ini, or --set 0:bow_aim=on, turns it on)");
+     if (options.trace_state) {
+         log.push_back("tracing the game's state (menus, the weapon, the item bar)");
+     }
+@@ -4199,6 +4202,10 @@ bool QuickItemsOn() {
+     return options.quick_items;
+ }
+ 
++bool BowAimOn() {
++    return options.bow_aim;
++}
++
+ void ToggleQuestMap() {
+     const bool off = !quest_map_off.load();
+     quest_map_off = off;
+--- a/port/src/hooks.h
++++ b/port/src/hooks.h
+@@ -75,6 +75,9 @@ void ToggleQuestMap();
+ /// items_slot says where it is while it shows). Any thread.
+ bool QuickItemsOn();
+ 
++/// bow_aim (1.0.1.1): whether a bow's shot goes to the monster as it is let go. Off unless mh4u.ini, MH4U_BOW_AIM or --set turns it on. Any thread.
++bool BowAimOn();
++
+ /// The app's mouse camera: a turn to add, in degrees (to the right, up), taken by the camera's
+ /// input hook the next time the game turns the camera by its buttons. Safe from any thread.
+ void AddCameraTurn(float yaw_degrees, float pitch_degrees);

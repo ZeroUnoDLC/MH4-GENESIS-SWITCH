@@ -1,0 +1,468 @@
+S7-06 / 0080 (new in this folder; applies after 0079): the Switch's touch screen goes through the layout the display shows: screen_layout::TouchTracker (Azahar's own rules) fed with the layout the presenter composes with, handed from horizon_display to horizon_devices by a shared slot. A tap on the small bottom screen of `large` lands where it is seen; `single` has no touch.
+What. Horizon's input source (horizon_devices/horizon_input.cpp) mapped the touch with MapTouch (input_map.cpp): the whole 1280x720 panel stretched to the 320x240 bottom screen, whatever the layout was. In `large` (the console's default: the bottom screen is a 213x160 rectangle beside the 2.67x top screen) a tap on that rectangle landed somewhere else in the 3DS's screen; and in `single` there is no bottom screen to tap. Now:
+  - new header native/src/screen_layout/layout_slot.h: `screen_layout::LayoutSlot` (Publish, Latest, Clear: a copy of a Layout under a mutex, read once a frame) and `SharedLayoutSlot()`, the one of the process. Latest says false until something has been published.
+  - native/src/horizon_display/horizon_display.cpp: the layout source (called on the present thread at each composition) computes the layout it is about to be composed with, in the presenter's window (1280x720), and publishes it: the same Compute with the same inputs the presenter calls.
+  - new header native/src/horizon_devices/layout_touch.h: `LayoutTouch::Update(layout, touching, x, y)`, pure, over screen_layout::TouchTracker: a press inside the bottom screen's rectangle is the pixel of the 3DS's screen it shows (0..319, 0..239); a press outside is no touch and stays none while held; a touch that started inside and is dragged out is clipped to the screen's edge (Azahar's ClipToTouchScreen); a layout that does not show the bottom screen (`single`) gives no touch, and a touch held while the layout changes to one ends; without a layout (nothing published: no `--display`) the whole panel is the bottom screen as before (MapTouch, kept).
+  - horizon_input.cpp reads the slot each game frame and calls it; it writes one line each time the answer changes: "touch: the layout puts the bottom screen at x A..B, y C..D of the panel", "touch: the layout hides the bottom screen: no touch" or "touch: no display layout, the whole panel is the bottom screen". CMake: mh4n_horizon_devices depends on mh4n_screen_layout.
+Why. S7-06 session 1 of the console: the tap on the small screen did not land where seen (the guide had to say "do not touch the panel"). With the one-screen mode and `--layout single`, nothing is to be touched, and the menus are moved to the top screen by buttons. 4u-native's own app maps the touch through its layout the same way (EmuWindow::TouchPressed); the tracker was already here (N2b-04, tested against Azahar's output) and nothing used it on Horizon.
+Verified (PC, doctest): horizon_touch_test, new, 10 cases: written first against a LayoutTouch that kept the whole panel and a slot that kept nothing, it failed 9 of 10 cases (26 assertions) and the legacy one passed; with the code 10 of 10 (65 assertions). They cover `large` (the rectangle's corner is (0,0), its centre about (160,120), its last pixel about (319,239); taps outside, one pixel from each side, are none), `single`, `overlay`, `stacked`, `side`, no layout, a drag out of the screen (clipped), a touch that starts outside (none), a layout change while held, and the slot (nothing, the last one, clear, the shared one from another thread). horizon_devices_test 17 of 17 and screen_layout_test 7 of 7 as before. The runner of the PC builds with 0 warnings with the slot published by horizon_display.
+NOT verified: on the console (horizon_input.cpp is Horizon-only: it is checked by the NRO's build, not run); that a tap on the small screen of `large` does what is expected in the game's village (the guide of session 2); the tracker's rounding at the edge pixels of a 213x160 rectangle (tests allow +-1 pixel at the far edge).
+Section 7: all the files are ours (horizon_devices from S6-11, horizon_display from S7-02, and the new layout_slot.h, layout_touch.h and horizon_touch_test.cpp); native/src/screen_layout (screen_layout.h, touch.cpp) is Azahar-derived and is not changed. The tree built from this folder is a MODIFIED version of khorne-hub's material, under GPL-3.0-or-later with the additional terms of section 7 (ADDITIONAL-TERMS in this folder): it is not the official version and it is not made or endorsed by khorne-hub. Checklist: README.md.
+--- a/native/src/horizon_devices/CMakeLists.txt
++++ b/native/src/horizon_devices/CMakeLists.txt
+@@ -13,6 +13,7 @@ mh4n_module(
+     DEPENDS
+         mh4n_audio_out
+         mh4n_runtime
++        mh4n_screen_layout
+     THIRD_PARTY
+         mh4n_fmt
+ )
+--- a/native/src/horizon_devices/horizon_input.cpp
++++ b/native/src/horizon_devices/horizon_input.cpp
+@@ -3,7 +3,8 @@
+ // Each time the game's frame counter changes (Runtime::OnFrame, D59: the game sees a change only between two of
+ // its frames, as with the live source) this reads the console once and latches what the game will see:
+ // padUpdate / PadState for the buttons and both sticks (handheld and the first controller), and the touch
+-// screen (hidGetTouchScreenStates) mapped to the bottom screen (input_map.h: the whole panel for now). Sample
++// screen (hidGetTouchScreenStates) mapped to the bottom screen through the layout the display shows (layout_touch.h, S7-06, 0080:
++// the bottom screen's rectangle of the panel; the whole panel when no display has published a layout). Sample
+ // answers with the latched state, so every read of one frame agrees. The six-axis sensor is not read yet
+ // (input_map.h, TODO(S6-11b)); accel and gyro stay 0.
+ //
+@@ -26,15 +27,18 @@
+ #include <cstdio>
+ #include <cstdlib>
+ #include <memory>
++#include <optional>
+ #include <string>
+ 
+ #include "horizon_devices/horizon_devices.h"
+ #include "horizon_devices/input_map.h"
++#include "horizon_devices/layout_touch.h"
+ #include "mh4n/host.h"
+ #include "mh4n/log.h"
+ #include "mh4n/options.h"
+ #include "mh4n/registry.h"
+ #include "mh4n/runtime.h"
++#include "screen_layout/layout_slot.h"
+ 
+ namespace mh4n::horizon_devices {
+ 
+@@ -132,9 +136,20 @@ private:
+         live_.cstick_x = cstick.x;
+         live_.cstick_y = cstick.y;
+         raw_touch_ = {};
++        u32 touch_x = 0, touch_y = 0;
+         if (touching) {
+-            raw_touch_ = {true, touch.touches[0].x, touch.touches[0].y};
+-            const Touch t = MapTouch(touch.touches[0].x, touch.touches[0].y);
++            touch_x = touch.touches[0].x;
++            touch_y = touch.touches[0].y;
++            raw_touch_ = {true, touch_x, touch_y};
++        }
++        // (S7-06, 0080) through the layout the display composes with, when it has published one
++        std::optional<screen_layout::Layout> layout;
++        if (screen_layout::Layout latest; screen_layout::SharedLayoutSlot().Latest(latest)) {
++            layout = latest;
++        }
++        NoteLayout(layout);
++        const Touch t = layout_touch_.Update(layout, touching, touch_x, touch_y);
++        if (t.down) {
+             live_.touch_down = t.down;
+             live_.touch_x = t.x;
+             live_.touch_y = t.y;
+@@ -145,6 +160,24 @@ private:
+         max_cstick_ = std::max(max_cstick_, std::max(std::abs(int{cstick.x}), std::abs(int{cstick.y})));
+     }
+ 
++    // One line each time the layout's answer to a touch changes: where the bottom screen is, or that there is none.
++    void NoteLayout(const std::optional<screen_layout::Layout>& layout) {
++        const bool shown = layout && layout->bottom_shown;
++        const screen_layout::Rect rect = shown ? layout->bottom : screen_layout::Rect{};
++        if (layout_noted_ && layout.has_value() == layout_had_ && shown == layout_shown_ && rect == layout_rect_) {
++            return;
++        }
++        layout_noted_ = true, layout_had_ = layout.has_value(), layout_shown_ = shown, layout_rect_ = rect;
++        if (!layout) {
++            MH4N_LOG(Info, kLog, "touch: no display layout, the whole panel is the bottom screen");
++        } else if (!shown) {
++            MH4N_LOG(Info, kLog, "touch: the layout hides the bottom screen: no touch");
++        } else {
++            MH4N_LOG(Info, kLog, "touch: the layout puts the bottom screen at x {}..{}, y {}..{} of the panel", rect.left, rect.right - 1,
++                     rect.top, rect.bottom - 1);
++        }
++    }
++
+     struct RawTouch {
+         bool down = false;
+         u32 x = 0;
+@@ -189,6 +222,9 @@ private:
+     InputState last_{};
+     RawTouch raw_touch_{};
+     RawTouch last_raw_touch_{};
++    LayoutTouch layout_touch_;
++    bool layout_noted_ = false, layout_had_ = false, layout_shown_ = false;
++    screen_layout::Rect layout_rect_;
+     bool quit_asked_ = false;
+ 
+     u64 frames_ = 0;
+@@ -239,7 +275,7 @@ std::unique_ptr<InputSource> MakeHorizonInput(Runtime& rt) {
+     auto source = std::make_shared<HorizonInput>(rt, std::move(script), dump_every, options.Has("--input-dump-changes"));
+     rt.OnFrame([source](u32 frame, u64) { source->OnFrame(frame); });
+     rt.OnFinish([source] { g_report = source->Report(); });
+-    MH4N_LOG(Info, kLog, "horizon input: pad + touch (the whole 1280x720 panel is the 320x240 bottom screen); quit with ZL+ZR+L+R+Plus+Minus");
++    MH4N_LOG(Info, kLog, "horizon input: pad + touch (through the display's layout; without one the whole 1280x720 panel is the 320x240 bottom screen); quit with ZL+ZR+L+R+Plus+Minus");
+     return std::make_unique<Forwarder>(std::move(source));
+ }
+ 
+--- a/native/src/horizon_devices/input_map.h
++++ b/native/src/horizon_devices/input_map.h
+@@ -6,10 +6,10 @@
+ //   - A, B, X and Y keep their names, not their positions (the Switch's A is the east button, as the 3DS's).
+ //   - Sticks: libnx gives -32767..32767 on each axis. A radial dead zone of 15 % (Dekopon's), then the rest of
+ //     the travel is scaled so that full deflection is 156, the circle pad's range in HID's shared memory.
+-//   - Touch: the Switch's screen is 1280 x 720 and the 3DS's bottom screen is 320 x 240. Until the renderer
+-//     gives a layout (stage 2) the whole touch screen is the bottom screen, 4 x 3 px per 3DS pixel (the 16:9
+-//     panel is stretched over a 4:3 screen; a circle drawn on the 3DS looks like an ellipse on this map).
+-//     screen_layout's mapping takes over with the renderer.
++//   - Touch: the Switch's screen is 1280 x 720 and the 3DS's bottom screen is 320 x 240. MapTouch is the whole touch
++//     screen as the bottom screen, 4 x 3 px per 3DS pixel (the 16:9 panel is stretched over a 4:3 screen; a circle
++//     drawn on the 3DS looks like an ellipse on this map). Since S7-06 (0080) that is only what a source without a
++//     display uses: with one, layout_touch.h maps the touch through the layout it shows (screen_layout::TouchTracker).
+ //   - Six-axis sensor: not read yet. accel and gyro stay 0 (TODO(S6-11b): hidInitializeSevenSixAxisSensor /
+ //     the six-axis handles of the handheld; MH4U does not need them to reach the title).
+ #pragma once
+--- /dev/null
++++ b/native/src/horizon_devices/layout_touch.h
+@@ -0,0 +1,62 @@
++// (MH4 Genesis S7-06, 0080) The touch screen of the Switch through the layout the display shows.
++//
++// Before this patch the whole 1280x720 panel was the 320x240 bottom screen (MapTouch, input_map.h): right when the bottom screen filled
++// the panel, wrong in the layouts where it is a part of it. `large`, the console's default, puts the bottom screen as a 213x160 rectangle
++// beside the big top screen: a tap on it landed somewhere else in the 3DS's. Now a touch goes through screen_layout::TouchTracker,
++// Azahar's own rules, with the layout the presenter composes with (layout_slot.h):
++//   - a press inside the bottom screen's rectangle is the point of the 3DS's screen that the rectangle shows there (0..319, 0..239);
++//   - a press outside it is no touch at all, and stays none while it is held, even if the finger moves into the rectangle;
++//   - a touch that started inside and moves outside is clipped to the edge of the screen, as Azahar's ClipToTouchScreen does;
++//   - a layout that does not show the bottom screen (`single`) gives no touch, and a touch held while the layout changes to one ends;
++//   - without a layout (nothing published: no display) the whole panel is the bottom screen, as before.
++// Pure: no libnx, so the PC tests it (tests/horizon_touch_test.cpp). The Horizon source (horizon_input.cpp) feeds it.
++#pragma once
++
++#include <optional>
++
++#include "horizon_devices/input_map.h"
++#include "screen_layout/screen_layout.h"
++
++namespace mh4n::horizon_devices {
++
++class LayoutTouch {
++public:
++    // One game frame's touch: `touching` with the panel's pixel (x, y) when a finger is down, `layout` the layout of the display (none
++    // when nothing has published one). The result is what the game sees: down with a pixel of the bottom screen, or up.
++    Touch Update(const std::optional<screen_layout::Layout>& layout, bool touching, u32 x, u32 y) {
++        if (!layout) {
++            // no display: the whole panel is the bottom screen (the tracker keeps nothing of this)
++            tracker_.Release();
++            was_touching_ = touching;
++            return touching ? MapTouch(x, y) : Touch{};
++        }
++        if (!touching) {
++            tracker_.Release();
++            was_touching_ = false;
++            return {};
++        }
++        if (!layout->bottom_shown) {
++            // the layout does not show the bottom screen: nothing to touch, and a touch held through the change ends
++            tracker_.Release();
++            was_touching_ = true;
++            return {};
++        }
++        if (!was_touching_) {
++            tracker_.Press(*layout, x, y);
++        } else {
++            tracker_.Move(*layout, x, y);
++        }
++        was_touching_ = true;
++        const std::optional<screen_layout::TouchPoint> point = tracker_.Point();
++        if (!point) {
++            return {};
++        }
++        return Touch{true, static_cast<u16>(point->x), static_cast<u16>(point->y)};
++    }
++
++private:
++    screen_layout::TouchTracker tracker_;
++    bool was_touching_ = false;
++};
++
++}  // namespace mh4n::horizon_devices
+--- a/native/src/horizon_display/horizon_display.cpp
++++ b/native/src/horizon_display/horizon_display.cpp
+@@ -64,6 +64,7 @@
+ #include "mh4n/registry.h"
+ #include "mh4n/runtime.h"
+ #include "platform/platform_native.h"
++#include "screen_layout/layout_slot.h"
+ #include "screen_layout/screen_layout.h"
+ #include "swapchain/presenter.h"
+ 
+@@ -410,6 +411,12 @@ void StartPresenter(Runtime& rt) {
+             request.inputs.top_width = platform->TopScreenWidth();  // (0: 400; the hooks widen it for the wide-screen option)
+         }
+         request.options.linear_filter = config.linear;
++        // (S7-06, 0080) the layout this composition will have, for the touch screen's map (horizon_devices/layout_touch.h): the same function
++        // with the same inputs in the presenter's window (1280x720 on the console and on the PC's offscreen target)
++        screen_layout::Inputs composed = request.inputs;
++        composed.window_w = kWindowWidth;
++        composed.window_h = kWindowHeight;
++        screen_layout::SharedLayoutSlot().Publish(screen_layout::Compute(composed));
+         return request;
+     };
+     swapchain::Options presenter_options;
+--- /dev/null
++++ b/native/src/screen_layout/layout_slot.h
+@@ -0,0 +1,55 @@
++// (MH4 Genesis S7-06, 0080) The layout the presenter composes with, handed to whoever maps the touch screen.
++//
++// On Horizon the panel is touched in window pixels (1280x720) and the presenter decides where the bottom screen is in them: the
++// display (horizon_display, which makes the presenter and its layout source) and the controls (horizon_devices, which reads the
++// touch) are two modules that do not know each other, so the layout goes between them through this slot. The display publishes
++// the layout it composes with each time its layout source is asked (the present thread); the controls read the last one each game
++// frame (the emulation thread). A copy under a mutex: the layout is a few dozen words, and it is read once a frame.
++//
++// `Latest` says false until something has been published (no display: `--play` without `--view`): the controls then keep the
++// whole panel as the bottom screen, as they did before this patch.
++#pragma once
++
++#include <mutex>
++
++#include "screen_layout/screen_layout.h"
++
++namespace mh4n::screen_layout {
++
++class LayoutSlot {
++public:
++    void Publish(const Layout& layout) {
++        std::lock_guard lock(mutex_);
++        layout_ = layout;
++        have_ = true;
++    }
++
++    bool Latest(Layout& out) const {
++        std::lock_guard lock(mutex_);
++        if (!have_) {
++            return false;
++        }
++        out = layout_;
++        return true;
++    }
++
++    // Forgets what was published (a new run in the same process; tests).
++    void Clear() {
++        std::lock_guard lock(mutex_);
++        layout_ = Layout{};
++        have_ = false;
++    }
++
++private:
++    mutable std::mutex mutex_;
++    Layout layout_;
++    bool have_ = false;
++};
++
++// The one the display and the controls of a process share.
++inline LayoutSlot& SharedLayoutSlot() {
++    static LayoutSlot slot;
++    return slot;
++}
++
++}  // namespace mh4n::screen_layout
+--- /dev/null
++++ b/native/tests/horizon_touch_test.cpp
+@@ -0,0 +1,184 @@
++// The touch screen of the Switch through the layout of the display (MH4 Genesis S7-06, 0080): horizon_devices/layout_touch.h and
++// screen_layout/layout_slot.h, on the PC. The layouts are screen_layout::Compute's (tested against Azahar's own output); no console, no
++// game data: points made here. The panel is 1280x720, the presenter's window on Horizon.
++#include <doctest/doctest.h>
++
++#if !__has_include("platform.h")
++TEST_CASE("horizon_touch_test needs the port's platform.h (the repository around native/)" * doctest::skip()) {}
++#else
++
++#include <optional>
++#include <thread>
++
++#include "horizon_devices/layout_touch.h"
++#include "screen_layout/layout_slot.h"
++
++using namespace mh4n;
++using namespace mh4n::horizon_devices;
++namespace sl = mh4n::screen_layout;
++
++namespace {
++
++sl::Layout LayoutOf(sl::Mode mode, float overlay_height = 0.0f) {
++    sl::Inputs in;
++    in.window_w = 1280;
++    in.window_h = 720;
++    in.mode = mode;
++    in.overlay.height = overlay_height;
++    return sl::Compute(in);
++}
++
++// one finger down at (x, y) in one frame, then lifted
++Touch Tap(LayoutTouch& lt, const std::optional<sl::Layout>& layout, u32 x, u32 y) {
++    const Touch t = lt.Update(layout, true, x, y);
++    lt.Update(layout, false, 0, 0);
++    return t;
++}
++
++}  // namespace
++
++TEST_CASE("touch by layout: large, a tap inside the small bottom screen lands on the pixel it shows") {
++    const sl::Layout large = LayoutOf(sl::Mode::Large);
++    REQUIRE(large.bottom_shown);
++    // the premise of the patch: the bottom screen is not the whole panel (213x160 of 1280x720 at the proportion 4)
++    REQUIRE(large.bottom.Width() < 400);
++    REQUIRE(large.bottom.Height() < 300);
++    LayoutTouch lt;
++    const std::optional<sl::Layout> layout = large;
++    // its top left pixel is the 3DS's (0, 0); its centre is about (160, 120)
++    CHECK(Tap(lt, layout, large.bottom.left, large.bottom.top) == Touch{true, 0, 0});
++    const Touch centre = Tap(lt, layout, large.bottom.left + large.bottom.Width() / 2, large.bottom.top + large.bottom.Height() / 2);
++    CHECK(centre.down);
++    CHECK(centre.x >= 159);
++    CHECK(centre.x <= 161);
++    CHECK(centre.y >= 119);
++    CHECK(centre.y <= 121);
++    // its last pixel is the 3DS's last (or the one before: the rectangle is not a multiple of 320x240)
++    const Touch last = Tap(lt, layout, large.bottom.right - 1, large.bottom.bottom - 1);
++    CHECK(last.down);
++    CHECK(last.x >= 317);
++    CHECK(last.x <= 319);
++    CHECK(last.y >= 237);
++    CHECK(last.y <= 239);
++    // the old map would have put that corner of the panel on the 3DS's corner, and the screen's own corner far from it
++    CHECK(MapTouch(large.bottom.left, large.bottom.top).x != 0);
++}
++
++TEST_CASE("touch by layout: large, a tap outside the bottom screen is no touch") {
++    const sl::Layout large = LayoutOf(sl::Mode::Large);
++    LayoutTouch lt;
++    const std::optional<sl::Layout> layout = large;
++    CHECK_FALSE(Tap(lt, layout, 100, 100).down);                                   // on the top screen
++    CHECK_FALSE(Tap(lt, layout, 640, 360).down);                                   // the middle of the panel, on the top screen
++    CHECK_FALSE(Tap(lt, layout, large.bottom.left - 1, large.bottom.top).down);    // one pixel left of it
++    CHECK_FALSE(Tap(lt, layout, large.bottom.right, large.bottom.top).down);       // one pixel right of it
++    CHECK_FALSE(Tap(lt, layout, large.bottom.left, large.bottom.top - 1).down);    // one above
++    CHECK_FALSE(Tap(lt, layout, 1279, 719).down);                                  // the corner of the panel
++}
++
++TEST_CASE("touch by layout: single has no touch screen at all") {
++    const sl::Layout single = LayoutOf(sl::Mode::Single);
++    REQUIRE_FALSE(single.bottom_shown);
++    LayoutTouch lt;
++    const std::optional<sl::Layout> layout = single;
++    for (const auto& [x, y] : {std::pair<u32, u32>{0, 0}, {640, 360}, {1279, 719}, {single.bottom.left, single.bottom.top}}) {
++        CHECK_FALSE(Tap(lt, layout, x, y).down);
++    }
++}
++
++TEST_CASE("touch by layout: overlay maps the corner it is in") {
++    const sl::Layout overlay = LayoutOf(sl::Mode::Overlay, 0.2222f);
++    REQUIRE(overlay.bottom_shown);
++    LayoutTouch lt;
++    const std::optional<sl::Layout> layout = overlay;
++    CHECK(Tap(lt, layout, overlay.bottom.left, overlay.bottom.top) == Touch{true, 0, 0});
++    CHECK(Tap(lt, layout, overlay.bottom.left + overlay.bottom.Width() / 2, overlay.bottom.top + overlay.bottom.Height() / 2).down);
++    CHECK_FALSE(Tap(lt, layout, 5, 5).down);
++}
++
++TEST_CASE("touch by layout: stacked and side map their own rectangles") {
++    for (const sl::Mode mode : {sl::Mode::Stacked, sl::Mode::Side}) {
++        const sl::Layout layout = LayoutOf(mode);
++        REQUIRE(layout.bottom_shown);
++        LayoutTouch lt;
++        const std::optional<sl::Layout> some = layout;
++        CHECK(Tap(lt, some, layout.bottom.left, layout.bottom.top) == Touch{true, 0, 0});
++        CHECK_FALSE(Tap(lt, some, layout.top.left, layout.top.top).down);
++    }
++}
++
++TEST_CASE("touch by layout: without a layout the whole panel is the bottom screen, as before") {
++    LayoutTouch lt;
++    const std::optional<sl::Layout> none;
++    CHECK(Tap(lt, none, 0, 0) == MapTouch(0, 0));
++    CHECK(Tap(lt, none, 640, 360) == Touch{true, 160, 120});
++    CHECK(Tap(lt, none, 1279, 719) == Touch{true, 319, 239});
++    CHECK_FALSE(lt.Update(none, false, 0, 0).down);
++}
++
++TEST_CASE("touch by layout: a touch that starts inside and drags out is clipped to the screen's edge; one that starts outside stays none") {
++    const sl::Layout large = LayoutOf(sl::Mode::Large);
++    const std::optional<sl::Layout> layout = large;
++    {
++        LayoutTouch lt;
++        REQUIRE(lt.Update(layout, true, large.bottom.left + 10, large.bottom.top + 10).down);
++        const Touch dragged = lt.Update(layout, true, 5, large.bottom.top + 10);  // out to the left, on the same row
++        CHECK(dragged.down);
++        CHECK(dragged.x == 0);
++        const Touch below = lt.Update(layout, true, large.bottom.left + 10, 719);  // out below
++        CHECK(below.down);
++        CHECK(below.y >= 237);
++        CHECK(lt.Update(layout, true, large.bottom.left + 10, large.bottom.top + 10).down);  // and back in
++        CHECK_FALSE(lt.Update(layout, false, 0, 0).down);
++    }
++    {
++        LayoutTouch lt;
++        CHECK_FALSE(lt.Update(layout, true, 100, 100).down);  // starts on the top screen
++        CHECK_FALSE(lt.Update(layout, true, large.bottom.left + 10, large.bottom.top + 10).down);  // slides over the bottom one
++        lt.Update(layout, false, 0, 0);
++        CHECK(lt.Update(layout, true, large.bottom.left + 10, large.bottom.top + 10).down);  // a new touch there is one
++    }
++}
++
++TEST_CASE("touch by layout: a touch held while the layout stops showing the bottom screen ends") {
++    const std::optional<sl::Layout> large = LayoutOf(sl::Mode::Large);
++    const std::optional<sl::Layout> single = LayoutOf(sl::Mode::Single);
++    LayoutTouch lt;
++    REQUIRE(lt.Update(large, true, large->bottom.left + 10, large->bottom.top + 10).down);
++    CHECK_FALSE(lt.Update(single, true, large->bottom.left + 10, large->bottom.top + 10).down);
++    CHECK_FALSE(lt.Update(single, true, 640, 360).down);
++    lt.Update(single, false, 0, 0);
++    // and the layout coming back is a new touch, which counts
++    CHECK(lt.Update(large, true, large->bottom.left + 10, large->bottom.top + 10).down);
++}
++
++TEST_CASE("layout slot: nothing published is none; the last one published is what is read") {
++    sl::LayoutSlot slot;
++    sl::Layout got;
++    CHECK_FALSE(slot.Latest(got));
++    const sl::Layout large = LayoutOf(sl::Mode::Large);
++    slot.Publish(large);
++    REQUIRE(slot.Latest(got));
++    CHECK(got.bottom == large.bottom);
++    CHECK(got.top == large.top);
++    CHECK(got.bottom_shown);
++    slot.Publish(LayoutOf(sl::Mode::Single));
++    REQUIRE(slot.Latest(got));
++    CHECK_FALSE(got.bottom_shown);
++    slot.Clear();
++    CHECK_FALSE(slot.Latest(got));
++}
++
++TEST_CASE("layout slot: the shared one is one object, and a publisher on another thread is seen") {
++    sl::SharedLayoutSlot().Clear();
++    CHECK(&sl::SharedLayoutSlot() == &sl::SharedLayoutSlot());
++    const sl::Layout large = LayoutOf(sl::Mode::Large);
++    std::thread publisher([&] { sl::SharedLayoutSlot().Publish(large); });
++    publisher.join();
++    sl::Layout got;
++    REQUIRE(sl::SharedLayoutSlot().Latest(got));
++    CHECK(got.bottom == large.bottom);
++    sl::SharedLayoutSlot().Clear();
++}
++
++#endif

@@ -1,0 +1,113 @@
+S7-06 / 0079 (new in this folder; applies after 0078): swapchain::Presenter says present::ScreenSink::ScreenHidden(1) when the layout of the frame it composed last does not show the bottom screen (`single`), so the renderer leaves the touch screen's draws out.
+What. present::ScreenSink has a ScreenHidden(screen) that the display (display_mem.cpp, every VBlank, from its own thread) asks of every sink: when a sink says the touch screen (1) is hidden, nothing shows its picture and the renderer leaves that screen's draws out (the Android app's corner, ShotSink's duty). The Presenter, the sink of the Horizon display and of the PC's offscreen one, never overrode it, so with `--layout single` the renderer kept drawing a screen the compositor throws away. Now:
+  - swapchain/presenter.h: `bool ScreenHidden(u32 screen) const override`; presenter.cpp: `Impl::touch_hidden`, a std::atomic<bool> that the present thread writes in ComposeInto right after screen_layout::Compute (`!computed.bottom_shown`), and the override reads it (relaxed): true only for screen 1. False for the top screen, for `large`, `overlay`, `stacked`, `side`, for any other number and before the first composition.
+  - A layout change (a redraw with another layout source) changes the answer from the next composition, with no new game frame.
+Interplay with 0071 (the bottom screen at 1x): none to undo. `single` was already "not shown" for bottom1x::Decide (bottom_scale.h: visible = layout.bottom_shown), which turns the 1x off by default on Horizon, and a hidden touch screen wins over an explicit `--gpu-bottom-1x on`: with `--layout single --gpu-bottom-1x on` the PC log says "gpu bottom 1x: on (--gpu-bottom-1x on)" at the start (the option's own line) but the renderer never makes the 1x targets (the line "the touch screen's draws into <address> go to its own 1x image (--gpu-bottom-1x)" of the `large` run is absent) and says "the touch screen's draws into 180d4800 are left out while it is hidden". With `large` (0.67x) nothing changes: the touch screen is shown and it is drawn at 1x as before.
+Why. S7-06 step 2: the one-screen mode moves the menus to the top screen and the layout `single` hides the bottom one. The renderer's cost of that screen (E129 measured the quest list at 25 frames/s with the GPU at ~30 ms) is the reason to stop drawing what nobody sees; the hidden-screen rule (1.0.2) and `MH4N_TOUCH_SKIP` (on by default) are 4u-native's and already do it once somebody says the screen is hidden.
+Verified (PC): swapchain_test has two new cases (window and offscreen, the PRESENTER_CASE macro) that failed first against the default ScreenHidden (2 cases, the `single` check) and pass: 48 of 48 cases, 1185 assertions. They cover each layout (false), `single` (true for 1, false for 0 and 2), nothing before a frame, and the answer going back to false after a redraw with `large`. Acceptance, G2 to frame 2300 at 3x with lavapipe (`--render-thread off --screens-zero-copy off --gpu-bottom-1x on`, the playbase of S7-05): with `--layout single --set 0:single_screen=on` the log has "NativeGpu: the touch screen is hidden (its draws are still made)" (the message is written when the display asks, before the renderer reads MH4N_TOUCH_SKIP: the text is stale, the next line is right) and "NativeGpu: the touch screen's draws into 180d4800 are left out while it is hidden", and "one screen: on (327 groups placed by 72 rules)" as before; 22 top shots and none of the bottom screen; without `--layout single` (the default `large`) neither hidden line appears, and the 1x targets of the touch screen are made as in 0071.
+NOT verified: on the console; that the cost of the quest list goes down (the guide of session 2 measures it against E129's ~30 ms); other consumers of ScreenHidden on a Horizon build (none known).
+Section 7: native/src/swapchain/presenter.h, presenter.cpp and native/tests/swapchain_test.cpp are khorne-hub's files (cd1b36ed), here MODIFIED (an override, an atomic, two test cases). The tree built from this folder is a MODIFIED version of khorne-hub's material, under GPL-3.0-or-later with the additional terms of section 7 (ADDITIONAL-TERMS in this folder): it is not the official version and it is not made or endorsed by khorne-hub. Checklist: README.md.
+--- a/native/src/swapchain/presenter.cpp
++++ b/native/src/swapchain/presenter.cpp
+@@ -88,6 +88,9 @@ struct Presenter::Impl {
+     u64 dropped_since_row = 0;
+     Stats stats;
+     sl::Layout layout;
++    // The touch screen is not in the layout of the frame composed last (written by the present thread, read by the display's:
++    // ScreenHidden). Alone, not under m: the display asks every VBlank and must not wait for a composition's bookkeeping.
++    std::atomic<bool> touch_hidden{false};
+     std::string dump_dir;
+     u32 dump_every = 1;
+     std::string display_label = "none";
+@@ -423,6 +426,7 @@ struct Presenter::Impl {
+         if (!result.drawn) {
+             MH4N_LOG(Error, kLog, "the compositor drew nothing: the target's format cannot be drawn to");
+         }
++        touch_hidden.store(!computed.bottom_shown, std::memory_order_relaxed);
+         {
+             std::lock_guard lock(m);
+             layout = computed;
+@@ -784,6 +788,10 @@ void Presenter::RequestRedraw() {
+     impl_->cv.notify_one();
+ }
+ 
++bool Presenter::ScreenHidden(u32 screen) const {
++    return screen == 1 && impl_->touch_hidden.load(std::memory_order_relaxed);
++}
++
+ sl::Layout Presenter::CurrentLayout() const {
+     std::lock_guard lock(impl_->m);
+     return impl_->layout;
+--- a/native/src/swapchain/presenter.h
++++ b/native/src/swapchain/presenter.h
+@@ -146,6 +146,11 @@ public:
+ 
+     // present::ScreenSink. Any thread; returns at once, whatever the present thread is doing.
+     void Publish(const present::DisplayFrame& frame) override;
++    // present::ScreenSink (MH4 Genesis S7-06, 0079). True for the touch screen (1) when the layout of the frame composed last does not
++    // show it (`single`): nothing here draws that screen's picture, so the renderer may leave its draws out (display_mem.cpp asks every
++    // VBlank). False for the top screen, for every layout that shows both screens, and before a first frame. Any thread; the
++    // present thread writes the answer when it works the layout out.
++    bool ScreenHidden(u32 screen) const override;
+ 
+     // The layer the compositor calls after the screens (N2b-11). The layer must stay alive until SetUiLayer(nullptr)
+     // returns: that call waits for a composition in progress, after which the layer is not called again. Called by the
+--- a/native/tests/swapchain_test.cpp
++++ b/native/tests/swapchain_test.cpp
+@@ -1083,6 +1083,56 @@ PRESENTER_CASE("current_layout_is_the_layout_of_the_frame_composed_last") {
+     CHECK(rig->breaches.Total() == 0);
+ }
+ 
++// (MH4 Genesis S7-06, 0079) The presenter tells the renderer which screen it does not show (present::ScreenSink::ScreenHidden):
++// the touch screen (1) when the layout of the frame composed last leaves it out (single), never the top screen (0), and nothing
++// before a first frame. A layout that shows both says false, so the renderer keeps drawing the touch screen.
++PRESENTER_CASE("screen_hidden_follows_the_layout_of_the_frame_composed_last") {
++    std::unique_ptr<Rig> rig = MakeRig(kind);
++    if (!rig) return;
++    LayoutControl layout;
++    std::unique_ptr<sc::Presenter> presenter = MakePresenter(*rig, layout, {}, {}, 480, 480);
++    const pr::ScreenSink& sink = *presenter;
++
++    CHECK_FALSE(sink.ScreenHidden(0));  // before the first frame: nothing composed, nothing hidden
++    CHECK_FALSE(sink.ScreenHidden(1));
++
++    u64 presented = 0;
++    const auto compose = [&](sl::Mode mode, float overlay_height = 0.0f) {
++        {
++            std::lock_guard lock(layout.mutex);
++            layout.inputs.mode = mode;
++            layout.inputs.overlay.height = overlay_height;
++        }
++        PublishAndWait(*presenter, MakeFrame(presented), presented + 1);
++        ++presented;
++    };
++
++    compose(sl::Mode::Large);
++    CHECK_FALSE(sink.ScreenHidden(0));
++    CHECK_FALSE(sink.ScreenHidden(1));
++    compose(sl::Mode::Overlay, 0.25f);
++    CHECK_FALSE(sink.ScreenHidden(1));
++    compose(sl::Mode::Stacked);
++    CHECK_FALSE(sink.ScreenHidden(1));
++    compose(sl::Mode::Side);
++    CHECK_FALSE(sink.ScreenHidden(1));
++
++    compose(sl::Mode::Single);
++    CHECK_FALSE(sink.ScreenHidden(0));  // the top screen is the one that stays
++    CHECK(sink.ScreenHidden(1));
++    CHECK_FALSE(sink.ScreenHidden(2));  // a screen that does not exist is not asked about
++
++    // a redraw with another layout (the layout source is asked again) changes the answer without a new game frame
++    {
++        std::lock_guard lock(layout.mutex);
++        layout.inputs.mode = sl::Mode::Large;
++    }
++    presenter->RequestRedraw();
++    REQUIRE(WaitFor([&] { return !sink.ScreenHidden(1); }));
++    presenter->Stop();
++    CHECK(rig->breaches.Total() == 0);
++}
++
+ TEST_CASE("presenter/out_of_date_and_suboptimal_recreate_the_swapchain_on_the_present_thread") {
+     SUBCASE("out of date from an acquire") {
+         std::unique_ptr<Rig> rig = MakeRig();
