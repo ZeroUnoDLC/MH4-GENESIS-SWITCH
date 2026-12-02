@@ -1,6 +1,6 @@
 # S7-06, sesión de consola 2: la pantalla única, paso 2 (la de abajo escondida, el tacto por la disposición, el arco apagado)
 
-Estado: **por hacer** (guía revisada el 2 de diciembre: el revisor repitió en la PC las pruebas de unidad de `0077`–`0080` y la corrida con `--layout single`, que dice «left out while it is hidden», contra la de `large`, que no lo dice; y comprobó que `--layout` es una opción de `horizon_display`, válida en Horizon). Nada de esto se probó en la consola; lo que se vio en la PC está abajo.
+Estado: **hecha** el 2 de diciembre, con A y B; C quedó en suspenso (E131, resultado al final). Antes: **por hacer** (guía revisada el 2 de diciembre: el revisor repitió en la PC las pruebas de unidad de `0077`–`0080` y la corrida con `--layout single`, que dice «left out while it is hidden», contra la de `large`, que no lo dice; y comprobó que `--layout` es una opción de `horizon_display`, válida en Horizon). Nada de esto se probó en la consola; lo que se vio en la PC está abajo.
 
 Tres preguntas, una por corrida. Cada corrida con **arranque en frío** (HOME, **X**, **Cerrar**, **R**, **Y**):
 
@@ -113,7 +113,7 @@ Antes de decidir si se hace C, el agente mira el informe de la sesión 1 si el d
 **Sólo en A** (disposición `large`):
 
 - `NativeGpu: gpu bottom 1x: on (the default on Horizon: the bottom screen is shown at 0.67x)` (de `0071`; el texto sale de la función de su prueba, no de una corrida de la PC);
-- `touch: the layout puts the bottom screen at x 1066..1278, y 280..439 of the panel` (de `0080`; **línea nueva de la consola**: los números son el rectángulo de arriba), una vez, al primer cuadro. Si dice `touch: no display layout, the whole panel is the bottom screen`, la ranura de la disposición no llegó al tacto y el toque sigue siendo el de antes: **anotalo, es un fallo del parche**;
+- `touch: the layout puts the bottom screen at x 1066..1278, y 280..439 of the panel` (de `0080`; **línea nueva de la consola**: los números son el rectángulo de arriba), una vez, al primer cuadro. **Corregido después de la sesión (E131):** antes sale una vez `touch: no display layout, the whole panel is the bottom screen`, porque el tacto lee la ranura antes de que se componga el primer cuadro; **no es un fallo**. Es un fallo sólo si la línea `the layout puts …` no llega nunca;
 - **ninguna** línea `one screen`, **ninguna** «the touch screen is hidden».
 
 **Sólo en B** (`--layout single` y `single_screen`):
@@ -167,3 +167,13 @@ El agente anota el resultado como el experimento siguiente de [`EXPERIMENTOS.md`
 ## Privacidad (PLAN §18)
 
 Nada de aquí lleva datos del juego. No se sacan capturas en la consola. Los registros se copian a `artifacts/S7-06c-20261202/consola-2/` (privado) y se borran de la SD.
+
+## Resultado (2 de diciembre, E131)
+
+- **A** (`large`, 155 s): al arrancar, `bow auto-aim: off (…)` sin ningún `--set`, y `touch: the layout puts the bottom screen at x 1066..1278, y 280..439 of the panel`. Antes salió una vez `touch: no display layout …`, que no es un fallo (ver arriba). **El director:** «la pantalla grande no hizo nada, y la chica respondió normal como debía». Sin errores; Atmosphère no falló al cerrar.
+- **B** (`single` + pantalla única, 242 s; el primer envío falló con `Connection … failed` porque el cargador todavía no esperaba, y el segundo entró): `layout single`, `set single_screen = on`, `one screen: on (327 groups placed by 72 rules)`, `touch: the layout hides the bottom screen: no touch`, `gpu bottom 1x: off (…)` y `the touch screen's draws into 180d4800 are left out while it is hidden`. **El director:** la corrida salió bien; en el título no aparece el «PULSA A», sólo la portada; en «Elegir personaje» aparece la lista de partidas, pero no la ayuda ni el «B para volver», que estaban en la pantalla de abajo; volver con B se entiende solo.
+- **El ritmo de B**, con las líneas `view:` y los contadores (`MH4N_GPU_COUNTERS=60`), contra R3 de la sesión 1 (la misma opción, con la de abajo dibujada):
+  - **la aldea:** 31 cuadros/s en las dos. GPU ~16,9 ms contra ~18; `render_cpu` ~24 contra ~29. Los dibujos que pasan por el *geometry shader* en CPU bajan de ~350 a **~39 por cuadro**, y su CPU de ~3,7 a **~0,6 ms por cuadro**: son los de la pantalla de abajo, que ya no se dibuja;
+  - **la lista de misiones** (el tramo con su firma, t=126–137): **25 cuadros/s y GPU 29,6 ms**, contra 24,5 y 30,5. ~576 dibujos por la CPU por cuadro, ~7 ms de CPU. Esconder la de abajo casi no la cambia;
+  - **«Elegir personaje»** (t=74–91): ~50 cuadros/s, GPU ~15,2 ms, `render_cpu` ~10,9; en R3, ~50, ~15,6 y ~12,5.
+- **C** no se hizo: queda en suspenso hasta ver el informe de `crash_reports/` de la sesión 1.
