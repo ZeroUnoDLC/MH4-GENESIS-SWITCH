@@ -122,7 +122,7 @@ Dato cruzado: el comentario de `0071` dice que con `single` «los dibujos de la 
 
 | Pieza | Estado | Evidencia |
 |---|---|---|
-| Opción `single_screen` / `MH4U_SINGLE_SCREEN` en el NRO | **Llega** al código de 4u-native: la lee `LoadOptions` y `--env NAME=VALUE` (parche `0065`) pone la variable antes de arrancar. La `mh4u.ini` también sirve (carpeta de usuario). **No está probado en la consola.** | `hooks.cpp:506-583`; `0065` [V por código] |
+| Opción `single_screen` / `MH4U_SINGLE_SCREEN` en el NRO | **Llega** al código de 4u-native: la lee `LoadOptions`. La `mh4u.ini` también sirve (carpeta de usuario). **Corregido (E129):** aquí decía que `--env NAME=VALUE` (parche `0065`) pone la variable antes de arrancar; **es falso en Horizon**: `--env` sólo acepta nombres `MH4N_` y con `MH4U_…` el NRO sale enseguida. En la consola se usa `--set 0:single_screen=on` (`port/src/schedule.cpp`, compilado en el NRO `view`), probado en la [sesión 1](../testing/s7-06-consola-1.md). En la PC, `tools/s7_view_pc.sh` pasa `MH4U_SINGLE_SCREEN` por el entorno del proceso, y ahí sí anda. | `hooks.cpp:506-583`; `0065`; E129 [V en consola] |
 | Mitad del juego | **Bloqueada** por `GameFunctionsKnown()` (6.2) | Experimento 2 |
 | Tabla | **Lista**, vale para el EUR del director | Experimento 1 |
 | Diseño `single` (arriba entera, sin abajo) | **Existe** (`--layout single`) | `horizon_display.cpp:265-267`, `bottom_scale.h` [V] |

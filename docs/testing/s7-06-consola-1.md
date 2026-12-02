@@ -1,8 +1,8 @@
 # S7-06, sesión de consola 1: la pantalla única, primer paso (las direcciones del juego y los menús arriba)
 
-Estado: **por hacer** (guía escrita el 1 de diciembre; el NRO y las pruebas de la PC están hechos, nada corrió en la consola).
+Estado: **hecha** el 2 de diciembre (E129). Resultado al final.
 
-Una sola pregunta: **con el NRO de este paso, ¿el NRO reconoce el juego del director (EUR v1.1.0) y, con `MH4U_SINGLE_SCREEN=1`, los menús que 4u-native mueve a la pantalla de arriba se ven ahí, sin romper la aldea?** De dónde sale la pregunta:
+Una sola pregunta: **con el NRO de este paso, ¿el NRO reconoce el juego del director (EUR v1.1.0) y, con la opción `single_screen` encendida (`--set 0:single_screen=on`), los menús que 4u-native mueve a la pantalla de arriba se ven ahí, sin romper la aldea?** De dónde sale la pregunta:
 
 - La opción de pantalla única de 4u-native es de dos mitades. **La mitad del juego** (`onescreen.cpp`) cambia en cada cuadro la pantalla de cada grupo del GUI y escala su proyección: los menús de la pantalla táctil pasan a la de arriba. **La mitad de la presentación** (esconder la de abajo) viene después, en el paso 2 ([nota S7-06](../research/s7-06-onescreen.md), opción B). Aquí **no se toca el diseño**: sigue «Large top» (arriba a 2,67×, abajo a 0,67×).
 - La mitad del juego estaba **apagada** en nuestro NRO: la biblioteca de código no trae la versión del juego ni las direcciones del puerto, así que el puerto usaba las de USA v1.3.0 y su comprobación de las *vtables* lo apagaba («effects: uEffect's vtable 00e6b990 holds 00affd04 where 00affcb4 was expected (another version of the game)», E127 y Q1 de la sesión 14).
@@ -30,7 +30,7 @@ Dos corridas, **cada una con arranque en frío** (HOME, **X**, **Cerrar**, **R**
 | Paso | Qué hacés vos | Qué manda el agente | Tiempo |
 |---|---|---|---|
 | 0 | *Hotspot* encendido, Switch en portátil, GPU a 460,8 MHz. **Arranque en frío.** Pasale al agente la IP que muestra el cargador | — | 3 min |
-| R1 | **Jugá la ruta de abajo** mirando la pantalla de arriba y la de abajo | La línea de **R1**: con `--env MH4U_SINGLE_SCREEN=1` | ~5 min |
+| R1 | **Jugá la ruta de abajo** mirando la pantalla de arriba y la de abajo | La línea de **R1**: con `--set 0:single_screen=on` | ~5 min |
 | R2 | **Arranque en frío otra vez.** La misma ruta | La línea de **R2**: sin la opción | ~5 min |
 | Fin | Volvé la GPU a su frecuencia normal y apagá el *hotspot*. El agente copia los registros y los borra de la SD | — | 2 min |
 
@@ -56,14 +56,18 @@ Las dos sin traza y sin `--gpu-bottom-1x` (el valor por defecto de `0071` ya lo 
 **R1** (pantalla única, con la traza de la opción):
 
 ```
---fresh-user switch/mh4g/native/playbase switch/mh4g/native/user-h switch/mh4g/native/game --code static --user switch/mh4g/native/user-h --frames 18000 --observable switch/mh4g/native/g1/observable.txt --play --view --pipeline-dir switch/mh4g/native/cache --audio-print 600 --scale 3 --env MH4N_GPU_COUNTERS=60 --env MH4U_SINGLE_SCREEN=1 --env MH4N_ONESCREEN_TRACE=1
+--fresh-user switch/mh4g/native/playbase switch/mh4g/native/user-h switch/mh4g/native/game --code static --user switch/mh4g/native/user-h --frames 18000 --observable switch/mh4g/native/g1/observable.txt --play --view --pipeline-dir switch/mh4g/native/cache --audio-print 600 --scale 3 --env MH4N_GPU_COUNTERS=60 --env MH4N_ONESCREEN_TRACE=1 --set 0:single_screen=on --set 0:bow_aim=off
 ```
 
 **R2** (sin la opción):
 
 ```
---fresh-user switch/mh4g/native/playbase switch/mh4g/native/user-h switch/mh4g/native/game --code static --user switch/mh4g/native/user-h --frames 18000 --observable switch/mh4g/native/g1/observable.txt --play --view --pipeline-dir switch/mh4g/native/cache --audio-print 600 --scale 3 --env MH4N_GPU_COUNTERS=60
+--fresh-user switch/mh4g/native/playbase switch/mh4g/native/user-h switch/mh4g/native/game --code static --user switch/mh4g/native/user-h --frames 18000 --observable switch/mh4g/native/g1/observable.txt --play --view --pipeline-dir switch/mh4g/native/cache --audio-print 600 --scale 3 --env MH4N_GPU_COUNTERS=60 --set 0:bow_aim=off
 ```
+
+Las dos llevan `--set 0:bow_aim=off`: el director decidió (1 de diciembre) que la ayuda de puntería del arco de 4u-native quede **apagada por defecto** en nuestro NRO. Hasta que un parche cambie ese valor por defecto, se apaga con `--set`. En esta sesión no se entra a una cacería, así que la opción no actúa.
+
+**Por qué `--set` y no `--env MH4U_…`** (corregido el 2 de diciembre, después del primer intento de R1): en Horizon, `--env` (de `0065`) **sólo acepta nombres `MH4N_`**; con `--env MH4U_BOW_AIM=off` el NRO dijo `only variables of the runner are set, and their names start with MH4N_` y salió enseguida. Las opciones del puerto (`MH4U_*`) se fijan con `--set WHEN:KEY=VALUE` de 4u-native (`port/src/schedule.cpp`; el NRO de view lo compila con `MH4N_HAVE_SCHEDULE=1`); `0:` las aplica en el cuadro 0. `single_screen` y `bow_aim` son opciones vivas. Probado en la PC (300 cuadros): el registro dice `set single_screen = on at 0 ms`, `set bow_aim = off at 0 ms` y `one screen: on (327 groups placed by 72 rules)`. En la PC el `docker -e MH4U_SINGLE_SCREEN=1` de `tools/s7_view_pc.sh` sí funciona, porque ahí la variable entra por el entorno del proceso y no por `--env`.
 
 (La línea de la G2 de la sesión 14 es la misma con `--frames 5400 --input <G2>` en lugar de `--frames 18000`.)
 
@@ -74,10 +78,12 @@ Al arrancar, en las dos corridas:
 - `credits: the single-screen mode (MH4U_SINGLE_SCREEN) places the menus where Heavenfall's single-screen mode puts them, by popzol and BlitzWOLF (GPL-3.0, https://github.com/popzol/4u-heavenfall-mod-beta), without Heavenfall's changes to the game` (de `0076`, entre las líneas de créditos);
 - `Platform: game version: eur_v110 (the code library has no rc_game_version; the program 0004000000126100 has a text of 0x00CEC784 bytes, as config/versions.json says of eur_v110): 139 of the port's addresses translated with the port's map of eur_v110 (config/shifts)` (de `0075`; **la clave y el *program id* son los del juego del director**). Si sale `game version: not known (…)`, el juego del director no es lo que dice la tabla: el agente mira los números de la línea;
 - **ninguna** línea «another version of the game», ni «gather everything in one press: off …»;
-- `effects: the game's particle effects drawn (6 classes)`.
+- `effects: the game's particle effects drawn (6 classes)`;
+- `set bow_aim = off at 0 ms`.
 
 Sólo en **R1**:
 
+- `set single_screen = on at 0 ms`;
 - `one screen: on (327 groups placed by 72 rules)`;
 - varias líneas `one screen: screens …` (con la traza: una cada vez que cambia la pantalla que está «en vigor»).
 
@@ -107,10 +113,19 @@ En **R2** ninguna línea `one screen`.
 | La aldea igual en R1 y R2 | La opción no toca lo que debe quedarse abajo | El ritmo (no se mide aquí; el paso 2 lo hará con el diseño `single`) |
 | Las otras funciones del puerto (efectos, el cierre normal del juego) siguen igual | Que traducir **todas** las direcciones no rompió nada | — |
 
-**Lo que cambia además** (hay que mirarlo, aunque no sea la pregunta): con las direcciones bien puestas, **todo lo del puerto que usa direcciones del juego** pasa a usar las de EUR en las dos corridas: los efectos (la comprobación pasa y los dibuja como siempre), `bow_aim` (sólo actúa con un arco en una cacería), `dlc_flags` (sólo con el DLC instalado; el registro dice «DLC titles: none»). Ninguna opción del puerto cambió de valor por defecto. Si el juego se comporta distinto de R2 en algo que no sea un menú (un cuelgue, un sonido, la aldea), anotalo: es el efecto del parche `0075`, no de la pantalla única.
+**Lo que cambia además** (hay que mirarlo, aunque no sea la pregunta): con las direcciones bien puestas, **todo lo del puerto que usa direcciones del juego** pasa a usar las de EUR en las dos corridas: los efectos (la comprobación pasa y los dibuja como siempre), `bow_aim` (sólo actúa con un arco en una cacería, y aquí va apagada con `--set 0:bow_aim=off`), `dlc_flags` (sólo con el DLC instalado; el registro dice «DLC titles: none»). Ninguna opción del puerto cambió de valor por defecto. Si el juego se comporta distinto de R2 en algo que no sea un menú (un cuelgue, un sonido, la aldea), anotalo: es el efecto del parche `0075`, no de la pantalla única.
 
 El agente anota el resultado como el experimento siguiente de [`EXPERIMENTOS.md`](../EXPERIMENTOS.md), con las líneas de arranque de cada registro y lo que el director vio.
 
 ## Privacidad (PLAN §18)
 
 Nada de aquí lleva datos del juego. No se sacan capturas en la consola. Los registros se copian a `artifacts/S7-06b-20261201/consola-1/` (privado) y se borran de la SD.
+
+## Resultado (2 de diciembre, E129)
+
+- **El primer intento de R1 salió enseguida**, porque `--env` sólo acepta nombres `MH4N_`. Al salir del menú de homebrew, Atmosphère mostró un error; el informe de `crash_reports/` está pendiente. Las líneas de arriba ya llevan `--set`.
+- **R1, R2 y R3** arrancaron con `game version: eur_v110 …` y la línea de créditos. R1 y R3 tenían la pantalla única (`one screen: on (327 groups placed by 72 rules)`); R2 no. R3 se agregó a pedido del director, con la misma línea que R1.
+- **Lo que vio el director:** la lista de partidas **arriba** en R1 y R3, y abajo en R2. La lista de misiones, en la pantalla grande.
+- **Los parpadeos de R1** (texturas mal un rato y negros de ~0,5 s) los causaron las 244 *pipelines* que faltaban en la caché. R3, con la caché que dejaron R1 y R2, no compiló ninguna y no parpadeó.
+- **El costo de la opción**, igual en R1 y R3: «Elegir personaje» a ~50 cuadros/s, contra 60 en R2; la lista de misiones a 25 cuadros/s, con la GPU en ~30,4 ms.
+- Ninguna corrida terminó con error; las tres se cerraron con HOME.
