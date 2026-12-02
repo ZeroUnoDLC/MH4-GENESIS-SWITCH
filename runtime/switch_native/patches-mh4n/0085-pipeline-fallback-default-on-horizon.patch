@@ -1,0 +1,120 @@
+S7-06g / 0085 (new in this folder; applies after 0084): the Horizon entry turns the pipeline fallback on by default: when MH4N_PIPELINE_FALLBACK is not in the environment it sets MH4N_PIPELINE_FALLBACK=8; an explicit `--env MH4N_PIPELINE_FALLBACK=...` always wins. Every layout.
+What. native/include/mh4n/pipeline_fallback_default.h (new, pure): `kPipelineFallbackVariable`, `kPipelineFallbackDefault` ("8") and `DecidePipelineFallbackDefault(getenv MH4N_PIPELINE_FALLBACK)`: it says "apply, value 8" only when the variable is NOT in the environment (an empty value counts as set). runner/switch_entry.cpp: after the whole argument loop (so after every `--env`) and after the widescreen default (0084), before the runtime starts, it asks the function and, if it says so, calls setenv (no overwrite) and prints ONE line: "mh4n-switch: pipeline fallback on by default: MH4N_PIPELINE_FALLBACK=8; turn it off with --env MH4N_PIPELINE_FALLBACK=0". With the variable set by the user, by `--env` or already in the environment, nothing is set and nothing is printed.
+Where the variable is read. Only in native/src/gpu/pipeline/caching_provider.cpp, CachingOptionsFrom (getenv MH4N_PIPELINE_FALLBACK, strtol): `use_fallback = !never_wait || n != 0` and `fallback_per_window = n == 1 ? 0 (no limit) : clamp(n)`, with never_wait on by default. CachingOptionsFrom is called by the provider's factory (MH4N_REGISTER of native::PipelineProviderFactory, same file), which provider_select.cpp runs when the provider is created, inside the runtime; no static initialiser and no hook reads the variable, so the entry's setenv (before the runtime starts) is in time. With 8, a draw whose own pipeline is not built yet is made with the ubershader (up to 8 per 8 ms window) instead of being left out.
+How to turn it off. `--env MH4N_PIPELINE_FALLBACK=0`: the entry sets nothing and prints nothing, and the provider keeps the old behaviour (a draw without a built pipeline is skipped). Any other `--env MH4N_PIPELINE_FALLBACK=<n>` (1 = no limit per window) also wins.
+Why. Console session 5 (run F8, 2 Dec) with `--env MH4N_PIPELINE_FALLBACK=8`: the draws left out on entering new zones fell from 6000-18000 per 20 s window (run W2, no fallback) to 335 / 124 / 34 / 2; the director saw no black flashes and no annoying stutters and chose to keep it as the default. The cause of the black flashes: with never_wait on and no fallback a draw without its pipeline is skipped, and native_gpu.cpp's kMaxHoldUs (50000 us) shows the incomplete picture.
+Verified (PC, doctest): pipeline_fallback_default_test, 4 cases written first against a stub that decides nothing: 1 case failed (2 assertions: with nothing set, apply and value); with the header 4 of 4 cases (11 assertions). env_option_test 7 of 7 (99) and widescreen_default_test 6 of 6 (29) unchanged. The NRO (runner-nro view) builds with 0 compiler warnings.
+NOT verified: on the console with this default (the F8 run used `--env`; the default sets the same value through setenv and the read is the same getenv, but the line printing and the no-flag run are for the next console session). switch_entry.cpp is Horizon-only and has no PC runner path, so G1 (the PC runner) cannot move: neither the header nor the entry is compiled into it.
+Section 7: pipeline_fallback_default.h, its test and switch_entry.cpp are ours (S7-05, S6-09); no file of khorne-hub's is changed. The tree built from this folder is a MODIFIED version of khorne-hub's material, under GPL-3.0-or-later with the additional terms of section 7 (ADDITIONAL-TERMS in this folder): it is not the official version and it is not made or endorsed by khorne-hub. Checklist: README.md.
+--- a/native/runner/switch_entry.cpp
++++ b/native/runner/switch_entry.cpp
+@@ -26,6 +26,9 @@
+ //     neither MH4U_WIDESCREEN nor MH4U_WIDE_RENDER is in the environment (by `--env` or already there), the entry sets
+ //     MH4U_WIDESCREEN=16:9 and MH4U_WIDE_RENDER=1 before the runtime starts (the hooks read them once when they install) and prints
+ //     "mh4n-switch: widescreen on by default (layout single): ..."; `--env MH4U_WIDE_RENDER=0` turns it off. Other layouts: nothing;
++//   - pipeline fallback by default (S7-06g, 0085; mh4n/pipeline_fallback_default.h): when MH4N_PIPELINE_FALLBACK is not in the
++//     environment (by `--env` or already there) the entry sets MH4N_PIPELINE_FALLBACK=8 before the runtime starts (the provider reads it
++//     when it is created) and prints "mh4n-switch: pipeline fallback on by default: ..."; `--env MH4N_PIPELINE_FALLBACK=0` turns it off;
+ //   - the folders of --shots, --pipeline-dir, --present-log and --audio-record are made with mkdir (S7-02), the cache of
+ //     pipelines and the screenshots being the first files of the runner that std::filesystem would have to create on fsdev;
+ //   - every host thread that names itself (SetHostThreadName: the renderer's, the presenter's, the timers') also leaves core 2;
+@@ -72,6 +75,7 @@
+ #include "mh4n/exit_cleanup.h"
+ #include "mh4n/widescreen_default.h"
+ #include "mh4n/host_thread_name.h"
++#include "mh4n/pipeline_fallback_default.h"
+ 
+ // S7-04: libnx gives a thread made without a stack size 128 KiB (__syscall_thread_create), and every std::thread is made so
+ // (libstdc++ passes no attributes). Linux gives 8 MiB and Android about 1 MiB, and the code here was written for them: glslang's
+@@ -463,6 +467,16 @@
+                         mh4n::kWideRenderVariable);
+         }
+     }
++    {
++        // S7-06g (0085): after every --env (the user's choice wins); the pipeline provider reads the variable when it is created
++        const mh4n::PipelineFallbackDefault fallback =
++            mh4n::DecidePipelineFallbackDefault(std::getenv(mh4n::kPipelineFallbackVariable));
++        if (fallback.apply) {
++            ::setenv(mh4n::kPipelineFallbackVariable, fallback.value.c_str(), 0);
++            Say("mh4n-switch: pipeline fallback on by default: %s=%s; turn it off with --env %s=0\n", mh4n::kPipelineFallbackVariable,
++                fallback.value.c_str(), mh4n::kPipelineFallbackVariable);
++        }
++    }
+     std::string line;
+     for (std::size_t i = 1; i < args.size(); ++i) {
+         line += (i > 1 ? " " : "") + std::string(args[i]);
+--- /dev/null
++++ b/native/include/mh4n/pipeline_fallback_default.h
+@@ -0,0 +1,38 @@
++// (MH4 Genesis S7-06g, 0085) Pipeline fallback on by default in the Horizon entry.
++//
++// native's pipeline provider (src/gpu/pipeline/caching_provider.cpp, CachingOptionsFrom) leaves out a draw whose pipeline is not built yet
++// (`never_wait`, the default) unless MH4N_PIPELINE_FALLBACK is non-zero: then the draw is made with the ubershader while the pipeline is
++// built, `n` of them per 8 ms window (=1: no limit). On the console that meant black flashes when a new zone starts (the picture the
++// renderer holds, kMaxHoldUs, is incomplete). The entry (runner/switch_entry.cpp, console only) therefore sets
++// MH4N_PIPELINE_FALLBACK=8 before the runtime starts when the run did not set it. What it decides is decided here, by a pure function the
++// PC can test (tests/pipeline_fallback_default_test.cpp):
++//   - the variable exists in the environment (by `--env`, or already there), even empty: it is the user's choice, nothing is set;
++//   - it does not: the default is "8".
++// The variable is read by getenv in CachingOptionsFrom, which the provider's factory calls when the provider is created (at provider
++// selection, inside the runtime), after the entry's setenv; nothing reads it earlier (a static initialiser or the hooks).
++#pragma once
++
++#include <string>
++
++namespace mh4n {
++
++inline constexpr const char* kPipelineFallbackVariable = "MH4N_PIPELINE_FALLBACK";
++inline constexpr const char* kPipelineFallbackDefault = "8";
++
++struct PipelineFallbackDefault {
++    bool apply = false;  // set the variable below (setenv, without overwriting)
++    std::string value;
++};
++
++// `current` is getenv's result for kPipelineFallbackVariable (nullptr: the name is not in the environment).
++inline PipelineFallbackDefault DecidePipelineFallbackDefault(const char* current) {
++    PipelineFallbackDefault out;
++    if (current != nullptr) {
++        return out;
++    }
++    out.apply = true;
++    out.value = kPipelineFallbackDefault;
++    return out;
++}
++
++}  // namespace mh4n
+--- /dev/null
++++ b/native/tests/pipeline_fallback_default_test.cpp
+@@ -0,0 +1,31 @@
++// mh4n/pipeline_fallback_default.h: the Horizon entry turns the pipeline fallback on by default (MH4 Genesis S7-06g, 0085). The decision
++// is a pure function; synthetic data only.
++#include <doctest/doctest.h>
++
++#include <string>
++
++#include "mh4n/pipeline_fallback_default.h"
++
++using mh4n::DecidePipelineFallbackDefault;
++
++TEST_CASE("pipeline_fallback_default: the variable's name and the default's value") {
++    CHECK(std::string(mh4n::kPipelineFallbackVariable) == "MH4N_PIPELINE_FALLBACK");
++    CHECK(std::string(mh4n::kPipelineFallbackDefault) == "8");
++}
++
++TEST_CASE("pipeline_fallback_default: with nothing set the default is 8") {
++    const auto d = DecidePipelineFallbackDefault(nullptr);
++    CHECK(d.apply);
++    CHECK(d.value == "8");
++}
++
++TEST_CASE("pipeline_fallback_default: any value in the environment is the user's choice, and nothing is set") {
++    for (const char* value : {"0", "1", "8", "16", "off", "garbage"}) {
++        CAPTURE(value);
++        CHECK_FALSE(DecidePipelineFallbackDefault(value).apply);
++    }
++}
++
++TEST_CASE("pipeline_fallback_default: an empty value counts as set") {
++    CHECK_FALSE(DecidePipelineFallbackDefault("").apply);
++}
