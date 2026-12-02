@@ -1,0 +1,338 @@
+S7-06 / 0081 (new in this folder; applies after 0080): the presenter's layout takes the width of the top picture it is given when the renderer drew it wider than the 3DS's 400 (4u-native's `wide_render`), so that `--layout single` shows a 424x240 picture at 3x, 1272x720, centred, with no stretch.
+What. 4u-native's widescreen option (port/src/hooks.cpp, SetScreenAspect) tells the platform the top screen is `lround(240 * aspect)` wide: 427 for 16:9; with `wide_render` the renderer draws it `lround(240 * aspect / 8) * 8` wide, whole tiles of 8: 424. horizon_display already gave the layout the platform's width (NativePlatform::TopScreenWidth), so a 424 picture was shown in a 427 rectangle (1280x719): 0.6% too wide. Now:
+  - new header native/src/horizon_display/top_width.h: `TopWidthFor(platform_width, shown_width)` takes the picture's own width when it is above 400, whole tiles of 8 and at most 1024 (what the hooks can draw), and the platform's otherwise (a 400 picture shown at the platform's width is the widened 3D view of the widescreen option without wide_render, as before); and `TopWidthTap`, a present::ScreenSink in front of the presenter that records the width of each frame's top screen at 1x and passes the frame on unchanged. The width at 1x is `width * 240 / height`, because display_mem publishes a screen at the renderer's scale with scale 1 (1272x720 at --scale 3); the tiles-of-8 rule is there because the first frames of the boot, before the renderer exists, showed an odd width (565) that no wide_render draws;
+  - native/src/horizon_display/horizon_display.cpp: the tap is made with the presenter and is the sink added to (and removed from) the display; the layout source applies TopWidthFor to the platform's width BEFORE the layout is published to the touch slot (0080), so the touch rectangles and the composition stay the same; one line when the picture's width differs from the platform's: "layout: the top picture is 424 wide (the platform says 427): the layout shows it at its own width".
+Why. S7-06 step 2b: the director wants 4u-native's own widescreen on the console with the top screen filling the 1280x720 panel without distortion. Without the options nothing changes: no frame is wider than 400, the platform's width is 0, and the layout is the one of 0080.
+Verified (PC, doctest): horizon_top_width_test, new, 10 cases. Written first against a TopWidthFor that kept the platform's width and a tap that recorded nothing it failed 2 of 8 cases (6 assertions); two more cases were added after the first PC run showed the display's scaled sizes and the boot's odd width, each failing first (1 case, 5 assertions each), and with the code it passes 10 of 10 (73 assertions). The layout cases (single, large and overlay with top_width 424, 400/0 and 427) describe screen_layout as it was and passed from the start: single with 424 is the rectangle 4,0..1276,720; with 427 it is about 1280x719, the stretch of a 424 picture this avoids.
+NOT verified: on the console (the presenter and the sink wiring run on the PC's offscreen target; Horizon only differs in the window); the picture of the first frames of the boot that has the odd width.
+Section 7: all the files are ours (horizon_display from S7-02, the new header and the test); native/src/screen_layout (Azahar-derived) and port/src/hooks.cpp (khorne-hub) are not changed. The tree built from this folder is a MODIFIED version of khorne-hub's material, under GPL-3.0-or-later with the additional terms of section 7 (ADDITIONAL-TERMS in this folder): it is not the official version and it is not made or endorsed by khorne-hub. Checklist: README.md.
+--- a/native/src/horizon_display/horizon_display.cpp
++++ b/native/src/horizon_display/horizon_display.cpp
+@@ -52,6 +52,7 @@
+ #include "horizon_display/vi_surface.h"
+ #endif
+ #include "horizon_display/bottom_scale.h"
++#include "horizon_display/top_width.h"
+ #include "horizon_display/view_fields.h"
+ #include "mh4n/dsp_counters.h"
+ #include "mh4n/host_thread_cpu.h"
+@@ -99,6 +100,10 @@ struct Shared {
+ #endif
+     std::shared_ptr<rhi::Backend> backend;
+     std::unique_ptr<swapchain::Presenter> presenter;
++    // (S7-06b, 0081) in front of the presenter as its sink: the width of the top picture it is given. Made with the presenter, before the
++    // sink is added; the present thread reads it through the atomic pointer.
++    std::unique_ptr<TopWidthTap> top_tap;
++    std::atomic<const TopWidthTap*> top_width_source{nullptr};
+     present::Display* display = nullptr;
+     Config config;
+     std::thread stats_thread;
+@@ -389,6 +394,15 @@ void MakeBackend(Runtime& rt) {
+     present::SetSharedBackend(s.backend);
+ }
+ 
++// (S7-06b, 0081) One line when the layout takes the picture's width and not the platform's: the present thread, each time it changes.
++void NoteTopWidth(u32 platform_width, u32 picture_width) {
++    static std::atomic<u32> last{0};
++    if (last.exchange(picture_width, std::memory_order_relaxed) != picture_width) {
++        MH4N_LOG(Info, kLog, "layout: the top picture is {} wide (the platform says {}): the layout shows it at its own width", picture_width,
++                 platform_width == 0 ? kTopWidth3ds : platform_width);
++    }
++}
++
+ // The presenter and its sink, once the GPU exists.
+ void StartPresenter(Runtime& rt) {
+     Shared& s = State();
+@@ -410,6 +424,14 @@ void StartPresenter(Runtime& rt) {
+         if (const auto platform = platform::NativePlatform::Find(*runtime)) {
+             request.inputs.top_width = platform->TopScreenWidth();  // (0: 400; the hooks widen it for the wide-screen option)
+         }
++        // (S7-06b, 0081) a picture rendered wider than 400 (wide_render) is shown at its own width: top_width.h
++        if (const TopWidthTap* tap = State().top_width_source.load(std::memory_order_acquire)) {
++            const u32 width = TopWidthFor(request.inputs.top_width, tap->ShownWidth());
++            if (width != request.inputs.top_width) {
++                NoteTopWidth(request.inputs.top_width, tap->ShownWidth());
++            }
++            request.inputs.top_width = width;
++        }
+         request.options.linear_filter = config.linear;
+         // (S7-06, 0080) the layout this composition will have, for the touch screen's map (horizon_devices/layout_touch.h): the same function
+         // with the same inputs in the presenter's window (1280x720 on the console and on the PC's offscreen target)
+@@ -459,7 +481,9 @@ void StartPresenter(Runtime& rt) {
+             MH4N_LOG(Warning, kLog, "--present-log {}: {}", config.present_log, opened.error());
+         }
+     }
+-    s.display->AddScreenSink(s.presenter.get());
++    s.top_tap = std::make_unique<TopWidthTap>(s.presenter.get());
++    s.top_width_source.store(s.top_tap.get(), std::memory_order_release);
++    s.display->AddScreenSink(s.top_tap.get());
+ 
+     rt.OnFrame([](u32 frame, u64) {
+         State().game_frame.store(frame, std::memory_order_relaxed);
+@@ -479,8 +503,9 @@ void StartPresenter(Runtime& rt) {
+         state.scheduler_cpu.reset();
+         LogClockCheck();
+         if (state.display != nullptr && state.presenter != nullptr) {
+-            state.display->RemoveScreenSink(state.presenter.get());
++            state.display->RemoveScreenSink(state.top_tap.get());
+         }
++        state.top_width_source.store(nullptr, std::memory_order_release);
+         if (state.presenter != nullptr) {
+             const swapchain::Stats st = state.presenter->GetStats();
+             state.presenter->Stop();
+--- /dev/null
++++ b/native/src/horizon_display/top_width.h
+@@ -0,0 +1,58 @@
++// (MH4 Genesis S7-06b, 0081) The top screen's width the presenter's layout is computed with.
++//
++// 4u-native's widescreen option (hooks.cpp, SetScreenAspect) tells the platform the top screen is `lround(240 * aspect)` wide: 427 for
++// 16:9. With `wide_render` the renderer draws the picture `lround(240 * aspect / 8) * 8` wide, whole tiles of 8: 424. A layout computed
++// with 427 for a 424 picture shows it 0.7% too wide (1280x719 for 1272x720). The presenter already took the platform's width (0080's
++// layout source); what it did not know is the width of the picture it is given. So:
++//   - a picture wider than the 3DS's 400, in whole tiles of 8 (what wide_render draws), is a picture the renderer drew wider: the layout
++//     takes ITS width;
++//   - a 400 picture is the 3DS's own, shown at the platform's width when the widescreen option widened only the 3D view's projection
++//     (Hor+: the picture is stretched to the shape the view was widened for, as 4u-native's own app does), and at 400 when there is none.
++// TopWidthTap sits in front of the presenter as a sink, records the width of the top screen of each frame (at 1x: whatever the renderer's
++// scale, from the picture's shape) and hands the frame on unchanged.
++#pragma once
++
++#include <atomic>
++
++#include "mh4n/present.h"
++#include "mh4n/types.h"
++
++namespace mh4n::horizon_display {
++
++constexpr unsigned kTopWidth3ds = 400;
++constexpr unsigned kTopHeight3ds = 240;
++constexpr unsigned kWideRenderMax = 1024;  // hooks.cpp WideRows: the widest picture wide_render makes
++
++// `platform_width`: NativePlatform::TopScreenWidth() (0: 400). `shown_width`: the width of the last top screen published (0: none yet).
++inline unsigned TopWidthFor(unsigned platform_width, unsigned shown_width) {
++    // (a width the hooks could have rendered: whole tiles of 8 up to their cap of 1024; the first frames of the boot, before the renderer
++    // exists, have shown an odd shape that is none)
++    const bool rendered_wide = shown_width > kTopWidth3ds && shown_width <= kWideRenderMax && shown_width % 8 == 0;
++    return rendered_wide ? shown_width : platform_width;
++}
++
++class TopWidthTap final : public present::ScreenSink {
++public:
++    explicit TopWidthTap(present::ScreenSink* next) : next_(next) {}
++
++    void Publish(const present::DisplayFrame& frame) override {
++        if (frame.top.has_value() && frame.top->width != 0 && frame.top->height != 0) {
++            // (the display gives a screen at the renderer's scale as its own size with scale 1: 1272x720 at --scale 3. The height is the
++            // 3DS's 240 rows times that scale, whichever form the picture has, so the width at 1x is its share of the height.)
++            const u64 width = frame.top->width, height = frame.top->height;
++            shown_width_.store(static_cast<unsigned>((width * kTopHeight3ds + height / 2) / height), std::memory_order_relaxed);
++        }
++        next_->Publish(frame);
++    }
++    bool WantsSharedPictures() const override { return next_->WantsSharedPictures(); }
++    bool ScreenHidden(u32 screen) const override { return next_->ScreenHidden(screen); }
++
++    // The width of the last top screen's picture at 1x, from its shape (the renderer's scale is not in it); 0 until one is published.
++    unsigned ShownWidth() const { return shown_width_.load(std::memory_order_relaxed); }
++
++private:
++    present::ScreenSink* next_;
++    std::atomic<unsigned> shown_width_{0};
++};
++
++}  // namespace mh4n::horizon_display
+--- /dev/null
++++ b/native/tests/horizon_top_width_test.cpp
+@@ -0,0 +1,192 @@
++// horizon_display/top_width.h: the top screen's width the presenter's layout is computed with, and what the layouts do with a top
++// screen wider than the 3DS's 400 pixels (MH4 Genesis S7-06b, 0081). Pure arithmetic of screen_layout and a fake sink; synthetic data only.
++#include <doctest/doctest.h>
++
++#include <cmath>
++#include <memory>
++#include <optional>
++#include <vector>
++
++#include "horizon_display/bottom_scale.h"
++#include "horizon_display/top_width.h"
++#include "screen_layout/screen_layout.h"
++
++using namespace mh4n;
++using screen_layout::Mode;
++
++namespace {
++
++screen_layout::Layout LayoutOf(Mode mode, unsigned top_width) {
++    Port::ScreenOverlay overlay;
++    overlay.height = 160.0f / 720.0f;
++    overlay.opacity = 1.0f;
++    overlay.corner = Port::ScreenOverlay::Corner::BottomRight;
++    overlay = screen_layout::ClampOverlay(overlay);
++    return screen_layout::Compute(horizon_display::LayoutInputs(mode, overlay, 4.0f, top_width));
++}
++
++// A sink that keeps what it was given.
++class Recorder final : public present::ScreenSink {
++public:
++    void Publish(const present::DisplayFrame& frame) override {
++        ++frames;
++        last = frame;
++    }
++    bool WantsSharedPictures() const override { return wants_shared; }
++    bool ScreenHidden(u32 screen) const override { return screen == 1 && bottom_hidden; }
++    int frames = 0;
++    present::DisplayFrame last;
++    bool wants_shared = false;
++    bool bottom_hidden = false;
++};
++
++present::DisplayFrame FrameWithTop(unsigned top_width, unsigned scale = 3) {
++    present::DisplayFrame frame;
++    present::ScreenImage top;
++    top.width = top_width;
++    top.height = 240;
++    top.scale = scale;
++    frame.top = top;
++    return frame;
++}
++
++}  // namespace
++
++TEST_CASE("top_width: a picture rendered wider than the 3DS's is shown at its own width, a 400 one at the platform's") {
++    using horizon_display::TopWidthFor;
++    CHECK(TopWidthFor(0, 0) == 0);        // nothing known: the layout's own 400
++    CHECK(TopWidthFor(0, 400) == 0);      // the 3DS's picture, no widescreen option
++    CHECK(TopWidthFor(427, 400) == 427);  // widescreen without wide_render: the 400 picture shown at the widened shape
++    CHECK(TopWidthFor(427, 424) == 424);  // wide_render: the picture is 424 wide (rounded to tiles of 8), shown as it is
++    CHECK(TopWidthFor(424, 424) == 424);
++    CHECK(TopWidthFor(0, 424) == 424);    // wide_render with the platform not told
++    CHECK(TopWidthFor(573, 568) == 568);  // 21:9: 240 * 21 / 9 = 560 -> 568 (tiles of 8)
++    CHECK(TopWidthFor(427, 0) == 427);    // no frame published yet: the platform's
++}
++
++// The first PC run of the tap saw a picture of an odd shape (565 at 1x) among the first frames of the boot, before the renderer was made.
++// wide_render's width is whole tiles of 8 (hooks.cpp WideRows: lround(240 * aspect / 8) * 8) and at most 1024: nothing else is taken.
++TEST_CASE("top_width: only a width the hooks could have rendered is taken (tiles of 8, up to 1024)") {
++    using horizon_display::TopWidthFor;
++    CHECK(TopWidthFor(427, 565) == 427);    // a transient of the boot
++    CHECK(TopWidthFor(427, 401) == 427);
++    CHECK(TopWidthFor(427, 408) == 408);    // the smallest whole tile above 400
++    CHECK(TopWidthFor(427, 1024) == 1024);  // the hooks' cap
++    CHECK(TopWidthFor(427, 1032) == 427);
++    CHECK(TopWidthFor(0, 565) == 0);
++    CHECK(TopWidthFor(0, 1696) == 0);
++}
++
++TEST_CASE("top_width: single shows a 424x240 top screen at 3x, 1272x720, centred, with no stretch") {
++    const screen_layout::Layout l = LayoutOf(Mode::Single, 424);
++    CHECK(l.top_shown);
++    CHECK_FALSE(l.bottom_shown);
++    CHECK(l.top.Width() == 1272);
++    CHECK(l.top.Height() == 720);
++    CHECK(l.top.left == 4);
++    CHECK(l.top.right == 1276);
++    CHECK(l.top.top == 0);
++    CHECK(l.top.bottom == 720);
++}
++
++TEST_CASE("top_width: single with top_width 0 is the 3DS's 400x240 at 3x, 1200x720, centred") {
++    const screen_layout::Layout l = LayoutOf(Mode::Single, 0);
++    CHECK(l.top.Width() == 1200);
++    CHECK(l.top.Height() == 720);
++    CHECK(l.top.left == 40);
++    CHECK(l.top.right == 1240);
++}
++
++TEST_CASE("top_width: single with 427 (what 16:9 gives the platform) fills the panel to within a pixel, which is the stretch 424 avoids") {
++    const screen_layout::Layout l = LayoutOf(Mode::Single, 427);
++    CHECK(l.top.Width() >= 1279);
++    CHECK(l.top.Width() <= 1280);
++    CHECK(l.top.Height() >= 719);
++    // a 424 picture in it is stretched by (rect width / rect height) / (424 / 240)
++    const double stretch = (double(l.top.Width()) / l.top.Height()) / (424.0 / 240.0);
++    CHECK(stretch > 1.004);
++}
++
++TEST_CASE("top_width: large keeps the top screen's shape, whatever its width") {
++    for (const unsigned width : {0u, 400u, 424u, 568u}) {
++        CAPTURE(width);
++        const screen_layout::Layout l = LayoutOf(Mode::Large, width);
++        const double shape = double(l.top.Width()) / l.top.Height();
++        const double wanted = (width == 0 ? 400.0 : double(width)) / 240.0;
++        CHECK(std::fabs(shape - wanted) < 0.01);
++        CHECK(l.top_shown);
++        CHECK(l.bottom_shown);
++        CHECK(l.top.right <= l.bottom.left);  // the small screen is beside it, none over the other
++    }
++}
++
++TEST_CASE("top_width: overlay shows 424x240 at 3x and the bottom screen over its corner") {
++    const screen_layout::Layout l = LayoutOf(Mode::Overlay, 424);
++    CHECK(l.top.Width() == 1272);
++    CHECK(l.top.Height() == 720);
++    CHECK(l.top.left == 4);
++    CHECK(l.bottom_shown);
++    CHECK(l.bottom.right <= 1280);
++    CHECK(l.bottom.bottom <= 720);
++}
++
++TEST_CASE("top_width: the tap says what width the last top screen had, and passes the frame on") {
++    Recorder next;
++    horizon_display::TopWidthTap tap(&next);
++    CHECK(tap.ShownWidth() == 0);  // nothing published yet
++
++    tap.Publish(FrameWithTop(424));
++    CHECK(next.frames == 1);
++    CHECK(tap.ShownWidth() == 424);  // the displayed size at 1x, whatever the renderer's scale
++    tap.Publish(FrameWithTop(400, 1));
++    CHECK(tap.ShownWidth() == 400);
++    CHECK(next.frames == 2);
++    CHECK(next.last.top.has_value());
++    CHECK(next.last.top->width == 400);
++
++    // a frame with no top screen (it is off) leaves what was known
++    present::DisplayFrame none;
++    tap.Publish(none);
++    CHECK(next.frames == 3);
++    CHECK(tap.ShownWidth() == 400);
++}
++
++// The first PC run of the tap found that the display gives the renderer's screens at THEIR size with scale 1 (display_mem: width 1272, height
++// 720 at --scale 3), not 424 at scale 3: the width at 1x is the width over the height's multiple of the 3DS's 240 rows.
++TEST_CASE("top_width: a picture at the renderer's scale is measured at 1x by its height") {
++    Recorder next;
++    horizon_display::TopWidthTap tap(&next);
++    const auto frame_of = [](unsigned width, unsigned height, unsigned scale) {
++        present::DisplayFrame frame;
++        present::ScreenImage top;
++        top.width = width;
++        top.height = height;
++        top.scale = scale;
++        frame.top = top;
++        return frame;
++    };
++    tap.Publish(frame_of(1272, 720, 1));  // --scale 3, wide_render: what display_mem publishes
++    CHECK(tap.ShownWidth() == 424);
++    tap.Publish(frame_of(848, 480, 1));  // --scale 2
++    CHECK(tap.ShownWidth() == 424);
++    tap.Publish(frame_of(424, 240, 3));  // the same picture given as 1x with a scale
++    CHECK(tap.ShownWidth() == 424);
++    tap.Publish(frame_of(1200, 720, 1));  // --scale 3 without wide_render
++    CHECK(tap.ShownWidth() == 400);
++    tap.Publish(frame_of(2544, 1440, 1));  // --scale 6
++    CHECK(tap.ShownWidth() == 424);
++    tap.Publish(frame_of(400, 0, 1));  // a height of 0 is no picture: nothing changes
++    CHECK(tap.ShownWidth() == 424);
++}
++
++TEST_CASE("top_width: the tap asks the sink behind it for the rest") {
++    Recorder next;
++    horizon_display::TopWidthTap tap(&next);
++    CHECK_FALSE(tap.WantsSharedPictures());
++    CHECK_FALSE(tap.ScreenHidden(1));
++    next.wants_shared = true;
++    next.bottom_hidden = true;
++    CHECK(tap.WantsSharedPictures());
++    CHECK(tap.ScreenHidden(1));
++    CHECK_FALSE(tap.ScreenHidden(0));
++}

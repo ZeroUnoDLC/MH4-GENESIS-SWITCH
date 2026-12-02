@@ -58,7 +58,8 @@ if [ -z "${INSIDE:-}" ]; then
         -e MH4N_SUBMIT_AT_PASS="${MH4N_SUBMIT_AT_PASS:-}" -e MH4N_TEX_LOOKUP_MAP="${MH4N_TEX_LOOKUP_MAP:-}" \
         -e MH4N_GX_FAST="${MH4N_GX_FAST:-}" -e MH4N_INDEX_ONE_PASS="${MH4N_INDEX_ONE_PASS:-}" \
         -e MH4U_SINGLE_SCREEN="${MH4U_SINGLE_SCREEN:-}" -e MH4N_ONESCREEN_TRACE="${MH4N_ONESCREEN_TRACE:-}" \
-        -e MH4N_ONESCREEN_NO_CUT="${MH4N_ONESCREEN_NO_CUT:-}" \
+        -e MH4N_ONESCREEN_NO_CUT="${MH4N_ONESCREEN_NO_CUT:-}" -e MH4U_WIDESCREEN="${MH4U_WIDESCREEN:-}" \
+        -e MH4U_WIDE_RENDER="${MH4U_WIDE_RENDER:-}" -e MH4U_HUD_EDGES="${MH4U_HUD_EDGES:-}" \
         -v mh4g-s7pc:/w -v mh4g-s7:/s7:ro -v mh4g-s609:/s609:ro \
         -v "$PWD":/mh4g:ro -v "$PWD/$out":/out "$IMG_PC" bash /mh4g/tools/s7_view_pc.sh "$stage"
     exit 0
@@ -117,6 +118,12 @@ stage_run() {
     [ -n "${MH4U_SINGLE_SCREEN:-}" ] || unset MH4U_SINGLE_SCREEN
     [ -n "${MH4N_ONESCREEN_TRACE:-}" ] || unset MH4N_ONESCREEN_TRACE
     [ -n "${MH4N_ONESCREEN_NO_CUT:-}" ] || unset MH4N_ONESCREEN_NO_CUT
+    # S7-06b: 4u-native's widescreen options (the hooks read MH4U_WIDESCREEN=16:9, MH4U_WIDE_RENDER=1, MH4U_HUD_EDGES=1 at Install);
+    # not asked for: not set inside. On the console the same come from `--env MH4U_...` of the entry (0082), which this run does not
+    # exercise: the PC runner has no --env.
+    [ -n "${MH4U_WIDESCREEN:-}" ] || unset MH4U_WIDESCREEN
+    [ -n "${MH4U_WIDE_RENDER:-}" ] || unset MH4U_WIDE_RENDER
+    [ -n "${MH4U_HUD_EDGES:-}" ] || unset MH4U_HUD_EDGES
     # The runner does not exit by itself on this image once the renderer has run: its last line ("N keys known", the pipeline cache's)
     # comes out, then the process hangs in its static destructors (observed in a runner with no --display too, and with
     # MH4N_DECODE_THREADS=0 it exits in 15 s: the pool's detached decode threads, gpu/texture/decode.cpp, wait for work for ever, which

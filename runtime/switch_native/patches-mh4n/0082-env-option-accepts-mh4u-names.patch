@@ -1,0 +1,105 @@
+S7-06 / 0082 (new in this folder; applies after 0081): the Horizon entry's `--env NAME=VALUE` also accepts names that start with MH4U_, the port's options, which 4u-native's hooks read from the environment when they install.
+What. mh4n/env_option.h (0065) accepted only MH4N_ names, so `--env MH4U_WIDESCREEN=16:9` ended the NRO at once (the case that broke console session 1). Now ParseEnvAssignment takes the two prefixes MH4N_ (the runner's) and MH4U_ (the port's), with the same rules: the bare prefix, a lookalike (MH4U=, MH4UX_, lowercase, a leading character) and characters other than letters, digits and '_' are refused, and a foreign name (TZ, the driver's variables) still is; the refusal names both prefixes. runner/switch_entry.cpp: its comment says so (the call is the same setenv, before the runtime starts).
+Why. The widescreen options (`widescreen`, `wide_render`) are read once when the hooks install, from mh4u.ini or from MH4U_WIDESCREEN / MH4U_WIDE_RENDER in the environment. They are not in the list of live options, so `--set WHEN:KEY=VALUE` (which 0077 offered for the others) is refused for them, and mh4u.ini would be a change on the SD. The NRO has no environment, so the smallest way to give it the variables is the entry's own `--env`. Alternatives left out: a new `--ini KEY=VALUE` option feeding extra lines to the hooks' mh4u.ini read (more code, in khorne-hub's platform_native.cpp); making the widescreen options live (changes hooks.cpp and the code's tunables, which are fixed at install). `--env MH4U_...` is valid only from this NRO on: the NROs of 0065 to 0081 reject it. hud_edges needs nothing: it defaults to on and is live.
+Verified (PC, doctest): env_option_test, 2 new cases written first, failing against the MH4N_-only function (2 assertions: the MH4U_ name refused, and the refusal not naming MH4U_); with the code 7 of 7 cases (99 assertions). The hooks' reading of the variables was seen on the PC with `docker -e MH4U_WIDESCREEN=16:9 MH4U_WIDE_RENDER=1` (the same getenv): "widescreen: top screen rendered 424x240 (experimental)".
+NOT verified: on the console. switch_entry.cpp is Horizon-only and has no PC runner path: the NRO's build checks that it compiles, the line "mh4n-switch: env MH4U_WIDESCREEN=16:9" and the hooks' lines are expected from the source and from the PC's hooks, and only the console session shows that setenv reaches getenv before Install (the same mechanism as MH4N_GPU_COUNTERS, which worked).
+Section 7: env_option.h, switch_entry.cpp and the test are ours (S7-05, S6-09); no file of khorne-hub's is changed. The tree built from this folder is a MODIFIED version of khorne-hub's material, under GPL-3.0-or-later with the additional terms of section 7 (ADDITIONAL-TERMS in this folder): it is not the official version and it is not made or endorsed by khorne-hub. Checklist: README.md.
+--- a/native/include/mh4n/env_option.h
++++ b/native/include/mh4n/env_option.h
+@@ -5,8 +5,9 @@
+ // as many times as it is given and calls setenv before the runtime starts. What it accepts is decided here, by a pure function the
+ // PC can test (tests/env_option_test.cpp):
+ //   - the argument is NAME=VALUE: a name, a '=', and the value, which is everything after the first '=' and may be empty;
+-//   - the name starts with MH4N_ and goes on with letters, digits and '_' only. So a typo cannot change TZ, which the entry sets
+-//     for the golden runs, or the variables of the Vulkan driver that it sets itself, or anything else that is not the runner's.
++//   - the name starts with MH4N_ (the runner's) or MH4U_ (the port's: 4u-native's hooks read MH4U_WIDESCREEN, MH4U_WIDE_RENDER... when
++//     they install, S7-06b, 0082) and goes on with letters, digits and '_' only. So a typo cannot change TZ, which the entry sets
++//     for the golden runs, or the variables of the Vulkan driver that it sets itself, or anything else that is not the runner's or the port's.
+ // An argument that is not accepted ends the run at once (the entry's job): a variable that silently was not set would make a
+ // measurement mean something else.
+ #pragma once
+@@ -25,10 +26,11 @@ struct EnvAssignment {
+ 
+ // `text` is the argument after `--env`, or nullptr when `--env` was the last argument.
+ inline EnvAssignment ParseEnvAssignment(const char* text) {
+-    constexpr std::string_view kPrefix = "MH4N_";
++    constexpr std::string_view kRunner = "MH4N_";
++    constexpr std::string_view kPort = "MH4U_";
+     EnvAssignment out;
+     if (text == nullptr) {
+-        out.error = "--env needs an argument NAME=VALUE (the name starts with MH4N_), and it was the last one";
++        out.error = "--env needs an argument NAME=VALUE (the name starts with MH4N_ or MH4U_), and it was the last one";
+         return out;
+     }
+     const std::string_view argument(text);
+@@ -43,12 +45,13 @@ inline EnvAssignment ParseEnvAssignment(const char* text) {
+         out.error = "--env " + quoted + ": the argument is NAME=VALUE and has no name";
+         return out;
+     }
+-    if (name.substr(0, kPrefix.size()) != kPrefix) {
+-        out.error = "--env " + quoted + ": only variables of the runner are set, and their names start with MH4N_";
++    const std::string_view prefix = name.substr(0, kRunner.size()) == kRunner ? kRunner : name.substr(0, kPort.size()) == kPort ? kPort : "";
++    if (prefix.empty()) {
++        out.error = "--env " + quoted + ": only variables of the runner (MH4N_) and of the port's options (MH4U_) are set";
+         return out;
+     }
+-    if (name.size() == kPrefix.size()) {
+-        out.error = "--env " + quoted + ": the name is only the prefix MH4N_";
++    if (name.size() == prefix.size()) {
++        out.error = "--env " + quoted + ": the name is only the prefix " + std::string(prefix);
+         return out;
+     }
+     for (const char c : name) {
+--- a/native/runner/switch_entry.cpp
++++ b/native/runner/switch_entry.cpp
+@@ -18,7 +18,9 @@
+ //   - `--env NAME=VALUE` (entry only, S7-05, repeatable): the NRO receives arguments and no environment, and the runner's
+ //     measurement aids are variables (MH4N_GPU_COUNTERS=60...). Each one is set with setenv here, in the order given and before the
+ //     runtime starts, so before anything reads it (the readers are function-local statics, read at their first use). Only names
+-//     that start with MH4N_ (mh4n/env_option.h): a typo cannot change TZ or the driver's variables set by the entry itself. A name
++//     that start with MH4N_ or MH4U_ (the port's options, which 4u-native's hooks read from the environment when they install: the
++//     widescreen ones are not live, so `--set` cannot give them; S7-06b, 0082) (mh4n/env_option.h): a typo cannot change TZ or the
++//     driver's variables set by the entry itself. A name
+ //     or an argument that is not accepted ends the run at once (status 2). One line per variable: "mh4n-switch: env NAME=VALUE";
+ //   - the folders of --shots, --pipeline-dir, --present-log and --audio-record are made with mkdir (S7-02), the cache of
+ //     pipelines and the screenshots being the first files of the runner that std::filesystem would have to create on fsdev;
+old mode 100644
+new mode 100755
+--- a/native/tests/env_option_test.cpp
++++ b/native/tests/env_option_test.cpp
+@@ -63,3 +63,35 @@ TEST_CASE("env_option: --env at the end of the command line has no argument to t
+     CHECK_FALSE(a.ok);
+     CHECK(a.error.find("NAME=VALUE") != std::string::npos);
+ }
++
++// (S7-06b, 0082) the port's own options: 4u-native's hooks read MH4U_WIDESCREEN, MH4U_WIDE_RENDER, MH4U_HUD_EDGES... from the environment
++// when they install, and a boot-time option cannot come from `--set` (it only changes the options the hooks read each time they run).
++TEST_CASE("env_option: a name of MH4U_ (the port's options) is taken too") {
++    const EnvAssignment a = ParseEnvAssignment("MH4U_WIDESCREEN=16:9");
++    REQUIRE(a.ok);
++    CHECK(a.name == "MH4U_WIDESCREEN");
++    CHECK(a.value == "16:9");
++    CHECK(a.error.empty());
++    const EnvAssignment b = ParseEnvAssignment("MH4U_WIDE_RENDER=1");
++    REQUIRE(b.ok);
++    CHECK(b.name == "MH4U_WIDE_RENDER");
++    CHECK(b.value == "1");
++    const EnvAssignment c = ParseEnvAssignment("MH4U_HUD_EDGES=");
++    REQUIRE(c.ok);
++    CHECK(c.value.empty());
++}
++
++TEST_CASE("env_option: MH4U_ is a prefix like MH4N_: no bare prefix, no lookalikes, same characters") {
++    for (const char* text : {"MH4U=1", "MH4U_=1", "MH4UX_A=1", "mh4u_widescreen=16:9", "XMH4U_A=1", "_MH4U_A=1", "MH4U_A-B=1", "MH4U_A B=1",
++                             "MH4U_WIDESCREEN"}) {
++        CAPTURE(text);
++        const EnvAssignment a = ParseEnvAssignment(text);
++        CHECK_FALSE(a.ok);
++        CHECK(a.error.find(text) != std::string::npos);
++    }
++    // the refusal of a foreign name names both prefixes
++    const EnvAssignment foreign = ParseEnvAssignment("TZ=UTC0");
++    CHECK_FALSE(foreign.ok);
++    CHECK(foreign.error.find("MH4N_") != std::string::npos);
++    CHECK(foreign.error.find("MH4U_") != std::string::npos);
++}
