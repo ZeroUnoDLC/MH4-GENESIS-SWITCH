@@ -1,6 +1,6 @@
 # S7-06, sesión de consola 3: la pantalla ancha (paso 2b)
 
-Estado: **por hacer**. Guía revisada el 2 de diciembre: el revisor repitió las pruebas de unidad de `0081` y `0082` y miró las capturas de la PC con y sin la opción. Nada de esto se probó en la consola; lo que se vio en la PC está abajo.
+Estado: **hecha** (2 de diciembre, W1 y W2; [E133](../EXPERIMENTOS.md)). El resultado está al final. Guía revisada el 2 de diciembre: el revisor repitió las pruebas de unidad de `0081` y `0082` y miró las capturas de la PC con y sin la opción.
 
 Una pregunta principal: **con `--layout single`, la pantalla única y la pantalla ancha de 4u-native (`widescreen = 16:9`, `wide_render = 1`), ¿la de arriba llena el panel sin deformarse, y cuánto cuesta?** De dónde sale:
 
@@ -101,3 +101,17 @@ El agente anota el resultado como el experimento siguiente de [`EXPERIMENTOS.md`
 ## Privacidad (PLAN §18)
 
 Nada de aquí lleva datos del juego. No se sacan capturas en la consola. Los registros se copian a `artifacts/S7-06d-20261202/consola-3/` (privado).
+
+## Resultado (E133)
+
+- **Las líneas de arranque salieron todas, en W1 y en W2,** empezando por `env MH4U_WIDESCREEN=16:9`. `0082` y `0081` quedan confirmados en Horizon.
+- **El director:**
+  - la imagen llena el panel sin deformarse, y el título y «Elegir personaje» quedan centrados;
+  - en la cacería, el HUD queda en los bordes, sin cortes;
+  - los parpadeos aparecen sólo la primera vez que se entra a una zona (la caché fría).
+- **El ritmo contra B de la sesión 2:**
+  - la aldea, 31,5 cuadros/s con GPU 18,2 ms, contra 31,1 y 16,9;
+  - la lista de misiones, 24,3 cuadros/s con GPU 30,9 ms, contra 24,9 y 29,7.
+- **W2, la cacería:** 36,5 cuadros/s de mediana y GPU 19,1 ms, sin referencia sin la opción.
+- **Corrección:** los «729 builds» de los primeros 20 s no eran una caché fría. Son la lista guardada, que se compila al arrancar.
+- **Queda abierta una línea fina arriba de la imagen,** que ya estaba sin la pantalla ancha. La primera fila del 3DS muestra el color del borde de abajo, y ya sale así en la captura del *renderer*.
