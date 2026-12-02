@@ -1,0 +1,185 @@
+S7-06 / 0084 (new in this folder; applies after 0083): the Horizon entry turns 4u-native's widescreen (16:9 with the wide render) on by default when the run's layout is `single`, and only then; an explicit `--env MH4U_WIDESCREEN=...` / `--env MH4U_WIDE_RENDER=...` always wins.
+What. native/include/mh4n/widescreen_default.h (new, pure): `LayoutOfArguments` (the value of the last `--layout` of the runner's arguments, `--layout single` or `--layout=single`; nothing after a lone `--`) and `DecideWidescreenDefault(layout, getenv MH4U_WIDESCREEN, getenv MH4U_WIDE_RENDER)`: it sets MH4U_WIDESCREEN=16:9 and MH4U_WIDE_RENDER=1 only when the layout is exactly `single` and NEITHER variable is in the environment (an empty value counts as set). If the user set only one of the two, NEITHER is set: whoever touches one of the options takes the whole widescreen decision, and the other keeps what the hooks give it (mh4u.ini, else off); so `--env MH4U_WIDESCREEN=21:9` alone gives the stretched 21:9 picture, not the wide render. runner/switch_entry.cpp: after the whole argument loop (so after every `--env`, and after the check that arguments exist) and before the runner starts (the hooks install inside it and read the variables once), it asks the function and, if it says so, calls setenv for both (no overwrite) and prints ONE line: "mh4n-switch: widescreen on by default (layout single): MH4U_WIDESCREEN=16:9 MH4U_WIDE_RENDER=1; turn it off with --env MH4U_WIDE_RENDER=0". The large layout (the default), overlay, stacked and side keep today's behaviour: they were never tried with the wide picture.
+How to turn it off. `--env MH4U_WIDE_RENDER=0` (hooks.cpp: wide_render is IsOn(value), so 0 / false / off / no is off; with wide_render off the picture is the stretched 400x240 one at the requested aspect) or `--env MH4U_WIDESCREEN=off` (ParseAspect gives 0: native). Either one makes the entry set nothing and print nothing.
+Why. The director accepted the widescreen on the console (E133) and wants it on by default, but the single layout is where it fills the panel. The values are read once at Hooks::Install, from mh4u.ini or the environment (the environment wins), and E133 showed that `--env` reaches them in time; the default is set at the same point.
+Verified (PC, doctest): widescreen_default_test, 6 cases written first against a stub that returns no default and no layout: 3 cases failed (8 assertions: single with nothing set, the layout read from the arguments in both forms and with `--`); with the header 6 of 6 cases (29 assertions). env_option_test 7 of 7 (99). The NRO (runner-nro view) builds with 0 compiler warnings.
+NOT verified: on the console. switch_entry.cpp is Horizon-only and has no PC runner path, so G1 (the PC runner) cannot move: neither the header nor the entry is compiled into it. That setenv reaches the hooks, and that the line prints, is for the console session. Limit: the hooks read mh4u.ini and the default cannot see it: with `--layout single`, a `widescreen` line of that file is overridden by the default (the environment wins); turn the default off to let the file decide.
+Section 7: widescreen_default.h, its test and switch_entry.cpp are ours (S7-05, S6-09); no file of khorne-hub's is changed. The tree built from this folder is a MODIFIED version of khorne-hub's material, under GPL-3.0-or-later with the additional terms of section 7 (ADDITIONAL-TERMS in this folder): it is not the official version and it is not made or endorsed by khorne-hub. Checklist: README.md.
+--- a/native/runner/switch_entry.cpp
++++ b/native/runner/switch_entry.cpp
+@@ -22,6 +22,10 @@
+ //     widescreen ones are not live, so `--set` cannot give them; S7-06b, 0082) (mh4n/env_option.h): a typo cannot change TZ or the
+ //     driver's variables set by the entry itself. A name
+ //     or an argument that is not accepted ends the run at once (status 2). One line per variable: "mh4n-switch: env NAME=VALUE";
++//   - widescreen by default with `--layout single` (S7-06f, 0084; mh4n/widescreen_default.h): when the run's layout is single and
++//     neither MH4U_WIDESCREEN nor MH4U_WIDE_RENDER is in the environment (by `--env` or already there), the entry sets
++//     MH4U_WIDESCREEN=16:9 and MH4U_WIDE_RENDER=1 before the runtime starts (the hooks read them once when they install) and prints
++//     "mh4n-switch: widescreen on by default (layout single): ..."; `--env MH4U_WIDE_RENDER=0` turns it off. Other layouts: nothing;
+ //   - the folders of --shots, --pipeline-dir, --present-log and --audio-record are made with mkdir (S7-02), the cache of
+ //     pipelines and the screenshots being the first files of the runner that std::filesystem would have to create on fsdev;
+ //   - every host thread that names itself (SetHostThreadName: the renderer's, the presenter's, the timers') also leaves core 2;
+@@ -66,6 +70,7 @@
+ #include "../src/common/horizon_affinity.h"
+ #include "mh4n/env_option.h"
+ #include "mh4n/exit_cleanup.h"
++#include "mh4n/widescreen_default.h"
+ #include "mh4n/host_thread_name.h"
+ 
+ // S7-04: libnx gives a thread made without a stack size 128 KiB (__syscall_thread_create), and every std::thread is made so
+@@ -445,6 +450,19 @@
+         std::fflush(stdout);
+         return 2;
+     }
++    {
++        // S7-06f (0084): after every --env (the user's choice wins) and before the runtime installs the hooks, which read these once
++        const mh4n::WidescreenDefault wide = mh4n::DecideWidescreenDefault(
++            mh4n::LayoutOfArguments(static_cast<int>(args.size()), args.data()), std::getenv(mh4n::kWidescreenVariable),
++            std::getenv(mh4n::kWideRenderVariable));
++        if (wide.apply) {
++            ::setenv(mh4n::kWidescreenVariable, wide.widescreen.c_str(), 0);
++            ::setenv(mh4n::kWideRenderVariable, wide.wide_render.c_str(), 0);
++            Say("mh4n-switch: widescreen on by default (layout single): %s=%s %s=%s; turn it off with --env %s=0\n",
++                        mh4n::kWidescreenVariable, wide.widescreen.c_str(), mh4n::kWideRenderVariable, wide.wide_render.c_str(),
++                        mh4n::kWideRenderVariable);
++        }
++    }
+     std::string line;
+     for (std::size_t i = 1; i < args.size(); ++i) {
+         line += (i > 1 ? " " : "") + std::string(args[i]);
+--- /dev/null
++++ b/native/include/mh4n/widescreen_default.h
+@@ -0,0 +1,67 @@
++// (MH4 Genesis S7-06f, 0084) Widescreen on by default in the Horizon entry, only with `--layout single`.
++//
++// 4u-native's widescreen (`widescreen = 16:9` with `wide_render = 1`: the top screen is rendered 424x240 instead of 400x240) is read ONCE
++// when the hooks install, from mh4u.ini or from the environment (MH4U_WIDESCREEN, MH4U_WIDE_RENDER; the environment wins). The single
++// layout shows one screen filling the panel, which is where the wider picture fills it; the other layouts (large, the default, overlay,
++// stacked, side) were never tried with it and keep their behaviour. The entry (runner/switch_entry.cpp, console only) therefore sets the
++// two variables before the runtime starts when the run's layout is `single` and the run did not set either of them. What it decides is
++// decided here, by pure functions the PC can test (tests/widescreen_default_test.cpp):
++//   - the layout is the value of the last `--layout` of the runner's arguments (`--layout single` or `--layout=single`; what follows a
++//     lone `--` is positional); nothing when there is none;
++//   - only exactly `single` turns the default on;
++//   - the default is MH4U_WIDESCREEN=16:9 and MH4U_WIDE_RENDER=1;
++//   - a variable that exists in the environment, even empty, is the user's choice (`--env MH4U_WIDE_RENDER=0`, `--env
++//     MH4U_WIDESCREEN=off`, or one that was already there), and if EITHER of the two exists NEITHER is set: the user who touches one of
++//     the options takes the whole widescreen decision, and the other keeps what the hooks give it (mh4u.ini, else off). So
++//     `--env MH4U_WIDE_RENDER=0` turns the default off, and `--env MH4U_WIDESCREEN=21:9` alone gives the stretched 21:9 picture, not the
++//     wide render.
++// Limit: mh4u.ini is read by the hooks, not seen here; the variables set by the default win over a widescreen line of that file. Turn the
++// default off with `--env MH4U_WIDE_RENDER=0`.
++#pragma once
++
++#include <cstring>
++#include <string>
++#include <string_view>
++
++namespace mh4n {
++
++inline constexpr const char* kWidescreenVariable = "MH4U_WIDESCREEN";
++inline constexpr const char* kWideRenderVariable = "MH4U_WIDE_RENDER";
++
++struct WidescreenDefault {
++    bool apply = false;  // set the two variables below (setenv, without overwriting)
++    std::string widescreen;
++    std::string wide_render;
++};
++
++// The value of the last `--layout` in argv[1..argc), or "" when there is none (or `--layout` is the last argument).
++inline std::string LayoutOfArguments(int argc, char* const* argv) {
++    std::string layout;
++    for (int i = 1; i < argc; ++i) {
++        const std::string_view arg(argv[i]);
++        if (arg == "--") {
++            break;
++        }
++        if (arg == "--layout") {
++            layout = i + 1 < argc ? argv[i + 1] : "";
++            ++i;
++        } else if (arg.substr(0, 9) == "--layout=") {
++            layout = std::string(arg.substr(9));
++        }
++    }
++    return layout;
++}
++
++// `widescreen_env` and `wide_render_env` are getenv's results (nullptr: the name is not in the environment).
++inline WidescreenDefault DecideWidescreenDefault(std::string_view layout, const char* widescreen_env, const char* wide_render_env) {
++    WidescreenDefault out;
++    if (layout != "single" || widescreen_env != nullptr || wide_render_env != nullptr) {
++        return out;
++    }
++    out.apply = true;
++    out.widescreen = "16:9";
++    out.wide_render = "1";
++    return out;
++}
++
++}  // namespace mh4n
+--- /dev/null
++++ b/native/tests/widescreen_default_test.cpp
+@@ -0,0 +1,64 @@
++// mh4n/widescreen_default.h: the Horizon entry turns 4u-native's widescreen on by default only with --layout single (MH4 Genesis
++// S7-06f, 0084). The decision is a pure function; synthetic data only.
++#include <doctest/doctest.h>
++
++#include <string>
++#include <vector>
++
++#include "mh4n/widescreen_default.h"
++
++using mh4n::DecideWidescreenDefault;
++using mh4n::LayoutOfArguments;
++
++namespace {
++std::string Layout(std::vector<const char*> args) {
++    std::vector<char*> argv;
++    for (const char* a : args) {
++        argv.push_back(const_cast<char*>(a));
++    }
++    return LayoutOfArguments(static_cast<int>(argv.size()), argv.data());
++}
++}  // namespace
++
++TEST_CASE("widescreen_default: single with nothing set turns both options on") {
++    const auto d = DecideWidescreenDefault("single", nullptr, nullptr);
++    CHECK(d.apply);
++    CHECK(d.widescreen == "16:9");
++    CHECK(d.wide_render == "1");
++}
++
++TEST_CASE("widescreen_default: any other layout, or none, leaves the options alone") {
++    for (const char* layout : {"", "large", "overlay", "stacked", "side", "Single", "single ", "singl", "nonsense"}) {
++        CAPTURE(layout);
++        CHECK_FALSE(DecideWidescreenDefault(layout, nullptr, nullptr).apply);
++    }
++}
++
++TEST_CASE("widescreen_default: the user's own MH4U_WIDESCREEN or MH4U_WIDE_RENDER wins, and then neither is touched") {
++    CHECK_FALSE(DecideWidescreenDefault("single", "21:9", nullptr).apply);
++    CHECK_FALSE(DecideWidescreenDefault("single", nullptr, "1").apply);
++    CHECK_FALSE(DecideWidescreenDefault("single", "16:9", "1").apply);
++}
++
++TEST_CASE("widescreen_default: an explicit off (and an empty value) counts as set, so it stays off") {
++    CHECK_FALSE(DecideWidescreenDefault("single", nullptr, "0").apply);
++    CHECK_FALSE(DecideWidescreenDefault("single", "off", nullptr).apply);
++    CHECK_FALSE(DecideWidescreenDefault("single", "0", "0").apply);
++    CHECK_FALSE(DecideWidescreenDefault("single", "", nullptr).apply);
++    CHECK_FALSE(DecideWidescreenDefault("single", nullptr, "").apply);
++}
++
++TEST_CASE("widescreen_default: the layout is read from the runner's arguments, both forms, the last one wins") {
++    CHECK(Layout({"PROGRAM", "--layout", "single"}) == "single");
++    CHECK(Layout({"PROGRAM", "--layout=single", "--frames", "10"}) == "single");
++    CHECK(Layout({"PROGRAM", "--layout", "large", "--layout=single"}) == "single");
++    CHECK(Layout({"PROGRAM", "--layout=single", "--layout", "side"}) == "side");
++    CHECK(Layout({"PROGRAM", "--frames", "10"}).empty());
++    CHECK(Layout({"PROGRAM", "--layout"}).empty());
++    CHECK(Layout({"PROGRAM", "--layout-x", "single"}).empty());
++}
++
++TEST_CASE("widescreen_default: arguments after -- are positional, not options") {
++    CHECK(Layout({"PROGRAM", "--", "--layout", "single"}).empty());
++    CHECK(Layout({"PROGRAM", "--layout", "single", "--", "--layout", "side"}) == "single");
++}
