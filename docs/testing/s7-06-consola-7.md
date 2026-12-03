@@ -1,6 +1,6 @@
 # S7-06, sesión de consola 7: el paquete HD con el arreglo (`0088`–`0089`)
 
-Estado: **lista** (guía del 3 de diciembre). En la PC está hecho ([E143](../EXPERIMENTOS.md)). En la consola no se probó todavía.
+Estado: **hecha** (3 de diciembre, K1; [E144](../EXPERIMENTOS.md)). K1 pasa sin fallos, así que `0088` alcanza; K2 y K3 no hicieron falta. El director ve una mejora notable, pero también granulado en superficies lejanas (faltan los *mipmaps*) y los íconos de botones de Xbox del paquete. Guía del 3 de diciembre.
 
 Hay una sola pregunta: **¿con `0088`, la corrida con el paquete HD pasa de la textura de 2048×2048 sin perder la GPU?** Si no pasa, ¿es BC7 o el tamaño de la copia? De dónde sale la pregunta:
 
