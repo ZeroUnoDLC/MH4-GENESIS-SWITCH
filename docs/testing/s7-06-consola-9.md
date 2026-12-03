@@ -1,6 +1,6 @@
 # S7-06, sesión de consola 9: los *mipmaps* de las texturas del juego (`0092`)
 
-Estado: **pendiente**. Guía del 3 de diciembre.
+Estado: **hecha** (3 de diciembre, sólo N1; [E149](../EXPERIMENTOS.md)). Los *mipmaps* del juego funcionan en la consola y el director ve la imagen mucho mejor. Sin recompilaciones ni errores, con ~1,6 ms más de GPU en la mediana. N2 no se hizo. Guía del 3 de diciembre.
 
 La sesión tiene una pregunta: **¿con `0092` el granulado que queda al mover la cámara baja sin que el suelo cercano quede demasiado blando?** De dónde sale la pregunta:
 
