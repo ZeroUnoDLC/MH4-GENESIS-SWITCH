@@ -1,0 +1,626 @@
+S7-06j / 0087 (new in this folder; applies after 0086): the renderer reads the single-file archive `mh4n_hdpack` writes (hdpack/archive.h: BC7 images with their mip levels and an index by hash) as a texture pack, in the loader's threads like a PNG, and draws it as BC7 where the device samples BC7. Level 0 only: the images still have one level (see NOT verified).
+What. hd_textures.{h,cpp}: `Load(root, sync, bc7)` now finds archives first, and then the loose packs as before. An archive is a file with the extension `.hdpk` (any case): the root itself when MH4N_TEXTURE_PACKS (or `<--user>/load/textures`) names a file; or a file in the root; or a file in a folder directly under the root. They are read in order (the root's, then each folder's, by name), before any loose file, so an archive's texture wins over a loose file of the same hash and an earlier archive over a later one; a root with archives and no folders scans no folder (`folders_scanned()` is 0). `LoadArchive` opens each with ArchiveReader (a file that is not an archive, is cut short, or has a damaged index is refused with one Warning line and the rest goes on), and takes the colour entries: BC7 and RGBA8 become files already sized (no header to read), keyed by the archive's hash flag (old hash or use_new_hash); entries in other block formats (BC1, BC3, BC5) and normal maps are counted and left out. One Info line a file: "texture archive <path>: N colour entries drawn from it (B BC7, R RGBA8; left out: ...), M MB of images at level 0 from a file of F MB; <hash> hash; BC7 is drawn as BC7 | BC7 is decoded to RGBA8"; the "HD textures: N in all" line counts them. The reads go through the existing loader (Job carries the reader and the entry; ReadArchive reads level 0 with ArchiveReader::ReadLevel, one open and one read a file, safe on the two threads): BC7 blocks as the archive holds them (rows bottom-up, the image's order: the tool writes the rows as Azahar keeps them, whatever flip_png_files says, which is what UploadHdBlocks takes from a KTX2), or, where the device has no BC7 (`bc7` false), decoded to upright RGBA8 (ktx2.{h,cpp} `DecodeBc7Blocks`, the loop ReadKtx2 already had, now a function; basisu's unpack_bc7, any BC7 mode; then the rows turned over). An RGBA8 entry is turned over to upright. The images count in the budgets as every HD image does (Replacement::bytes: BC7 a quarter of RGBA8's; HdBudgetBytes, the loader's ready cap, the upload per picture). `archive_stats()` and `folders_scanned()` are for the tests and the log.
+How to turn it off. Do not put an archive in the packs' folder (nothing changes without one), or MH4N_HD_TEXTURES=0 (no pack at all). To use only the loose files while an archive is there: take the archive out of the folder.
+Why. Option A1 of the director: the pack converted once on the PC (half size, capped: 0086) into one file the console reads, in place of thousands of PNGs decoded on the console's CPU: PNG decoding and 4 bytes a pixel are the cost of the loose pack (E137/E139/E140), BC7 is a quarter of the memory and no decoding.
+Verified (PC, doctest, clang 19 + libc++): 6 new cases of hd_textures_test, written first against the header with the old Load (it ignored archives): 6 of 7 cases failed (8 assertions; most stopped at `active()`); with the implementation 7 of 7 (4242 assertions): an archive in the packs' folder is drawn as BC7 (the blocks equal the archive's, the size and `bytes()` are the blocks') and, with bc7 false, as upright RGBA8 (the archive's last rows, blue, first; red last; within 2/255); the root as the file itself, and a root with only archives scans no folder; the archive wins over a loose file of the same hash while a loose file of another hash still draws; the new-hash flag, BC1 and normal-map entries left out with the counts, an RGBA8 entry turned upright; a junk file and a cut file are refused and a good archive beside them still works; the pixels arrive through the loader's threads (non-sync, MH4N_HD_SYNC=0) and are the blocks; an archive that went away after Load makes TakePixels Failed and Refuse leaves the game's own texture. ktx2_test 4 of 4 (the refactored decode), hdpack_test 21 of 21, gpu_texture_test, gpu_texture_front_test and gpu_memory_budget_test pass. The NRO (runner-nro view) builds with 0 compiler warnings and links hd_textures. G1 (tools/s7_g1_pc.sh build, run, compare; --gpu null, the renderer does not run) does not move: svc 083bb72d, ipc 221f8e01, state 3263684a, byte-identical to S6-09b's trace.
+NOT verified: on the console; a run of the village on the PC with the real archive (see the experiment log); the mip levels (the archive carries them and this patch does not use them: the renderer's images have ONE level, key.cpp's lod_free and the sampler's [lod_min, lod_max] would read level 0 anyway); a path with non-ASCII characters (ArchiveReader opens narrow paths: ASCII on the console); BC7 blocks of rows top-down (the tool never writes them).
+Section 7: hd_textures.{h,cpp}, ktx2.{h,cpp} and hd_textures_test.cpp are 4u-native's (khorne-hub): this patch changes them, as its Section 7 line says. The tree built from this folder is a MODIFIED version of khorne-hub's material, under GPL-3.0-or-later with the additional terms of section 7 (ADDITIONAL-TERMS in this folder): it is not the official version and it is not made or endorsed by khorne-hub. Checklist: README.md.
+--- a/native/src/gpu/native/hd_textures.cpp
++++ b/native/src/gpu/native/hd_textures.cpp
+@@ -4,6 +4,7 @@
+ 
+ #include <algorithm>
+ #include <chrono>
++#include <cctype>
+ #include <condition_variable>
+ #include <cstdio>
+ #include <cstdlib>
+@@ -115,6 +116,23 @@ bool ReadFile(const std::string& path, bool ktx2, HdFormat format, bool flip, u3
+     return true;
+ }
+ 
++// An archive entry's level 0 (S7-06j) as `format` (what Load chose for it): BC7 blocks as they are (their rows bottom-up, the image's
++// order, as the tool wrote them), or RGBA8 upright (the blocks decoded, or the archive's RGBA8 rows turned over)
++bool ReadArchive(const hdpack::ArchiveReader& archive, const hdpack::ArchiveEntry& entry, HdFormat format, std::vector<u8>& out,
++                 std::string& error) {
++    if (!archive.ReadLevel(entry, 0, out, error)) return false;
++    if (entry.format == hdpack::PixelFormat::BC7) {
++        if (format == HdFormat::Bc7) return true;
++        std::vector<u8> blocks = std::move(out);
++        if (!DecodeBc7Blocks(blocks.data(), entry.width, entry.height, out)) {
++            error = "a BC7 block could not be decoded";
++            return false;
++        }
++    }
++    hdpack::FlipRows(out.data(), entry.width, entry.height);
++    return true;
++}
++
+ // The decoded pixels the loader may keep waiting for the renderer: MH4N_HD_READY_MB, else by the device's memory (96 MB
+ // for every phone in 1.0.1's first build: a 3 GB phone kept as much of them as an 8 GB one)
+ u64 ReadyCapBytes() {
+@@ -155,6 +173,8 @@ struct HdTextures::Loader {
+         bool ktx2 = false;
+         HdFormat format = HdFormat::Rgba8;
+         u32 width = 0, height = 0;  // the file's own size
++        const hdpack::ArchiveReader* archive = nullptr;  // an archive's entry (S7-06j): path is the archive's
++        const hdpack::ArchiveEntry* entry = nullptr;
+     };
+     struct Done {
+         bool ok = false;
+@@ -214,7 +234,9 @@ struct HdTextures::Loader {
+             lock.unlock();
+             const auto t0 = Clock::now();
+             Done done;
+-            done.ok = ReadFile(job.path, job.ktx2, job.format, job.flip, job.width, job.height, done.rgba, done.error, job.half);
++            done.ok = job.archive != nullptr
++                          ? ReadArchive(*job.archive, *job.entry, job.format, done.rgba, done.error)
++                          : ReadFile(job.path, job.ktx2, job.format, job.flip, job.width, job.height, done.rgba, done.error, job.half);
+             done.at = Clock::now();
+             const double ms = std::chrono::duration<double, std::milli>(done.at - t0).count();
+             lock.lock();
+@@ -297,7 +319,7 @@ HdTextures::Take HdTextures::TakePixels(const Replacement& r, std::vector<u8>& r
+     w->second = now;
+     if (asked) {
+         const File& f = files_[r.file];
+-        l.queue.push_back(Loader::Job{r.file, f.path, f.flip, f.half, f.ktx2, f.format, f.file_width, f.file_height});
++        l.queue.push_back(Loader::Job{r.file, f.path, f.flip, f.half, f.ktx2, f.format, f.file_width, f.file_height, f.archive, f.entry});
+         l.cv.notify_one();
+     }
+     return Take::Pending;
+@@ -355,6 +377,25 @@ void HdTextures::Load(const std::string& root, bool sync, bool bc7) {
+         return;
+     }
+     std::error_code ec;
++    u64 total_files = 0;
++    const auto t0 = std::chrono::steady_clock::now();
++    const auto is_archive_name = [](const fs::path& p) {
++        std::string ext = utf8::PathToUtf8(p.extension());
++        std::transform(ext.begin(), ext.end(), ext.begin(), [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
++        return ext == ".hdpk";
++    };
++    // (S7-06j) the root may be an archive itself: MH4N_TEXTURE_PACKS=<file>
++    if (!root.empty() && fs::is_regular_file(utf8::PathFromUtf8(root), ec)) {
++        LoadArchive(root, total_files);
++        if (total_files) {
++            MH4N_LOG(Info, kLog, "HD textures: {} in all from the archive, read in {} ms; each one is read when the game first draws its "
++                                 "texture, {}", total_files,
++                     std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - t0).count(),
++                     sync_ ? "the frame waiting for it (MH4N_HD_SYNC=1, or a --deterministic run)"
++                           : "on threads of its own (the game's own texture meanwhile)");
++        }
++        return;
++    }
+     if (root.empty() || !fs::is_directory(utf8::PathFromUtf8(root), ec)) {
+         if (!root.empty()) MH4N_LOG(Info, kLog, "no texture packs ({} is not a folder)", root);
+         return;
+@@ -367,17 +408,32 @@ void HdTextures::Load(const std::string& root, bool sync, bool bc7) {
+         if (e.is_directory(de)) dirs.push_back(e.path());
+     }
+     std::sort(dirs.begin(), dirs.end());
++    {   // the archives (S7-06j): .hdpk files in the root, then in each folder directly under it; read before the loose files, so
++        // that an archive's texture wins over a loose file of the same hash (an earlier pack has it: the first wins)
++        std::vector<fs::path> archives;
++        std::vector<fs::path> where{utf8::PathFromUtf8(root)};
++        where.insert(where.end(), dirs.begin(), dirs.end());
++        for (const fs::path& folder : where) {
++            std::vector<fs::path> here;
++            for (const auto& e : fs::directory_iterator(folder, fs::directory_options::skip_permission_denied, ec)) {
++                std::error_code de;
++                if (e.is_regular_file(de) && is_archive_name(e.path())) here.push_back(e.path());
++            }
++            std::sort(here.begin(), here.end());
++            archives.insert(archives.end(), here.begin(), here.end());
++        }
++        for (const fs::path& a : archives) LoadArchive(utf8::PathToUtf8(a), total_files);
++    }
+     bool root_pack = fs::exists(utf8::PathFromUtf8(root) / "pack.json", ec);
+     for (const auto& e : fs::directory_iterator(utf8::PathFromUtf8(root), fs::directory_options::skip_permission_denied, ec)) {
+         std::error_code de;
+         root_pack |= e.is_regular_file(de) && utf8::PathToUtf8(e.path().filename()).rfind("tex1_", 0) == 0;
+     }
+     if (root_pack) dirs.assign(1, utf8::PathFromUtf8(root));
+-    u64 total_files = 0;
+-    const auto t0 = std::chrono::steady_clock::now();
+     for (const fs::path& dir : dirs) {
+         std::string error;
+         const std::string dir_text = utf8::PathToUtf8(dir);
++        ++folders_scanned_;
+         std::optional<hdpack::Pack> pack = hdpack::ScanPack(dir_text, &error);
+         if (!pack) {
+             MH4N_LOG(Warning, kLog, "texture pack {}: {}", dir_text, error);
+@@ -428,6 +484,58 @@ void HdTextures::Load(const std::string& root, bool sync, bool bc7) {
+     }
+ }
+ 
++bool HdTextures::LoadArchive(const std::string& path, u64& taken) {
++    auto reader = std::make_unique<hdpack::ArchiveReader>();
++    std::string error;
++    if (!reader->Open(path, error)) {
++        MH4N_LOG(Warning, kLog, "texture archive {}: not read ({})", path, error);
++        return false;
++    }
++    const int mode = reader->use_new_hash() ? 1 : 0;
++    ArchiveStats s;  // (this archive's)
++    for (const hdpack::ArchiveEntry& e : reader->entries()) {
++        if (e.type != hdpack::MapType::Color) {
++            ++s.normal;
++            continue;
++        }
++        const bool bc7 = e.format == hdpack::PixelFormat::BC7;
++        if (!bc7 && e.format != hdpack::PixelFormat::RGBA8) {
++            ++s.other;
++            continue;
++        }
++        if (by_hash_[mode].count(e.hash) != 0) {  // (an earlier archive has it)
++            ++s.duplicate;
++            continue;
++        }
++        File f;
++        f.path = path;
++        f.archive = reader.get();
++        f.entry = &e;
++        f.sized = true;  // (its size and format are known: no header to read)
++        f.format = bc7 && bc7_ ? HdFormat::Bc7 : HdFormat::Rgba8;
++        f.width = f.file_width = e.width;
++        f.height = f.file_height = e.height;
++        s.image_bytes += HdBytes(f.format, f.width, f.height);
++        ++(bc7 ? s.bc7 : s.rgba8);
++        ++s.entries;
++        by_hash_[mode][e.hash] = static_cast<u32>(files_.size());
++        files_.push_back(std::move(f));
++    }
++    MH4N_LOG(Info, kLog,
++             "texture archive {}: {} colour entries drawn from it ({} BC7, {} RGBA8; left out: {} in another block format, {} normal "
++             "maps, {} of a hash an earlier archive has), {} MB of images at level 0 from a file of {} MB; {} hash; {}",
++             path, s.entries, s.bc7, s.rgba8, s.other, s.normal, s.duplicate, s.image_bytes >> 20, reader->file_size() >> 20,
++             mode ? "the new (use_new_hash)" : "the old",
++             bc7_ ? "BC7 is drawn as BC7 (4 bytes a pixel become 1)" : "BC7 is decoded to RGBA8 (this device has no BC7: 4 bytes a pixel)");
++    ++archive_stats_.archives;
++    archive_stats_.entries += s.entries, archive_stats_.bc7 += s.bc7, archive_stats_.rgba8 += s.rgba8;
++    archive_stats_.other += s.other, archive_stats_.normal += s.normal, archive_stats_.duplicate += s.duplicate;
++    archive_stats_.image_bytes += s.image_bytes, archive_stats_.file_bytes += reader->file_size();
++    taken += s.entries;
++    archives_.push_back(std::move(reader));
++    return true;
++}
++
+ void HdTextures::CheckOrientation(const u8* data, std::size_t size, u32 width, u32 height, texture::Format format,
+                                   const std::vector<u8>* rgba) {
+     // (a decoded format: the hash's decode is RGBA8 too, its rows bottom-up)
+@@ -477,7 +585,8 @@ bool HdTextures::Pixels(const Replacement& r, std::vector<u8>& rgba) {
+     const File& f = files_[r.file];
+     std::string error;
+     const auto t0 = std::chrono::steady_clock::now();
+-    const bool ok = ReadFile(f.path, f.ktx2, f.format, f.flip, f.file_width, f.file_height, rgba, error, f.half);
++    const bool ok = f.archive != nullptr ? ReadArchive(*f.archive, *f.entry, f.format, rgba, error)
++                                         : ReadFile(f.path, f.ktx2, f.format, f.flip, f.file_width, f.file_height, rgba, error, f.half);
+     ++sync_reads_;
+     sync_ms_ += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+     if (!ok) {
+--- a/native/src/gpu/native/hd_textures.h
++++ b/native/src/gpu/native/hd_textures.h
+@@ -8,6 +8,14 @@
+ // of the decoded texture, or the new one of its bytes when the pack's pack.json says use_new_hash), taken once for each
+ // content the texture cache sees, and a texture the pack has gets an image of the pack file's size with its pixels.
+ //
++// An archive (S7-06j) is the other way a pack comes: the single file mh4n_hdpack writes (hdpack/archive.h; BC7 images with their
++// mip levels and an index by hash), converted once on the PC, at half the pack's size and with a cap on the longest side
++// (mh4n_hdpack --scale half --max-size N). A file with the extension .hdpk in the packs' folder or in a folder directly under it is
++// one, and so is the root itself when MH4N_TEXTURE_PACKS (or the app) names a file. Its colour entries are read by the
++// loader's threads as the PNGs are (level 0 only: the images have one level, see below), drawn as BC7 where the device samples
++// it, else decoded to upright RGBA8; entries in other block formats and normal maps are left out. An archive's texture wins over a
++// loose file of the same hash, and a root with archives only scans no folder. The log has one line for each archive.
++//
+ // Only PNG and KTX2 colour maps are drawn (most packs are PNG; DDS and KTX files, normal maps and mip files are counted in
+ // the log and left out). A .ktx2 (1.0.2, S9b: ktx2.h) wins over the .png of the same map: Basis Universal's ETC1S and
+ // UASTC and files of RGBA8 or BC7, drawn as BC7 where the device samples it and the file's rows run bottom-up, else as
+@@ -55,6 +63,7 @@
+ 
+ #include "gpu/native/ktx2.h"
+ #include "gpu/texture/formats.h"
++#include "hdpack/archive.h"
+ #include "mh4n/types.h"
+ 
+ namespace mh4n::gpu::native {
+@@ -115,6 +124,21 @@ public:
+     u64 image_bytes() const { return image_bytes_; }
+     u64 replaced() const { return replaced_; }
+ 
++    // What the archives read by Load hold (S7-06j; the log's summary line says the same)
++    struct ArchiveStats {
++        u32 archives = 0;     // files read
++        u64 entries = 0;      // colour entries taken (drawn)
++        u64 bc7 = 0, rgba8 = 0;  // of them, by format
++        u64 other = 0;        // colour entries in a format the renderer does not draw (BC1, BC3, BC5)
++        u64 normal = 0;       // normal-map entries (not drawn)
++        u64 duplicate = 0;    // entries of a hash an earlier archive had
++        u64 image_bytes = 0;  // what the images take on this device (BC7 blocks, or RGBA8 where the device has no BC7)
++        u64 file_bytes = 0;   // the archives' sizes
++    };
++    const ArchiveStats& archive_stats() const { return archive_stats_; }
++    // The folders of loose files Load scanned with ScanPack (none when the root holds only archives)
++    u32 folders_scanned() const { return folders_scanned_; }
++
+ private:
+     struct File {
+         std::string path;
+@@ -123,6 +147,8 @@ private:
+         bool sized = false;    // (Sized: its header read)
+         bool half = false;     // drawn at half its size (MH4N_HD_SCALE=half: width and height below are the halves)
+         bool ktx2 = false;     // a .ktx2 (ktx2.h)
++        const hdpack::ArchiveReader* archive = nullptr;  // an entry of an archive (path is the archive's): its level 0 is read
++        const hdpack::ArchiveEntry* entry = nullptr;     // (already sized: Load knew its width, height and format)
+         HdFormat format = HdFormat::Rgba8;  // what its texture gets (a KTX2's: Ktx2Target, when Sized)
+         u32 width = 0, height = 0;          // the image's size
+         u32 file_width = 0, file_height = 0;  // the PNG's own (its header)
+@@ -138,6 +164,9 @@ private:
+     // A file's size from its PNG header, read the first time its texture is found (false: unreadable); with
+     // MH4N_HD_SCALE=half, halved when that is still twice the game's texture (`game_width` x `game_height`) or more
+     bool Sized(File& f, u32 game_width, u32 game_height);
++    // One archive of mh4n_hdpack (hdpack/archive.h): its colour entries BC7 and RGBA8 become files (false: not an archive this
++    // port reads, logged). Returns how many it took through `taken`.
++    bool LoadArchive(const std::string& path, u64& taken);
+ 
+     std::unique_ptr<Loader> loader_;  // made by the first TakePixels
+     bool sync_ = false;               // (Load's `sync`, or MH4N_HD_SYNC=1)
+@@ -145,6 +174,9 @@ private:
+     bool bc7_ = false;                // (Load's `bc7`)
+     u64 ktx2_bc7_ = 0, ktx2_rgba8_ = 0;  // the KTX2 files sized so far, by what their textures get
+     u64 halved_ = 0;                  // the files drawn at half their size
++    ArchiveStats archive_stats_;
++    u32 folders_scanned_ = 0;
++    std::vector<std::unique_ptr<hdpack::ArchiveReader>> archives_;  // (an entry of a File points into its reader's index)
+     std::vector<File> files_;
+     std::unordered_map<u64, u32> by_hash_[2];  // old hash, new hash -> file
+     std::unordered_map<u64, Answer> answers_;  // by content hash (and size, format)
+--- a/native/src/gpu/native/ktx2.cpp
++++ b/native/src/gpu/native/ktx2.cpp
+@@ -199,14 +199,22 @@ bool ReadKtx2(const std::string& path, HdFormat target, u32 width, u32 height, s
+         out = std::move(level);
+         return true;
+     }
+-    out.assign(u64{width} * height * 4, 0);  // (each block decoded: no BC7 on this device, or rows top-down)
++    // (each block decoded: no BC7 on this device, or rows top-down)
++    if (!DecodeBc7Blocks(level.data(), width, height, out)) {
++        error = "a BC7 block could not be decoded";
++        return false;
++    }
++    if (info.bottom_up) TurnOver(out, height, std::size_t{width} * 4);
++    return true;
++}
++
++bool DecodeBc7Blocks(const u8* blocks, u32 width, u32 height, std::vector<u8>& out) {
++    const u32 bw = (width + 3) / 4, bh = (height + 3) / 4;
++    out.assign(u64{width} * height * 4, 0);
+     for (u32 by = 0; by < bh; ++by) {
+         for (u32 bx = 0; bx < bw; ++bx) {
+             basist::color_rgba px[16];
+-            if (!basist::bc7u::unpack_bc7(level.data() + (u64{by} * bw + bx) * 16, px)) {
+-                error = "a BC7 block could not be decoded";
+-                return false;
+-            }
++            if (!basist::bc7u::unpack_bc7(blocks + (u64{by} * bw + bx) * 16, px)) return false;
+             for (u32 y = 0; y < 4 && by * 4 + y < height; ++y) {
+                 for (u32 x = 0; x < 4 && bx * 4 + x < width; ++x) {
+                     std::memcpy(out.data() + ((u64{by} * 4 + y) * width + bx * 4 + x) * 4, &px[y * 4 + x], 4);
+@@ -214,7 +222,6 @@ bool ReadKtx2(const std::string& path, HdFormat target, u32 width, u32 height, s
+             }
+         }
+     }
+-    if (info.bottom_up) TurnOver(out, height, std::size_t{width} * 4);
+     return true;
+ }
+ 
+--- a/native/src/gpu/native/ktx2.h
++++ b/native/src/gpu/native/ktx2.h
+@@ -42,6 +42,11 @@ HdFormat Ktx2Target(const Ktx2Info& info, bool bc7);
+ // their rows bottom-up (the image's order). False, with `error`, when it can't be read or its size changed.
+ bool ReadKtx2(const std::string& path, HdFormat target, u32 width, u32 height, std::vector<u8>& out, std::string& error);
+ 
++// BC7 blocks (ceil(w/4) x ceil(h/4) of them, 16 bytes each) decoded to RGBA8, `width` x `height`, the rows in the order the blocks
++// have (S7-06j: an archive's blocks run bottom-up like the image's, so the caller turns the rows over for an upright image). False
++// when a block can't be decoded.
++bool DecodeBc7Blocks(const u8* blocks, u32 width, u32 height, std::vector<u8>& out);
++
+ // The bytes of an image of `format`
+ inline u64 HdBytes(HdFormat format, u32 width, u32 height) {
+     return format == HdFormat::Bc7 ? u64{(width + 3) / 4} * ((height + 3) / 4) * 16 : u64{width} * height * 4;
+--- a/native/tests/hd_textures_test.cpp
++++ b/native/tests/hd_textures_test.cpp
+@@ -10,8 +10,14 @@
+ #include <doctest/doctest.h>
+ #include <lodepng.h>
+ 
++#include <chrono>
++#include <fstream>
++#include <thread>
++
+ #include "gpu/native/hd_textures.h"
+ #include "gpu/texture/hash.h"
++#include "hdpack/archive.h"
++#include "hdpack/bc7.h"
+ 
+ using namespace mh4n;
+ using namespace mh4n::gpu;
+@@ -118,3 +124,280 @@ TEST_CASE("HD textures: full size by default, half with MH4N_HD_SCALE=half for f
+     std::error_code ec;
+     fs::remove_all(dir, ec);
+ }
++
++// ---- the archive of tools mh4n_hdpack (S7-06j): BC7 + mip levels + an index by hash, in one file ----
++
++namespace {
++
++struct Game {
++    std::vector<u8> data;
++    u32 w = 0, h = 0;
++    u64 old_hash = 0, new_hash = 0;
++};
++Game MakeGame(u32 w, u32 h, u8 seed) {
++    Game g;
++    g.w = w, g.h = h;
++    g.data.resize(static_cast<std::size_t>(w) * h * 4);
++    for (std::size_t i = 0; i < g.data.size(); ++i) g.data[i] = static_cast<u8>(seed + i * 7);
++    const auto hashes = texture::ComputeCustomHashes(g.data.data(), g.data.size(), w, h, texture::Format::RGBA8);
++    REQUIRE(hashes.has_value());
++    g.old_hash = hashes->old_hash, g.new_hash = hashes->new_hash;
++    return g;
++}
++
++// `w` x `h` RGBA8 in the archive's order (rows bottom-up): the first half of the rows `first`, the rest `second`
++std::vector<u8> TwoRows(u32 w, u32 h, std::array<u8, 4> first, std::array<u8, 4> second) {
++    std::vector<u8> px(static_cast<std::size_t>(w) * h * 4);
++    for (u32 y = 0; y < h; ++y) {
++        for (u32 x = 0; x < w; ++x) {
++            const std::array<u8, 4>& c = y < h / 2 ? first : second;
++            std::copy(c.begin(), c.end(), px.begin() + (static_cast<std::size_t>(y) * w + x) * 4);
++        }
++    }
++    return px;
++}
++
++std::vector<u8> Bc7Of(const std::vector<u8>& rgba, u32 w, u32 h) {
++    hdpack::Bc7Quality quality;
++    REQUIRE(hdpack::ParseBc7Quality("normal", quality));
++    std::vector<u8> blocks(std::size_t{(w + 3) / 4} * ((h + 3) / 4) * 16);
++    hdpack::EncodeBc7(rgba.data(), w, h, quality, blocks.data());
++    return blocks;
++}
++
++struct ArcEntry {
++    u64 hash = 0;
++    u32 w = 8, h = 8;
++    hdpack::PixelFormat format = hdpack::PixelFormat::BC7;
++    hdpack::MapType type = hdpack::MapType::Color;
++    std::vector<u8> blob;
++};
++
++// Writes an archive with the writer the tool uses
++void WriteArchive(const fs::path& path, bool new_hash, const std::vector<ArcEntry>& entries) {
++    hdpack::ArchiveWriter writer;
++    std::string error;
++    REQUIRE_MESSAGE(writer.Begin(path.string(), new_hash, 0, error), error);
++    std::vector<hdpack::ArchiveEntry> index;
++    for (const ArcEntry& e : entries) {
++        const std::optional<u64> at = writer.Append(e.blob.data(), e.blob.size(), error);
++        REQUIRE_MESSAGE(at.has_value(), error);
++        hdpack::ArchiveEntry a;
++        a.hash = e.hash, a.offset = *at, a.size = e.blob.size(), a.width = e.w, a.height = e.h;
++        a.type = e.type, a.format = e.format, a.mip_count = 1;
++        index.push_back(a);
++    }
++    REQUIRE_MESSAGE(writer.Finish(index, error), error);
++}
++
++constexpr std::array<u8, 4> kRed{255, 0, 0, 255}, kBlue{0, 0, 255, 255}, kGreen{0, 255, 0, 255};
++
++// the pixels `r` gives, taken (the frame waits for them: sync)
++std::vector<u8> TakeNow(native::HdTextures& hd, const native::HdTextures::Replacement& r) {
++    std::vector<u8> out;
++    REQUIRE(hd.TakePixels(r, out) == native::HdTextures::Take::Ready);
++    return out;
++}
++
++}  // namespace
++
++TEST_CASE("HD archive: in the packs' folder, drawn as BC7 where the device samples it, else decoded to upright RGBA8") {
++    const fs::path dir = FreshDir("mh4n_hd_archive_test_a");
++    const Game game = MakeGame(8, 8, 1);
++    // (the archive's rows run bottom-up: its first rows are the image's bottom)
++    const std::vector<u8> picture = TwoRows(8, 8, kRed, kBlue);
++    const std::vector<u8> blocks = Bc7Of(picture, 8, 8);
++    WriteArchive(dir / "mh4u.hdpk", false, {ArcEntry{game.old_hash, 8, 8, hdpack::PixelFormat::BC7, hdpack::MapType::Color, blocks}});
++
++    {  // BC7 where the device has it: the blocks as the archive holds them
++        native::HdTextures hd;
++        hd.Load(dir.string(), /*sync=*/true, /*bc7=*/true);
++        REQUIRE(hd.active());
++        CHECK(hd.archive_stats().archives == 1);
++        CHECK(hd.archive_stats().entries == 1);
++        CHECK(hd.archive_stats().bc7 == 1);
++        CHECK(hd.archive_stats().image_bytes == blocks.size());
++        const auto* r = hd.Find(1, game.data.data(), game.data.size(), game.w, game.h, texture::Format::RGBA8);
++        REQUIRE(r != nullptr);
++        CHECK(r->width == 8);
++        CHECK(r->height == 8);
++        CHECK(r->format == native::HdFormat::Bc7);
++        CHECK(r->bytes() == blocks.size());
++        CHECK(TakeNow(hd, *r) == blocks);
++    }
++    {  // no BC7: RGBA8, upright (the image's top row first: the archive's last rows, blue)
++        native::HdTextures hd;
++        hd.Load(dir.string(), /*sync=*/true, /*bc7=*/false);
++        REQUIRE(hd.active());
++        CHECK(hd.archive_stats().image_bytes == 8u * 8 * 4);
++        const auto* r = hd.Find(1, game.data.data(), game.data.size(), game.w, game.h, texture::Format::RGBA8);
++        REQUIRE(r != nullptr);
++        CHECK(r->format == native::HdFormat::Rgba8);
++        CHECK(r->bytes() == 8u * 8 * 4);
++        const std::vector<u8> rgba = TakeNow(hd, *r);
++        REQUIRE(rgba.size() == 8u * 8 * 4);
++        for (u32 y = 0; y < 8; ++y) {
++            const std::array<u8, 4>& want = y < 4 ? kBlue : kRed;
++            for (u32 x = 0; x < 8; ++x) {
++                for (int c = 0; c < 4; ++c) REQUIRE(std::abs(int{rgba[(y * 8 + x) * 4 + c]} - int{want[c]}) <= 2);  // (BC7 is lossy)
++            }
++        }
++    }
++    std::error_code ec;
++    fs::remove_all(dir, ec);
++}
++
++TEST_CASE("HD archive: the root may be the archive itself, and a root with only archives scans no folder") {
++    const fs::path dir = FreshDir("mh4n_hd_archive_test_b");
++    const Game game = MakeGame(8, 8, 2);
++    const std::vector<u8> blocks = Bc7Of(TwoRows(8, 8, kGreen, kRed), 8, 8);
++    fs::remove_all(dir / "pack");  // (no pack folder at all)
++    WriteArchive(dir / "only.hdpk", false, {ArcEntry{game.old_hash, 8, 8, hdpack::PixelFormat::BC7, hdpack::MapType::Color, blocks}});
++    {
++        native::HdTextures hd;
++        hd.Load(dir.string(), true, true);
++        REQUIRE(hd.active());
++        CHECK(hd.folders_scanned() == 0);
++        CHECK(hd.Find(1, game.data.data(), game.data.size(), game.w, game.h, texture::Format::RGBA8) != nullptr);
++    }
++    {  // MH4N_TEXTURE_PACKS pointing at the file
++        native::HdTextures hd;
++        hd.Load((dir / "only.hdpk").string(), true, true);
++        REQUIRE(hd.active());
++        CHECK(hd.folders_scanned() == 0);
++        CHECK(hd.archive_stats().entries == 1);
++        CHECK(hd.Find(1, game.data.data(), game.data.size(), game.w, game.h, texture::Format::RGBA8) != nullptr);
++    }
++    std::error_code ec;
++    fs::remove_all(dir, ec);
++}
++
++TEST_CASE("HD archive: it wins over a loose file of the same hash, and loose files of other hashes still draw") {
++    const fs::path dir = FreshDir("mh4n_hd_archive_test_c");
++    const fs::path pack = dir / "pack";
++    // two game textures with a loose 4x file each (16x16 and 16x16), the archive has the first one only
++    const Case a = Make(pack, 8, 8, 3, 4, [](u32, u32) { return std::array<u8, 4>{1, 2, 3, 255}; });
++    const Case b = Make(pack, 8, 8, 4, 4, [](u32, u32) { return std::array<u8, 4>{4, 5, 6, 255}; });
++    const auto ha = texture::ComputeCustomHashes(a.data.data(), a.data.size(), a.w, a.h, texture::Format::RGBA8);
++    REQUIRE(ha.has_value());
++    const std::vector<u8> blocks = Bc7Of(TwoRows(8, 8, kRed, kRed), 8, 8);
++    WriteArchive(dir / "first.hdpk", false, {ArcEntry{ha->old_hash, 8, 8, hdpack::PixelFormat::BC7, hdpack::MapType::Color, blocks}});
++
++    native::HdTextures hd;
++    hd.Load(dir.string(), true, true);
++    REQUIRE(hd.active());
++    CHECK(hd.folders_scanned() == 1);
++    const auto* ra = hd.Find(1, a.data.data(), a.data.size(), a.w, a.h, texture::Format::RGBA8);
++    REQUIRE(ra != nullptr);
++    CHECK(ra->width == 8);  // the archive's (the loose file is 32x32)
++    CHECK(ra->format == native::HdFormat::Bc7);
++    const auto* rb = hd.Find(2, b.data.data(), b.data.size(), b.w, b.h, texture::Format::RGBA8);
++    REQUIRE(rb != nullptr);
++    CHECK(rb->width == 32);  // the loose one
++    CHECK(rb->format == native::HdFormat::Rgba8);
++    std::error_code ec;
++    fs::remove_all(dir, ec);
++}
++
++TEST_CASE("HD archive: the new-hash flag, what is left out, and an RGBA8 entry") {
++    const fs::path dir = FreshDir("mh4n_hd_archive_test_d");
++    const Game g1 = MakeGame(8, 8, 5), g2 = MakeGame(8, 8, 6), g3 = MakeGame(8, 8, 7), g4 = MakeGame(8, 8, 8);
++    const std::vector<u8> blocks = Bc7Of(TwoRows(8, 8, kRed, kBlue), 8, 8);
++    const std::vector<u8> rgba = TwoRows(8, 8, kRed, kBlue);  // (an RGBA8 entry is in the archive's order too)
++    WriteArchive(dir / "new.hdpk", /*new_hash=*/true,
++                 {ArcEntry{g1.new_hash, 8, 8, hdpack::PixelFormat::BC7, hdpack::MapType::Color, blocks},
++                  ArcEntry{g2.new_hash, 8, 8, hdpack::PixelFormat::BC1, hdpack::MapType::Color, std::vector<u8>(32, 0)},
++                  ArcEntry{g3.new_hash, 8, 8, hdpack::PixelFormat::BC7, hdpack::MapType::Normal, blocks},
++                  ArcEntry{g4.new_hash, 8, 8, hdpack::PixelFormat::RGBA8, hdpack::MapType::Color, rgba}});
++    native::HdTextures hd;
++    hd.Load(dir.string(), true, true);
++    REQUIRE(hd.active());
++    const auto& st = hd.archive_stats();
++    CHECK(st.entries == 2);   // g1 (BC7) and g4 (RGBA8)
++    CHECK(st.bc7 == 1);
++    CHECK(st.rgba8 == 1);
++    CHECK(st.other == 1);     // g2: BC1
++    CHECK(st.normal == 1);    // g3
++    CHECK(st.image_bytes == blocks.size() + 8u * 8 * 4);
++    CHECK(hd.Find(1, g1.data.data(), g1.data.size(), 8, 8, texture::Format::RGBA8) != nullptr);   // (by the new hash)
++    CHECK(hd.Find(2, g2.data.data(), g2.data.size(), 8, 8, texture::Format::RGBA8) == nullptr);
++    CHECK(hd.Find(3, g3.data.data(), g3.data.size(), 8, 8, texture::Format::RGBA8) == nullptr);
++    const auto* r4 = hd.Find(4, g4.data.data(), g4.data.size(), 8, 8, texture::Format::RGBA8);
++    REQUIRE(r4 != nullptr);
++    CHECK(r4->format == native::HdFormat::Rgba8);
++    const std::vector<u8> px = TakeNow(hd, *r4);
++    REQUIRE(px.size() == 8u * 8 * 4);
++    CHECK(px[0] == 0);       // upright: the archive's last rows (blue) first
++    CHECK(px[2] == 255);
++    CHECK(px[(7 * 8) * 4] == 255);  // and its first rows (red) last
++    CHECK(px[(7 * 8) * 4 + 2] == 0);
++    std::error_code ec;
++    fs::remove_all(dir, ec);
++}
++
++TEST_CASE("HD archive: a file that is not an archive, or is cut short, is refused and nothing else breaks") {
++    const fs::path dir = FreshDir("mh4n_hd_archive_test_e");
++    const Game game = MakeGame(8, 8, 9);
++    {
++        std::ofstream f(dir / "junk.hdpk", std::ios::binary);
++        f << "this is not an archive of the HD pack";
++    }
++    const std::vector<u8> blocks = Bc7Of(TwoRows(8, 8, kRed, kBlue), 8, 8);
++    WriteArchive(dir / "good.hdpk", false, {ArcEntry{game.old_hash, 8, 8, hdpack::PixelFormat::BC7, hdpack::MapType::Color, blocks}});
++    {  // a cut copy of the good one
++        std::ifstream in(dir / "good.hdpk", std::ios::binary);
++        std::vector<char> bytes((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
++        std::ofstream out(dir / "cut.hdpk", std::ios::binary);
++        out.write(bytes.data(), static_cast<std::streamsize>(bytes.size() - 7));
++    }
++    native::HdTextures hd;
++    hd.Load(dir.string(), true, true);
++    REQUIRE(hd.active());
++    CHECK(hd.archive_stats().archives == 1);  // only good.hdpk
++    CHECK(hd.Find(1, game.data.data(), game.data.size(), 8, 8, texture::Format::RGBA8) != nullptr);
++
++    native::HdTextures only_junk;
++    only_junk.Load((dir / "junk.hdpk").string(), true, true);
++    CHECK_FALSE(only_junk.active());
++    std::error_code ec;
++    fs::remove_all(dir, ec);
++}
++
++TEST_CASE("HD archive: the pixels come from the loader's threads, and an archive that went away is refused when read") {
++    const fs::path dir = FreshDir("mh4n_hd_archive_test_f");
++    const Game game = MakeGame(8, 8, 10);
++    const std::vector<u8> blocks = Bc7Of(TwoRows(8, 8, kBlue, kGreen), 8, 8);
++    WriteArchive(dir / "t.hdpk", false, {ArcEntry{game.old_hash, 8, 8, hdpack::PixelFormat::BC7, hdpack::MapType::Color, blocks}});
++    SetEnv("MH4N_HD_SYNC", "0");
++    {
++        native::HdTextures hd;
++        hd.Load(dir.string(), /*sync=*/false, true);
++        REQUIRE(hd.active());
++        const auto* r = hd.Find(1, game.data.data(), game.data.size(), 8, 8, texture::Format::RGBA8);
++        REQUIRE(r != nullptr);
++        std::vector<u8> out;
++        native::HdTextures::Take t = native::HdTextures::Take::Pending;
++        for (int i = 0; i < 500 && t == native::HdTextures::Take::Pending; ++i) {
++            t = hd.TakePixels(*r, out);
++            if (t == native::HdTextures::Take::Pending) std::this_thread::sleep_for(std::chrono::milliseconds(10));
++        }
++        REQUIRE(t == native::HdTextures::Take::Ready);
++        CHECK(out == blocks);
++        CHECK(hd.LoaderStats().find("1 files decoded") != std::string::npos);
++    }
++    SetEnv("MH4N_HD_SYNC", nullptr);
++    {  // the file is gone once it is open: the read fails and the texture is refused (the game's own from then on)
++        native::HdTextures hd;
++        hd.Load(dir.string(), true, true);
++        const auto* r = hd.Find(1, game.data.data(), game.data.size(), 8, 8, texture::Format::RGBA8);
++        REQUIRE(r != nullptr);
++        std::error_code ec;
++        fs::remove(dir / "t.hdpk", ec);
++        std::vector<u8> out;
++        CHECK(hd.TakePixels(*r, out) == native::HdTextures::Take::Failed);
++        hd.Refuse(*r);
++        CHECK(hd.Find(1, game.data.data(), game.data.size(), 8, 8, texture::Format::RGBA8) == nullptr);
++    }
++    std::error_code ec;
++    fs::remove_all(dir, ec);
++}

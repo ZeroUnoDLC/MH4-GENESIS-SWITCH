@@ -1,0 +1,430 @@
+S7-06j / 0086 (new in this folder; applies after 0085): `mh4n_hdpack` can shrink what it converts: `--scale half` halves every image that is at least four times the game's texture, and `--max-size N` (default 2048) keeps the longest side of every image at N or less. Both are applied before the BC7 encoding and the mip chain, so the archive's blobs hold the smaller image with its own chain.
+What. native/src/hdpack/mips.{h,cpp}: `Downsample2x(rgba, w, h, alpha_weighted)` is the step BuildMipChain already did for each level (the mean of 2x2 pixels, the last row or column repeated at odd sizes, colour weighted by alpha for colour maps), taken out as a function; BuildMipChain now calls it, so a level 1 and a halved image are the same bytes. convert.{h,cpp}: `ConvertOptions::scale_half` and `max_size` (0: no cap), and `PlannedHalvings(w, h, game_w, game_h, scale_half, max_size)` (pure): with scale_half, one halving when both sides are even and at least four times the game's texture each way (the rule of hd_textures.cpp's MH4N_HD_SCALE=half: the half stays twice the game's texture, a pack's 2x files stay whole), where the game's texture size is the `<w>x<h>` of the pack file's name (`tex1_<w>x<h>_...`; a name that does not say it: not halved); then halvings while the longest side is over max_size (a side never goes under 1). ConvertFile applies them to an RGBA8 image (a block-compressed DDS is kept as it is: it cannot be shrunk without decoding it) and records the size it ended with, so the index's width, height and mip count are the smaller image's. The journal's fingerprint now includes both settings: work left by a run with another scale or cap is not reused. tool.{h,cpp}: `--scale full|half` (default full) and `--max-size N` (default 2048; 0 none); a bad value exits with status 2.
+How to turn it off. `--scale full --max-size 0` converts every image at the pack's own size, as before this patch (the default cap of 2048 is the only change to an old command line: an image over 2048 on a side is halved).
+Why. The community pack matches the game (about 89% of the live images replaced) and is almost all 4x the game's texture: 4.47 Gpx in 31,141 textures, one UI texture at 8192x8192. Full-size BC7 with mips is 5.6 GB (over FAT32's 4 GB file limit too); at half size about 1.4 GB. Director's choice (option A1): convert once on the PC at half size with a per-texture cap, and draw it at the console's 3x internal resolution.
+Verified (PC, doctest, clang 19 + libc++): 5 new cases of hdpack_test written first against a stub (Downsample2x returned nothing, PlannedHalvings returned 0, the options did not exist): 3 cases failed (31 assertions; the conversion case crashed, so 2 more were skipped); with the implementation 21 of 21 cases (978 assertions): Downsample2x equals BuildMipChain's level 1 at 16x8, 13x7, 2x2 and 5x1 with and without alpha weighting; the plan for 13 cases of sizes (4x, 2x, odd, one side only, no game size, cap alone, half then cap, a side of 1, no cap); a converted pack of four files (4x, 2x, 1x and 16x the game's texture) gives 16x8, 16x8, 32x32 and 32x32 with half and a cap of 32 and the BC7 blocks of level 0 within 4/255 of the downsampled pixels; a run interrupted with one scale is not taken over by a run with another scale or cap; the tool's `--scale`, `--max-size`, the default cap of 2048 (a 4096x4 file becomes 2048x2) and the exit status 2 for bad values. The conversion of the real pack is reported in the experiment log, not here (the pack is private).
+NOT verified: the console (the tool runs on the PC only); a DDS with mip levels is not shrunk (the pack in use has none that the tool takes: its pack.json is absent, so Azahar's legacy defaults skip DDS).
+Section 7: mips.{h,cpp}, convert.{h,cpp}, tool.{h,cpp} and hdpack_test.cpp are the hdpack module of 4u-native (N2-17), khorne-hub's: this patch changes them, as its Section 7 line says. The tree built from this folder is a MODIFIED version of khorne-hub's material, under GPL-3.0-or-later with the additional terms of section 7 (ADDITIONAL-TERMS in this folder): it is not the official version and it is not made or endorsed by khorne-hub. Checklist: README.md.
+--- a/native/src/hdpack/convert.cpp
++++ b/native/src/hdpack/convert.cpp
+@@ -45,10 +45,11 @@ struct Record {
+ constexpr char kJournalMagic[8] = {'M', 'H', '4', 'H', 'D', 'J', '0', '1'};
+ constexpr std::size_t kJournalHeader = 12;
+ 
+-u32 Fingerprint(const PackOptions& options, const Bc7Quality& quality) {
+-    const std::string text = fmt::format("v1 new={} flip={} uber={} parts={}", options.use_new_hash,
++u32 Fingerprint(const PackOptions& options, const Bc7Quality& quality, bool scale_half, u32 max_size) {
++    // (the scale and the cap change what a blob holds: work done with other ones is not taken over)
++    const std::string text = fmt::format("v1 new={} flip={} uber={} parts={} half={} cap={}", options.use_new_hash,
+                                          options.flip_png_files, quality.uber_level,
+-                                         quality.max_partitions);
++                                         quality.max_partitions, scale_half, max_size);
+     return Crc32(text.data(), text.size());
+ }
+ 
+@@ -138,8 +139,15 @@ bool ReadWhole(const fs::path& path, std::vector<u8>& out) {
+     return true;
+ }
+ 
++// The width and height of the game's own texture, from the pack file's name (0 x 0 when it does not say)
++std::pair<u32, u32> GameSizeOf(const std::string& path) {
++    const std::size_t slash = path.find_last_of('/');
++    const std::optional<TextureStem> stem = ParseTextureStem(slash == std::string::npos ? path : path.substr(slash + 1));
++    return stem ? std::pair<u32, u32>{stem->width, stem->height} : std::pair<u32, u32>{0, 0};
++}
++
+ Converted ConvertFile(const std::string& dir, const PackFile& file, const PackOptions& options,
+-                      const Bc7Quality& quality) {
++                      const Bc7Quality& quality, bool scale_half, u32 max_size) {
+     Converted result;
+     Record& r = result.record;
+     r.path = file.path;
+@@ -173,6 +181,15 @@ Converted ConvertFile(const std::string& dir, const PackFile& file, const PackOp
+     bytes.clear();
+     bytes.shrink_to_fit();
+ 
++    if (image.format == PixelFormat::RGBA8) {
++        // (a block-compressed DDS is kept as it is: there is no way to shrink it without decoding it)
++        const auto [game_width, game_height] = GameSizeOf(file.path);
++        for (u32 n = PlannedHalvings(image.width, image.height, game_width, game_height, scale_half, max_size); n > 0; --n) {
++            image.levels[0] = Downsample2x(image.levels[0].data(), image.width, image.height, file.type == MapType::Color);
++            image.width = std::max(1u, image.width >> 1);
++            image.height = std::max(1u, image.height >> 1);
++        }
++    }
+     r.width = image.width;
+     r.height = image.height;
+     if (image.format == PixelFormat::RGBA8) {
+@@ -204,6 +221,22 @@ Converted ConvertFile(const std::string& dir, const PackFile& file, const PackOp
+ 
+ } // namespace
+ 
++u32 PlannedHalvings(u32 width, u32 height, u32 game_width, u32 game_height, bool scale_half, u32 max_size) {
++    u32 n = 0;
++    // (hd_textures.cpp's MH4N_HD_SCALE=half rule: even sides, and a file at least four times the game's texture each way, so
++    // that its half is still twice it; a pack's 2x files stay whole)
++    if (scale_half && game_width > 0 && game_height > 0 && width % 2 == 0 && height % 2 == 0 &&
++        width >= 4 * game_width && height >= 4 * game_height) {
++        width /= 2, height /= 2, n = 1;
++    }
++    while (max_size > 0 && std::max(width, height) > max_size && (width > 1 || height > 1)) {
++        width = std::max(1u, width >> 1);
++        height = std::max(1u, height >> 1);
++        ++n;
++    }
++    return n;
++}
++
+ ConvertResult Convert(const ConvertOptions& options) {
+     ConvertResult result;
+     using Clock = std::chrono::steady_clock;
+@@ -241,7 +274,7 @@ ConvertResult Convert(const ConvertOptions& options) {
+ 
+     const std::string part_path = options.out_path + ".part";
+     const std::string journal_path = options.out_path + ".journal";
+-    const u32 fingerprint = Fingerprint(pack.options, options.quality);
++    const u32 fingerprint = Fingerprint(pack.options, options.quality, options.scale_half, options.max_size);
+ 
+     // Take over what an earlier run finished.
+     std::map<std::string, Record> records;
+@@ -346,7 +379,7 @@ ConvertResult Convert(const ConvertOptions& options) {
+             }
+             Converted converted = ConvertFile(options.pack_dir,
+                                               pack.files[static_cast<std::size_t>(pending[i])],
+-                                              pack.options, options.quality);
++                                              pack.options, options.quality, options.scale_half, options.max_size);
+             std::unique_lock lock(mutex);
+             space_free.wait(lock, [&] { return queue.size() < queue_limit || stop.load(); });
+             if (stop.load()) {
+--- a/native/src/hdpack/convert.h
++++ b/native/src/hdpack/convert.h
+@@ -34,6 +34,8 @@ struct ConvertOptions {
+     u32 threads = 0; // 0: the number of hardware threads
+     Bc7Quality quality;
+     bool restart = false; // ignore the partial work of an earlier run
++    bool scale_half = false; // halve each image four or more times the game's texture (see PlannedHalvings)
++    u32 max_size = 0;        // the longest side an image may keep, halving until it fits; 0: no limit
+     // Polled between files; true stops the run (the partial work is kept).
+     std::function<bool()> cancel;
+     // Called from the calling thread after a file is written, at most once a second and after
+@@ -54,6 +56,10 @@ struct ConvertResult {
+     std::vector<std::string> failures; // "path: reason", at most the first 50
+ };
+ 
++// How many times an image of `width` x `height` is halved before it is encoded. `game_width` x `game_height` is the
++// size of the game's own texture (the pack file's name says it; 0 when it does not).
++u32 PlannedHalvings(u32 width, u32 height, u32 game_width, u32 game_height, bool scale_half, u32 max_size);
++
+ ConvertResult Convert(const ConvertOptions& options);
+ 
+ } // namespace mh4n::hdpack
+--- a/native/src/hdpack/mips.cpp
++++ b/native/src/hdpack/mips.cpp
+@@ -6,6 +6,39 @@
+ 
+ namespace mh4n::hdpack {
+ 
++std::vector<u8> Downsample2x(const u8* src, u32 w, u32 h, bool alpha_weighted) {
++    const u32 nw = std::max(1u, w >> 1);
++    const u32 nh = std::max(1u, h >> 1);
++    std::vector<u8> dst(static_cast<std::size_t>(nw) * nh * 4);
++    for (u32 y = 0; y < nh; ++y) {
++        const u32 y0 = std::min(2 * y, h - 1);
++        const u32 y1 = std::min(2 * y + 1, h - 1);
++        for (u32 x = 0; x < nw; ++x) {
++            const u32 x0 = std::min(2 * x, w - 1);
++            const u32 x1 = std::min(2 * x + 1, w - 1);
++            const u8* p[4] = {&src[(static_cast<std::size_t>(y0) * w + x0) * 4],
++                              &src[(static_cast<std::size_t>(y0) * w + x1) * 4],
++                              &src[(static_cast<std::size_t>(y1) * w + x0) * 4],
++                              &src[(static_cast<std::size_t>(y1) * w + x1) * 4]};
++            u8* out = &dst[(static_cast<std::size_t>(y) * nw + x) * 4];
++            const u32 alpha_sum = p[0][3] + p[1][3] + p[2][3] + p[3][3];
++            out[3] = static_cast<u8>((alpha_sum + 2) / 4);
++            for (int c = 0; c < 3; ++c) {
++                if (alpha_weighted && alpha_sum > 0) {
++                    u32 sum = 0;
++                    for (const u8* q : p) {
++                        sum += static_cast<u32>(q[c]) * q[3];
++                    }
++                    out[c] = static_cast<u8>((sum + alpha_sum / 2) / alpha_sum);
++                } else {
++                    out[c] = static_cast<u8>((p[0][c] + p[1][c] + p[2][c] + p[3][c] + 2) / 4);
++                }
++            }
++        }
++    }
++    return dst;
++}
++
+ std::vector<std::vector<u8>> BuildMipChain(const u8* rgba, u32 width, u32 height,
+                                            bool alpha_weighted) {
+     std::vector<std::vector<u8>> chain;
+@@ -13,39 +46,9 @@ std::vector<std::vector<u8>> BuildMipChain(const u8* rgba, u32 width, u32 height
+     u32 w = width;
+     u32 h = height;
+     while (w > 1 || h > 1) {
+-        const u32 nw = std::max(1u, w >> 1);
+-        const u32 nh = std::max(1u, h >> 1);
+-        const std::vector<u8>& src = chain.back();
+-        std::vector<u8> dst(static_cast<std::size_t>(nw) * nh * 4);
+-        for (u32 y = 0; y < nh; ++y) {
+-            const u32 y0 = std::min(2 * y, h - 1);
+-            const u32 y1 = std::min(2 * y + 1, h - 1);
+-            for (u32 x = 0; x < nw; ++x) {
+-                const u32 x0 = std::min(2 * x, w - 1);
+-                const u32 x1 = std::min(2 * x + 1, w - 1);
+-                const u8* p[4] = {&src[(static_cast<std::size_t>(y0) * w + x0) * 4],
+-                                  &src[(static_cast<std::size_t>(y0) * w + x1) * 4],
+-                                  &src[(static_cast<std::size_t>(y1) * w + x0) * 4],
+-                                  &src[(static_cast<std::size_t>(y1) * w + x1) * 4]};
+-                u8* out = &dst[(static_cast<std::size_t>(y) * nw + x) * 4];
+-                const u32 alpha_sum = p[0][3] + p[1][3] + p[2][3] + p[3][3];
+-                out[3] = static_cast<u8>((alpha_sum + 2) / 4);
+-                for (int c = 0; c < 3; ++c) {
+-                    if (alpha_weighted && alpha_sum > 0) {
+-                        u32 sum = 0;
+-                        for (const u8* q : p) {
+-                            sum += static_cast<u32>(q[c]) * q[3];
+-                        }
+-                        out[c] = static_cast<u8>((sum + alpha_sum / 2) / alpha_sum);
+-                    } else {
+-                        out[c] = static_cast<u8>((p[0][c] + p[1][c] + p[2][c] + p[3][c] + 2) / 4);
+-                    }
+-                }
+-            }
+-        }
+-        chain.push_back(std::move(dst));
+-        w = nw;
+-        h = nh;
++        chain.push_back(Downsample2x(chain.back().data(), w, h, alpha_weighted));
++        w = std::max(1u, w >> 1);
++        h = std::max(1u, h >> 1);
+     }
+     return chain;
+ }
+--- a/native/src/hdpack/mips.h
++++ b/native/src/hdpack/mips.h
+@@ -16,4 +16,8 @@ namespace mh4n::hdpack {
+ std::vector<std::vector<u8>> BuildMipChain(const u8* rgba, u32 width, u32 height,
+                                            bool alpha_weighted);
+ 
++// One step of that chain on its own: the image at half its width and height (rounded down, at least 1),
++// the same pixels BuildMipChain's level 1 has.
++std::vector<u8> Downsample2x(const u8* rgba, u32 width, u32 height, bool alpha_weighted);
++
+ } // namespace mh4n::hdpack
+--- a/native/src/hdpack/tool.cpp
++++ b/native/src/hdpack/tool.cpp
+@@ -18,6 +18,8 @@ MH4N_OPTION("hdpack", "--threads", "N", "worker threads (default: all hardware t
+ MH4N_OPTION("hdpack", "--quality", "Q", "BC7 effort: fast, normal (default) or high");
+ MH4N_OPTION("hdpack", "--restart", "", "ignore the partial work of an interrupted run");
+ MH4N_OPTION("hdpack", "--verify", "", "after writing, check every blob against its CRC");
++MH4N_OPTION("hdpack", "--scale", "S", "full (default) or half: an image four or more times the game's texture (its file name says the size) is halved before it is encoded");
++MH4N_OPTION("hdpack", "--max-size", "N", "the longest side an image keeps, halved until it fits (default 2048; 0: no limit)");
+ 
+ namespace {
+ 
+@@ -63,6 +65,18 @@ int RunHdPack(const std::vector<std::string>& args, std::ostream& out, std::ostr
+         return 2;
+     }
+     convert.restart = options.Has("--restart");
++    const std::string scale = options.GetString("--scale", "full");
++    if (scale != "full" && scale != "half") {
++        err << "mh4n_hdpack: --scale is full or half\n";
++        return 2;
++    }
++    convert.scale_half = scale == "half";
++    try {
++        convert.max_size = static_cast<u32>(options.GetUInt("--max-size", 2048));
++    } catch (const OptionError& e) {
++        err << "mh4n_hdpack: " << e.what() << "\n";
++        return 2;
++    }
+     g_interrupted = false;
+     std::signal(SIGINT, OnSignal);
+     std::signal(SIGTERM, OnSignal);
+--- a/native/src/hdpack/tool.h
++++ b/native/src/hdpack/tool.h
+@@ -7,7 +7,7 @@
+ 
+ namespace mh4n::hdpack {
+ 
+-// `mh4n_hdpack PACK_DIR -o OUT [--threads N] [--quality fast|normal|high] [--restart] [--verify]`
++// `mh4n_hdpack PACK_DIR -o OUT [--threads N] [--quality fast|normal|high] [--restart] [--verify] [--scale full|half] [--max-size N]`
+ // Exit status: 0 the archive is written; 2 bad arguments or an unusable pack; 3 a write failed;
+ // 4 interrupted (run it again to continue).
+ int RunHdPack(const std::vector<std::string>& args, std::ostream& out, std::ostream& err);
+--- a/native/tests/hdpack_test.cpp
++++ b/native/tests/hdpack_test.cpp
+@@ -926,3 +926,170 @@ TEST_CASE("the tool: arguments, progress lines and exit codes") {
+     CHECK(RunHdPack({dir.path(), "-o", archive}, out, err2) == 2);
+     CHECK(err2.str().find("pack.json") != std::string::npos);
+ }
++
++// ---- halving and the size cap (S7-06j) ---------------------------------------------------------
++
++TEST_CASE("mip chain: Downsample2x is the chain's level 1, with odd sizes and alpha weighting") {
++    for (const bool weighted : {false, true}) {
++        for (const auto& size : {std::pair<u32, u32>{16, 8}, {13, 7}, {2, 2}, {5, 1}}) {
++            CAPTURE(weighted);
++            CAPTURE(size.first);
++            CAPTURE(size.second);
++            const std::vector<u8> src = Gradient(size.first, size.second, true);
++            const auto chain = BuildMipChain(src.data(), size.first, size.second, weighted);
++            REQUIRE(chain.size() >= 2);
++            const std::vector<u8> half = Downsample2x(src.data(), size.first, size.second, weighted);
++            CHECK(half.size() == std::size_t{std::max(1u, size.first >> 1)} * std::max(1u, size.second >> 1) * 4);
++            CHECK(half == chain[1]);
++        }
++    }
++}
++
++TEST_CASE("scale plan: halve files four times the game's texture, then halve until the longest side fits") {
++    // (width, height, game w, game h, half, cap) -> halvings
++    CHECK(PlannedHalvings(32, 32, 8, 8, true, 0) == 1);     // 4x: half is 2x the game's
++    CHECK(PlannedHalvings(16, 16, 8, 8, true, 0) == 0);     // 2x: stays whole (its half would be the game's own size)
++    CHECK(PlannedHalvings(32, 32, 8, 8, false, 0) == 0);    // no --scale half
++    CHECK(PlannedHalvings(32, 32, 0, 0, true, 0) == 0);     // the game's size is not known: not halved
++    CHECK(PlannedHalvings(33, 32, 8, 8, true, 0) == 0);     // an odd side: not halved
++    CHECK(PlannedHalvings(32, 16, 8, 8, true, 0) == 0);     // only one side is 4x
++    CHECK(PlannedHalvings(4096, 2048, 0, 0, false, 2048) == 1);   // the cap alone
++    CHECK(PlannedHalvings(2048, 2048, 0, 0, false, 2048) == 0);   // already fits
++    CHECK(PlannedHalvings(8192, 8192, 1024, 1024, true, 2048) == 2);  // half (4096) and then the cap (2048)
++    CHECK(PlannedHalvings(8192, 64, 0, 0, false, 2048) == 2);     // the longest side decides
++    CHECK(PlannedHalvings(8192, 1, 0, 0, false, 2048) == 2);      // (a side of 1 stays 1)
++    CHECK(PlannedHalvings(4096, 4096, 0, 0, false, 0) == 0);      // no cap
++    CHECK(PlannedHalvings(2048, 2048, 512, 512, true, 2048) == 1);  // 4x: halved; under the cap already
++}
++
++namespace {
++
++constexpr const char* kPackJsonOld =
++    R"({"author":"t","options":{"skip_mipmap":false,"flip_png_files":false,"use_new_hash":false}})";
++
++// A pack of four files whose names say the game's textures (8x4, 8x4, 64x64 and 8x8) and whose pictures are 32x16, 16x8,
++// 64x64 and 128x128: 4x, 2x, 1x and 16x
++void MakeScalePack(const Scratch& dir) {
++    dir.Write("tex/" + StemOf(8, 4, 0x10) + ".png", PngBytes(Gradient(32, 16, false), 32, 16));
++    dir.Write("tex/" + StemOf(8, 4, 0x11) + ".png", PngBytes(Gradient(16, 8, false), 16, 8));
++    dir.Write("tex/" + StemOf(64, 64, 0x12) + ".png", PngBytes(Gradient(64, 64, false), 64, 64));
++    dir.Write("tex/" + StemOf(8, 8, 0x13) + ".png", PngBytes(TwoBands(128, 128), 128, 128));
++    dir.Write("pack.json", std::string(kPackJsonOld));
++}
++
++}  // namespace
++
++TEST_CASE("convert: --scale half and the size cap shrink the images before they are encoded") {
++    Scratch dir;
++    MakeScalePack(dir);
++    ArchiveReader reader;
++    std::string error;
++
++    // neither: every image as it is
++    ConvertOptions plain = BaseOptions(dir, "plain.bin");
++    REQUIRE(Convert(plain).status == ConvertResult::Status::Ok);
++    REQUIRE_MESSAGE(reader.Open(plain.out_path, error), error);
++    CHECK(reader.Find(0x10)->width == 32);
++    CHECK(reader.Find(0x11)->width == 16);
++    CHECK(reader.Find(0x12)->width == 64);
++    CHECK(reader.Find(0x13)->width == 128);
++
++    // half and a cap of 32
++    ConvertOptions scaled = BaseOptions(dir, "scaled.bin");
++    scaled.scale_half = true;
++    scaled.max_size = 32;
++    const ConvertResult result = Convert(scaled);
++    REQUIRE_MESSAGE(result.status == ConvertResult::Status::Ok, result.error);
++    REQUIRE_MESSAGE(reader.Open(scaled.out_path, error), error);
++    struct Expect {
++        u64 hash;
++        u32 w, h;
++    };
++    // 0x10: 4x, halved to 16x8; 0x11: 2x, stays 16x8; 0x12: 1x, the cap halves it to 32x32; 0x13: 16x, halved to 64 and
++    // then capped to 32x32
++    for (const Expect& e : {Expect{0x10, 16, 8}, Expect{0x11, 16, 8}, Expect{0x12, 32, 32}, Expect{0x13, 32, 32}}) {
++        CAPTURE(e.hash);
++        const ArchiveEntry* entry = reader.Find(e.hash);
++        REQUIRE(entry != nullptr);
++        CHECK(entry->width == e.w);
++        CHECK(entry->height == e.h);
++        CHECK(entry->mip_count == FullMipCount(e.w, e.h));  // the chain is made from the smaller image
++        CHECK(reader.Verify(*entry, error));
++    }
++    // the pixels are the downsampled ones
++    const auto level0 = [&](u64 hash) {
++        std::vector<u8> blocks;
++        REQUIRE(reader.ReadLevel(*reader.Find(hash), 0, blocks, error));
++        return blocks;
++    };
++    const std::vector<u8> g32 = Gradient(32, 16, false);
++    CHECK(Compare(level0(0x10), Downsample2x(g32.data(), 32, 16, true), 16, 8).max_error <= 4);
++    const std::vector<u8> g64 = Gradient(64, 64, false);
++    CHECK(Compare(level0(0x12), Downsample2x(g64.data(), 64, 64, true), 32, 32).max_error <= 4);
++    const std::vector<u8> bands = TwoBands(128, 128);
++    const std::vector<u8> b64 = Downsample2x(bands.data(), 128, 128, true);
++    CHECK(Compare(level0(0x13), Downsample2x(b64.data(), 64, 64, true), 32, 32).max_error <= 4);
++}
++
++TEST_CASE("convert: work left by a run with another scale or cap is not reused") {
++    Scratch dir;
++    MakeScalePack(dir);
++    ConvertOptions first = BaseOptions(dir, "scale.bin");
++    first.threads = 1;
++    first.scale_half = true;
++    int polls = 0;
++    first.cancel = [&] { return ++polls >= 3; };
++    CHECK(Convert(first).status == ConvertResult::Status::Cancelled);
++    ConvertOptions other = first;
++    other.cancel = nullptr;
++    other.scale_half = false;
++    const ConvertResult changed = Convert(other);  // (the scale changed: starts again)
++    REQUIRE_MESSAGE(changed.status == ConvertResult::Status::Ok, changed.error);
++    CHECK(changed.progress.resumed == 0);
++
++    ConvertOptions cap_first = BaseOptions(dir, "cap.bin");
++    cap_first.threads = 1;
++    polls = 0;
++    cap_first.cancel = [&] { return ++polls >= 3; };
++    CHECK(Convert(cap_first).status == ConvertResult::Status::Cancelled);
++    ConvertOptions capped = cap_first;
++    capped.cancel = nullptr;
++    capped.max_size = 64;  // (the cap changed: starts again)
++    const ConvertResult result = Convert(capped);
++    REQUIRE_MESSAGE(result.status == ConvertResult::Status::Ok, result.error);
++    CHECK(result.progress.resumed == 0);
++}
++
++TEST_CASE("the tool: --scale, --max-size and its default cap of 2048") {
++    Scratch dir;
++    MakeScalePack(dir);
++    // a long strip the default cap shortens: 4096x4 under a game texture of 4096x4
++    dir.Write("tex/" + StemOf(4096, 4, 0x14) + ".png", PngBytes(std::vector<u8>(std::size_t{4096} * 4 * 4, 200), 4096, 4));
++    std::ostringstream out;
++    std::ostringstream err;
++    const std::string archive = dir.out("tool-scale.bin");
++    ArchiveReader reader;
++    std::string error;
++
++    CHECK(RunHdPack({dir.path(), "-o", archive, "--threads", "2", "--scale", "half", "--max-size", "32"}, out, err) == 0);
++    REQUIRE_MESSAGE(reader.Open(archive, error), error);
++    CHECK(reader.Find(0x10)->width == 16);   // halved
++    CHECK(reader.Find(0x12)->width == 32);   // capped
++    CHECK(reader.Find(0x14)->width == 32);   // 4096 capped to 32 by halving: 32x1
++    CHECK(reader.Find(0x14)->height == 1);
++
++    CHECK(RunHdPack({dir.path(), "-o", archive, "--threads", "2", "--restart"}, out, err) == 0);  // the defaults
++    REQUIRE_MESSAGE(reader.Open(archive, error), error);
++    CHECK(reader.Find(0x10)->width == 32);   // not halved without --scale half
++    CHECK(reader.Find(0x14)->width == 2048); // the default cap
++    CHECK(reader.Find(0x14)->height == 2);
++
++    CHECK(RunHdPack({dir.path(), "-o", archive, "--threads", "2", "--max-size", "0", "--scale", "full"}, out, err) == 0);
++    REQUIRE_MESSAGE(reader.Open(archive, error), error);
++    CHECK(reader.Find(0x14)->width == 4096);  // 0: no cap
++
++    std::ostringstream err2;
++    CHECK(RunHdPack({dir.path(), "-o", archive, "--scale", "quarter"}, out, err2) == 2);
++    CHECK(err2.str().find("--scale") != std::string::npos);
++    CHECK(RunHdPack({dir.path(), "-o", archive, "--max-size", "big"}, out, err2) == 2);
++}
