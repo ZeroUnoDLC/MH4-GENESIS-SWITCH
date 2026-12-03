@@ -1,0 +1,52 @@
+S7-06k / 0088 (new in this folder; applies after 0087): when a texture's image is swapped, the old image is retired after the open recording's submission if that recording may read it.
+What. native_gpu.cpp TextureImage: when the entry of a texture is replaced because the HD image takes the place of the game's own (or the HD image has another size, or the game's has), the old image was handed to `backend_->Retire(image, last_submit_)` whatever the open recording did. Now `SwapRetiresAfterSubmit(entry.stamp, recording_serial_)` (hd_textures.h, a pure function: the entry's stamp is the serial of the recording it was last used in) decides: if the stamp is the open recording's, the image is pushed to `retire_after_submit_` (which FlushRecording drains after Submit, as for the images 3527, 3815 and 3912 of this file) instead; otherwise the path is today's. The byte accounting (`texture_bytes_`, `hd_.Gone`) is untouched and happens before, as it did.
+Why. E142 (console session 6, run H1): with the HD archive the 4th HD texture (a game 1024x1024 format-11 texture replaced by a 2048x2048 BC7 image, 4 MB in an allocator block of its own) is followed by `channel fault ... (mmu fault)` and VK_ERROR_DEVICE_LOST. The PC with the validation layer does not show it (lavapipe keeps freed memory mapped). This is a hazard found reading the code, not a proven cause: Retire against `last_submit_` covers the submissions already made, and the open recording is not one of them; an image the open recording drew or copied into, retired like that, may be freed (its block returned to the allocator, a block of its own unmapped) before the recording is submitted. The other release sites of this file already check `stamp != recording_serial_` (5031, 5119) or use `retire_after_submit_`; this one did not. A swap happens exactly where the entry was used in this recording (the draw that found the new HD image, after the game's own was bound by an earlier draw of the same recording).
+Verified (PC, doctest, clang 19 + libc++): 1 new case of hd_textures_test, written first against a stub that always answered false: 1 assertion of the 3 failed (stamp = serial); with the function 8 of 8 cases (4245 assertions) pass: used in the open recording is true; an earlier recording's stamp, and a stamp of 0 with a later serial, are false. hdpack_test, gpu_texture_test, gpu_memory_budget_test and env_option_test pass. See the experiment log for the village run with the real archive and the validation layer, and for the NRO.
+NOT verified: that this is the cause of E142 (it is not reproducible on the PC); on the console. The call sites compile and the decision is covered by the test, but no test draws and swaps in the same recording against a real allocator.
+Section 7: hd_textures.h, native_gpu.cpp and hd_textures_test.cpp are 4u-native's (khorne-hub): this patch changes them, as its Section 7 line says. The tree built from this folder is a MODIFIED version of khorne-hub's material, under GPL-3.0-or-later with the additional terms of section 7 (ADDITIONAL-TERMS in this folder): it is not the official version and it is not made or endorsed by khorne-hub. Checklist: README.md.
+--- a/native/src/gpu/native/hd_textures.h
++++ b/native/src/gpu/native/hd_textures.h
+@@ -188,4 +188,12 @@ private:
+     double sync_ms_ = 0.0;  // and the time they took there
+ };
+ 
++// Where the image an entry gives up goes (S7-06k, 0088): when its texture's image is swapped (the game's own for the HD one, or the
++// HD one for another size) the old image goes to the backend's retire list against the last submission, which is right only if the
++// open recording does not read it. The entry's stamp is the recording it was last used in: the same as the open one's serial means
++// the open recording may read the image, and then it must wait for that recording's submission (retire_after_submit_).
++inline bool SwapRetiresAfterSubmit(u64 entry_stamp, u64 recording_serial) {
++    return entry_stamp == recording_serial;
++}
++
+ }  // namespace mh4n::gpu::native
+--- a/native/src/gpu/native/native_gpu.cpp
++++ b/native/src/gpu/native/native_gpu.cpp
+@@ -5437,7 +5437,14 @@ private:
+             (it->second.width != image_w || it->second.height != image_h || it->second.hd >= 0 || hd_file >= 0)) {
+             texture_bytes_ -= it->second.bytes;
+             if (it->second.hd >= 0) hd_.Gone(it->second.bytes);
+-            backend_->Retire(it->second.image, last_submit_);
++            if (SwapRetiresAfterSubmit(it->second.stamp, recording_serial_)) {
++                // (the open recording may read the old image, a draw of it or a copy into it: it goes once that recording is
++                // submitted, as the other images the recording may use; S7-06k, 0088. Against last_submit_ it could be freed
++                // while the recording still to be submitted reads it)
++                retire_after_submit_.push_back(std::move(it->second.image));
++            } else {
++                backend_->Retire(it->second.image, last_submit_);
++            }
+             texture_images_.erase(it);
+             it = texture_images_.end();
+         }
+--- a/native/tests/hd_textures_test.cpp
++++ b/native/tests/hd_textures_test.cpp
+@@ -401,3 +401,10 @@ TEST_CASE("HD archive: the pixels come from the loader's threads, and an archive
+     std::error_code ec;
+     fs::remove_all(dir, ec);
+ }
++
++TEST_CASE("HD swap: the image of an entry the open recording used waits for that recording's submission (S7-06k, 0088)") {
++    // the entry's stamp is the serial of the recording it was last used in
++    CHECK(native::SwapRetiresAfterSubmit(7, 7));   // used in the open recording: it may still be read
++    CHECK_FALSE(native::SwapRetiresAfterSubmit(6, 7));  // used in an earlier recording, already submitted: last_submit_ covers it
++    CHECK_FALSE(native::SwapRetiresAfterSubmit(0, 7));  // never used in a recording (a fresh entry's stamp)
++}

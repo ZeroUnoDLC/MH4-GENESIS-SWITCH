@@ -1,0 +1,159 @@
+S7-06k / 0089 (new in this folder; applies after 0088): two diagnostic switches of the HD upload, off by default, to tell on the console whether the GPU fault of E142 comes from BC7 images or from the size of one copy.
+What. hd_textures.h gets three small pure functions and native_gpu.cpp reads two variables once, where it calls `hd_.Load` at the renderer's start. MH4N_HD_BC7=0 (exactly "0"; anything else, or not set, leaves the device's capability as it is): `hd_.Load` gets `bc7` false, so the HD images are decoded to RGBA8, the path 0087 already has for a device without BC7 (4 bytes a pixel and not 1, so the budgets take more of them). MH4N_HD_BAND_KB=<n> (a whole number of KiB, 1 to 8192, the staging ring's size; more is clamped): the band that bounds one copy of an HD upload in `UploadHd` (RGBA8 rows) and `UploadHdBlocks` (BC7 block rows), 4096 KiB until now (`kBand`), is n KiB, rounded down to whole rows and never under one row (`HdBandRows`: a row is 4 texel rows for BC7, e.g. 8192 bytes for a 2048-wide image, so 1024 KiB are 128 block rows and four copies). A value that is not a number, is 0 or negative is ignored with one Warning line; `UploadHd` sends an image of at most one band as one copy as before. Each switch, when it takes effect, prints one Info line ("HD textures: MH4N_HD_BC7=0 (diagnostic) ..." and "HD textures: MH4N_HD_BAND_KB=<n> (diagnostic) ..."). The entry's `--env MH4N_...` carries them to the console. They are diagnostics: not in the app's options, not documented for players, and without them nothing changes.
+Why. E142: the 4th HD texture, a 2048x2048 BC7 image of 4 MB in an allocator block of its own, is followed by an mmu fault. Two cheap experiments on the console tell the hypotheses apart without a new build: with MH4N_HD_BC7=0 no BC7 image exists (the same textures as RGBA8); with a smaller band the copy and the staging use are smaller than the image.
+Verified (PC, doctest, clang 19 + libc++): 3 new cases of hd_textures_test, written first against stubs (always false, 0 and 0): the 3 cases failed (15 assertions); with the functions 11 of 11 cases (4273 assertions): only "0" switches BC7 off; the band parser takes whole numbers (1, 1024, 4096, 8192), clamps above 8192 (also a number that overflows), and ignores empty, 0, negative, text, "12abc" and "1.5"; a band holds whole rows (1024 KiB of 8192-byte rows are 128, 1000 KiB 125, less than a row 1, a zero band 1). ktx2_test, hdpack_test, gpu_texture_test, gpu_texture_front_test, gpu_memory_budget_test and env_option_test pass. The village run on the PC with the real archive and the validation layer (lavapipe) is reported in the experiment log: 0 VUIDs, and the switches' log lines.
+NOT verified: on the console (the whole point of them); that either switch changes the fault; the RGBA8 path with the real archive's 2048x2048 images on a device that samples BC7 is the one that 0087 tested only with synthetic archives.
+Section 7: hd_textures.h, native_gpu.cpp and hd_textures_test.cpp are 4u-native's (khorne-hub): this patch changes them, as its Section 7 line says. The tree built from this folder is a MODIFIED version of khorne-hub's material, under GPL-3.0-or-later with the additional terms of section 7 (ADDITIONAL-TERMS in this folder): it is not the official version and it is not made or endorsed by khorne-hub. Checklist: README.md.
+--- a/native/src/gpu/native/hd_textures.h
++++ b/native/src/gpu/native/hd_textures.h
+@@ -56,6 +56,7 @@
+ // level (no mipmaps), and the files are read whole into a buffer only while they are decoded.
+ #pragma once
+ 
++#include <algorithm>
+ #include <memory>
+ #include <string>
+ #include <unordered_map>
+@@ -196,4 +197,34 @@ inline bool SwapRetiresAfterSubmit(u64 entry_stamp, u64 recording_serial) {
+     return entry_stamp == recording_serial;
+ }
+ 
++// Two diagnostic switches of the HD upload (S7-06k, 0089), off by default, read once by the renderer at its start (native_gpu.cpp)
++// and logged when set. They exist to tell, on the console, whether the GPU fault of E142 comes from BC7 images or from the size of one
++// copy; they are not options for the player.
++//   MH4N_HD_BC7=0          HD images are decoded to RGBA8 even where the device samples BC7 (hd_.Load gets bc7 false: the path of an
++//                          archive on a device without BC7); anything else, or not set: as the device is
++//   MH4N_HD_BAND_KB=<n>    one copy of an HD upload (UploadHd, UploadHdBlocks) takes at most n KiB (default 4096, the staging ring has
++//                          8192): the rows that fit, at least one row (a block row of 4 texel rows for BC7)
++// True when MH4N_HD_BC7's value `v` (null: not set) is exactly "0"
++inline bool HdBc7SwitchedOff(const char* v) {
++    return v != nullptr && v[0] == '0' && v[1] == '\0';
++}
++inline constexpr u64 kHdBandDefaultBytes = 4ull << 20;
++inline constexpr u64 kHdBandMaxKb = 8192;
++// MH4N_HD_BAND_KB's value `v` in KiB: 0 when it is not set or not a whole number of at least 1 (the default band stands), and
++// at most kHdBandMaxKb (the staging ring's size)
++inline u64 ParseHdBandKb(const char* v) {
++    if (v == nullptr || *v == '\0') return 0;
++    u64 kb = 0;
++    for (const char* c = v; *c != '\0'; ++c) {
++        if (*c < '0' || *c > '9') return 0;
++        kb = std::min<u64>(kb * 10 + static_cast<u64>(*c - '0'), kHdBandMaxKb);  // (the cap stops an overflow too)
++    }
++    return kb;
++}
++// The rows (texel rows, or block rows for BC7) one copy of at most `band_bytes` takes when a row is `row_bytes`: whole rows, at least one
++inline u32 HdBandRows(u64 band_bytes, u64 row_bytes) {
++    if (row_bytes == 0) return 1;
++    return static_cast<u32>(std::min<u64>(std::max<u64>(1, band_bytes / row_bytes), 0xFFFFFFFFull));
++}
++
+ }  // namespace mh4n::gpu::native
+--- a/native/src/gpu/native/native_gpu.cpp
++++ b/native/src/gpu/native/native_gpu.cpp
+@@ -2200,7 +2200,24 @@ private:
+             } else if (std::optional<std::string> user = options_.options.Get("--user")) {
+                 packs = *user + "/load/textures";
+             }
+-            hd_.Load(packs, options_.options.Has("--deterministic"), backend_->Caps().bc7);  // (BC7: a KTX2's, 1.0.2)
++            // Two diagnostic switches (S7-06k, 0089; hd_textures.h), read once, off by default: MH4N_HD_BC7=0 decodes the HD images to RGBA8
++            // even where the device samples BC7, and MH4N_HD_BAND_KB=<n> bounds one copy of an HD upload to n KiB
++            bool bc7 = backend_->Caps().bc7;
++            if (const char* v = std::getenv("MH4N_HD_BC7"); HdBc7SwitchedOff(v)) {
++                bc7 = false;
++                MH4N_LOG(Info, kLog, "HD textures: MH4N_HD_BC7=0 (diagnostic), the HD images are decoded to RGBA8 even where the device samples BC7");
++            }
++            if (const char* v = std::getenv("MH4N_HD_BAND_KB"); v != nullptr && *v != '\0') {
++                if (const u64 kb = ParseHdBandKb(v); kb != 0) {
++                    hd_band_bytes_ = kb << 10;
++                    MH4N_LOG(Info, kLog, "HD textures: MH4N_HD_BAND_KB={} (diagnostic), one copy of an HD upload takes at most {} KiB (default {})", kb, kb,
++                             kHdBandDefaultBytes >> 10);
++                } else {
++                    MH4N_LOG(Warning, kLog, "HD textures: MH4N_HD_BAND_KB={} is not a whole number of KiB of at least 1, ignored (default {} KiB)", v,
++                             kHdBandDefaultBytes >> 10);
++                }
++            }
++            hd_.Load(packs, options_.options.Has("--deterministic"), bc7);  // (BC7: a KTX2's, 1.0.2)
+         }
+         {  // the texture budgets (memory_budget.h): with a pack, by the memory available now (1.0.2, S9)
+             u64 device_mb = DeviceMemoryMb();
+@@ -5258,12 +5275,12 @@ private:
+     // An HD pack's texture (hd_textures.h) into its image: as UploadFace up to 4 MB, else in bands of at most 4 MB (the staging
+     // ring has 8: a 2048x2048 texture is 16 MB, a 4096x4096 one 64), the recording submitted between them when the ring is full.
+     bool UploadHd(rhi::Image& image, u32 width, u32 height, const std::vector<u8>& rgba, bool ahead) {
+-        constexpr u64 kBand = 4u << 20;
++        const u64 kBand = hd_band_bytes_;  // (4 MB unless MH4N_HD_BAND_KB says another)
+         const u64 row = static_cast<u64>(width) * 4;
+         if (row * height <= kBand) {
+             return UploadFace(image, 0, width, height, rgba, ahead);
+         }
+-        const u32 rows = static_cast<u32>(std::max<u64>(1, kBand / row));
++        const u32 rows = HdBandRows(kBand, row);
+         for (u32 first = 0; first < height; first += rows) {
+             const u32 count = std::min(rows, height - first);
+             EnsureRecording();
+@@ -5287,9 +5304,9 @@ private:
+     // A KTX2's BC7 blocks (ktx2.h: rows of blocks bottom-up, the image's order) into its image, in bands of at most 4 MB as
+     // UploadHd's, in order (1.0.2, S9b)
+     bool UploadHdBlocks(rhi::Image& image, u32 width, u32 height, const std::vector<u8>& blocks) {
+-        constexpr u64 kBand = 4u << 20;
++        const u64 kBand = hd_band_bytes_;  // (4 MB unless MH4N_HD_BAND_KB says another)
+         const u64 row = static_cast<u64>((width + 3) / 4) * 16;
+-        const u32 block_rows = (height + 3) / 4, rows = static_cast<u32>(std::max<u64>(1, kBand / row));
++        const u32 block_rows = (height + 3) / 4, rows = HdBandRows(kBand, row);
+         for (u32 first = 0; first < block_rows; first += rows) {
+             const u32 count = std::min(rows, block_rows - first);
+             EnsureRecording();
+@@ -8460,6 +8477,7 @@ private:
+     u64 texture_bytes_ = 0;
+     u64 textures_released_ = 0;           // images let go (the budget, the memory short)
+     HdTextures hd_;                       // HD texture packs (hd_textures.h)
++    u64 hd_band_bytes_ = kHdBandDefaultBytes;  // the most one copy of an HD upload takes (MH4N_HD_BAND_KB, S7-06k, 0089)
+     // PS1 style's pixelated textures (SetPs1Textures, Ps1World, Ps1Small): the level of the draw being bound, the last one
+     // logged, the smaller copies, those replaced and waiting to go, their bytes, a scratch buffer, the kinds logged
+     int ps1_level_ = 0, ps1_told_ = 0;
+--- a/native/tests/hd_textures_test.cpp
++++ b/native/tests/hd_textures_test.cpp
+@@ -408,3 +408,42 @@ TEST_CASE("HD swap: the image of an entry the open recording used waits for that
+     CHECK_FALSE(native::SwapRetiresAfterSubmit(6, 7));  // used in an earlier recording, already submitted: last_submit_ covers it
+     CHECK_FALSE(native::SwapRetiresAfterSubmit(0, 7));  // never used in a recording (a fresh entry's stamp)
+ }
++
++TEST_CASE("HD diagnostics: MH4N_HD_BC7=0 turns BC7 off, and nothing else does (S7-06k, 0089)") {
++    CHECK(native::HdBc7SwitchedOff("0"));
++    CHECK_FALSE(native::HdBc7SwitchedOff(nullptr));  // not set
++    CHECK_FALSE(native::HdBc7SwitchedOff(""));
++    CHECK_FALSE(native::HdBc7SwitchedOff("1"));
++    CHECK_FALSE(native::HdBc7SwitchedOff("00"));  // exactly "0"
++    CHECK_FALSE(native::HdBc7SwitchedOff("off"));
++}
++
++TEST_CASE("HD diagnostics: MH4N_HD_BAND_KB is a whole number of KiB, capped at the staging ring, else the default band stands") {
++    CHECK(native::ParseHdBandKb("1024") == 1024);
++    CHECK(native::ParseHdBandKb("1") == 1);
++    CHECK(native::ParseHdBandKb("4096") == 4096);
++    CHECK(native::ParseHdBandKb("8192") == 8192);
++    CHECK(native::ParseHdBandKb("99999") == native::kHdBandMaxKb);  // never more than the ring
++    CHECK(native::ParseHdBandKb("99999999999999999999") == native::kHdBandMaxKb);  // out of range of a u64: still the cap
++    CHECK(native::ParseHdBandKb(nullptr) == 0);  // not set
++    CHECK(native::ParseHdBandKb("") == 0);
++    CHECK(native::ParseHdBandKb("0") == 0);
++    CHECK(native::ParseHdBandKb("-5") == 0);
++    CHECK(native::ParseHdBandKb("abc") == 0);
++    CHECK(native::ParseHdBandKb("12abc") == 0);  // all of it must be a number
++    CHECK(native::ParseHdBandKb("1.5") == 0);
++    CHECK(native::kHdBandDefaultBytes == (4ull << 20));
++}
++
++TEST_CASE("HD diagnostics: a band holds whole rows, at least one") {
++    // a 2048-wide BC7 image: a block row is 512 blocks of 16 bytes
++    CHECK(native::HdBandRows(native::kHdBandDefaultBytes, 8192) == 512);  // the default band: the whole 512 block rows (4 MB)
++    CHECK(native::HdBandRows(1024ull << 10, 8192) == 128);               // 1024 KiB: a quarter of them
++    CHECK(native::HdBandRows(1000ull << 10, 8192) == 125);               // rounded down to whole block rows
++    CHECK(native::HdBandRows(8192 + 8191, 8192) == 1);                    // not even two: one
++    CHECK(native::HdBandRows(1ull << 10, 8192) == 1);                    // a band under one row: still one row
++    CHECK(native::HdBandRows(0, 8192) == 1);
++    // RGBA8 rows of a 2048-wide image (8192 bytes) are the same size; of a 4096-wide one 16384
++    CHECK(native::HdBandRows(native::kHdBandDefaultBytes, 16384) == 256);
++    CHECK(native::HdBandRows(1ull << 30, 4) == (1u << 30) / 4);  // a very large band stays in u32 range
++}

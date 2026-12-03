@@ -94,7 +94,8 @@ El híbrido sigue siendo la versión jugable y el NRO de producción, hasta que 
 >            - un paquete HD de la comunidad, que aportó el director y es privado, coincide con el juego: más detalle en objetos y armaduras, nada en el suelo de la aldea;
 >            - **el director eligió A1 a 3×:** `0086` convierte el paquete a la mitad con un tope de 2048, y `0087` hace que el *renderer* lea el archivo único en BC7 (1,4 GiB, 24 MB de GPU en la aldea);
 >            - los *mipmaps* no se usan todavía;
->            - NRO `6e3996c5…`; falta la [sesión 6](../testing/s7-06-consola-6.md), que también verifica `0085` sin `--env`;
+>            - NRO `6e3996c5…`. **La [sesión 6](../testing/s7-06-consola-6.md) (E142):** confirma `0085`, pero con el paquete la GPU se pierde en la primera textura HD de 2048×2048, con un fallo de MMU;
+>            - **E143:** en la PC no se reproduce, ni con validación. `0088` cierra un error real: la imagen cambiada podía liberarse antes de que la GPU la leyera. `0089` agrega dos interruptores de diagnóstico. NRO `15583c98…`. Falta la [sesión 7](../testing/s7-06-consola-7.md);
 >   4. **director, cuando pueda:** escuchar `village_game.wav` en los cuatro lugares de E106;
 >   5. abiertos: por qué D1 presentó 58 cuadros por segundo y C2b 20, con las mismas opciones; y la falla de imagen de C2.
 > - **Regla de medición:** el audio y el ritmo se miden sin `--shots`.
