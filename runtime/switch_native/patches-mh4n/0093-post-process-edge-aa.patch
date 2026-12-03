@@ -1,0 +1,777 @@
+S7-06o / 0093 (new in this folder; applies after 0092): one full-screen anti-aliasing pass (FXAA's way) over the top screen's upright picture at the internal resolution, before it is published, copied for the host or shot; the game's pipelines, their keys and their stored shaders do not change, and neither does anything the guest sees.
+What. (1) gpu/native/edge_aa.h (new, pure, all with tests): `EdgeAaSwitchedOff` (MH4N_AA=0, exactly), `EdgeAaQualityIsValid`/`EdgeAaQualityOf` (MH4N_AA_QUALITY=1, 2 or 3; anything else the default, 1), `EdgeAaPresetOf` (edge threshold, least threshold, sub-pixel share, search steps: 0.250/0.0625/0.50/6, 0.166/0.0625/0.75/10, 0.125/0.0312/0.75/16), `EdgeAaApplies` (the top screen's picture only: a 240-wide framebuffer at least 400 tall, so not the touch screen's 240x320; from internal scale 2; only a picture drawn as the renderer's own upright image), `EdgeAaEnvLine`, `EdgeAaInfoLine`, the pass's vertex stage (the screens' own triangle) and its fragment stage `EdgeAaFragmentGlsl(quality)` (the preset's numbers as defines). (2) native_gpu.cpp: the pass's pipeline and a linear clamped sampler are made once with the screens' own pipeline (`EnsureScreenPipeline` -> `EnsureEdgeAaPipeline`, straight to the backend: not a game pipeline, not in the provider's keys or the SPIR-V store); where `EdgeAaApplies`, the display transfer that draws the upright picture draws it into a scratch image of the screen's size first (`EnsureAaScratch`, made again when the size changes, retired with the last submission) and the pass writes the screen's own image from it, so the published image (`--screens-zero-copy on`), the host copy (`--screens-zero-copy off`), the shots and the display's reads all see the smoothed picture, in the render thread or not; the snapshot a transfer takes for guest memory is of the render target and never sees it. Frame counters `aa_passes` and `aa_px` (MH4N_GPU_COUNTERS). A failure to compile or build the pass leaves the picture as 0092 draws it.
+The pass. Luma = 0.299 R + 0.587 G + 0.114 B read from the colour (no luma channel, no lookup texture). A pixel whose five taps (centre and the four neighbours) have a contrast under max(least threshold, edge threshold x brightest tap) is written as it was read (exactly: flat areas are bit-identical). Otherwise: sub-pixel share from the distance of the pixel to its 3x3 mean against the local range; the edge's direction from second differences over the 3x3 (horizontal when the weighted vertical differences are at least the horizontal ones); the side across the edge with the larger gradient; a search along the edge both ways from the boundary between the pixel and that neighbour, bilinear taps at growing steps (1, 1, 1, 1.5, 2 x4, 4, 8 pixels), until the luma departs from the edge's mean by a quarter of the gradient or the steps run out; the pixel is read again from a place moved across the edge by half a pixel less its distance to the nearer end over the run's length (only when that end departs the way the pixel's own luma does not), or by the sub-pixel share, whichever is larger. Written for this package from the public idea of FXAA (T. Lottes, NVIDIA): no code of any implementation is used, so the file carries no other licence. SMAA is the alternative if FXAA blurs too much (three passes and two lookup textures).
+Why this way. The director wants a smoother picture; what still shimmers after 0087-0092 is the edges (E148: 616 of the flicker energy per pixel on edges against 278 on game interiors and 181 on HD ones), and supersampling cuts raw D2 by about 25-33 % at 4x the pixels, too dear for the Tegra X1 at 460.8 MHz. One pass over 1200x720 reads five texels a pixel where there is no contrast and the nine of the 3x3 plus the search's taps where there is, writes 3.5 MB and needs one scratch image of that size (the picture is drawn there first: one more write and read of it). Placing it where the upright picture is drawn covers every path that shows the top screen (zero-copy on or off, render thread on or off, the shots) with one change, and keeps it out of the guest's memory (G1 does not move) and out of the game's pipelines (no key, no stored shader moves). The bottom (touch) screen is left alone: the transfer of 240x320 never takes the pass. A picture drawn into a shared slot (the Android app) or presented as the target's own image (`TargetPicture`, GPUs that share images) has no upright pass of ours and is not smoothed: not a Switch path. Why quality 1 is the default: on the PC it measured the least flicker and the least blur of the three (see Verified), because a higher preset takes more of the textures' own contrast for an edge and smooths it too.
+How to turn off. `MH4N_AA=0` (exactly "0", the entry's `--env`): the picture of 0092 pixel for pixel (see Verified). `MH4N_AA_QUALITY=1|2|3`: the preset (default 1). Info lines: "Edge AA: on, FXAA quality 1 (6 search steps), the top screen's 1200x720 picture, one full-screen pass" at start-up ("Edge AA: off" when off or when the scale is 1), and one more line when either variable is set ("Edge AA: MH4N_AA=0 (diagnostic), ..."). Cost: the counters `aa_passes` and `aa_px` say how many passes ran and over how many pixels; the GPU time they cost is the frame's GPU time with MH4N_AA=0 against without (MH4N_GPU_COUNTERS=N logs it): there is no timestamp of the pass of its own (the backend has the frame's two marks only).
+Verified (PC, doctest, clang 19 + libc++, lavapipe): written first against stubs and seen failing: gpu_edge_aa_test 8 cases (43 assertions failed of 73; then, when the default quality was moved from 2 to 1 after the measurement, 4 cases and 11 assertions of 6140 before the change); with the change gpu_edge_aa_test 8/8 (6140 assertions: the switch, the quality, the presets, which screen, the Info lines, the shader text, and on the device a flat picture identical at every quality and a hard black/white diagonal whose 63 edge pixels (x - y = 0 or -1) change, blended to greys, while every other pixel of the 32x32 image stays identical and the alpha stays 255) and env_option_test 9/9 (one case more, passing from the start: it only reads the two variables through the entry's `--env` parser). The rest of the PC suite fails only where it already failed, identical to a tree without this patch: gpu_sampling_test 6 cases/32 assertions, gpu_tev_test 9/83, gpu_compose_test 2/4, gpu_gx_test 2/2, gpu_pipeline_test 1/2, gpu_queue_test 1/2, input_live_test 2/2, platform_test 1 (rooms_test is flaky, common_test is a death test run bare, vkprobe_test does not compile). G1 does not move (svc 083bb72d, ipc 221f8e01, state 3263684a). Village, camera turning (E147's input, frames 2300 to 2351, 3x, archive, error against the 6x reference of E148): flicker energy 295.0 -> 225.9 (-23 %) at quality 1; edges 615.9 -> 395.3, HD interiors 180.9 -> 130.9, game interiors 277.4 -> 272.9; quality 2: 241.2 (408.0 / 139.6 / 300.2), quality 3: 244.1 (412.0 / 141.7 / 303.6); the ground in front of the hunter 1527 -> 1249. Against a 6x reference made with the game's mipmaps on (a purer one now: 270.7 without AA, 201.8 / 217.0 / 219.9 at 1 / 2 / 3). The picture is softer: mean luma gradient 19.9 -> 18.0 (16.8 at 2, 16.4 at 3), on that ground 37.0 -> 31.1; 15.9 % of the pixels change (6.3 % by more than 8 levels), a third of them inside the geometry's edge band, the rest on textured surfaces. Small text (the SD-card message on the top screen at 3x): gradient 15.39 -> 15.14 and the strokes' pixels 7181 -> 7084 (legible; 10.3 % of the window's pixels change, by 40 levels at most). MH4N_AA=0 reproduces 0092 pixel for pixel (0 of 44.9 million pixels differ from E148's run of 0092). Pipeline keys: 314 known with and without the pass (equal as sets once the first four bytes of each record, which differ run to run, are left out; 0 new); the 95 stored SPIR-V entries and the 114 vertex entries are the same, entry for entry. Validation layer: 0 VUIDs, no synchronisation hazards (the BestPractices warnings are the same kinds as 0091's and 0092's). The NRO compiles with 0 warnings.
+NOT verified: the console (the picture, the cost of the pass, which the target puts at about 1 ms or less at 1200x720 on the Tegra X1 and nothing here measures: lavapipe's times mean nothing for it); the HUD of the game itself (the text screen above is the only text the scene had on the top screen); the wide top screen (800 wide: the rule allows it, nothing drew it); the Android shared-image paths (not smoothed); a game frame that has no contrast anywhere (the pass is then a copy); a scale above 3 on the console; whether the director finds quality 1 enough (2 and 3 smooth the textures more, and measured no better).
+Section 7: native_gpu.cpp and the test env_option_test.cpp are 4u-native's (khorne-hub): this patch changes them, as its Section 7 line says; edge_aa.h and gpu_edge_aa_test.cpp are new files of this folder. The tree built from this folder is a MODIFIED version of khorne-hub's material, under GPL-3.0-or-later with the additional terms of section 7 (ADDITIONAL-TERMS in this folder): it is not the official version and it is not made or endorsed by khorne-hub. Checklist: README.md.
+--- /dev/null
++++ b/native/src/gpu/native/edge_aa.h
+@@ -0,0 +1,217 @@
++// Post-process anti-aliasing of the emulated top screen's picture (MH4 Genesis S7-06o, 0093). The renderer draws the screen's upright
++// picture at the internal resolution (`--scale 3`: 1200x720) from the game's render target; with the HD pack (0087-0091) and the
++// mipmaps of the game's textures (0092) what still shimmers when the camera moves are the geometry's edges (E148: edges 616 of the
++// flicker energy per pixel, 295 over all). Supersampling them away costs the pixels' count times; this is one more full-screen
++// fragment pass over that picture, FXAA's way, and nothing else of the renderer changes: the game's pipelines, their keys and their
++// stored shaders are the same, and the guest's memory never sees it (the snapshot a transfer takes is of the target, not of this).
++//
++// The algorithm is an implementation of the idea of FXAA (Timothy Lottes, NVIDIA, 2009 to 2011), written for this package from its
++// public description: nothing is copied from any implementation. In short: where the local contrast of a pixel's five taps is
++// above a threshold, the edge's direction is found from a 3x3 neighbourhood's second differences, the end of the edge is searched
++// along it on both sides (taps at growing steps, bilinear), and the pixel is read again from a place moved across the edge by how
++// far the pixel is from the middle of the edge's run; a pixel with a lone bright or dark neighbourhood is blended with its 3x3 mean
++// (sub-pixel aliasing). The luma is taken from the colour in the shader (no extra channel, no lookup texture). Where there is no
++// contrast the pixel is written as it was read (exactly). SMAA is the alternative if this blurs too much (it needs lookup
++// textures and three passes).
++//
++// Pure decisions only, here, so the PC can test them:
++//   - the switch MH4N_AA=0 (exactly "0"; read once at the renderer's start): the picture of 0092, pixel for pixel;
++//   - MH4N_AA_QUALITY=1, 2 (default) or 3: the thresholds and the length of the search;
++//   - which screen's picture, at which scale, gets the pass (the top screen's, from scale 2, drawn as the renderer's own upright image);
++//   - the Info lines, and the shader's text with the preset in it (the pass is a fixed built-in pipeline, like the screens' own).
++#pragma once
++
++#include <string>
++
++#include <fmt/format.h>
++
++#include "mh4n/types.h"
++
++namespace mh4n::gpu::native {
++
++// The default is the lightest preset: on the PC (S7-06o, the village with the camera turning, error against a 6x reference) it measured the
++// least flicker (225.9 against 241.2 at quality 2 and 244.1 at 3, from 295.0 without) and the least blur (mean luma gradient 18.0 against
++// 16.8 and 16.4, from 19.9): a higher preset takes more of the textures' own contrast for edges and smooths it.
++inline constexpr u32 kEdgeAaDefaultQuality = 1;
++// The least internal scale that gets the pass: at 1x the screen's pixels are the game's and a blur there would only soften the 3DS's picture
++inline constexpr u32 kEdgeAaMinScale = 2;
++
++inline bool EdgeAaSwitchedOff(const char* v) {
++    return v != nullptr && v[0] == '0' && v[1] == '\0';
++}
++
++// "1", "2" or "3" (exactly)
++inline bool EdgeAaQualityIsValid(const char* v) {
++    return v != nullptr && v[0] >= '1' && v[0] <= '3' && v[1] == '\0';
++}
++
++// "1", "2" or "3" (exactly): that preset; anything else: the default
++inline u32 EdgeAaQualityOf(const char* v) {
++    return EdgeAaQualityIsValid(v) ? static_cast<u32>(v[0] - '0') : kEdgeAaDefaultQuality;
++}
++
++struct EdgeAaPreset {
++    float edge_threshold = 0.0f;      // a pixel is skipped when its contrast is under this fraction of its brightest tap's luma ...
++    float edge_threshold_min = 0.0f;  // ... or under this absolute luma (dark areas)
++    float subpixel = 0.0f;            // how much of the 3x3 mean a lone pixel takes
++    u32 search_steps = 0;             // taps along the edge on each side (their spacing grows: 1 pixel, then 1.5, 2, 4, 8)
++};
++
++inline EdgeAaPreset EdgeAaPresetOf(u32 quality) {
++    switch (quality) {
++    case 2: return {0.166f, 0.0625f, 0.75f, 10};  // medium
++    case 3: return {0.125f, 0.0312f, 0.75f, 16};  // high: the long search, nearly every contrast
++    default: return {0.250f, 0.0625f, 0.50f, 6};  // 1, light (the default): the short search, the stronger skip
++    }
++}
++
++struct EdgeAaCase {
++    bool on = true;           // the switch
++    u32 fb_width = 0;         // the display transfer's output framebuffer (rotated: the top screen is 240 wide, 400 tall; the wide one 800)
++    u32 fb_height = 0;
++    u32 scale = 1;            // the picture's scale (bottom1x::PictureScale)
++    bool upright_copy = true; // the picture is drawn as the renderer's own upright image: not into a shared slot, not the target's own image
++};
++
++// The top screen's (240 x 400 or 800: not the touch screen's 240 x 320) upright picture from scale 2 on
++inline bool EdgeAaApplies(const EdgeAaCase& c) {
++    return c.on && c.upright_copy && c.fb_width == 240 && c.fb_height >= 400 && c.scale >= kEdgeAaMinScale;
++}
++
++// The Info line for the switches' values (null or empty: nothing is said for that one)
++inline std::string EdgeAaEnvLine(const char* aa, const char* quality) {
++    if (aa != nullptr && *aa != '\0') {
++        if (EdgeAaSwitchedOff(aa)) {
++            return "Edge AA: MH4N_AA=0 (diagnostic), the top screen is not smoothed (the picture of 0092)";
++        }
++        return fmt::format("Edge AA: MH4N_AA={} is not 0: the anti-aliasing stays on (only 0 turns it off)", aa);
++    }
++    if (quality != nullptr && *quality != '\0') {
++        if (!EdgeAaQualityIsValid(quality)) {
++            return fmt::format("Edge AA: MH4N_AA_QUALITY={} is not 1, 2 or 3: quality {}", quality, kEdgeAaDefaultQuality);
++        }
++        return fmt::format("Edge AA: MH4N_AA_QUALITY={}", quality);
++    }
++    return {};
++}
++
++// The start-up line: on or off, the algorithm, its quality and the picture it works on
++inline std::string EdgeAaInfoLine(bool on, u32 quality, u32 width, u32 height) {
++    if (!on) return "Edge AA: off";
++    return fmt::format("Edge AA: on, FXAA quality {} ({} search steps), the top screen's {}x{} picture, one full-screen pass", quality,
++                       EdgeAaPresetOf(quality).search_steps, width, height);
++}
++
++// The pass's vertex stage: the full-screen triangle (the screens' own)
++inline constexpr const char* kEdgeAaVertexGlsl = R"(#version 450
++void main() {
++    vec2 uv = vec2(float((gl_VertexIndex << 1) & 2), float(gl_VertexIndex & 2));
++    gl_Position = vec4(uv * 2.0 - 1.0, 0.0, 1.0);
++}
++)";
++
++// The pass's fragment stage. Set 0: binding 0 the picture (texture2D), binding 1 a linear sampler clamped to the edge. One pixel of the
++// output is the pixel of the input at the same place, moved across an edge when there is one.
++inline constexpr const char* kEdgeAaFragmentBody = R"(
++#extension GL_EXT_samplerless_texture_functions : require
++layout(set = 0, binding = 0) uniform texture2D src;
++layout(set = 0, binding = 1) uniform sampler smp;
++layout(location = 0) out vec4 color;
++
++float Luma(vec3 c) { return dot(c, vec3(0.299, 0.587, 0.114)); }
++
++void main() {
++    ivec2 size = textureSize(src, 0);
++    ivec2 hi = size - 1;
++    ivec2 p = ivec2(gl_FragCoord.xy);
++    vec3 cm = texelFetch(src, p, 0).rgb;
++    float lm = Luma(cm);
++    float ln = Luma(texelFetch(src, clamp(p + ivec2(0, -1), ivec2(0), hi), 0).rgb);
++    float ls = Luma(texelFetch(src, clamp(p + ivec2(0, 1), ivec2(0), hi), 0).rgb);
++    float lw = Luma(texelFetch(src, clamp(p + ivec2(-1, 0), ivec2(0), hi), 0).rgb);
++    float le = Luma(texelFetch(src, clamp(p + ivec2(1, 0), ivec2(0), hi), 0).rgb);
++    float lmax = max(lm, max(max(ln, ls), max(lw, le)));
++    float lmin = min(lm, min(min(ln, ls), min(lw, le)));
++    float range = lmax - lmin;
++    if (range < max(EDGE_AA_THRESHOLD_MIN, lmax * EDGE_AA_THRESHOLD)) {
++        color = vec4(cm, 1.0);  // no contrast: the pixel as it is
++        return;
++    }
++    float lnw = Luma(texelFetch(src, clamp(p + ivec2(-1, -1), ivec2(0), hi), 0).rgb);
++    float lne = Luma(texelFetch(src, clamp(p + ivec2(1, -1), ivec2(0), hi), 0).rgb);
++    float lsw = Luma(texelFetch(src, clamp(p + ivec2(-1, 1), ivec2(0), hi), 0).rgb);
++    float lse = Luma(texelFetch(src, clamp(p + ivec2(1, 1), ivec2(0), hi), 0).rgb);
++
++    // sub-pixel aliasing: how far the pixel is from the mean of its 3x3 neighbourhood, against the local range
++    float lbox = (2.0 * (ln + ls + lw + le) + (lnw + lne + lsw + lse)) / 12.0;
++    float blend = smoothstep(0.0, 1.0, clamp(abs(lbox - lm) / range, 0.0, 1.0));
++    blend = blend * blend * EDGE_AA_SUBPIX;
++
++    // the edge's direction: second differences along both axes over the 3x3 (a horizontal edge has its gradient up and down)
++    float edge_h = abs(lnw + lsw - 2.0 * lw) + 2.0 * abs(ln + ls - 2.0 * lm) + abs(lne + lse - 2.0 * le);
++    float edge_v = abs(lnw + lne - 2.0 * ln) + 2.0 * abs(lw + le - 2.0 * lm) + abs(lsw + lse - 2.0 * ls);
++    bool horz = edge_h >= edge_v;
++
++    // across the edge: the side with the stronger gradient is where the edge lies
++    vec2 inv = 1.0 / vec2(size);
++    float l1 = horz ? ln : lw;
++    float l2 = horz ? ls : le;
++    float g1 = abs(l1 - lm);
++    float g2 = abs(l2 - lm);
++    bool neg = g1 >= g2;
++    float gradient = 0.25 * max(g1, g2);
++    float l_other = neg ? l1 : l2;
++    float step_len = horz ? inv.y : inv.x;
++    if (neg) step_len = -step_len;
++    float l_mid = 0.5 * (l_other + lm);
++
++    // along the edge, from the boundary between the pixel and that neighbour, both ways, until the luma there departs from the
++    // edge's mean by a quarter of the gradient (the edge ends) or the steps run out
++    vec2 uv = (vec2(p) + 0.5) * inv;
++    vec2 uv_edge = uv;
++    if (horz) uv_edge.y += 0.5 * step_len; else uv_edge.x += 0.5 * step_len;
++    vec2 along = horz ? vec2(inv.x, 0.0) : vec2(0.0, inv.y);
++    vec2 uv_p = uv_edge + along;
++    vec2 uv_n = uv_edge - along;
++    float d_p = Luma(textureLod(sampler2D(src, smp), uv_p, 0.0).rgb) - l_mid;
++    float d_n = Luma(textureLod(sampler2D(src, smp), uv_n, 0.0).rgb) - l_mid;
++    bool done_p = abs(d_p) >= gradient;
++    bool done_n = abs(d_n) >= gradient;
++    for (int i = 0; i < EDGE_AA_STEPS && !(done_p && done_n); ++i) {
++        float s = i < 3 ? 1.0 : (i < 4 ? 1.5 : (i < 8 ? 2.0 : (i < 9 ? 4.0 : 8.0)));
++        if (!done_p) {
++            uv_p += along * s;
++            d_p = Luma(textureLod(sampler2D(src, smp), uv_p, 0.0).rgb) - l_mid;
++            done_p = abs(d_p) >= gradient;
++        }
++        if (!done_n) {
++            uv_n -= along * s;
++            d_n = Luma(textureLod(sampler2D(src, smp), uv_n, 0.0).rgb) - l_mid;
++            done_n = abs(d_n) >= gradient;
++        }
++    }
++    float dist_p = horz ? uv_p.x - uv.x : uv_p.y - uv.y;
++    float dist_n = horz ? uv.x - uv_n.x : uv.y - uv_n.y;
++    bool toward_p = dist_p < dist_n;
++    float d_end = min(dist_p, dist_n);
++    float span = dist_p + dist_n;
++    // the pixel moves across the edge only when the end it is nearer to departs the way that the pixel's own luma does not
++    bool centre_below = (lm - l_mid) < 0.0;
++    bool end_below = (toward_p ? d_p : d_n) < 0.0;
++    float offset = end_below != centre_below ? 0.5 - d_end / span : 0.0;
++    offset = max(offset, blend);
++    vec2 uv_out = uv;
++    if (horz) uv_out.y += offset * step_len; else uv_out.x += offset * step_len;
++    color = vec4(textureLod(sampler2D(src, smp), uv_out, 0.0).rgb, 1.0);
++}
++)";
++
++// The fragment stage's text for a quality (the preset's numbers as defines): built once at start-up
++inline std::string EdgeAaFragmentGlsl(u32 quality) {
++    const EdgeAaPreset p = EdgeAaPresetOf(quality);
++    return fmt::format("#version 450\n#define EDGE_AA_THRESHOLD {:.4f}\n#define EDGE_AA_THRESHOLD_MIN {:.4f}\n#define EDGE_AA_SUBPIX {:.2f}\n"
++                       "#define EDGE_AA_STEPS {}\n{}",
++                       p.edge_threshold, p.edge_threshold_min, p.subpixel, p.search_steps, kEdgeAaFragmentBody);
++}
++
++}  // namespace mh4n::gpu::native
+--- a/native/src/gpu/native/native_gpu.cpp
++++ b/native/src/gpu/native/native_gpu.cpp
+@@ -65,6 +65,7 @@
+ #include "gpu/fragment/tables.h"
+ #include "gpu/gx/engine.h"
+ #include "gpu/native/compose.h"
++#include "gpu/native/edge_aa.h"
+ #include "gpu/native/game_mips.h"
+ #include "gpu/native/hd_textures.h"
+ #include "gpu/native/pipeline_builder.h"
+@@ -1800,6 +1801,8 @@ public:
+         add("touch1x_pictures", frame_.touch1x_pictures);  // the touch screen's pictures made from it (1x pictures)
+         add("touch1x_loads", frame_.touch1x_loads);  // times a 1x target was brought up to guest memory (a load)
+         add("touch1x_self_sampled", frame_.touch1x_self_sampled);  // draws of the turn that sample their own 1x target (ping-pong or copy)
++        add("aa_passes", frame_.aa_passes);  // (S7-06o, 0093) edge anti-aliasing passes over the top screen's picture
++        add("aa_px", frame_.aa_px);          // the pixels they covered (its GPU cost is the frame's GPU time with MH4N_AA=0 against without)
+         add("target_pictures", frame_.target_pictures);
+         add("target_write_handovers", frame_.target_write_handovers);
+         add("target_vblank_handovers", frame_.target_vblank_handovers);
+@@ -1964,6 +1967,7 @@ private:
+         // ping-pong; the pixels they copied and owed; owed pixels taken back (the expected clear did not come) and owed
+         // ones a clear wrote; transfers that drew the upright copy after costly hand-overs or for want of a free image;
+         // images made
++        u64 aa_passes = 0, aa_px = 0;  // (S7-06o, 0093) edge_aa.h
+         u64 target_pictures = 0, target_write_handovers = 0, target_vblank_handovers = 0, target_pingpong_handovers = 0;
+         u64 target_copy_px = 0, target_owed_px = 0, target_owed_taken = 0, target_owed_cleared = 0;
+         u64 target_fallbacks = 0, target_no_spare = 0, target_buffers_made = 0;
+@@ -2133,6 +2137,19 @@ private:
+             if (game_mips_ && !game_mips_blit_) {
+                 MH4N_LOG(Info, kLog, "Game textures: the device cannot blit RGBA8 with a linear filter, the game's images have level 0 alone (no mipmaps)");
+             }
++            // Edge anti-aliasing of the top screen's picture (S7-06o, 0093; edge_aa.h): one fragment pass, FXAA's way, from the picture the
++            // renderer draws upright into the image the display publishes; on unless MH4N_AA=0 (exactly). A fixed built-in pipeline made with
++            // the screens' own (EnsureScreenPipeline): not a game pipeline, so no key and no stored shader of the game's changes.
++            {
++                const char* aa_env = std::getenv("MH4N_AA");
++                const char* aa_quality_env = std::getenv("MH4N_AA_QUALITY");
++                aa_on_ = !EdgeAaSwitchedOff(aa_env);
++                aa_quality_ = EdgeAaQualityOf(aa_quality_env);
++                if (const std::string line = EdgeAaEnvLine(aa_env, aa_quality_env); !line.empty()) {
++                    MH4N_LOG(Info, kLog, "{}", line);
++                }
++                MH4N_LOG(Info, kLog, "{}", EdgeAaInfoLine(aa_on_ && scale_ >= kEdgeAaMinScale, aa_quality_, 400 * scale_, 240 * scale_));
++            }
+             profile_.lod_all_units = GameMipsLodAllUnits(hd_.mips_active(), GameMipsOn());  // (the lookups compute the level of detail: DeviceProfile::lod_all_units)
+             if (hd_.active()) {
+                 MH4N_LOG(Info, kLog, "{}", HdMipsSummary(mips, hd_.archive_stats().mip_entries, hd_aniso_, caps.max_sampler_anisotropy));
+@@ -4137,9 +4154,72 @@ private:
+         screen_pipeline_ = *pipeline;
+         screen_arena_ = std::make_unique<rhi::BindingArena>(backend_);
+         screen_pipeline_failed_ = false;
++        EnsureEdgeAaPipeline();
+         return true;
+     }
+ 
++    // The image the upright picture is drawn into before the anti-aliasing pass: the screen's size, made again when that changes
++    bool EnsureAaScratch(u32 width, u32 height) {
++        if (aa_scratch_ != nullptr && aa_scratch_->Width() == width && aa_scratch_->Height() == height) {
++            return true;
++        }
++        if (aa_scratch_ != nullptr) {
++            backend_->Retire(std::move(aa_scratch_), last_submit_);
++            aa_scratch_.reset();
++        }
++        rhi::ImageDesc desc;
++        desc.format = rhi::Format::Rgba8Unorm;
++        desc.width = width;
++        desc.height = height;
++        desc.name = "edge anti-aliasing source";
++        rhi::Result<std::shared_ptr<rhi::Image>> image = backend_->CreateImage(desc);
++        if (!image.ok()) {
++            MH4N_LOG(Error, kLog, "the edge anti-aliasing's image {}x{}: {}", width, height, image.error());
++            return false;
++        }
++        aa_scratch_ = *image;
++        return true;
++    }
++
++    static rhi::BindingSetDesc EdgeAaSetDesc() {
++        rhi::BindingSetDesc desc;
++        desc.slots = {{0, rhi::BindingType::SampledImage}, {1, rhi::BindingType::Sampler}};
++        return desc;
++    }
++
++    // (S7-06o, 0093) The edge anti-aliasing pass, built once with the screens' pipeline; a failure leaves the picture as 0092 draws it
++    void EnsureEdgeAaPipeline() {
++        if (!aa_on_ || aa_failed_ || aa_pipeline_ != nullptr) {
++            return;
++        }
++        aa_failed_ = true;
++        std::vector<u32> vs, fs;
++        std::string error;
++        if (!shader::CompileGlslToSpirv(kEdgeAaVertexGlsl, vs, error) ||
++            !fragment::CompileFragmentGlslToSpirv(EdgeAaFragmentGlsl(aa_quality_), fs, error)) {
++            MH4N_LOG(Error, kLog, "the edge anti-aliasing's shaders do not compile, the top screen is not smoothed: {}", error);
++            return;
++        }
++        rhi::GraphicsPipelineDesc desc;
++        desc.vertex.spirv = vs;
++        desc.fragment.spirv = fs;
++        desc.topology = rhi::Topology::TriangleList;
++        desc.color_format = backend_->ChooseFormat(rhi::Format::Rgba8Unorm, rhi::FormatUse::ColorTarget).format;
++        desc.sets = {EdgeAaSetDesc()};
++        desc.name = "edge anti-aliasing";
++        rhi::Result<std::shared_ptr<rhi::Pipeline>> pipeline = backend_->CreateGraphicsPipeline(desc);
++        rhi::SamplerDesc sampler_desc;  // linear, clamped to the edge
++        rhi::Result<std::shared_ptr<rhi::Sampler>> sampler = backend_->CreateSampler(sampler_desc);
++        if (!pipeline.ok() || !sampler.ok()) {
++            MH4N_LOG(Error, kLog, "the edge anti-aliasing's pipeline, the top screen is not smoothed: {} {}", pipeline.error(), sampler.error());
++            return;
++        }
++        aa_pipeline_ = *pipeline;
++        aa_sampler_ = *sampler;
++        aa_arena_ = std::make_unique<rhi::BindingArena>(backend_);
++        aa_failed_ = false;
++    }
++
+     ScaledScreen* NoteUnscaledScreen(u32 input, const char* why, const Target* stale = nullptr) {
+         if (ScaleLogLimit() != 0) {
+             const std::string event = fmt::format("screen: a display transfer from {:08x} shown from guest memory at 1x ({}", input, why);
+@@ -4813,6 +4893,16 @@ private:
+                 shared_->Acquire(*rec_, *slot->image);  // (the app's reads of it are over: it let go of its picture)
+             }
+             rhi::Image& target = slot != nullptr ? slot->image->GetImage() : *entry->image;
++            // (S7-06o, 0093) edge anti-aliasing: the top screen's upright picture is drawn into a scratch image first, and the pass of
++            // edge_aa.h writes the screen's image from it; the shots, the published image and the readback all see the smoothed picture,
++            // the guest's memory (the snapshot, from the target) never does
++            EdgeAaCase aa_case;
++            aa_case.on = aa_on_ && aa_pipeline_ != nullptr;
++            aa_case.fb_width = width;
++            aa_case.fb_height = height;
++            aa_case.scale = n;
++            aa_case.upright_copy = slot == nullptr && direct == nullptr;
++            const bool aa = EdgeAaApplies(aa_case) && EnsureAaScratch(image_width, image_height);
+             // Loaded, not cleared: the triangle writes every pixel of the picture (alpha 1 too), so the clear was never
+             // seen, and it was the only colour clear command inside a pass the renderer recorded each frame
+             // (vkCmdClearAttachments; the game's are load ops). A PowerVR BXM-8-256 on driver 1.15 ran its shader
+@@ -4820,7 +4910,7 @@ private:
+             // frame, 65,000 after ten minutes, then an abort (4u-native #31; Discord, balter: both logs ended in that
+             // compile, called from vkCmdEndRenderPass here). The pass loaded the picture before the clear as well.
+             rhi::TargetPassDesc pass;
+-            pass.color = &target;
++            pass.color = aa ? aa_scratch_.get() : &target;
+             pass.color_load = rhi::LoadOp::Load;
+             pass.area = rhi::Rect{0, 0, image_width, image_height};
+             rec_->BeginTargetPass(pass);
+@@ -4837,6 +4927,31 @@ private:
+             rec_->SetScissor(rhi::Rect{0, 0, image_width, image_height});
+             rec_->Draw(3);
+             rec_->EndPass();
++            if (aa) {
++                rhi::Result<rhi::BindingSet*> aa_set = aa_arena_->Acquire(EdgeAaSetDesc());
++                if (!aa_set.ok()) {
++                    MH4N_LOG(Error, kLog, "the edge anti-aliasing's bindings: {}", aa_set.error());
++                    return nullptr;
++                }
++                rhi::Result<void> aa_bound = (*aa_set)->SetSampledImage(0, *aa_scratch_, rhi::ImageView::Sampled);
++                if (aa_bound.ok()) {
++                    aa_bound = (*aa_set)->SetSampler(1, *aa_sampler_);
++                }
++                if (!aa_bound.ok()) {
++                    MH4N_LOG(Error, kLog, "the edge anti-aliasing's bindings: {}", aa_bound.error());
++                    return nullptr;
++                }
++                pass.color = &target;
++                rec_->BeginTargetPass(pass);
++                rec_->SetPipeline(*aa_pipeline_);
++                rec_->Bind(**aa_set, 0);
++                rec_->SetViewport(viewport);
++                rec_->SetScissor(rhi::Rect{0, 0, image_width, image_height});
++                rec_->Draw(3);
++                rec_->EndPass();
++                ++frame_.aa_passes;
++                frame_.aa_px += u64{image_width} * image_height;
++            }
+             if (slot != nullptr) {
+                 shared_->Release(*rec_, *slot->image);
+                 slot->released = true;
+@@ -8682,6 +8797,15 @@ private:
+     std::unique_ptr<rhi::BindingArena> screen_arena_;
+     std::vector<u32> screen_vs_, screen_fs_;
+     bool screen_pipeline_failed_ = false;
++    // Edge anti-aliasing (S7-06o, 0093; edge_aa.h): the pass's pipeline, its sets, its sampler and the image the upright picture is drawn
++    // into first (the pass reads it and writes the screen's image)
++    bool aa_on_ = true;
++    u32 aa_quality_ = kEdgeAaDefaultQuality;
++    std::shared_ptr<rhi::Pipeline> aa_pipeline_;
++    std::unique_ptr<rhi::BindingArena> aa_arena_;
++    std::shared_ptr<rhi::Sampler> aa_sampler_;
++    std::shared_ptr<rhi::Image> aa_scratch_;
++    bool aa_failed_ = false;
+     std::shared_ptr<rhi::Pipeline> tile_pipeline_;  // DrawTiles (gpu4)
+     std::vector<u32> tile_vs_, tile_fs_;
+     bool tile_pipeline_failed_ = false;
+--- a/native/tests/env_option_test.cpp
++++ b/native/tests/env_option_test.cpp
+@@ -4,6 +4,7 @@
+ 
+ #include <string>
+ 
++#include "gpu/native/edge_aa.h"
+ #include "gpu/native/game_mips.h"
+ #include "mh4n/env_option.h"
+ 
+@@ -108,3 +109,19 @@ TEST_CASE("env_option: MH4N_GAME_MIPS=0 reaches the renderer as the switch that
+         CHECK_FALSE(mh4n::gpu::native::GameMipsSwitchedOff(a.value.c_str()));
+     }
+ }
++
++TEST_CASE("env_option: MH4N_AA=0 and MH4N_AA_QUALITY reach the renderer as the edge anti-aliasing's switch and quality (S7-06o, 0093)") {
++    const EnvAssignment off = ParseEnvAssignment("MH4N_AA=0");
++    REQUIRE(off.ok);
++    CHECK(off.name == "MH4N_AA");
++    CHECK(mh4n::gpu::native::EdgeAaSwitchedOff(off.value.c_str()));
++    for (const char* other : {"MH4N_AA=1", "MH4N_AA=", "MH4N_AA=00", "MH4N_AA=off"}) {
++        const EnvAssignment a = ParseEnvAssignment(other);
++        REQUIRE(a.ok);
++        CHECK_FALSE(mh4n::gpu::native::EdgeAaSwitchedOff(a.value.c_str()));
++    }
++    const EnvAssignment quality = ParseEnvAssignment("MH4N_AA_QUALITY=3");
++    REQUIRE(quality.ok);
++    CHECK(quality.name == "MH4N_AA_QUALITY");
++    CHECK(mh4n::gpu::native::EdgeAaQualityOf(quality.value.c_str()) == 3);
++}
+--- /dev/null
++++ b/native/tests/gpu_edge_aa_test.cpp
+@@ -0,0 +1,322 @@
++// The post-process anti-aliasing of the emulated top screen's picture (MH4 Genesis S7-06o, 0093). The pure decisions of
++// gpu/native/edge_aa.h (the switch, the quality, which screen, the Info lines, the shader's text) and the fragment pass itself on
++// whatever Vulkan device the machine has (lavapipe in the cloud): a hard black/white diagonal whose edge pixels change and whose
++// flat areas stay identical, a flat image that stays identical, every quality, and the alpha that stays 1.
++//
++// The expected values are worked out by hand in the comments; none is computed with the code under test.
++#include <doctest/doctest.h>
++
++#include <algorithm>
++#include <array>
++#include <cstdlib>
++#include <memory>
++#include <string>
++#include <vector>
++
++#include "gpu/backend/rhi.h"
++#include "gpu/fragment/generator.h"
++#include "gpu/native/edge_aa.h"
++#include "gpu/shader/vertex_shader.h"
++#include "support/vulkan_device.h"
++
++using namespace mh4n::gpu::native;
++using mh4n::u32;
++using mh4n::u64;
++using mh4n::u8;
++namespace rhi = mh4n::gpu::rhi;
++namespace test = mh4n::test;
++
++// ---- the pure decisions ----------------------------------------------------------------------------------------------
++
++TEST_CASE("edge_aa/the_switch_is_exactly_0") {
++    CHECK(EdgeAaSwitchedOff("0"));
++    CHECK_FALSE(EdgeAaSwitchedOff(nullptr));
++    CHECK_FALSE(EdgeAaSwitchedOff(""));
++    CHECK_FALSE(EdgeAaSwitchedOff("1"));
++    CHECK_FALSE(EdgeAaSwitchedOff("00"));
++    CHECK_FALSE(EdgeAaSwitchedOff("off"));
++    CHECK_FALSE(EdgeAaSwitchedOff("0 "));
++}
++
++TEST_CASE("edge_aa/the_quality_is_1_2_or_3_and_1_otherwise") {
++    CHECK(kEdgeAaDefaultQuality == 1);  // (S7-06o: the lightest preset measured the least flicker and the least blur on the PC)
++    CHECK(EdgeAaQualityOf(nullptr) == 1);
++    CHECK(EdgeAaQualityOf("") == 1);
++    CHECK(EdgeAaQualityOf("1") == 1);
++    CHECK(EdgeAaQualityOf("2") == 2);
++    CHECK(EdgeAaQualityOf("3") == 3);
++    CHECK(EdgeAaQualityOf("0") == 1);
++    CHECK(EdgeAaQualityOf("4") == 1);
++    CHECK(EdgeAaQualityOf("12") == 1);
++    CHECK(EdgeAaQualityOf("high") == 1);
++}
++
++TEST_CASE("edge_aa/the_presets_search_further_and_skip_less_as_the_quality_grows") {
++    const EdgeAaPreset low = EdgeAaPresetOf(1), mid = EdgeAaPresetOf(2), high = EdgeAaPresetOf(3);
++    CHECK(low.search_steps == 6);
++    CHECK(mid.search_steps == 10);
++    CHECK(high.search_steps == 16);
++    CHECK(low.edge_threshold > mid.edge_threshold);
++    CHECK(mid.edge_threshold >= high.edge_threshold);
++    CHECK(low.edge_threshold_min >= mid.edge_threshold_min);
++    CHECK(mid.edge_threshold_min > high.edge_threshold_min);
++    CHECK(low.subpixel <= mid.subpixel);
++    CHECK(mid.subpixel <= high.subpixel);
++    // an unknown quality is the default's (1)
++    CHECK(EdgeAaPresetOf(0).search_steps == low.search_steps);
++    CHECK(EdgeAaPresetOf(9).search_steps == low.search_steps);
++    for (u32 q = 1; q <= 3; ++q) {
++        const EdgeAaPreset p = EdgeAaPresetOf(q);
++        CHECK(p.edge_threshold > 0.0f);
++        CHECK(p.edge_threshold < 1.0f);
++        CHECK(p.edge_threshold_min > 0.0f);
++        CHECK(p.subpixel >= 0.0f);
++        CHECK(p.subpixel <= 1.0f);
++    }
++}
++
++TEST_CASE("edge_aa/only_the_top_screens_upright_picture_at_an_internal_scale_gets_it") {
++    EdgeAaCase c;
++    c.fb_width = 240, c.fb_height = 400, c.scale = 3;
++    CHECK(EdgeAaApplies(c));  // the top screen: the framebuffer is 240 wide and 400 tall (the picture 1200x720 at 3x)
++    c.fb_height = 800;
++    CHECK(EdgeAaApplies(c));  // the wide top screen
++    c.fb_height = 320;
++    CHECK_FALSE(EdgeAaApplies(c));  // the touch screen (240x320)
++    c.fb_height = 400;
++    c.scale = 1;
++    CHECK_FALSE(EdgeAaApplies(c));  // 1x: nothing to smooth that the screen would not blur
++    c.scale = 2;
++    CHECK(EdgeAaApplies(c));
++    c.scale = 6;
++    CHECK(EdgeAaApplies(c));
++    c.scale = 3;
++    c.on = false;
++    CHECK_FALSE(EdgeAaApplies(c));  // MH4N_AA=0
++    c.on = true;
++    c.upright_copy = false;  // a shared slot or the target's own image: no upright pass of ours
++    CHECK_FALSE(EdgeAaApplies(c));
++    c.upright_copy = true;
++    c.fb_width = 320;  // not the transposed 240-wide framebuffer
++    CHECK_FALSE(EdgeAaApplies(c));
++}
++
++TEST_CASE("edge_aa/the_info_lines") {
++    CHECK(EdgeAaEnvLine(nullptr, nullptr).empty());
++    CHECK(EdgeAaEnvLine("", "").empty());
++    CHECK(EdgeAaEnvLine("0", nullptr) == "Edge AA: MH4N_AA=0 (diagnostic), the top screen is not smoothed (the picture of 0092)");
++    CHECK(EdgeAaEnvLine("1", nullptr) == "Edge AA: MH4N_AA=1 is not 0: the anti-aliasing stays on (only 0 turns it off)");
++    CHECK(EdgeAaEnvLine(nullptr, "3") == "Edge AA: MH4N_AA_QUALITY=3");
++    CHECK(EdgeAaEnvLine(nullptr, "7") == "Edge AA: MH4N_AA_QUALITY=7 is not 1, 2 or 3: quality 1");
++    CHECK(EdgeAaEnvLine(nullptr, "1") == "Edge AA: MH4N_AA_QUALITY=1");
++    CHECK(EdgeAaEnvLine(nullptr, "2") == "Edge AA: MH4N_AA_QUALITY=2");
++    CHECK(EdgeAaEnvLine("0", "3") == "Edge AA: MH4N_AA=0 (diagnostic), the top screen is not smoothed (the picture of 0092)");  // (off: no word on the quality)
++    CHECK(EdgeAaInfoLine(true, 1, 1200, 720) ==
++          "Edge AA: on, FXAA quality 1 (6 search steps), the top screen's 1200x720 picture, one full-screen pass");
++    CHECK(EdgeAaInfoLine(true, 2, 1200, 720) ==
++          "Edge AA: on, FXAA quality 2 (10 search steps), the top screen's 1200x720 picture, one full-screen pass");
++    CHECK(EdgeAaInfoLine(true, 3, 800, 480) ==
++          "Edge AA: on, FXAA quality 3 (16 search steps), the top screen's 800x480 picture, one full-screen pass");
++    CHECK(EdgeAaInfoLine(false, 2, 1200, 720) == "Edge AA: off");
++}
++
++TEST_CASE("edge_aa/the_shader_text_carries_the_preset") {
++    const std::string low = EdgeAaFragmentGlsl(1), mid = EdgeAaFragmentGlsl(2), high = EdgeAaFragmentGlsl(3);
++    CHECK(low.rfind("#version 450", 0) == 0);
++    CHECK(low.find("#define EDGE_AA_STEPS 6\n") != std::string::npos);
++    CHECK(mid.find("#define EDGE_AA_STEPS 10\n") != std::string::npos);
++    CHECK(high.find("#define EDGE_AA_STEPS 16\n") != std::string::npos);
++    CHECK(mid.find("void main()") != std::string::npos);
++    CHECK(low != mid);
++    CHECK(mid != high);
++    CHECK(EdgeAaFragmentGlsl(0) == low);  // unknown: the default's (1)
++    CHECK(std::string(kEdgeAaVertexGlsl).find("gl_VertexIndex") != std::string::npos);
++}
++
++// ---- the pass on the device ----------------------------------------------------------------------------------------
++
++namespace {
++
++constexpr u32 kSide = 32;
++
++// A fragment shader that draws a test picture; the vertex stage is the pass's own triangle.
++constexpr const char* kDiagonalGlsl = R"(#version 450
++layout(location = 0) out vec4 color;
++void main() {
++    // white where x >= y, else black: a hard diagonal edge
++    color = gl_FragCoord.x >= gl_FragCoord.y ? vec4(1.0) : vec4(0.0, 0.0, 0.0, 1.0);
++}
++)";
++constexpr const char* kFlatGlsl = R"(#version 450
++layout(location = 0) out vec4 color;
++void main() { color = vec4(0.2, 0.5, 0.8, 1.0); }
++)";
++
++struct Pipelines {
++    std::shared_ptr<rhi::Pipeline> diagonal, flat, aa;
++    std::shared_ptr<rhi::Sampler> sampler;
++};
++
++rhi::BindingSetDesc AaSet() {
++    rhi::BindingSetDesc desc;
++    desc.slots = {{0, rhi::BindingType::SampledImage}, {1, rhi::BindingType::Sampler}};
++    return desc;
++}
++
++std::shared_ptr<rhi::Pipeline> Make(rhi::Backend& backend, const std::vector<u32>& vs, const std::string& fragment_glsl,
++                                    std::vector<rhi::BindingSetDesc> sets, const char* name) {
++    std::vector<u32> fs;
++    std::string error;
++    REQUIRE_MESSAGE(mh4n::gpu::fragment::CompileFragmentGlslToSpirv(fragment_glsl, fs, error), error);
++    rhi::GraphicsPipelineDesc desc;
++    desc.vertex.spirv = vs;
++    desc.fragment.spirv = fs;
++    desc.topology = rhi::Topology::TriangleList;
++    desc.color_format = backend.ChooseFormat(rhi::Format::Rgba8Unorm, rhi::FormatUse::ColorTarget).format;
++    desc.sets = std::move(sets);
++    desc.name = name;
++    rhi::Result<std::shared_ptr<rhi::Pipeline>> pipeline = backend.CreateGraphicsPipeline(desc);
++    REQUIRE_MESSAGE(pipeline.ok(), pipeline.error());
++    return *pipeline;
++}
++
++std::shared_ptr<rhi::Image> NewImage(rhi::Backend& backend) {
++    rhi::ImageDesc desc;
++    desc.format = rhi::Format::Rgba8Unorm;
++    desc.width = kSide;
++    desc.height = kSide;
++    desc.name = "edge aa test image";
++    rhi::Result<std::shared_ptr<rhi::Image>> image = backend.CreateImage(desc);
++    REQUIRE_MESSAGE(image.ok(), image.error());
++    return *image;
++}
++
++std::vector<u8> ReadImage(rhi::Backend& backend, rhi::Image& image) {
++    rhi::BufferDesc desc;
++    desc.size = u64{kSide} * kSide * 4;
++    desc.heap = rhi::Heap::Readback;
++    desc.usage = rhi::BufferUsage::Transfer;
++    desc.name = "edge aa test readback";
++    rhi::Result<std::shared_ptr<rhi::Buffer>> buffer = backend.CreateBuffer(desc);
++    REQUIRE_MESSAGE(buffer.ok(), buffer.error());
++    rhi::Recorder rec = backend.BeginRecording();
++    rhi::BufferImageRegion region;
++    region.image_rect = rhi::Rect{0, 0, kSide, kSide};
++    region.aspect = rhi::ImageAspect::Color;
++    rec.CopyImageToBuffer(image, **buffer, std::span<const rhi::BufferImageRegion>(&region, 1));
++    const rhi::TimelineValue value = backend.Submit(std::move(rec));
++    std::vector<u8> bytes(desc.size);
++    rhi::Result<void> read = backend.ReadBuffer(**buffer, 0, bytes, value);
++    REQUIRE_MESSAGE(read.ok(), read.error());
++    return bytes;
++}
++
++rhi::TargetPassDesc PassOf(rhi::Image& image) {
++    rhi::TargetPassDesc pass;
++    pass.color = &image;
++    pass.color_load = rhi::LoadOp::Clear;
++    pass.clear_color = {0, 0, 1, 1};  // blue: a pixel nothing wrote shows
++    pass.area = rhi::Rect{0, 0, kSide, kSide};
++    return pass;
++}
++
++// Draws `source` with `picture`, then the anti-aliasing pass of `quality` from it into the result. Returns both images' bytes.
++struct Result {
++    std::vector<u8> before, after;
++};
++
++Result Run(const std::shared_ptr<rhi::Backend>& backend_ptr, const std::vector<u32>& vs, std::shared_ptr<rhi::Pipeline> picture, u32 quality) {
++    rhi::Backend& backend = *backend_ptr;
++    const std::shared_ptr<rhi::Pipeline> aa = Make(backend, vs, EdgeAaFragmentGlsl(quality), {AaSet()}, "edge aa test");
++    rhi::SamplerDesc sampler_desc;  // linear, clamped to the edge: the pass's own
++    rhi::Result<std::shared_ptr<rhi::Sampler>> sampler = backend.CreateSampler(sampler_desc);
++    REQUIRE_MESSAGE(sampler.ok(), sampler.error());
++    std::shared_ptr<rhi::Image> source = NewImage(backend), result = NewImage(backend);
++    rhi::BindingArena arena(backend_ptr);
++    rhi::Recorder rec = backend.BeginRecording();
++    rec.BeginTargetPass(PassOf(*source));
++    rec.SetPipeline(*picture);
++    rec.Draw(3);
++    rec.EndPass();
++    rhi::Result<rhi::BindingSet*> set = arena.Acquire(AaSet());
++    REQUIRE_MESSAGE(set.ok(), set.error());
++    REQUIRE((*set)->SetSampledImage(0, *source, rhi::ImageView::Sampled).ok());
++    REQUIRE((*set)->SetSampler(1, **sampler).ok());
++    rec.BeginTargetPass(PassOf(*result));
++    rec.SetPipeline(*aa);
++    rec.Bind(**set, 0);
++    rec.Draw(3);
++    rec.EndPass();
++    backend.WaitIdle(backend.Submit(std::move(rec)));
++    Result out;
++    out.before = ReadImage(backend, *source);
++    out.after = ReadImage(backend, *result);
++    return out;
++}
++
++std::array<u8, 4> At(const std::vector<u8>& bytes, u32 x, u32 y) {
++    const size_t i = (size_t{y} * kSide + x) * 4;
++    return {bytes[i], bytes[i + 1], bytes[i + 2], bytes[i + 3]};
++}
++
++std::vector<u32> VertexSpirv() {
++    std::vector<u32> vs;
++    std::string error;
++    REQUIRE_MESSAGE(mh4n::gpu::shader::CompileGlslToSpirv(kEdgeAaVertexGlsl, vs, error), error);
++    return vs;
++}
++
++}  // namespace
++
++TEST_CASE("edge_aa/a_flat_picture_comes_out_identical_at_every_quality") {
++    std::shared_ptr<rhi::Backend> backend = test::RequireBackend();
++    if (!backend) return;
++    const std::vector<u32> vs = VertexSpirv();
++    const std::shared_ptr<rhi::Pipeline> flat = Make(*backend, vs, kFlatGlsl, {}, "edge aa test flat");
++    for (u32 quality = 1; quality <= 3; ++quality) {
++        INFO("quality " << quality);
++        const Result r = Run(backend, vs, flat, quality);
++        CHECK(At(r.before, 5, 5)[0] == 51);  // 0.2 of 255: the source is what was drawn
++        CHECK(r.after == r.before);
++    }
++}
++
++TEST_CASE("edge_aa/a_hard_diagonal_changes_at_its_edge_pixels_only_and_flat_areas_stay_identical") {
++    std::shared_ptr<rhi::Backend> backend = test::RequireBackend();
++    if (!backend) return;
++    const std::vector<u32> vs = VertexSpirv();
++    const std::shared_ptr<rhi::Pipeline> diagonal = Make(*backend, vs, kDiagonalGlsl, {}, "edge aa test diagonal");
++    for (u32 quality = 1; quality <= 3; ++quality) {
++        INFO("quality " << quality);
++        const Result r = Run(backend, vs, diagonal, quality);
++        // the source: white at x >= y, black above the diagonal (x < y), alpha 255
++        CHECK(At(r.before, 20, 3) == std::array<u8, 4>{255, 255, 255, 255});
++        CHECK(At(r.before, 3, 20) == std::array<u8, 4>{0, 0, 0, 255});
++        u32 changed_on_edge = 0, edge_pixels = 0, in_between = 0;
++        for (u32 y = 0; y < kSide; ++y) {
++            for (u32 x = 0; x < kSide; ++x) {
++                const int d = static_cast<int>(x) - static_cast<int>(y);
++                const std::array<u8, 4> a = At(r.before, x, y), b = At(r.after, x, y);
++                CHECK(b[3] == 255);
++                // (a pixel whose four neighbours and itself are the same colour has no contrast: only x - y = 0 and -1 have both
++                // colours among their five taps)
++                if (d == 0 || d == -1) {
++                    ++edge_pixels;
++                    if (a != b) ++changed_on_edge;
++                    if (b[0] > 0 && b[0] < 255) ++in_between;
++                } else {
++                    CHECK(a == b);
++                }
++            }
++        }
++        CHECK(edge_pixels == 63);  // 32 + 31
++        CHECK(changed_on_edge >= 50);   // the border rows and columns may keep a pixel (a clamped neighbour), the interior does not
++        CHECK(in_between >= 50);        // the edge is blended: neither black nor white
++        // a pixel in the middle of the edge: a grey, the same grey in the three channels
++        const std::array<u8, 4> grey = At(r.after, 16, 16);
++        CHECK(grey[0] > 0);
++        CHECK(grey[0] < 255);
++        CHECK(grey[0] == grey[1]);
++        CHECK(grey[1] == grey[2]);
++    }
++}
