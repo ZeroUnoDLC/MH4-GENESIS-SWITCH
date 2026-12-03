@@ -1,6 +1,6 @@
 # S7-06, sesión de consola 10: el suavizado de bordes (`0093`)
 
-Estado: **pendiente**. Guía del 3 de diciembre.
+Estado: **hecha** (3 de diciembre, P1 y P2; [E151](../EXPERIMENTOS.md)). Para el director el suavizado se ve «indiscutiblemente» mucho mejor, pero en la misma ventana de la aldea cuesta ~4–6 ms de GPU por cuadro (28,5 contra 22,7 ms en la mediana), no ~1 ms. Guía del 3 de diciembre.
 
 La sesión tiene dos preguntas:
 
