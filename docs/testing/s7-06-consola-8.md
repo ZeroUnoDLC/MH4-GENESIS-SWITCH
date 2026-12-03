@@ -1,6 +1,6 @@
 # S7-06, sesión de consola 8: los *mipmaps* de las HD y la hoja de botones (`0090`–`0091`)
 
-Estado: **pendiente**. Guía del 3 de diciembre.
+Estado: **hecha** (3 de diciembre, M1, M2 y C1; [E146](../EXPERIMENTOS.md)). Los *mipmaps* funcionan en la consola y la imagen coincide con la de la PC; la anisotropía 8× no se nota. El granulado mejoró pero sigue algo al mover la cámara, y se diagnostica en la PC. M3 y C2 no se hicieron. **Ojo:** C1 usa el guion G2 (`g2/G2.txt`, con `playbase`) y sin `--play`; G1 no llega a la aldea. Guía del 3 de diciembre.
 
 La sesión tiene dos preguntas:
 
