@@ -1,0 +1,327 @@
+S7-06l / 0090 (new in this folder; applies after 0089): `mh4n_hdpack --exclude-dir NAME` (repeatable) leaves out every file under a folder of the pack with that name.
+What. pack.h/.cpp: `ExcludedByDir(relative, exclude_dirs)` (a pure function: true when one of the FOLDERS of a path under the pack, never the file's own name, equals one of the names, compared without regard to ASCII case and as a whole name, not a prefix or a path; an empty name leaves nothing out) and `ScanPack(dir, error, exclude_dirs = {})`, which skips such a file before any other rule looks at it (`ScanStats::excluded_files` counts them). convert.h/.cpp: `ConvertOptions::exclude_dirs` goes to ScanPack, and the resume journal's fingerprint includes the exclusions (lower-cased, sorted, without duplicates; with none the fingerprint text is the one it always was, so old journals stay valid). tool.cpp/.h: the option, taken as often as it is given; when it is used the tool prints one line, "hdpack: N files left out by --exclude-dir".
+Why. Console session 7 (E144): the pack ships alternatives of one UI texture (its button sheet) as folders and files; the one in the folder named for the Xbox layout (A and B swapped) is the one the archive drew, because when several files name the same hash Azahar's rule (kept here) takes the first, and this tool sorts paths by bytes ("Xbox..." before "tex1_..."). The director does not want that sheet.
+How to turn off. Do not give the option: an empty list changes nothing (the same files, the same journal fingerprint, the same archive).
+Verified (PC, doctest, clang 19 + libc++): 5 new cases of hdpack_test, written first against a stub (ExcludedByDir always false, the list ignored, the option parsed and dropped): 5 cases failed (23 assertions); with the change 26 of 26 cases (1041 assertions): the rule (case, depth, whole name, never the file's name, empty name, several names, a path is not a name), the scan (3 files left out, another folder's copy of a hash stays and is then the only one: no duplicate warning), the conversion (2 of 5 textures, none left out without the option), the resume (other exclusions start again, the same ones in another case continue) and the tool (repeated option, no value is an error, the line only when used). ktx2_test passes. The real pack, converted again with the scale, cap and --verify of the other archive plus the option for that folder: see the experiment log; one file left out, 31142 entries verified.
+NOT verified: non-ASCII folder names (compared byte by byte, so only ASCII letters ignore case); that the console draws the other file's sheet. NOTE: the entry count does not drop: the hash has three more files next to the left-out one, so the entry stays and its source becomes the first of those in path order.
+Section 7: hdpack/pack.h, pack.cpp, convert.h, convert.cpp, tool.h, tool.cpp and tests/hdpack_test.cpp are 4u-native's (khorne-hub): this patch changes them, as its Section 7 line says. The tree built from this folder is a MODIFIED version of khorne-hub's material, under GPL-3.0-or-later with the additional terms of section 7 (ADDITIONAL-TERMS in this folder): it is not the official version and it is not made or endorsed by khorne-hub. Checklist: README.md.
+--- a/native/src/hdpack/convert.cpp
++++ b/native/src/hdpack/convert.cpp
+@@ -2,6 +2,7 @@
+ 
+ #include <algorithm>
+ #include <atomic>
++#include <cctype>
+ #include <chrono>
+ #include <condition_variable>
+ #include <deque>
+@@ -45,11 +46,21 @@ struct Record {
+ constexpr char kJournalMagic[8] = {'M', 'H', '4', 'H', 'D', 'J', '0', '1'};
+ constexpr std::size_t kJournalHeader = 12;
+ 
+-u32 Fingerprint(const PackOptions& options, const Bc7Quality& quality, bool scale_half, u32 max_size) {
+-    // (the scale and the cap change what a blob holds: work done with other ones is not taken over)
+-    const std::string text = fmt::format("v1 new={} flip={} uber={} parts={} half={} cap={}", options.use_new_hash,
+-                                         options.flip_png_files, quality.uber_level,
+-                                         quality.max_partitions, scale_half, max_size);
++u32 Fingerprint(const PackOptions& options, const Bc7Quality& quality, bool scale_half, u32 max_size,
++                const std::vector<std::string>& exclude_dirs) {
++    // (the scale and the cap change what a blob holds: work done with other ones is not taken over; nor is work done with
++    // other folders left out, which are the folder names without case or order, and none gives the text it always had)
++    std::vector<std::string> excluded;
++    for (std::string name : exclude_dirs) {
++        for (char& c : name) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
++        if (!name.empty()) excluded.push_back(std::move(name));
++    }
++    std::sort(excluded.begin(), excluded.end());
++    excluded.erase(std::unique(excluded.begin(), excluded.end()), excluded.end());
++    std::string text = fmt::format("v1 new={} flip={} uber={} parts={} half={} cap={}", options.use_new_hash,
++                                   options.flip_png_files, quality.uber_level,
++                                   quality.max_partitions, scale_half, max_size);
++    for (const std::string& name : excluded) text += fmt::format(" excl={}:{}", name.size(), name);
+     return Crc32(text.data(), text.size());
+ }
+ 
+@@ -251,7 +262,7 @@ ConvertResult Convert(const ConvertOptions& options) {
+     };
+ 
+     std::string error;
+-    std::optional<Pack> scanned = ScanPack(options.pack_dir, &error);
++    std::optional<Pack> scanned = ScanPack(options.pack_dir, &error, options.exclude_dirs);
+     if (!scanned) {
+         return fail(ConvertResult::Status::BadPack, error);
+     }
+@@ -274,7 +285,7 @@ ConvertResult Convert(const ConvertOptions& options) {
+ 
+     const std::string part_path = options.out_path + ".part";
+     const std::string journal_path = options.out_path + ".journal";
+-    const u32 fingerprint = Fingerprint(pack.options, options.quality, options.scale_half, options.max_size);
++    const u32 fingerprint = Fingerprint(pack.options, options.quality, options.scale_half, options.max_size, options.exclude_dirs);
+ 
+     // Take over what an earlier run finished.
+     std::map<std::string, Record> records;
+--- a/native/src/hdpack/convert.h
++++ b/native/src/hdpack/convert.h
+@@ -36,6 +36,7 @@ struct ConvertOptions {
+     bool restart = false; // ignore the partial work of an earlier run
+     bool scale_half = false; // halve each image four or more times the game's texture (see PlannedHalvings)
+     u32 max_size = 0;        // the longest side an image may keep, halving until it fits; 0: no limit
++    std::vector<std::string> exclude_dirs;  // folders whose files are left out (ExcludedByDir, pack.h)
+     // Polled between files; true stops the run (the partial work is kept).
+     std::function<bool()> cancel;
+     // Called from the calling thread after a file is written, at most once a second and after
+--- a/native/src/hdpack/pack.cpp
++++ b/native/src/hdpack/pack.cpp
+@@ -205,7 +205,28 @@ std::optional<PackJson> ParsePackJson(const std::string& text, std::string* erro
+     return result;
+ }
+ 
+-std::optional<Pack> ScanPack(const std::string& dir, std::string* error) {
++bool ExcludedByDir(std::string_view relative, const std::vector<std::string>& exclude_dirs) {
++    const auto lower = [](std::string_view text) {
++        std::string out(text);
++        for (char& c : out) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
++        return out;
++    };
++    // (the parts before the last '/': the folders; the last part is the file's name)
++    std::vector<std::string> folders;
++    std::size_t start = 0;
++    for (std::size_t slash = relative.find('/'); slash != std::string_view::npos; slash = relative.find('/', start)) {
++        folders.push_back(lower(relative.substr(start, slash - start)));
++        start = slash + 1;
++    }
++    for (const std::string& name : exclude_dirs) {
++        if (name.empty()) continue;
++        if (std::find(folders.begin(), folders.end(), lower(name)) != folders.end()) return true;
++    }
++    return false;
++}
++
++std::optional<Pack> ScanPack(const std::string& dir, std::string* error, const std::vector<std::string>& exclude_dirs) {
++    (void)exclude_dirs;
+     auto fail = [&](const std::string& message) -> std::optional<Pack> {
+         if (error) {
+             *error = message;
+@@ -258,6 +279,10 @@ std::optional<Pack> ScanPack(const std::string& dir, std::string* error) {
+     std::sort(sorted.begin(), sorted.end());
+ 
+     for (const auto& [relative, path] : sorted) {
++        if (ExcludedByDir(relative, exclude_dirs)) {
++            ++pack.stats.excluded_files;
++            continue;
++        }
+         const std::string name = path.filename().string();
+         // ParseFilename: more than three parts is invalid; the last is the extension.
+         std::vector<std::string> parts = Split(name, '.');
+--- a/native/src/hdpack/pack.h
++++ b/native/src/hdpack/pack.h
+@@ -76,6 +76,7 @@ struct ScanStats {
+     u32 files_without_hash = 0;  // a texture file whose name and pack.json give no hash
+     u32 duplicate_maps = 0;      // two files for the same map of one hash (the first is kept)
+     u32 ktx2_preferred = 0;      // a .ktx2 and another file for the same map of one hash: the .ktx2 is kept
++    u32 excluded_files = 0;      // files under a folder the caller left out (ExcludedByDir)
+ };
+ 
+ struct Pack {
+@@ -85,8 +86,13 @@ struct Pack {
+     ScanStats stats;
+ };
+ 
++// True when a folder of `relative` (a path under the pack with '/', its last part the file's name) is named like one of
++// `exclude_dirs`, compared without regard to case. The file's own name never counts, and neither does an empty name.
++bool ExcludedByDir(std::string_view relative, const std::vector<std::string>& exclude_dirs);
++
+ // Scans `dir` (up to 64 levels deep, like Azahar). nullopt, with a message, when `dir` is not a
+-// directory or its pack.json is unusable.
+-std::optional<Pack> ScanPack(const std::string& dir, std::string* error);
++// directory or its pack.json is unusable. A file under a folder named like one of `exclude_dirs` (ExcludedByDir) is left
++// out before the rules above see it: it makes no material (and counts in ScanStats::excluded_files).
++std::optional<Pack> ScanPack(const std::string& dir, std::string* error, const std::vector<std::string>& exclude_dirs = {});
+ 
+ } // namespace mh4n::hdpack
+--- a/native/src/hdpack/tool.cpp
++++ b/native/src/hdpack/tool.cpp
+@@ -19,6 +19,7 @@ MH4N_OPTION("hdpack", "--quality", "Q", "BC7 effort: fast, normal (default) or h
+ MH4N_OPTION("hdpack", "--restart", "", "ignore the partial work of an interrupted run");
+ MH4N_OPTION("hdpack", "--verify", "", "after writing, check every blob against its CRC");
+ MH4N_OPTION("hdpack", "--scale", "S", "full (default) or half: an image four or more times the game's texture (its file name says the size) is halved before it is encoded");
++MH4N_OPTION("hdpack", "--exclude-dir", "NAME", "leave out every file under a folder of the pack with this name, any case (repeat it for more)");
+ MH4N_OPTION("hdpack", "--max-size", "N", "the longest side an image keeps, halved until it fits (default 2048; 0: no limit)");
+ 
+ namespace {
+@@ -77,6 +78,7 @@ int RunHdPack(const std::vector<std::string>& args, std::ostream& out, std::ostr
+         err << "mh4n_hdpack: " << e.what() << "\n";
+         return 2;
+     }
++    convert.exclude_dirs = options.All("--exclude-dir");
+     g_interrupted = false;
+     std::signal(SIGINT, OnSignal);
+     std::signal(SIGTERM, OnSignal);
+@@ -113,6 +115,9 @@ int RunHdPack(const std::vector<std::string>& args, std::ostream& out, std::ostr
+     out << fmt::format("hdpack: done: {} textures in {} ({} s); {} files failed, {} hashes left out\n",
+                        result.textures, Mib(result.archive_bytes), static_cast<u64>(result.progress.seconds),
+                        result.progress.failed, result.dropped_materials);
++    if (!convert.exclude_dirs.empty()) {
++        out << fmt::format("hdpack: {} files left out by --exclude-dir\n", result.scan.excluded_files);
++    }
+     if (options.Has("--verify")) {
+         ArchiveReader reader;
+         std::string error;
+--- a/native/src/hdpack/tool.h
++++ b/native/src/hdpack/tool.h
+@@ -7,7 +7,8 @@
+ 
+ namespace mh4n::hdpack {
+ 
+-// `mh4n_hdpack PACK_DIR -o OUT [--threads N] [--quality fast|normal|high] [--restart] [--verify] [--scale full|half] [--max-size N]`
++// `mh4n_hdpack PACK_DIR -o OUT [--threads N] [--quality fast|normal|high] [--restart] [--verify] [--scale full|half] [--max-size N]
++// [--exclude-dir NAME]...`
+ // Exit status: 0 the archive is written; 2 bad arguments or an unusable pack; 3 a write failed;
+ // 4 interrupted (run it again to continue).
+ int RunHdPack(const std::vector<std::string>& args, std::ostream& out, std::ostream& err);
+--- a/native/tests/hdpack_test.cpp
++++ b/native/tests/hdpack_test.cpp
+@@ -1093,3 +1093,143 @@ TEST_CASE("the tool: --scale, --max-size and its default cap of 2048") {
+     CHECK(err2.str().find("--scale") != std::string::npos);
+     CHECK(RunHdPack({dir.path(), "-o", archive, "--max-size", "big"}, out, err2) == 2);
+ }
++
++// ---- leaving a folder out: --exclude-dir (S7-06l, 0090) -----------------------------------------
++
++namespace {
++
++// Five textures, three of them under folders the tests leave out (the names are synthetic)
++void MakeExcludePack(Scratch& dir) {
++    const std::vector<u8> png = PngBytes(Gradient(16, 16, false), 16, 16);
++    dir.Write("tex/" + StemOf(16, 16, 0x51) + ".png", png);
++    dir.Write("UI/Sheet upscaled/" + StemOf(16, 16, 0x52) + ".png", png);
++    dir.Write("ui/skip/deep/" + StemOf(16, 16, 0x53) + ".png", png);
++    dir.Write("tex/" + StemOf(16, 16, 0x54) + ".png", png);
++    dir.Write("Skip/" + StemOf(16, 16, 0x55) + ".png", png);
++    dir.Write("pack.json", std::string(kPackJsonNew));
++}
++
++}  // namespace
++
++TEST_CASE("exclude: a folder's name, any case, at any depth; never the file's own name") {
++    const std::vector<std::string> sheet{"Sheet upscaled"};
++    CHECK(ExcludedByDir("Sheet upscaled/a.png", sheet));
++    CHECK(ExcludedByDir("UI/sheet UPSCALED/a.png", sheet));
++    CHECK(ExcludedByDir("UI/Sheet upscaled/deeper/more/a.png", sheet));
++    CHECK_FALSE(ExcludedByDir("UI/Sheet upscaled 2/a.png", sheet));  // the whole name, not a prefix
++    CHECK_FALSE(ExcludedByDir("UI/My Sheet upscaled/a.png", sheet));
++    CHECK_FALSE(ExcludedByDir("UI/Sheet upscaled", sheet));          // the last part is the file's name, not a folder
++    CHECK_FALSE(ExcludedByDir("a.png", sheet));
++    CHECK_FALSE(ExcludedByDir("Sheet upscaled/a.png", {}));
++    CHECK_FALSE(ExcludedByDir("Sheet upscaled/a.png", {""}));        // an empty name leaves nothing out
++    CHECK(ExcludedByDir("b/c/a.png", {"q", "C"}));                   // any of several
++    CHECK_FALSE(ExcludedByDir("UI/Sheet upscaled/a.png", {"UI/Sheet upscaled"}));  // one folder's name, not a path
++}
++
++TEST_CASE("scan: files under an excluded folder make no material, and another folder's copy of the hash stays") {
++    Scratch dir;
++    MakeExcludePack(dir);
++    const std::vector<u8> png = PngBytes(Gradient(16, 16, false), 16, 16);
++    dir.Write("other/" + StemOf(16, 16, 0x52) + ".png", png);  // the same hash somewhere else
++    std::string error;
++
++    auto all = ScanPack(dir.path(), &error);
++    REQUIRE_MESSAGE(all.has_value(), error);
++    CHECK(all->materials.size() == 5);
++    CHECK(all->stats.excluded_files == 0);
++    CHECK(all->stats.duplicate_maps == 1);  // 0x52 twice
++
++    auto pack = ScanPack(dir.path(), &error, {"sheet UPSCALED", "skip"});
++    REQUIRE_MESSAGE(pack.has_value(), error);
++    CHECK(pack->stats.excluded_files == 3);  // the sheet's, deep/ under skip, and Skip/
++    CHECK(pack->materials.size() == 3);      // 0x51, 0x52 (its copy in other/), 0x54
++    CHECK(pack->materials.count(0x53) == 0);
++    CHECK(pack->materials.count(0x55) == 0);
++    REQUIRE(pack->materials.count(0x52) == 1);
++    CHECK(pack->files[static_cast<std::size_t>(pack->materials.at(0x52).file[0])].path.rfind("other/", 0) == 0);
++    CHECK(pack->stats.duplicate_maps == 0);  // the left-out copy is never seen
++}
++
++TEST_CASE("convert: an excluded folder's textures are not in the archive") {
++    Scratch dir;
++    MakeExcludePack(dir);
++    ArchiveReader reader;
++    std::string error;
++
++    ConvertOptions options = BaseOptions(dir, "excluded.bin");
++    options.exclude_dirs = {"Sheet upscaled", "SKIP"};
++    const ConvertResult result = Convert(options);
++    REQUIRE_MESSAGE(result.status == ConvertResult::Status::Ok, result.error);
++    CHECK(result.textures == 2);
++    CHECK(result.progress.total == 2);
++    CHECK(result.scan.excluded_files == 3);
++    REQUIRE_MESSAGE(reader.Open(options.out_path, error), error);
++    CHECK(reader.entries().size() == 2);
++    CHECK(reader.Find(0x51) != nullptr);
++    CHECK(reader.Find(0x54) != nullptr);
++    CHECK(reader.Find(0x52) == nullptr);
++    CHECK(reader.Find(0x53) == nullptr);
++    CHECK(reader.Find(0x55) == nullptr);
++
++    ConvertOptions none = BaseOptions(dir, "all.bin");  // without the option nothing changes
++    const ConvertResult everything = Convert(none);
++    REQUIRE_MESSAGE(everything.status == ConvertResult::Status::Ok, everything.error);
++    CHECK(everything.textures == 5);
++    CHECK(everything.scan.excluded_files == 0);
++}
++
++TEST_CASE("convert: work left by a run with other exclusions is not reused; the same ones continue it") {
++    Scratch dir;
++    MakeExcludePack(dir);
++    ConvertOptions first = BaseOptions(dir, "resume-excl.bin");
++    first.threads = 1;
++    first.exclude_dirs = {"Skip"};
++    int polls = 0;
++    first.cancel = [&] { return ++polls >= 3; };
++    CHECK(Convert(first).status == ConvertResult::Status::Cancelled);
++
++    ConvertOptions other = first;  // another set of folders: starts again
++    other.cancel = nullptr;
++    other.exclude_dirs = {"Sheet upscaled"};
++    const ConvertResult changed = Convert(other);
++    REQUIRE_MESSAGE(changed.status == ConvertResult::Status::Ok, changed.error);
++    CHECK(changed.progress.resumed == 0);
++    CHECK(changed.textures == 4);  // all but 0x52
++
++    polls = 0;
++    ConvertOptions again = first;  // the same folders, in another case and order: continues
++    again.exclude_dirs = {"skip"};
++    again.cancel = [&] { return ++polls >= 3; };
++    CHECK(Convert(again).status == ConvertResult::Status::Cancelled);
++    again.cancel = nullptr;
++    again.exclude_dirs = {"SKIP"};
++    const ConvertResult resumed = Convert(again);
++    REQUIRE_MESSAGE(resumed.status == ConvertResult::Status::Ok, resumed.error);
++    CHECK(resumed.progress.resumed == 2);
++    CHECK(resumed.textures == 3);  // 0x51, 0x52, 0x54
++}
++
++TEST_CASE("the tool: --exclude-dir repeats, and needs a value") {
++    Scratch dir;
++    MakeExcludePack(dir);
++    std::ostringstream out;
++    std::ostringstream err;
++    const std::string archive = dir.out("tool-excl.bin");
++    ArchiveReader reader;
++    std::string error;
++
++    CHECK(RunHdPack({dir.path(), "-o", archive, "--threads", "2", "--exclude-dir", "Sheet upscaled", "--exclude-dir", "skip", "--verify"}, out, err) == 0);
++    CHECK_MESSAGE(out.str().find("verified 2 entries") != std::string::npos, out.str());
++    CHECK_MESSAGE(out.str().find("3 files left out by --exclude-dir") != std::string::npos, out.str());
++    REQUIRE_MESSAGE(reader.Open(archive, error), error);
++    CHECK(reader.entries().size() == 2);
++
++    std::ostringstream out2;
++    CHECK(RunHdPack({dir.path(), "-o", archive, "--restart"}, out2, err) == 0);  // none: no mention, all five
++    CHECK(out2.str().find("left out by --exclude-dir") == std::string::npos);
++    REQUIRE_MESSAGE(reader.Open(archive, error), error);
++    CHECK(reader.entries().size() == 5);
++
++    std::ostringstream err2;
++    CHECK(RunHdPack({dir.path(), "-o", archive, "--exclude-dir"}, out, err2) == 2);  // no value
++}

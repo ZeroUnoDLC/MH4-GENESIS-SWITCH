@@ -1,0 +1,1184 @@
+S7-06l / 0091 (new in this folder; applies after 0090): the HD pack archive's images carry their mip chain and are sampled trilinearly with a level of detail the shader computes; the game's own textures behave as before.
+What. (1) hd_textures.h/.cpp: `Replacement::levels` and `File::levels` (`HdLevelsFor(mip_count, w, h, mips)`: the entry's levels, never more than a full chain, one when off); `ReadArchive` reads the first `levels` levels of an entry and puts them one after another, level 0 first (BC7 blocks as the archive holds them; without BC7 each level decoded and turned over on its own); `Replacement::bytes()` is `HdMipBytes` (all the levels, about 4/3 of level 0's: what the image takes, what the pack's share and the per-picture upload budget count); `Load(root, sync, bc7, mips = false)`, `mips_active()`, `ArchiveStats::mip_entries`. Pure functions, all with tests: `HdMipsSwitchedOff`, `ParseHdAniso`, `HdLevelsFor`, `HdLevelDim`, `HdLevelBytes`, `HdLevelOffset`, `HdMipBytes`, `HdMipsActive`, `HdMipsSummary`. (2) native_gpu.cpp: the HD block of the renderer's start (packs, the two 0089 switches) now runs BEFORE the pipeline builder is made, and reads `MH4N_HD_MIPS` and `MH4N_HD_ANISO` there; the HD image is made with `mip_levels` = the entry's levels; `UploadHdImage` uploads every level (`UploadFace`, `UploadHd`, `UploadHdBlocks` take the level; the upload counters count an image once, at level 0); `BindUnit` gives an image with more than one level an HD sampler. (3) sampling.h/.cpp: `SamplerParams::hd_levels` and `anisotropy`; `SamplerDescOf` for an HD image: mip filter linear, levels 0 to levels-1 (not the PICA's range), the PICA's min/mag filters and wraps as they were, anisotropy as asked up to `Capabilities::max_sampler_anisotropy` (rhi.h, filled in device.cpp: the device's limit when it has the feature, which device creation already enables, else 1); `SamplerKeyOf` (what the cache keys by: an HD image's own range and the clamped anisotropy; a game image's HD fields do not count). (4) The level of detail: `DeviceProfile::lod_all_units` (key.h), set when `mips_active()` and applied by `TextureConfig::ApplyProfile` to the copy of the key the generator reads, so every unit of a specialised shader computes `getLod` where a `lod_free` unit took level 0; `PipelineBuilder(backend, features, lod_all_units)`. The ubershader never knew `lod_free`: it is unchanged. Without an archive with levels, or with MH4N_HD_MIPS=0, the profile flag is false and every shader is as it was.
+Why this way (the pipeline-key impact, measured on the PC, village run to frame 2310, the archive of 31142 entries all with levels): the keys are made before BindTextures, so a unit's HD-ness is not known at key time. (a) Dropping `lod_free` in the KEY when an archive with levels is loaded: 96 of the 103 specialised fragment shaders of the village have a lod_free unit, so ~96 keys would become other keys: the console's list of known keys (316 here) would be stale and rebuilt. (b) A per-unit HD bit in the key: needs the hash lookup and the image before the key (a reorder of the draw path) and flips when a pending HD image arrives after the game's own was drawn (a new key and a compile in mid scene). (c) `textureQueryLevels` in the shader: changes the text of every shader, with or without an archive, and adds a branch to every lookup. The profile flag (this patch): the keys and the list do not change (316 keys known without the archive and with it: 0 new keys), the text of 96 of the 103 fragment shaders changes (the other 7 had no lod_free unit), only in a run with an archive with levels (the SPIR-V store is keyed by the text's hash, so those are compiled once and kept; a run with MH4N_HD_MIPS=0 keeps its own texts), and a game image keeps its result: its unit has one filter (that is what lod_free says) and one level, and the sampler is the PICA's, so any level of detail reads the same texel. The GPU cost is the derivative, size query and log2 of the lookups that were free of them (the ubershader and the other units already pay it); not measured on the console.
+How to turn off. `MH4N_HD_MIPS=0` (exactly "0"; the entry's `--env`): level 0 alone, as 0087 to 0089, and no change to the shaders. One Info line when the variable is set. `MH4N_HD_ANISO=<n>` (1 to 16, default off; clamped to the device's limit; a value that is not a number is ignored with a Warning), also one Info line when set. One more Info line, whenever an HD pack is loaded, says what is on: "HD textures: mipmaps on (N entries with levels, ...), anisotropy ..." (or off).
+Verified (PC, doctest, clang 19 + libc++): written first against stubs and seen failing: hd_textures_test 4 cases (201 assertions) and, for the summary, 1 case (13); gpu_sampling_test 3 cases (13); gpu_fragment_key_test 1 case (4). With the change: hd_textures_test 16 of 16 (4930 assertions: the levels, the byte layout against the archive's own `LevelSize`/`LevelOffset` for sizes that are not squares or multiples of 4, the budget bytes, both BC7 and the RGBA8 path with each level turned over, the loader's threads, an RGBA8 entry, an entry of one level, the switches); gpu_fragment_key_test 31 of 31; the 3 new cases of gpu_sampling_test pass (sampler parameters, the cache key, the generated GLSL with and without the flag; the ubershader unchanged). hdpack_test 26 of 26, ktx2_test, gpu_texture_test, gpu_texture_front_test, gpu_memory_budget_test, env_option_test pass. Golden/other tests: gpu_shader_test, gpu_pipeline_test's goldens and the rest of the PC suite do not change; the failures that exist (gpu_sampling_test 6 cases/32 assertions, gpu_tev_test 9/83, gpu_compose_test 2/4, gpu_gx_test 2/2, gpu_pipeline_test 1/2, gpu_queue_test 1/2, input_live_test 2/2, platform_test 1) are identical in a build of the tree before this patch (0001-0089). G1 does not move (svc 083bb72d, ipc 221f8e01, state 3263684a). Village run on the PC (lavapipe, validation layer): 0 VUIDs with mips on, with MH4N_HD_MIPS=0 and with MH4N_HD_ANISO=8; the same 316 keys in the four runs (with and without archive); at frame 2300 the HD images are 101 and 26 MB with levels (20 MB without); frame-to-frame change of the far buildings 0.30 (mips) vs 0.48 (level 0 only) mean luma; of the far ground 0.70 vs 0.87; the foreground ground does not change. The NRO compiles with 0 warnings.
+NOT verified: the console (the picture, the cost of the lookups, the first run's compile of ~96 shaders per area, the memory of the levels at the real budget); anisotropy at all (lavapipe gives the same pixels with 8 as without: it is the console that must say); a pack whose entries have mixed level counts (tested with synthetic archives only); an HD image bound to a unit whose PICA filter is nearest (it takes the levels linearly; the filters are the PICA's).
+Section 7: hd_textures.h/.cpp, native_gpu.cpp, pipeline_builder.h/.cpp, the fragment key and sampling files, backend rhi.h and core/device.cpp and the tests hd_textures_test, gpu_sampling_test and gpu_fragment_key_test are 4u-native's (khorne-hub): this patch changes them, as its Section 7 line says. The tree built from this folder is a MODIFIED version of khorne-hub's material, under GPL-3.0-or-later with the additional terms of section 7 (ADDITIONAL-TERMS in this folder): it is not the official version and it is not made or endorsed by khorne-hub. Checklist: README.md.
+--- a/native/src/gpu/backend/core/device.cpp
++++ b/native/src/gpu/backend/core/device.cpp
+@@ -76,6 +76,8 @@ Probe ProbePhysicalDevice(VkPhysicalDevice device, u32 index, VkSurfaceKHR surfa
+     caps.api_version = props.apiVersion;
+     caps.vendor_id = props.vendorID;
+     caps.max_texel_buffer_elements = props.limits.maxTexelBufferElements;
++    // (device creation enables samplerAnisotropy where the device has it: wanted_features below)
++    caps.max_sampler_anisotropy = probe.features.samplerAnisotropy != VK_FALSE ? std::max(props.limits.maxSamplerAnisotropy, 1.0f) : 1.0f;
+     caps.uniform_buffer_offset_alignment = static_cast<u32>(props.limits.minUniformBufferOffsetAlignment);
+     caps.storage_buffer_offset_alignment = static_cast<u32>(props.limits.minStorageBufferOffsetAlignment);
+     caps.max_uniform_buffer_range = props.limits.maxUniformBufferRange;
+--- a/native/src/gpu/backend/rhi.h
++++ b/native/src/gpu/backend/rhi.h
+@@ -237,6 +237,9 @@ struct Capabilities {
+     u32 api_version = 0;
+     float timestamp_period = 0.0f;          // nanoseconds per timestamp tick
+     u32 max_texel_buffer_elements = 0;
++    // The most samples a sampler may take for anisotropic filtering (the device's limit when it has the feature and it is on, else 1:
++    // no anisotropy). S7-06l, 0091: the HD pack's images with mipmaps may ask for it (MH4N_HD_ANISO).
++    float max_sampler_anisotropy = 1.0f;
+     // From the device's limits: a uniform or storage buffer binding's offset is a multiple of the first, and
+     // its range is at most the second (BindingSet::SetUniformBuffer and SetStorageBuffer check them).
+     u32 uniform_buffer_offset_alignment = 256;
+--- a/native/src/gpu/fragment/key.cpp
++++ b/native/src/gpu/fragment/key.cpp
+@@ -289,6 +289,12 @@ void FramebufferConfig::ApplyProfile(const DeviceProfile& profile) {
+ }
+ 
+ void TextureConfig::ApplyProfile(const DeviceProfile& profile) {
++    // Ours (S7-06l, 0091): a device profile whose lookups may meet an image with levels computes every unit's level of detail
++    if (profile.lod_all_units) {
++        for (u32 i = 0; i < 3; ++i) {
++            set_lod_free(i, 0);
++        }
++    }
+     // Emulate the custom border colour if needed and not supported.
+     if (profile.custom_border_color) {
+         return;
+--- a/native/src/gpu/fragment/key.h
++++ b/native/src/gpu/fragment/key.h
+@@ -429,6 +429,11 @@ struct DeviceProfile {
+     // False on every device with the vendored backend: Vulkan's MIN and MAX ignore the blend factors,
+     // the PICA's do not (design 5.3).
+     bool has_blend_minmax_factor = false;
++    // Every texture unit computes its level of detail, whatever its key's `lod_free` says (S7-06l, 0091): the renderer may bind an
++    // image with more than one level (the HD pack's mipmaps) to any unit, and the lookup of one level alone would not use them. The
++    // game's images have one level and a unit with one filter reads the same texel at any level, so for them it changes nothing.
++    // Applied to the copy of the key the generator reads, never to the key (the keys, and the list of them, stay as they were).
++    bool lod_all_units = false;
+ 
+     bool operator==(const DeviceProfile&) const = default;
+ };
+--- a/native/src/gpu/fragment/sampling/sampling.cpp
++++ b/native/src/gpu/fragment/sampling/sampling.cpp
+@@ -298,20 +298,44 @@ rhi::SamplerDesc SamplerDescOf(const SamplerParams& params, const rhi::Capabilit
+     desc.max_lod = static_cast<float>(params.lod_max < params.lod_min ? params.lod_min : params.lod_max);
+     desc.mip_lod_bias = 0.0f;  // the bias is a uniform added in the shader (tex_lod_bias)
+     desc.max_anisotropy = 1.0f;
++    if (params.hd_levels > 1) {
++        // The HD pack's image with mipmaps (S7-06l, 0091): every level it has, trilinearly (the PICA's level range and mip filter are
++        // for the game's levels, which a HD image does not have), and the anisotropy asked up to what the device takes
++        desc.mip_filter = rhi::Filter::Linear;
++        desc.min_lod = 0.0f;
++        desc.max_lod = static_cast<float>(params.hd_levels - 1);
++        desc.max_anisotropy = std::clamp(static_cast<float>(params.anisotropy), 1.0f, std::max(caps.max_sampler_anisotropy, 1.0f));
++    }
+     return desc;
+ }
+ 
+-rhi::Result<std::shared_ptr<rhi::Sampler>> SamplerCache::Get(const SamplerParams& wanted) {
++SamplerParams SamplerKeyOf(const SamplerParams& wanted, const rhi::Capabilities& caps) {
+     // Two parameter sets that make the same sampler are one key: the border colour matters only to a ClampToBorder axis of a
+     // device that takes one.
+     SamplerParams key = wanted;
+-    const rhi::Capabilities& caps = backend_->Caps();
+     if (!caps.custom_border_color || (key.wrap_s != kClampToBorder && key.wrap_t != kClampToBorder)) {
+         key.border_color = 0;
+     }
+-    if (key.lod_max < key.lod_min) {
+-        key.lod_max = key.lod_min;
++    if (key.hd_levels > 1) {
++        // an HD image with levels takes its own level range and mip filter, and the anisotropy as the device clamps it
++        key.lod_min = 0;
++        key.lod_max = 0;
++        key.mip_filter = 1;
++        key.anisotropy = static_cast<u32>(std::clamp(static_cast<float>(key.anisotropy), 1.0f, std::max(caps.max_sampler_anisotropy, 1.0f)));
++    } else {
++        // (a game image, or an HD one with one level: the HD fields are nothing to it)
++        key.hd_levels = 0;
++        key.anisotropy = 1;
++        if (key.lod_max < key.lod_min) {
++            key.lod_max = key.lod_min;
++        }
+     }
++    return key;
++}
++
++rhi::Result<std::shared_ptr<rhi::Sampler>> SamplerCache::Get(const SamplerParams& wanted) {
++    const rhi::Capabilities& caps = backend_->Caps();
++    const SamplerParams key = SamplerKeyOf(wanted, caps);
+     const auto it = samplers_.find(key);
+     if (it != samplers_.end()) {
+         ++hits_;
+--- a/native/src/gpu/fragment/sampling/sampling.h
++++ b/native/src/gpu/fragment/sampling/sampling.h
+@@ -59,6 +59,11 @@ struct SamplerParams {
+     u32 border_color = 0;  // the register word: r in bits 0-7, g 8-15, b 16-23, a 24-31
+     u32 lod_min = 0;       // the PICA's min_level
+     u32 lod_max = 0;       // the PICA's max_level
++    // The HD pack's image with mipmaps (S7-06l, 0091): its level count when the unit is bound to one (more than one: the sampler
++    // takes every level, trilinearly, in place of the PICA's levels and mip filter), else 0; and the anisotropy asked for it
++    // (1 off; the device's limit and a device without the feature take it down)
++    u32 hd_levels = 0;
++    u32 anisotropy = 1;
+     friend bool operator==(const SamplerParams&, const SamplerParams&) = default;
+     friend auto operator<=>(const SamplerParams&, const SamplerParams&) = default;
+ };
+@@ -76,6 +81,9 @@ float LodBiasOf(u32 lod_word);
+ // `min_lod` when the registers say less (Vulkan requires min <= max).
+ rhi::SamplerDesc SamplerDescOf(const SamplerParams& params, const rhi::Capabilities& caps);
+ 
++// What the sampler cache keys these parameters by (S7-06l): the parameters that make the same sampler are one key
++SamplerParams SamplerKeyOf(const SamplerParams& wanted, const rhi::Capabilities& caps);
++
+ // Sampler objects, cached by value. `Get` makes the sampler on first use, on the calling thread.
+ class SamplerCache {
+ public:
+--- a/native/src/gpu/native/hd_textures.cpp
++++ b/native/src/gpu/native/hd_textures.cpp
+@@ -116,20 +116,32 @@ bool ReadFile(const std::string& path, bool ktx2, HdFormat format, bool flip, u3
+     return true;
+ }
+ 
+-// An archive entry's level 0 (S7-06j) as `format` (what Load chose for it): BC7 blocks as they are (their rows bottom-up, the image's
+-// order, as the tool wrote them), or RGBA8 upright (the blocks decoded, or the archive's RGBA8 rows turned over)
+-bool ReadArchive(const hdpack::ArchiveReader& archive, const hdpack::ArchiveEntry& entry, HdFormat format, std::vector<u8>& out,
+-                 std::string& error) {
+-    if (!archive.ReadLevel(entry, 0, out, error)) return false;
+-    if (entry.format == hdpack::PixelFormat::BC7) {
+-        if (format == HdFormat::Bc7) return true;
+-        std::vector<u8> blocks = std::move(out);
+-        if (!DecodeBc7Blocks(blocks.data(), entry.width, entry.height, out)) {
+-            error = "a BC7 block could not be decoded";
+-            return false;
++// An archive entry's first `levels` levels (S7-06j: level 0; S7-06l, 0091: its mip chain, level 0 first, each level's bytes after the
++// last's: HdLevelOffset) as `format` (what Load chose for it): BC7 blocks as they are (their rows bottom-up, the image's order, as the
++// tool wrote them), or RGBA8 upright (the blocks decoded, or the archive's RGBA8 rows turned over, each level on its own)
++bool ReadArchive(const hdpack::ArchiveReader& archive, const hdpack::ArchiveEntry& entry, HdFormat format, u32 levels,
++                 std::vector<u8>& out, std::string& error) {
++    levels = std::max<u32>(levels, 1);
++    out.clear();
++    out.reserve(HdMipBytes(format, entry.width, entry.height, levels));
++    std::vector<u8> level;
++    for (u32 l = 0; l < levels; ++l) {
++        if (!archive.ReadLevel(entry, l, level, error)) return false;
++        const u32 w = HdLevelDim(entry.width, l), h = HdLevelDim(entry.height, l);
++        if (entry.format == hdpack::PixelFormat::BC7) {
++            if (format != HdFormat::Bc7) {
++                std::vector<u8> blocks = std::move(level);
++                if (!DecodeBc7Blocks(blocks.data(), w, h, level)) {
++                    error = "a BC7 block could not be decoded";
++                    return false;
++                }
++                hdpack::FlipRows(level.data(), w, h);
++            }
++        } else {
++            hdpack::FlipRows(level.data(), w, h);
+         }
++        out.insert(out.end(), level.begin(), level.end());
+     }
+-    hdpack::FlipRows(out.data(), entry.width, entry.height);
+     return true;
+ }
+ 
+@@ -175,6 +187,7 @@ struct HdTextures::Loader {
+         u32 width = 0, height = 0;  // the file's own size
+         const hdpack::ArchiveReader* archive = nullptr;  // an archive's entry (S7-06j): path is the archive's
+         const hdpack::ArchiveEntry* entry = nullptr;
++        u32 levels = 1;                                  // (its levels, S7-06l)
+     };
+     struct Done {
+         bool ok = false;
+@@ -235,7 +248,7 @@ struct HdTextures::Loader {
+             const auto t0 = Clock::now();
+             Done done;
+             done.ok = job.archive != nullptr
+-                          ? ReadArchive(*job.archive, *job.entry, job.format, done.rgba, done.error)
++                          ? ReadArchive(*job.archive, *job.entry, job.format, job.levels, done.rgba, done.error)
+                           : ReadFile(job.path, job.ktx2, job.format, job.flip, job.width, job.height, done.rgba, done.error, job.half);
+             done.at = Clock::now();
+             const double ms = std::chrono::duration<double, std::milli>(done.at - t0).count();
+@@ -250,6 +263,28 @@ struct HdTextures::Loader {
+     }
+ };
+ 
++std::string HdMipsSummary(bool requested, u64 entries_with_levels, u32 aniso, float device_max_aniso) {
++    if (!requested) {
++        return "HD textures: mipmaps off (MH4N_HD_MIPS=0: level 0 alone), anisotropy not used (no image has levels)";
++    }
++    if (entries_with_levels == 0) {
++        return "HD textures: mipmaps on, but no archive entry has levels (level 0 alone), anisotropy not used (no image has levels)";
++    }
++    const u32 device = static_cast<u32>(std::max(device_max_aniso, 1.0f));
++    std::string filtering;
++    if (aniso <= 1) {
++        filtering = "anisotropy off";
++    } else if (device <= 1) {
++        filtering = fmt::format("anisotropy off ({} asked, the device has none)", aniso);
++    } else if (aniso > device) {
++        filtering = fmt::format("anisotropy {}x ({} asked, the device takes up to {})", device, aniso, device);
++    } else {
++        filtering = fmt::format("anisotropy {}x", aniso);
++    }
++    return fmt::format("HD textures: mipmaps on ({} entries with levels, the lookups compute the level of detail), {}",
++                       entries_with_levels, filtering);
++}
++
+ HdTextures::HdTextures() = default;
+ HdTextures::~HdTextures() {
+     if (replaced_ > 0) {
+@@ -319,7 +354,7 @@ HdTextures::Take HdTextures::TakePixels(const Replacement& r, std::vector<u8>& r
+     w->second = now;
+     if (asked) {
+         const File& f = files_[r.file];
+-        l.queue.push_back(Loader::Job{r.file, f.path, f.flip, f.half, f.ktx2, f.format, f.file_width, f.file_height, f.archive, f.entry});
++        l.queue.push_back(Loader::Job{r.file, f.path, f.flip, f.half, f.ktx2, f.format, f.file_width, f.file_height, f.archive, f.entry, f.levels});
+         l.cv.notify_one();
+     }
+     return Take::Pending;
+@@ -358,8 +393,9 @@ void HdTextures::Tick() {
+     if (freed) l.cv.notify_all();
+ }
+ 
+-void HdTextures::Load(const std::string& root, bool sync, bool bc7) {
++void HdTextures::Load(const std::string& root, bool sync, bool bc7, bool mips) {
+     sync_ = SyncFor(sync);
++    mips_ = mips;
+     bc7_ = bc7;
+     if (const char* v = std::getenv("MH4N_HD_SCALE"); v != nullptr && std::string(v) == "half") {
+         half_ = true;
+@@ -515,7 +551,9 @@ bool HdTextures::LoadArchive(const std::string& path, u64& taken) {
+         f.format = bc7 && bc7_ ? HdFormat::Bc7 : HdFormat::Rgba8;
+         f.width = f.file_width = e.width;
+         f.height = f.file_height = e.height;
+-        s.image_bytes += HdBytes(f.format, f.width, f.height);
++        f.levels = HdLevelsFor(e.mip_count, e.width, e.height, mips_);  // (S7-06l, 0091: the image has the entry's levels)
++        s.image_bytes += HdMipBytes(f.format, f.width, f.height, f.levels);
++        if (f.levels > 1) ++s.mip_entries;
+         ++(bc7 ? s.bc7 : s.rgba8);
+         ++s.entries;
+         by_hash_[mode][e.hash] = static_cast<u32>(files_.size());
+@@ -523,13 +561,15 @@ bool HdTextures::LoadArchive(const std::string& path, u64& taken) {
+     }
+     MH4N_LOG(Info, kLog,
+              "texture archive {}: {} colour entries drawn from it ({} BC7, {} RGBA8; left out: {} in another block format, {} normal "
+-             "maps, {} of a hash an earlier archive has), {} MB of images at level 0 from a file of {} MB; {} hash; {}",
+-             path, s.entries, s.bc7, s.rgba8, s.other, s.normal, s.duplicate, s.image_bytes >> 20, reader->file_size() >> 20,
++             "maps, {} of a hash an earlier archive has), {} MB of images ({}) from a file of {} MB; {} hash; {}",
++             path, s.entries, s.bc7, s.rgba8, s.other, s.normal, s.duplicate, s.image_bytes >> 20,
++             mips_ ? fmt::format("{} of them with their mip levels", s.mip_entries) : std::string("level 0 only"), reader->file_size() >> 20,
+              mode ? "the new (use_new_hash)" : "the old",
+              bc7_ ? "BC7 is drawn as BC7 (4 bytes a pixel become 1)" : "BC7 is decoded to RGBA8 (this device has no BC7: 4 bytes a pixel)");
+     ++archive_stats_.archives;
+     archive_stats_.entries += s.entries, archive_stats_.bc7 += s.bc7, archive_stats_.rgba8 += s.rgba8;
+     archive_stats_.other += s.other, archive_stats_.normal += s.normal, archive_stats_.duplicate += s.duplicate;
++    archive_stats_.mip_entries += s.mip_entries;
+     archive_stats_.image_bytes += s.image_bytes, archive_stats_.file_bytes += reader->file_size();
+     taken += s.entries;
+     archives_.push_back(std::move(reader));
+@@ -569,12 +609,13 @@ const HdTextures::Replacement* HdTextures::Find(u64 content, const u8* data, std
+             File& f = files_[it->second];
+             if (!Sized(f, width, height)) break;  // (its header unreadable: the game's own texture)
+             a.found = true;
+-            a.r = Replacement{it->second, f.width, f.height, f.format};
++            a.r = Replacement{it->second, f.width, f.height, f.format, f.levels};
+             if (++replaced_ <= 30 || replaced_ % 100 == 0) {
+                 MH4N_LOG(Info, kLog, "{} {}x{} format {} drawn from {} ({}x{}{}, {:.1f} MB; {} textures from packs so far)",
+                          texture::CustomTextureStem(width, height, hashes[mode], format), width, height,
+-                         static_cast<u32>(format), f.path, f.width, f.height, f.format == HdFormat::Bc7 ? " BC7" : "",
+-                         HdBytes(f.format, f.width, f.height) / 1048576.0, replaced_);
++                         static_cast<u32>(format), f.path, f.width, f.height,
++                         fmt::format("{}{}", f.format == HdFormat::Bc7 ? " BC7" : "", f.levels > 1 ? fmt::format(" with {} levels", f.levels) : std::string()),
++                         HdMipBytes(f.format, f.width, f.height, f.levels) / 1048576.0, replaced_);
+             }
+         }
+     }
+@@ -585,7 +626,7 @@ bool HdTextures::Pixels(const Replacement& r, std::vector<u8>& rgba) {
+     const File& f = files_[r.file];
+     std::string error;
+     const auto t0 = std::chrono::steady_clock::now();
+-    const bool ok = f.archive != nullptr ? ReadArchive(*f.archive, *f.entry, f.format, rgba, error)
++    const bool ok = f.archive != nullptr ? ReadArchive(*f.archive, *f.entry, f.format, f.levels, rgba, error)
+                                          : ReadFile(f.path, f.ktx2, f.format, f.flip, f.file_width, f.file_height, rgba, error, f.half);
+     ++sync_reads_;
+     sync_ms_ += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+--- a/native/src/gpu/native/hd_textures.h
++++ b/native/src/gpu/native/hd_textures.h
+@@ -12,8 +12,9 @@
+ // mip levels and an index by hash), converted once on the PC, at half the pack's size and with a cap on the longest side
+ // (mh4n_hdpack --scale half --max-size N). A file with the extension .hdpk in the packs' folder or in a folder directly under it is
+ // one, and so is the root itself when MH4N_TEXTURE_PACKS (or the app) names a file. Its colour entries are read by the
+-// loader's threads as the PNGs are (level 0 only: the images have one level, see below), drawn as BC7 where the device samples
+-// it, else decoded to upright RGBA8; entries in other block formats and normal maps are left out. An archive's texture wins over a
++// loader's threads as the PNGs are (all the entry's mip levels, S7-06l, 0091: the image has them and is sampled trilinearly; level 0 alone
++// with MH4N_HD_MIPS=0, see HdMipsSwitchedOff), drawn as BC7 where the device samples it, else decoded to upright RGBA8; entries in other
++// block formats and normal maps are left out. An archive's texture wins over a
+ // loose file of the same hash, and a root with archives only scans no folder. The log has one line for each archive.
+ //
+ // Only PNG and KTX2 colour maps are drawn (most packs are PNG; DDS and KTX files, normal maps and mip files are counted in
+@@ -52,8 +53,8 @@
+ // recently drawn first, and those not drawn for a while (an area left behind) go anyway past half the share
+ // (HdHousekeeping). Drawn again, a file is read again on the loader's threads. Before, a 4x pack's area on a 4 GB phone
+ // went past the whole budget and its LRU let go of images the next frames drew again: each was decoded again (a Moto g06:
+-// 1444 decodes of 380 files). The pixels go from the CPU's memory once uploaded (an image keeps none), the images have one
+-// level (no mipmaps), and the files are read whole into a buffer only while they are decoded.
++// 1444 decodes of 380 files). The pixels go from the CPU's memory once uploaded (an image keeps none), the images of loose files have one
++// level (no mipmaps; an archive's have the entry's), and the files are read whole into a buffer only while they are decoded.
+ #pragma once
+ 
+ #include <algorithm>
+@@ -75,13 +76,17 @@ public:
+         u32 file = 0;  // index into files_
+         u32 width = 0, height = 0;
+         HdFormat format = HdFormat::Rgba8;  // what TakePixels gives: RGBA8 upright, or BC7 blocks bottom-up (ktx2.h)
+-        u64 bytes() const { return HdBytes(format, width, height); }
++        u32 levels = 1;                     // the mip levels it gives (S7-06l, 0091): level 0 first, each one's bytes after the last's
++        u64 bytes() const;  // all its levels' (HdMipBytes), what the image takes and what the pack's share counts
+     };
+ 
+     // Reads the packs under `root` (or none: an empty root, a folder that isn't there). `sync`: each file read and decoded
+     // when its texture is first drawn, the frame waiting for it (a --deterministic run draws the same frames every time)
+     // `bc7`: the device samples BC7 (a KTX2 file may then be drawn in it: ktx2.h)
+-    void Load(const std::string& root, bool sync = false, bool bc7 = false);
++    // `mips` (S7-06l, 0091): an archive entry gives all its mip levels (the images are made with them) and not level 0 alone
++    void Load(const std::string& root, bool sync = false, bool bc7 = false, bool mips = false);
++    // True when `mips` was asked and an archive entry has levels: the renderer's lookups then compute the level of detail
++    bool mips_active() const;
+     bool active() const { return !by_hash_[0].empty() || !by_hash_[1].empty() || !dump_dir_.empty(); }
+ 
+     // The pack's texture for a texture whose content hash (the texture cache's) is `content` and whose memory is `data`;
+@@ -133,6 +138,7 @@ public:
+         u64 other = 0;        // colour entries in a format the renderer does not draw (BC1, BC3, BC5)
+         u64 normal = 0;       // normal-map entries (not drawn)
+         u64 duplicate = 0;    // entries of a hash an earlier archive had
++        u64 mip_entries = 0;  // of the colour entries taken, those drawn with more than one level (S7-06l, 0091)
+         u64 image_bytes = 0;  // what the images take on this device (BC7 blocks, or RGBA8 where the device has no BC7)
+         u64 file_bytes = 0;   // the archives' sizes
+     };
+@@ -150,6 +156,7 @@ private:
+         bool ktx2 = false;     // a .ktx2 (ktx2.h)
+         const hdpack::ArchiveReader* archive = nullptr;  // an entry of an archive (path is the archive's): its level 0 is read
+         const hdpack::ArchiveEntry* entry = nullptr;     // (already sized: Load knew its width, height and format)
++        u32 levels = 1;                                  // the levels it gives (HdLevelsFor)
+         HdFormat format = HdFormat::Rgba8;  // what its texture gets (a KTX2's: Ktx2Target, when Sized)
+         u32 width = 0, height = 0;          // the image's size
+         u32 file_width = 0, file_height = 0;  // the PNG's own (its header)
+@@ -184,6 +191,7 @@ private:
+     std::string dump_dir_;
+     std::unordered_map<u64, bool> dumped_;
+     bool oriented_ = false;
++    bool mips_ = false;               // (Load's `mips`)
+     u64 images_ = 0, image_bytes_ = 0, replaced_ = 0, lookups_ = 0;
+     u64 sync_reads_ = 0;    // files read and decoded by Pixels, on the caller's thread (the renderer's)
+     double sync_ms_ = 0.0;  // and the time they took there
+@@ -227,4 +235,67 @@ inline u32 HdBandRows(u64 band_bytes, u64 row_bytes) {
+     return static_cast<u32>(std::min<u64>(std::max<u64>(1, band_bytes / row_bytes), 0xFFFFFFFFull));
+ }
+ 
++// ---- the HD images' mipmaps (S7-06l, 0091) ----
++// The archive's entries carry their mip chain (level 0 first, each level's bytes after the last's, no padding: hdpack/archive.h). With
++// mips the HD image is made with those levels and sampled trilinearly with a level of detail the shader computes; the game's own
++// textures keep their one level and their samplers. Two switches, read once by the renderer at its start (native_gpu.cpp), logged when set:
++//   MH4N_HD_MIPS=0         (exactly "0") level 0 alone, as 0087 to 0089 did; anything else, or not set: the levels
++//   MH4N_HD_ANISO=<n>      anisotropic filtering of the HD images with levels, n samples (1 to 16; more is clamped; the device's own limit
++//                          clamps it again, and a device without the feature takes none); default off
++inline constexpr u32 kHdAnisoMax = 16;
++// True when MH4N_HD_MIPS's value `v` (null: not set) is exactly "0"
++inline bool HdMipsSwitchedOff(const char* v) {
++    return v != nullptr && v[0] == '0' && v[1] == '\0';
++}
++// MH4N_HD_ANISO's value in samples: 0 when it is not set or not a whole number of at least 1 (off, with a Warning when it was set), at
++// most kHdAnisoMax
++inline u32 ParseHdAniso(const char* v) {
++    if (v == nullptr || *v == '\0') return 0;
++    u32 n = 0;
++    for (const char* c = v; *c != '\0'; ++c) {
++        if (*c < '0' || *c > '9') return 0;
++        n = std::min<u32>(n * 10 + static_cast<u32>(*c - '0'), kHdAnisoMax);  // (the cap stops an overflow too)
++    }
++    return n;
++}
++// How many levels an HD image of `width` x `height` gets from an entry with `mip_count`: all of them when `mips`, never more than
++// a full chain down to 1x1 (the most Vulkan takes), and one when they are off or the entry says none
++inline u32 HdLevelsFor(u32 mip_count, u32 width, u32 height, bool mips) {
++    if (!mips || mip_count <= 1) return 1;
++    u32 full = 1;
++    for (u32 side = std::max(width, height); side > 1; side >>= 1) ++full;
++    return std::min(mip_count, full);
++}
++// A level's side: halved each time, never under 1
++inline u32 HdLevelDim(u32 size, u32 level) {
++    return level >= 32 ? 1 : std::max<u32>(1, size >> level);
++}
++// The bytes of one level, of the first `levels` together, and where a level starts in them
++inline u64 HdLevelBytes(HdFormat format, u32 width, u32 height, u32 level) {
++    return HdBytes(format, HdLevelDim(width, level), HdLevelDim(height, level));
++}
++inline u64 HdLevelOffset(HdFormat format, u32 width, u32 height, u32 level) {
++    u64 offset = 0;
++    for (u32 i = 0; i < level; ++i) offset += HdLevelBytes(format, width, height, i);
++    return offset;
++}
++inline u64 HdMipBytes(HdFormat format, u32 width, u32 height, u32 levels) {
++    return HdLevelOffset(format, width, height, std::max<u32>(levels, 1));
++}
++// True when the lookups must compute the level of detail: mips asked for and some entry has levels
++inline bool HdMipsActive(bool mips, u64 entries_with_levels) {
++    return mips && entries_with_levels > 0;
++}
++
++// The one Info line that says what the renderer does with them (hd_textures.cpp): `requested` is false with MH4N_HD_MIPS=0, `aniso` is
++// MH4N_HD_ANISO's samples (0 or 1: off), `device_max_aniso` the device's limit (1: none)
++std::string HdMipsSummary(bool requested, u64 entries_with_levels, u32 aniso, float device_max_aniso);
++
++inline u64 HdTextures::Replacement::bytes() const {
++    return HdMipBytes(format, width, height, levels);
++}
++inline bool HdTextures::mips_active() const {
++    return HdMipsActive(mips_, archive_stats_.mip_entries);
++}
++
+ }  // namespace mh4n::gpu::native
+--- a/native/src/gpu/native/native_gpu.cpp
++++ b/native/src/gpu/native/native_gpu.cpp
+@@ -2077,7 +2077,55 @@ private:
+             });
+         }
+ 
+-        builder_ = std::make_unique<PipelineBuilder>(backend_, *registry_);
++        {  // HD texture packs (hd_textures.h): the app's folder of them, else Azahar's place in the user folder (S7-06l: before the pipeline builder,
++           // whose profile the mipmaps change)
++            std::string packs;
++            if (const char* v = std::getenv("MH4N_TEXTURE_PACKS"); v != nullptr && *v != '\0') {
++                packs = v;
++            } else if (std::optional<std::string> user = options_.options.Get("--user")) {
++                packs = *user + "/load/textures";
++            }
++            // Two diagnostic switches (S7-06k, 0089; hd_textures.h), read once, off by default: MH4N_HD_BC7=0 decodes the HD images to RGBA8
++            // even where the device samples BC7, and MH4N_HD_BAND_KB=<n> bounds one copy of an HD upload to n KiB
++            bool bc7 = backend_->Caps().bc7;
++            if (const char* v = std::getenv("MH4N_HD_BC7"); HdBc7SwitchedOff(v)) {
++                bc7 = false;
++                MH4N_LOG(Info, kLog, "HD textures: MH4N_HD_BC7=0 (diagnostic), the HD images are decoded to RGBA8 even where the device samples BC7");
++            }
++            if (const char* v = std::getenv("MH4N_HD_BAND_KB"); v != nullptr && *v != '\0') {
++                if (const u64 kb = ParseHdBandKb(v); kb != 0) {
++                    hd_band_bytes_ = kb << 10;
++                    MH4N_LOG(Info, kLog, "HD textures: MH4N_HD_BAND_KB={} (diagnostic), one copy of an HD upload takes at most {} KiB (default {})", kb, kb,
++                             kHdBandDefaultBytes >> 10);
++                } else {
++                    MH4N_LOG(Warning, kLog, "HD textures: MH4N_HD_BAND_KB={} is not a whole number of KiB of at least 1, ignored (default {} KiB)", v,
++                             kHdBandDefaultBytes >> 10);
++                }
++            }
++            // Mipmaps of the HD images (S7-06l, 0091; hd_textures.h): on unless MH4N_HD_MIPS=0; MH4N_HD_ANISO=<n> the anisotropy of
++            // the images that have levels (off unless asked). Read once, each logged when set.
++            const char* mips_env = std::getenv("MH4N_HD_MIPS");
++            const bool mips = !HdMipsSwitchedOff(mips_env);
++            if (mips_env != nullptr && *mips_env != 0) {
++                MH4N_LOG(Info, kLog, "HD textures: MH4N_HD_MIPS={}{}", mips_env,
++                         mips ? " is not 0: the mipmaps stay on (only 0 turns them off)" : " (diagnostic), the HD images have level 0 alone (no mipmaps)");
++            }
++            if (const char* v = std::getenv("MH4N_HD_ANISO"); v != nullptr && *v != 0) {
++                hd_aniso_ = std::max<u32>(ParseHdAniso(v), 1);
++                if (ParseHdAniso(v) == 0) {
++                    MH4N_LOG(Warning, kLog, "HD textures: MH4N_HD_ANISO={} is not a whole number of at least 1, ignored (anisotropy off)", v);
++                } else {
++                    MH4N_LOG(Info, kLog, "HD textures: MH4N_HD_ANISO={} (diagnostic), the images with levels ask for {}x anisotropy (at most {}; the device's limit is {})",
++                             v, hd_aniso_, kHdAnisoMax, caps.max_sampler_anisotropy);
++                }
++            }
++            hd_.Load(packs, options_.options.Has("--deterministic"), bc7, mips);  // (BC7: a KTX2's, 1.0.2)
++            profile_.lod_all_units = hd_.mips_active();  // (the lookups compute the level of detail: DeviceProfile::lod_all_units)
++            if (hd_.active()) {
++                MH4N_LOG(Info, kLog, "{}", HdMipsSummary(mips, hd_.archive_stats().mip_entries, hd_aniso_, caps.max_sampler_anisotropy));
++            }
++        }
++        builder_ = std::make_unique<PipelineBuilder>(backend_, *registry_, profile_.lod_all_units);
+         provider_ = MakePipelineProvider(backend_, *builder_, options_.options, options_.force_ubershader);
+         // A check that the driver takes what the renderer builds (an old driver may refuse it all, and the game then runs
+         // on behind a black screen: 4u-native #33), on a thread of its own: the colour readback's compute pipeline (made
+@@ -2193,32 +2241,6 @@ private:
+         }
+         texture_cache_ = std::make_unique<texture::TextureCache>(host_, cache_config);
+         samplers_ = std::make_unique<fragment::sampling::SamplerCache>(backend_);
+-        {  // HD texture packs (hd_textures.h): the app's folder of them, else Azahar's place in the user folder
+-            std::string packs;
+-            if (const char* v = std::getenv("MH4N_TEXTURE_PACKS"); v != nullptr && *v != '\0') {
+-                packs = v;
+-            } else if (std::optional<std::string> user = options_.options.Get("--user")) {
+-                packs = *user + "/load/textures";
+-            }
+-            // Two diagnostic switches (S7-06k, 0089; hd_textures.h), read once, off by default: MH4N_HD_BC7=0 decodes the HD images to RGBA8
+-            // even where the device samples BC7, and MH4N_HD_BAND_KB=<n> bounds one copy of an HD upload to n KiB
+-            bool bc7 = backend_->Caps().bc7;
+-            if (const char* v = std::getenv("MH4N_HD_BC7"); HdBc7SwitchedOff(v)) {
+-                bc7 = false;
+-                MH4N_LOG(Info, kLog, "HD textures: MH4N_HD_BC7=0 (diagnostic), the HD images are decoded to RGBA8 even where the device samples BC7");
+-            }
+-            if (const char* v = std::getenv("MH4N_HD_BAND_KB"); v != nullptr && *v != '\0') {
+-                if (const u64 kb = ParseHdBandKb(v); kb != 0) {
+-                    hd_band_bytes_ = kb << 10;
+-                    MH4N_LOG(Info, kLog, "HD textures: MH4N_HD_BAND_KB={} (diagnostic), one copy of an HD upload takes at most {} KiB (default {})", kb, kb,
+-                             kHdBandDefaultBytes >> 10);
+-                } else {
+-                    MH4N_LOG(Warning, kLog, "HD textures: MH4N_HD_BAND_KB={} is not a whole number of KiB of at least 1, ignored (default {} KiB)", v,
+-                             kHdBandDefaultBytes >> 10);
+-                }
+-            }
+-            hd_.Load(packs, options_.options.Has("--deterministic"), bc7);  // (BC7: a KTX2's, 1.0.2)
+-        }
+         {  // the texture budgets (memory_budget.h): with a pack, by the memory available now (1.0.2, S9)
+             u64 device_mb = DeviceMemoryMb();
+             long available_mb = AvailableMemoryKb() / 1024;
+@@ -5243,42 +5265,47 @@ private:
+         }();
+         return on;
+     }
+-    bool UploadFace(rhi::Image& image, u32 layer, u32 width, u32 height, const std::vector<u8>& rgba, bool ahead = false) {
++    // `mip` (S7-06l, 0091): the level of the image the texels go to (an HD image's levels; the game's textures have level 0 alone); the
++    // counters count an image once, at its level 0
++    bool UploadFace(rhi::Image& image, u32 layer, u32 width, u32 height, std::span<const u8> rgba, bool ahead = false, u32 mip = 0) {
+         EnsureRecording();
+         if (ahead && UploadAheadOn() && !AbOffFor("uploads")) {
+             rec_->BeginPrelude();
+-            const rhi::Result<void> r = fragment::sampling::UploadRgba8(*rec_, *staging_ring_, image, 0, layer, width, height, rgba);
++            const rhi::Result<void> r = fragment::sampling::UploadRgba8(*rec_, *staging_ring_, image, mip, layer, width, height, rgba);
+             rec_->EndPrelude();
+             if (r.ok()) {
+-                ++frame_.texture_uploads;
+-                ++frame_.uploads_ahead;
++                if (mip == 0) {
++                    ++frame_.texture_uploads;
++                    ++frame_.uploads_ahead;
++                }
+                 return true;
+             }
+             // (the staging ring full: in order, below, which submits the recording first)
+         }
+         TraceEventF("upload {}x{}", width, height);
+         composer_->EndPass(*rec_);
+-        rhi::Result<void> r = fragment::sampling::UploadRgba8(*rec_, *staging_ring_, image, 0, layer, width, height, rgba);
++        rhi::Result<void> r = fragment::sampling::UploadRgba8(*rec_, *staging_ring_, image, mip, layer, width, height, rgba);
+         if (!r.ok()) {
+             FlushRecording();
+             EnsureRecording();
+-            r = fragment::sampling::UploadRgba8(*rec_, *staging_ring_, image, 0, layer, width, height, rgba);
++            r = fragment::sampling::UploadRgba8(*rec_, *staging_ring_, image, mip, layer, width, height, rgba);
+         }
+         if (!r.ok()) {
+             MH4N_LOG(Error, kLog, "texture upload {}x{}: {}", width, height, r.error());
+             return false;
+         }
+-        ++frame_.texture_uploads;
++        if (mip == 0) ++frame_.texture_uploads;
+         return true;
+     }
+ 
+     // An HD pack's texture (hd_textures.h) into its image: as UploadFace up to 4 MB, else in bands of at most 4 MB (the staging
+     // ring has 8: a 2048x2048 texture is 16 MB, a 4096x4096 one 64), the recording submitted between them when the ring is full.
+-    bool UploadHd(rhi::Image& image, u32 width, u32 height, const std::vector<u8>& rgba, bool ahead) {
++    // `mip`: the level of the HD image the texels (that level's alone) go to (S7-06l, 0091)
++    bool UploadHd(rhi::Image& image, u32 mip, u32 width, u32 height, std::span<const u8> rgba, bool ahead) {
+         const u64 kBand = hd_band_bytes_;  // (4 MB unless MH4N_HD_BAND_KB says another)
+         const u64 row = static_cast<u64>(width) * 4;
+         if (row * height <= kBand) {
+-            return UploadFace(image, 0, width, height, rgba, ahead);
++            return UploadFace(image, 0, width, height, rgba, ahead, mip);
+         }
+         const u32 rows = HdBandRows(kBand, row);
+         for (u32 first = 0; first < height; first += rows) {
+@@ -5286,24 +5313,24 @@ private:
+             EnsureRecording();
+             composer_->EndPass(*rec_);
+             rhi::Result<void> r =
+-                fragment::sampling::UploadRgba8Rows(*rec_, *staging_ring_, image, 0, 0, width, height, first, count, rgba);
++                fragment::sampling::UploadRgba8Rows(*rec_, *staging_ring_, image, mip, 0, width, height, first, count, rgba);
+             if (!r.ok()) {
+                 FlushRecording();
+                 EnsureRecording();
+-                r = fragment::sampling::UploadRgba8Rows(*rec_, *staging_ring_, image, 0, 0, width, height, first, count, rgba);
++                r = fragment::sampling::UploadRgba8Rows(*rec_, *staging_ring_, image, mip, 0, width, height, first, count, rgba);
+             }
+             if (!r.ok()) {
+-                MH4N_LOG(Error, kLog, "HD texture upload {}x{} (rows {} to {}): {}", width, height, first, first + count, r.error());
++                MH4N_LOG(Error, kLog, "HD texture upload {}x{} level {} (rows {} to {}): {}", width, height, mip, first, first + count, r.error());
+                 return false;
+             }
+         }
+-        ++frame_.texture_uploads;
++        if (mip == 0) ++frame_.texture_uploads;
+         return true;
+     }
+ 
+     // A KTX2's BC7 blocks (ktx2.h: rows of blocks bottom-up, the image's order) into its image, in bands of at most 4 MB as
+     // UploadHd's, in order (1.0.2, S9b)
+-    bool UploadHdBlocks(rhi::Image& image, u32 width, u32 height, const std::vector<u8>& blocks) {
++    bool UploadHdBlocks(rhi::Image& image, u32 mip, u32 width, u32 height, std::span<const u8> blocks) {
+         const u64 kBand = hd_band_bytes_;  // (4 MB unless MH4N_HD_BAND_KB says another)
+         const u64 row = static_cast<u64>((width + 3) / 4) * 16;
+         const u32 block_rows = (height + 3) / 4, rows = HdBandRows(kBand, row);
+@@ -5311,19 +5338,36 @@ private:
+             const u32 count = std::min(rows, block_rows - first);
+             EnsureRecording();
+             composer_->EndPass(*rec_);
+-            rhi::Result<void> r = fragment::sampling::UploadBlockRows(*rec_, *staging_ring_, image, 0, 0, width, height, first, count, blocks);
++            rhi::Result<void> r = fragment::sampling::UploadBlockRows(*rec_, *staging_ring_, image, mip, 0, width, height, first, count, blocks);
+             if (!r.ok()) {
+                 FlushRecording();
+                 EnsureRecording();
+-                r = fragment::sampling::UploadBlockRows(*rec_, *staging_ring_, image, 0, 0, width, height, first, count, blocks);
++                r = fragment::sampling::UploadBlockRows(*rec_, *staging_ring_, image, mip, 0, width, height, first, count, blocks);
+             }
+             if (!r.ok()) {
+-                MH4N_LOG(Error, kLog, "HD texture upload {}x{} BC7 (block rows {} to {}): {}", width, height, first, first + count,
++                MH4N_LOG(Error, kLog, "HD texture upload {}x{} BC7 level {} (block rows {} to {}): {}", width, height, mip, first, first + count,
+                          r.error());
+                 return false;
+             }
+         }
+-        ++frame_.texture_uploads;
++        if (mip == 0) ++frame_.texture_uploads;
++        return true;
++    }
++
++    // An HD pack's texture, every level it has (S7-06l, 0091): `pixels` hold the levels one after another (HdLevelOffset), level 0 first
++    bool UploadHdImage(rhi::Image& image, const HdTextures::Replacement& hd, const std::vector<u8>& pixels, bool ahead) {
++        for (u32 level = 0; level < hd.levels; ++level) {
++            const u32 w = HdLevelDim(hd.width, level), h = HdLevelDim(hd.height, level);
++            const u64 offset = HdLevelOffset(hd.format, hd.width, hd.height, level), bytes = HdLevelBytes(hd.format, hd.width, hd.height, level);
++            if (pixels.size() < offset + bytes) {
++                MH4N_LOG(Error, kLog, "HD texture {}x{}: level {} is not in its {} bytes", hd.width, hd.height, level, pixels.size());
++                return false;
++            }
++            const std::span<const u8> data(pixels.data() + offset, bytes);
++            if (!(hd.format == HdFormat::Bc7 ? UploadHdBlocks(image, level, w, h, data) : UploadHd(image, level, w, h, data, ahead))) {
++                return false;
++            }
++        }
+         return true;
+     }
+ 
+@@ -5473,6 +5517,7 @@ private:
+             desc.format = hd != nullptr && hd->format == HdFormat::Bc7 ? rhi::Format::Bc7Unorm : rhi::Format::Rgba8Unorm;
+             desc.width = image_w;
+             desc.height = image_h;
++            desc.mip_levels = hd != nullptr ? hd->levels : 1;  // (an HD image with its mipmaps: S7-06l, 0091)
+             desc.cube = key.cube;
+             desc.layers = key.cube ? 6 : 1;
+             desc.name = key.cube ? "pica cube texture" : "pica texture";
+@@ -5540,10 +5585,7 @@ private:
+             const u64 upload_start = NowUs();
+             bool uploaded;
+             if (entry.hd >= 0) {  // (an HD pack's texture: its file's pixels from the loader, let go once uploaded)
+-                uploaded = hd_pixels_ready &&
+-                           (hd->format == HdFormat::Bc7
+-                                ? UploadHdBlocks(*entry.image, entry.width, entry.height, hd_pixels)
+-                                : UploadHd(*entry.image, entry.width, entry.height, hd_pixels, unread_here && entry.stamp == recording_serial_));
++                uploaded = hd_pixels_ready && UploadHdImage(*entry.image, *hd, hd_pixels, unread_here && entry.stamp == recording_serial_);
+                 if (uploaded) {
+                     entry.hd_ready = true;
+                     hd_pixels_ready = false;
+@@ -6492,6 +6534,12 @@ private:
+             }
+             ++frame_.ps1_binds;
+         }
++        if (image->MipLevels() > 1) {
++            // An HD pack's image with its mipmaps (S7-06l, 0091): its own levels, trilinearly, and the anisotropy asked for (the shader
++            // computes the level of detail: DeviceProfile::lod_all_units); the game's images have one level and keep the PICA's sampler
++            sampler_params.hd_levels = image->MipLevels();
++            sampler_params.anisotropy = hd_aniso_;
++        }
+         rhi::Result<std::shared_ptr<rhi::Sampler>> sampler = samplers_->Get(sampler_params);
+         if (!sampler.ok()) {
+             MH4N_LOG(Error, kLog, "sampler: {}", sampler.error());
+@@ -8478,6 +8526,7 @@ private:
+     u64 textures_released_ = 0;           // images let go (the budget, the memory short)
+     HdTextures hd_;                       // HD texture packs (hd_textures.h)
+     u64 hd_band_bytes_ = kHdBandDefaultBytes;  // the most one copy of an HD upload takes (MH4N_HD_BAND_KB, S7-06k, 0089)
++    u32 hd_aniso_ = 1;                    // the anisotropy the HD images with levels ask for (MH4N_HD_ANISO, S7-06l, 0091; 1: off)
+     // PS1 style's pixelated textures (SetPs1Textures, Ps1World, Ps1Small): the level of the draw being bound, the last one
+     // logged, the smaller copies, those replaced and waiting to go, their bytes, a scratch buffer, the kinds logged
+     int ps1_level_ = 0, ps1_told_ = 0;
+--- a/native/src/gpu/native/pipeline_builder.cpp
++++ b/native/src/gpu/native/pipeline_builder.cpp
+@@ -78,8 +78,10 @@ u64 SpirvCompilerVersion() {
+     return SpirvTarget13() ? fragment::HashCombine(1, 16, 6, 0, 11, 13) : fragment::HashCombine(1, 16, 6, 0, 12, 15);
+ }
+ 
+-PipelineBuilder::PipelineBuilder(std::shared_ptr<rhi::Backend> backend, const fragment::FeatureRegistry& features)
+-    : backend_(std::move(backend)), features_(features), profile_(fragment::ProfileOf(backend_->Caps())) {}
++PipelineBuilder::PipelineBuilder(std::shared_ptr<rhi::Backend> backend, const fragment::FeatureRegistry& features, bool lod_all_units)
++    : backend_(std::move(backend)), features_(features), profile_(fragment::ProfileOf(backend_->Caps())) {
++    profile_.lod_all_units = lod_all_units;
++}
+ 
+ void PipelineBuilder::AddVertexStage(u64 program, std::shared_ptr<const shader::TranslatedVertexShader> stage) {
+     std::lock_guard lock(mutex_);
+--- a/native/src/gpu/native/pipeline_builder.h
++++ b/native/src/gpu/native/pipeline_builder.h
+@@ -60,7 +60,8 @@ u64 SpirvCompilerVersion();
+ 
+ class PipelineBuilder {
+ public:
+-    PipelineBuilder(std::shared_ptr<rhi::Backend> backend, const fragment::FeatureRegistry& features);
++    // `lod_all_units`: every texture unit computes its level of detail (DeviceProfile::lod_all_units: the HD pack's images with mipmaps)
++    PipelineBuilder(std::shared_ptr<rhi::Backend> backend, const fragment::FeatureRegistry& features, bool lod_all_units = false);
+ 
+     // Registers a translated vertex stage under the id the key's `vertex.program` holds.
+     void AddVertexStage(u64 program, std::shared_ptr<const shader::TranslatedVertexShader> stage);
+--- a/native/tests/gpu_fragment_key_test.cpp
++++ b/native/tests/gpu_fragment_key_test.cpp
+@@ -1151,3 +1151,34 @@ TEST_CASE("pipeline_key/the_vertex_input_from_N2_05s_description") {
+     CHECK(native::ToRhiTopology(vertex::Topology::TriangleFan) == rhi::Topology::TriangleFan);
+     CHECK(native::ToRhiTopology(vertex::Topology::Shader) == rhi::Topology::TriangleList);
+ }
++
++TEST_CASE("key/lod_all_units_is_a_profile_matter: the generator's copy computes every unit's level, the key keeps lod_free") {
++    FragmentKey key;
++    key.texture.set_texture0_type(re::TextureType::Texture2D);
++    key.texture.set_fog_mode(re::FogMode::Fog);
++    key.texture.set_lod_free(0, 1);
++    key.texture.set_lod_free(2, 1);
++    const u32 other_bits = key.texture.raw & ~(7u << 17);
++    DeviceProfile plain, all, all_border;
++    all.lod_all_units = true;
++    all_border = all;
++    all_border.custom_border_color = true;  // (the border colour's early return is not a way past it)
++
++    FragmentKey copy = key;
++    copy.ApplyProfile(plain);
++    CHECK(copy.texture.lod_free(0) == 1);
++    CHECK(copy.texture.lod_free(2) == 1);
++    for (const DeviceProfile* profile : {&all, &all_border}) {
++        copy = key;
++        copy.ApplyProfile(*profile);
++        CHECK(copy.texture.lod_free(0) == 0);
++        CHECK(copy.texture.lod_free(1) == 0);
++        CHECK(copy.texture.lod_free(2) == 0);
++        CHECK((copy.texture.raw & ~(7u << 17)) == other_bits);  // nothing else of the key moves
++        CHECK(copy.framebuffer.raw == key.framebuffer.raw);
++    }
++    // the key itself is not touched by any of it
++    CHECK(key.texture.lod_free(0) == 1);
++    CHECK(DeviceProfile{} == plain);
++    CHECK_FALSE(all == plain);
++}
+--- a/native/tests/gpu_sampling_test.cpp
++++ b/native/tests/gpu_sampling_test.cpp
+@@ -1745,3 +1745,122 @@ TEST_CASE("native/the_gpu_made_on_one_thread_makes_its_images_and_samplers_on_th
+     CHECK_MESSAGE(Uniform(rgba, {want[0], want[1], want[2], want[3]}, &why), why);
+     CHECK(sim->Counter("texture_binds") == 1);
+ }
++
++// ---- the HD pack's images with mipmaps (S7-06l, 0091) ---------------------------------------------------------------
++
++TEST_CASE("sampling/hd_mips: a sampler for an HD image takes every level, trilinearly, and the anisotropy the device allows") {
++    rhi::Capabilities caps;
++    caps.max_sampler_anisotropy = 16.0f;
++    sampling::SamplerParams pica;  // a PICA unit: bilinear, nearest between levels, levels 1 to 2
++    pica.mag_filter = pica.min_filter = 1;
++    pica.mip_filter = 0;
++    pica.lod_min = 1;
++    pica.lod_max = 2;
++    pica.wrap_s = sampling::kRepeat;
++    pica.wrap_t = sampling::kMirroredRepeat;
++
++    // a game image (no HD levels): the PICA's levels and mip filter, no anisotropy, whatever was asked
++    sampling::SamplerParams game = pica;
++    game.anisotropy = 8;
++    const rhi::SamplerDesc g = sampling::SamplerDescOf(game, caps);
++    CHECK(g.mip_filter == rhi::Filter::Nearest);
++    CHECK(g.min_lod == 1.0f);
++    CHECK(g.max_lod == 2.0f);
++    CHECK(g.max_anisotropy == 1.0f);
++
++    // an HD image with 12 levels: levels 0 to 11, linear between them, the PICA's filters and wraps as they were
++    sampling::SamplerParams hd = pica;
++    hd.hd_levels = 12;
++    const rhi::SamplerDesc h = sampling::SamplerDescOf(hd, caps);
++    CHECK(h.mip_filter == rhi::Filter::Linear);
++    CHECK(h.min_lod == 0.0f);
++    CHECK(h.max_lod == 11.0f);
++    CHECK(h.max_anisotropy == 1.0f);  // (off unless asked)
++    CHECK(h.min_filter == rhi::Filter::Linear);
++    CHECK(h.mag_filter == rhi::Filter::Linear);
++    CHECK(h.address_u == rhi::AddressMode::Repeat);
++    CHECK(h.address_v == rhi::AddressMode::MirroredRepeat);
++
++    // anisotropy: as asked up to the device's limit; a device without it (limit 1) and a request of 0 or 1 take none
++    hd.anisotropy = 8;
++    CHECK(sampling::SamplerDescOf(hd, caps).max_anisotropy == 8.0f);
++    caps.max_sampler_anisotropy = 4.0f;
++    CHECK(sampling::SamplerDescOf(hd, caps).max_anisotropy == 4.0f);
++    caps.max_sampler_anisotropy = 1.0f;
++    CHECK(sampling::SamplerDescOf(hd, caps).max_anisotropy == 1.0f);
++    caps.max_sampler_anisotropy = 16.0f;
++    hd.anisotropy = 0;
++    CHECK(sampling::SamplerDescOf(hd, caps).max_anisotropy == 1.0f);
++    hd.anisotropy = 1;
++    CHECK(sampling::SamplerDescOf(hd, caps).max_anisotropy == 1.0f);
++
++    // an HD image with one level is a game image to the sampler: the PICA's levels, the PICA's mip filter, no anisotropy
++    sampling::SamplerParams one = pica;
++    one.hd_levels = 1;
++    one.anisotropy = 8;
++    const rhi::SamplerDesc o = sampling::SamplerDescOf(one, caps);
++    CHECK(o.mip_filter == rhi::Filter::Nearest);
++    CHECK(o.min_lod == 1.0f);
++    CHECK(o.max_lod == 2.0f);
++    CHECK(o.max_anisotropy == 1.0f);
++}
++
++TEST_CASE("sampling/hd_mips: the sampler cache keys by what makes the sampler, not by what the sampler ignores") {
++    rhi::Capabilities caps;
++    caps.max_sampler_anisotropy = 4.0f;
++    sampling::SamplerParams a;
++    a.mag_filter = a.min_filter = 1;
++    a.lod_min = 1;
++    a.lod_max = 3;
++    // a game image: the HD fields are nothing to it
++    sampling::SamplerParams b = a;
++    b.anisotropy = 8;
++    CHECK(sampling::SamplerKeyOf(a, caps) == sampling::SamplerKeyOf(b, caps));
++    b.hd_levels = 1;
++    CHECK(sampling::SamplerKeyOf(a, caps) == sampling::SamplerKeyOf(b, caps));
++    // an HD image with levels: the PICA's level range and mip filter are nothing to it (it takes its own), the levels and the
++    // anisotropy (as the device clamps it) are what it is
++    sampling::SamplerParams x = a;
++    x.hd_levels = 12;
++    sampling::SamplerParams y = x;
++    y.lod_min = 0, y.lod_max = 0, y.mip_filter = 1;
++    CHECK(sampling::SamplerKeyOf(x, caps) == sampling::SamplerKeyOf(y, caps));
++    CHECK_FALSE(sampling::SamplerKeyOf(x, caps) == sampling::SamplerKeyOf(a, caps));
++    y.hd_levels = 10;
++    CHECK_FALSE(sampling::SamplerKeyOf(x, caps) == sampling::SamplerKeyOf(y, caps));
++    y.hd_levels = 12;
++    x.anisotropy = 8, y.anisotropy = 16;  // (both clamped to the device's 4)
++    CHECK(sampling::SamplerKeyOf(x, caps) == sampling::SamplerKeyOf(y, caps));
++    y.anisotropy = 2;
++    CHECK_FALSE(sampling::SamplerKeyOf(x, caps) == sampling::SamplerKeyOf(y, caps));
++    y.anisotropy = 0;  // (0 and 1: none)
++    x.anisotropy = 1;
++    CHECK(sampling::SamplerKeyOf(x, caps) == sampling::SamplerKeyOf(y, caps));
++    // the border colour is still dropped where it is not used
++    sampling::SamplerParams c = a;
++    c.border_color = 0x01020304;
++    CHECK(sampling::SamplerKeyOf(c, caps).border_color == 0);
++}
++
++TEST_CASE("sampling/hd_mips: with lod_all_units a lod_free unit computes its level, the other profile's shader is as it was") {
++    FragmentKey key;
++    key.texture.set_texture0_type(re::TextureType::Texture2D);
++    key.texture.set_lod_free(0, 1);
++    key.texture.tev_stages[0].sources_raw = StageSources(kSourceTexture0);
++    for (u32 i = 1; i < 6; ++i) key.texture.tev_stages[i].sources_raw = kPassSources;
++    DeviceProfile plain, all;
++    all.lod_all_units = true;
++    const std::string computed = "float lod = getLod(tc * vec2(textureSize(tex0, 0))) + tex_lod_bias[0];";
++    const std::string level0 = "textureLod(sampler2D(tex0, samp0), tcw, 0.0);";
++    const std::string text_plain = GenerateSpecialisedGlsl(key, plain, ShaderPass::Normal);
++    const std::string text_all = GenerateSpecialisedGlsl(key, all, ShaderPass::Normal);
++    CHECK(text_plain.find(level0) != std::string::npos);  // as before: level 0, no derivatives
++    CHECK(text_plain.find(computed) == std::string::npos);
++    CHECK(text_all.find(computed) != std::string::npos);  // the level of detail is computed
++    CHECK(text_all.find(level0) == std::string::npos);
++    // a unit that was not lod_free has it computed in both
++    key.texture.set_lod_free(0, 0);
++    CHECK(GenerateSpecialisedGlsl(key, plain, ShaderPass::Normal) == GenerateSpecialisedGlsl(key, all, ShaderPass::Normal));
++    // the ubershader never knew the bit: the flag does not change it
++    CHECK(GenerateUberGlsl(ShaderPass::Normal, plain) == GenerateUberGlsl(ShaderPass::Normal, all));
++}
+--- a/native/tests/hd_textures_test.cpp
++++ b/native/tests/hd_textures_test.cpp
+@@ -171,6 +171,7 @@ struct ArcEntry {
+     hdpack::PixelFormat format = hdpack::PixelFormat::BC7;
+     hdpack::MapType type = hdpack::MapType::Color;
+     std::vector<u8> blob;
++    u8 mips = 1;  // the levels the blob holds (level 0 first)
+ };
+ 
+ // Writes an archive with the writer the tool uses
+@@ -184,7 +185,7 @@ void WriteArchive(const fs::path& path, bool new_hash, const std::vector<ArcEntr
+         REQUIRE_MESSAGE(at.has_value(), error);
+         hdpack::ArchiveEntry a;
+         a.hash = e.hash, a.offset = *at, a.size = e.blob.size(), a.width = e.w, a.height = e.h;
+-        a.type = e.type, a.format = e.format, a.mip_count = 1;
++        a.type = e.type, a.format = e.format, a.mip_count = e.mips;
+         index.push_back(a);
+     }
+     REQUIRE_MESSAGE(writer.Finish(index, error), error);
+@@ -447,3 +448,275 @@ TEST_CASE("HD diagnostics: a band holds whole rows, at least one") {
+     CHECK(native::HdBandRows(native::kHdBandDefaultBytes, 16384) == 256);
+     CHECK(native::HdBandRows(1ull << 30, 4) == (1u << 30) / 4);  // a very large band stays in u32 range
+ }
++
++// ---- the HD images' mipmaps (S7-06l, 0091) ----
++
++TEST_CASE("HD mips: the switch, the anisotropy and the levels are decisions of pure functions") {
++    CHECK(native::HdMipsSwitchedOff("0"));
++    CHECK_FALSE(native::HdMipsSwitchedOff(nullptr));  // not set: the levels
++    CHECK_FALSE(native::HdMipsSwitchedOff(""));
++    CHECK_FALSE(native::HdMipsSwitchedOff("1"));
++    CHECK_FALSE(native::HdMipsSwitchedOff("00"));  // exactly "0"
++    CHECK_FALSE(native::HdMipsSwitchedOff("off"));
++
++    CHECK(native::ParseHdAniso("8") == 8);
++    CHECK(native::ParseHdAniso("1") == 1);
++    CHECK(native::ParseHdAniso("16") == 16);
++    CHECK(native::ParseHdAniso("17") == native::kHdAnisoMax);  // clamped
++    CHECK(native::ParseHdAniso("99999999999999999999") == native::kHdAnisoMax);  // (also what overflows)
++    CHECK(native::ParseHdAniso(nullptr) == 0);  // not set
++    CHECK(native::ParseHdAniso("") == 0);
++    CHECK(native::ParseHdAniso("0") == 0);
++    CHECK(native::ParseHdAniso("-2") == 0);
++    CHECK(native::ParseHdAniso("x") == 0);
++    CHECK(native::ParseHdAniso("4x") == 0);
++    CHECK(native::ParseHdAniso("1.5") == 0);
++    CHECK(native::kHdAnisoMax == 16);
++
++    // the levels an entry gives: its own, never more than a full chain, one when off or when it says none
++    CHECK(native::HdLevelsFor(12, 2048, 2048, true) == 12);
++    CHECK(native::HdLevelsFor(12, 2048, 2048, false) == 1);
++    CHECK(native::HdLevelsFor(1, 2048, 2048, true) == 1);
++    CHECK(native::HdLevelsFor(0, 64, 64, true) == 1);
++    CHECK(native::HdLevelsFor(20, 64, 64, true) == 7);   // 64, 32, 16, 8, 4, 2, 1
++    CHECK(native::HdLevelsFor(5, 2048, 4, true) == 5);
++    CHECK(native::HdLevelsFor(255, 1, 1, true) == 1);
++    CHECK(native::HdLevelsFor(255, 1024, 1, true) == 11);  // a strip: the longer side counts
++
++    // a level's side halves, never under 1
++    CHECK(native::HdLevelDim(2048, 0) == 2048);
++    CHECK(native::HdLevelDim(2048, 3) == 256);
++    CHECK(native::HdLevelDim(5, 1) == 2);
++    CHECK(native::HdLevelDim(5, 2) == 1);
++    CHECK(native::HdLevelDim(5, 9) == 1);
++    CHECK(native::HdLevelDim(1, 0) == 1);
++
++    // the bytes of the levels: RGBA8 4 a texel; BC7 16 a block of 4x4, a block at least (levels under 4x4)
++    CHECK(native::HdLevelBytes(native::HdFormat::Rgba8, 8, 8, 0) == 256);
++    CHECK(native::HdLevelBytes(native::HdFormat::Rgba8, 8, 8, 1) == 64);
++    CHECK(native::HdLevelBytes(native::HdFormat::Rgba8, 8, 8, 3) == 4);
++    CHECK(native::HdLevelBytes(native::HdFormat::Rgba8, 8, 8, 4) == 4);  // (1x1 from there on)
++    CHECK(native::HdLevelBytes(native::HdFormat::Bc7, 8, 8, 0) == 64);
++    CHECK(native::HdLevelBytes(native::HdFormat::Bc7, 8, 8, 1) == 16);
++    CHECK(native::HdLevelBytes(native::HdFormat::Bc7, 8, 8, 2) == 16);  // 2x2: one block
++    CHECK(native::HdLevelBytes(native::HdFormat::Bc7, 8, 8, 3) == 16);
++    CHECK(native::HdMipBytes(native::HdFormat::Bc7, 8, 8, 4) == 112);
++    CHECK(native::HdMipBytes(native::HdFormat::Bc7, 8, 8, 1) == 64);   // one level: HdBytes
++    CHECK(native::HdMipBytes(native::HdFormat::Rgba8, 8, 8, 4) == 340);
++    CHECK(native::HdMipBytes(native::HdFormat::Bc7, 2048, 2048, 12) == 5592432);  // the chain is a third more than level 0's 4 MB
++    CHECK(native::HdMipBytes(native::HdFormat::Bc7, 2048, 2048, 1) == native::HdBytes(native::HdFormat::Bc7, 2048, 2048));
++    CHECK(native::HdLevelOffset(native::HdFormat::Bc7, 8, 8, 0) == 0);
++    CHECK(native::HdLevelOffset(native::HdFormat::Bc7, 8, 8, 1) == 64);
++    CHECK(native::HdLevelOffset(native::HdFormat::Bc7, 8, 8, 2) == 80);
++    CHECK(native::HdLevelOffset(native::HdFormat::Bc7, 8, 8, 3) == 96);
++    // the same layout as the archive's (hdpack/archive.h), for sizes that are not squares or multiples of four
++    for (const auto [w, h] : {std::pair<u32, u32>{8, 8}, {2048, 4}, {13, 7}, {1, 1}, {100, 33}, {4, 1024}}) {
++        CAPTURE(w);
++        CAPTURE(h);
++        for (const bool bc7 : {true, false}) {
++            hdpack::ArchiveEntry entry;
++            entry.width = w, entry.height = h, entry.offset = 0;
++            entry.format = bc7 ? hdpack::PixelFormat::BC7 : hdpack::PixelFormat::RGBA8;
++            const native::HdFormat f = bc7 ? native::HdFormat::Bc7 : native::HdFormat::Rgba8;
++            for (u32 level = 0; level < hdpack::FullMipCount(w, h); ++level) {
++                CHECK(native::HdLevelBytes(f, w, h, level) == hdpack::LevelSize(entry, level));
++                CHECK(native::HdLevelOffset(f, w, h, level) == hdpack::LevelOffset(entry, level));
++            }
++            CHECK(native::HdMipBytes(f, w, h, hdpack::FullMipCount(w, h)) == hdpack::LevelOffset(entry, hdpack::FullMipCount(w, h)));
++        }
++    }
++    // the lookups compute their level only when mips were asked for and some entry has levels
++    CHECK(native::HdMipsActive(true, 1));
++    CHECK_FALSE(native::HdMipsActive(true, 0));
++    CHECK_FALSE(native::HdMipsActive(false, 5));
++    // the budget counts the levels: a replacement's bytes
++    native::HdTextures::Replacement r{0, 8, 8, native::HdFormat::Bc7, 4};
++    CHECK(r.bytes() == 112);
++    r.levels = 1;
++    CHECK(r.bytes() == 64);
++    r = native::HdTextures::Replacement{0, 2048, 2048, native::HdFormat::Bc7, 12};
++    CHECK(r.bytes() == 5592432);
++}
++
++TEST_CASE("HD mips: the summary line says whether the mipmaps are on, how many entries have them, and what anisotropy the device gives") {
++    using native::HdMipsSummary;
++    const auto has = [](const std::string& text, const char* part) { return text.find(part) != std::string::npos; };
++    const std::string on = HdMipsSummary(true, 31142, 0, 16.0f);
++    CHECK_MESSAGE(has(on, "mipmaps on"), on);
++    CHECK_MESSAGE(has(on, "31142 entries"), on);
++    CHECK_MESSAGE(has(on, "anisotropy off"), on);
++    const std::string eight = HdMipsSummary(true, 5, 8, 16.0f);
++    CHECK_MESSAGE(has(eight, "anisotropy 8x"), eight);
++    CHECK_MESSAGE(!has(eight, "asked"), eight);  // (as asked: nothing to explain)
++    const std::string clamped = HdMipsSummary(true, 5, 8, 4.0f);
++    CHECK_MESSAGE(has(clamped, "anisotropy 4x"), clamped);
++    CHECK_MESSAGE(has(clamped, "8 asked"), clamped);
++    const std::string none = HdMipsSummary(true, 5, 8, 1.0f);
++    CHECK_MESSAGE(has(none, "the device has none"), none);
++    CHECK_MESSAGE(has(none, "anisotropy off"), none);
++    const std::string one = HdMipsSummary(true, 5, 1, 16.0f);  // (1: off)
++    CHECK_MESSAGE(has(one, "anisotropy off"), one);
++    const std::string off = HdMipsSummary(false, 0, 8, 16.0f);
++    CHECK_MESSAGE(has(off, "mipmaps off"), off);
++    CHECK_MESSAGE(has(off, "MH4N_HD_MIPS=0"), off);
++    const std::string empty = HdMipsSummary(true, 0, 0, 16.0f);
++    CHECK_MESSAGE(has(empty, "mipmaps on"), empty);
++    CHECK_MESSAGE(has(empty, "no archive entry has levels"), empty);
++}
++
++namespace {
++
++// An 8x8 image with its chain down to 1x1 as BC7 (the archive's order, rows bottom-up): each level's first rows and the rest in colours of their own
++struct Chain {
++    std::vector<u8> blob;
++    std::vector<std::vector<u8>> levels;
++};
++Chain MakeChain() {
++    Chain c;
++    const std::array<std::array<u8, 4>, 2> colours[4] = {{kRed, kBlue}, {kGreen, kRed}, {kBlue, kGreen}, {kBlue, kBlue}};
++    for (u32 level = 0; level < 4; ++level) {
++        const u32 side = 8u >> level;
++        c.levels.push_back(Bc7Of(TwoRows(side, side, colours[level][0], colours[level][1]), side, side));
++        c.blob.insert(c.blob.end(), c.levels.back().begin(), c.levels.back().end());
++    }
++    return c;
++}
++
++}  // namespace
++
++TEST_CASE("HD mips: an archive entry gives all its levels as BC7 blocks, and only the first without mips") {
++    const fs::path dir = FreshDir("mh4n_hd_mips_test_a");
++    const Game game = MakeGame(8, 8, 3);
++    const Chain chain = MakeChain();
++    WriteArchive(dir / "m.hdpk", false,
++                 {ArcEntry{game.old_hash, 8, 8, hdpack::PixelFormat::BC7, hdpack::MapType::Color, chain.blob, 4}});
++    {  // with the levels
++        native::HdTextures hd;
++        hd.Load(dir.string(), /*sync=*/true, /*bc7=*/true, /*mips=*/true);
++        REQUIRE(hd.active());
++        CHECK(hd.mips_active());
++        CHECK(hd.archive_stats().mip_entries == 1);
++        CHECK(hd.archive_stats().image_bytes == 112);  // the levels count in the pack's memory
++        const auto* r = hd.Find(1, game.data.data(), game.data.size(), 8, 8, texture::Format::RGBA8);
++        REQUIRE(r != nullptr);
++        CHECK(r->levels == 4);
++        CHECK(r->bytes() == 112);
++        CHECK(TakeNow(hd, *r) == chain.blob);  // every level, level 0 first
++    }
++    {  // without: as 0087 to 0089 did
++        native::HdTextures hd;
++        hd.Load(dir.string(), true, true, /*mips=*/false);
++        CHECK_FALSE(hd.mips_active());
++        CHECK(hd.archive_stats().mip_entries == 0);
++        CHECK(hd.archive_stats().image_bytes == 64);
++        const auto* r = hd.Find(1, game.data.data(), game.data.size(), 8, 8, texture::Format::RGBA8);
++        REQUIRE(r != nullptr);
++        CHECK(r->levels == 1);
++        CHECK(r->bytes() == 64);
++        CHECK(TakeNow(hd, *r) == chain.levels[0]);
++    }
++    {  // the default of Load is the old behaviour
++        native::HdTextures hd;
++        hd.Load(dir.string(), true, true);
++        CHECK_FALSE(hd.mips_active());
++        const auto* r = hd.Find(1, game.data.data(), game.data.size(), 8, 8, texture::Format::RGBA8);
++        REQUIRE(r != nullptr);
++        CHECK(r->levels == 1);
++    }
++    std::error_code ec;
++    fs::remove_all(dir, ec);
++}
++
++TEST_CASE("HD mips: without BC7 every level is decoded to upright RGBA8, each turned over on its own") {
++    const fs::path dir = FreshDir("mh4n_hd_mips_test_b");
++    const Game game = MakeGame(8, 8, 4);
++    const Chain chain = MakeChain();
++    WriteArchive(dir / "m.hdpk", false,
++                 {ArcEntry{game.old_hash, 8, 8, hdpack::PixelFormat::BC7, hdpack::MapType::Color, chain.blob, 4}});
++    native::HdTextures hd;
++    hd.Load(dir.string(), true, /*bc7=*/false, /*mips=*/true);  // (the switch MH4N_HD_BC7=0 does the same on a device with BC7)
++    REQUIRE(hd.active());
++    CHECK(hd.archive_stats().image_bytes == 340);
++    const auto* r = hd.Find(1, game.data.data(), game.data.size(), 8, 8, texture::Format::RGBA8);
++    REQUIRE(r != nullptr);
++    CHECK(r->format == native::HdFormat::Rgba8);
++    CHECK(r->levels == 4);
++    CHECK(r->bytes() == 340);
++    const std::vector<u8> rgba = TakeNow(hd, *r);
++    REQUIRE(rgba.size() == 340);
++    // (the archive's first rows are the image's bottom: upright, the second colour is on top)
++    const std::array<std::array<u8, 4>, 4> top = {kBlue, kRed, kGreen, kBlue}, bottom = {kRed, kGreen, kBlue, kBlue};
++    for (u32 level = 0; level < 4; ++level) {
++        CAPTURE(level);
++        const u32 side = 8u >> level;
++        const u8* px = rgba.data() + native::HdLevelOffset(native::HdFormat::Rgba8, 8, 8, level);
++        for (u32 y = 0; y < side; ++y) {
++            const std::array<u8, 4>& want = side == 1 || y < side / 2 ? top[level] : bottom[level];
++            for (u32 x = 0; x < side; ++x) {
++                for (int c = 0; c < 4; ++c) REQUIRE(std::abs(int{px[(y * side + x) * 4 + c]} - int{want[c]}) <= 3);
++            }
++        }
++    }
++    // one level (mips off): 8x8 alone, as it was
++    native::HdTextures flat;
++    flat.Load(dir.string(), true, false, /*mips=*/false);
++    const auto* f = flat.Find(1, game.data.data(), game.data.size(), 8, 8, texture::Format::RGBA8);
++    REQUIRE(f != nullptr);
++    CHECK(f->levels == 1);
++    CHECK(TakeNow(flat, *f).size() == 256);
++    std::error_code ec;
++    fs::remove_all(dir, ec);
++}
++
++TEST_CASE("HD mips: an entry of one level, an RGBA8 entry with levels, and the loader's threads") {
++    const fs::path dir = FreshDir("mh4n_hd_mips_test_c");
++    const Game one = MakeGame(8, 8, 5), rgb = MakeGame(8, 8, 6);
++    const Chain chain = MakeChain();
++    // an RGBA8 entry of two levels (the archive's order: rows bottom-up)
++    std::vector<u8> l0 = TwoRows(8, 8, kRed, kBlue), l1 = TwoRows(4, 4, kGreen, kRed), rgba_blob = l0;
++    rgba_blob.insert(rgba_blob.end(), l1.begin(), l1.end());
++    WriteArchive(dir / "c.hdpk", false,
++                 {ArcEntry{one.old_hash, 8, 8, hdpack::PixelFormat::BC7, hdpack::MapType::Color, chain.levels[0], 1},
++                  ArcEntry{rgb.old_hash, 8, 8, hdpack::PixelFormat::RGBA8, hdpack::MapType::Color, rgba_blob, 2}});
++    // (hashes 1 and 2 as old hashes sort: the entries are found by their textures' content)
++    SetEnv("MH4N_HD_SYNC", "0");
++    native::HdTextures hd;
++    hd.Load(dir.string(), /*sync=*/false, /*bc7=*/true, /*mips=*/true);
++    REQUIRE(hd.active());
++    CHECK(hd.mips_active());
++    CHECK(hd.archive_stats().entries == 2);
++    CHECK(hd.archive_stats().mip_entries == 1);  // only the RGBA8 one has levels
++    CHECK(hd.archive_stats().image_bytes == 64 + 256 + 64);
++    const auto* a = hd.Find(1, one.data.data(), one.data.size(), 8, 8, texture::Format::RGBA8);
++    const auto* b = hd.Find(2, rgb.data.data(), rgb.data.size(), 8, 8, texture::Format::RGBA8);
++    REQUIRE(a != nullptr);
++    REQUIRE(b != nullptr);
++    CHECK(a->levels == 1);
++    CHECK(a->bytes() == 64);
++    CHECK(b->levels == 2);
++    CHECK(b->format == native::HdFormat::Rgba8);
++    CHECK(b->bytes() == 256 + 64);
++    for (const auto* r : {a, b}) {  // (from the loader's threads)
++        std::vector<u8> out;
++        native::HdTextures::Take t = native::HdTextures::Take::Pending;
++        for (int i = 0; i < 500 && t == native::HdTextures::Take::Pending; ++i) {
++            t = hd.TakePixels(*r, out);
++            if (t == native::HdTextures::Take::Pending) std::this_thread::sleep_for(std::chrono::milliseconds(10));
++        }
++        REQUIRE(t == native::HdTextures::Take::Ready);
++        if (r == a) {
++            CHECK(out == chain.levels[0]);
++        } else {
++            REQUIRE(out.size() == 320);
++            CHECK(out[0] == 0);                        // level 0 upright: the archive's last rows (blue) first
++            CHECK(out[2] == 255);
++            const u8* l1_px = out.data() + 256;        // level 1 upright: its last rows (red) first
++            CHECK(l1_px[0] == 255);
++            CHECK(l1_px[1] == 0);
++            CHECK(l1_px[(3 * 4 + 0) * 4 + 1] == 255);  // its first rows (green) last
++        }
++    }
++    SetEnv("MH4N_HD_SYNC", nullptr);
++    std::error_code ec;
++    fs::remove_all(dir, ec);
++}
