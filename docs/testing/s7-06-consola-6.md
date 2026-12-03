@@ -1,6 +1,6 @@
 # S7-06, sesión de consola 6: el paquete HD en un archivo (`0086`–`0087`)
 
-Estado: **lista** (guía del 3 de diciembre). En la PC está hecho ([E141](../EXPERIMENTOS.md)). En la consola no se probó todavía.
+Estado: **hecha en parte** (3 de diciembre; [E142](../EXPERIMENTOS.md)). H0 confirma `0085`. H1 se cae a los 9 s: con la primera textura HD de 2048×2048, el *driver* reporta un fallo de MMU y la GPU queda perdida. Se diagnostica en la PC, y H1 se repite con el arreglo. Guía del 3 de diciembre.
 
 La sesión tiene una pregunta: **¿el paquete HD convertido a un archivo único mejora lo que ve el director sin costarle ritmo, memoria ni trabas a la consola?** De dónde sale la pregunta:
 
