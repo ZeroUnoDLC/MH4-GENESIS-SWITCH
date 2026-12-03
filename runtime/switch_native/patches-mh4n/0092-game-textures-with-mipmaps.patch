@@ -1,0 +1,957 @@
+S7-06n / 0092 (new in this folder; applies after 0091): the game's own textures get a chain of mipmaps made on the GPU after each upload of their level 0, and the lookups sample it trilinearly; a texture the unit reads with nearest filtering, a cube map, a tiny one and one that shares memory with a render target keep their single level.
+What. (1) backend: `Recorder::GenerateMips(Image&)` (rhi.h, targets/ops.cpp): each level above 0 is a linear `vkCmdBlitImage` of the one above, all in GENERAL, with ONE barrier on the level just written between two blits and the usual transition before and after (a chain of n levels: n - 1 blits, n - 2 level barriers, 2 transitions; the `Blit` of an image onto itself, which the tests already used for it, takes two full-image transitions and a pass break per level). It works in the prelude. `Capabilities::rgba8_linear_blit` (core/device.cpp: R8G8B8A8_UNORM has BLIT_SRC, BLIT_DST and SAMPLED_IMAGE_FILTER_LINEAR in its optimal-tiling features); without it no image gets a chain. (2) gpu/native/game_mips.h (new, pure, all with tests): `GameMipsSwitchedOff`, `GameMipLevelCount`, `GameMipDim`, `GameMipVerdictOf`/`GameMipLevelsFor` (the exclusions), `GameMipBytes` (all levels: what the texture budget counts), `GameMipsLodAllUnits`, `GameMipsEnvLine`, `GameMipsSummary`. (3) native_gpu.cpp: a game texture's image is made with `mip_levels` = the chain's where the verdict says so; after every upload of its level 0 (`UploadFace`, which now remembers whether the upload went into the prelude) `GenerateGameMips` follows it where it went, so the game rewriting a texture regenerates the chain; `TexImage::game_chain`, the budget counts the levels (about a third more), and the counters and release paths keep the totals. (4) sampling.h/.cpp: `SamplerParams::game_levels`; `GameMipsUseLevels(min_filter)` (linear minification); `GameMipRangeOf(lod_min, lod_max, levels)`: the range the game names (its min_level and max_level, taken up to the chain's last level), the whole chain when it names none (both 0). A unit that may use the chain gets mip filter linear over that range, the PICA's filters and wraps as they were, no anisotropy; any other unit gets level 0 alone (range 0 to 0), which is what the single level gave before. `SamplerKeyOf` normalises both so equal samplers are one key. (5) The level of detail: `DeviceProfile::lod_all_units` (0091) is now `GameMipsLodAllUnits(hd archive has levels, game mips on)`.
+Exclusions (exact previous behaviour): the switch; cube maps (first version); depth formats (none reach this path: every texture here is decoded to RGBA8); a device without linear RGBA8 blits; a side under 8 (`kGameMipMinSide`: ramps and strips a shader indexes along one axis, icons: a mipmap would only blur them); memory that overlaps any render target (`targets_`: shadow and reflection maps, pictures the game reads back as textures; those textures also change every frame). A texture the game samples with a NEAREST minification filter (interface, fonts, sprites, the PS1 style) keeps level 0: its image has the chain but its sampler reads level 0. Ranges the game names (max_level > 0: most of the village's draws) are honoured on the generated chain, which is what the game asked for; where it names none the whole chain is used. Projection2D units sample with an implicit level (textureProj) and now also see the chain.
+Why this way. A GPU blit chain costs no CPU (E147's scratch box filter ran on the CPU on first use of each image) and reads nothing back; the dedicated `GenerateMips` instead of one `Blit` per level halves the barriers and never ends a pass (it goes into the prelude with an upload ahead of the recording). A compute pass would need storage usage on every game image, a pipeline and descriptor sets for no better result on a box filter. The profile flag of 0091 is reused, so pipeline keys do not change (see Verified).
+How to turn off. `MH4N_GAME_MIPS=0` (exactly "0"; the entry's `--env`): level 0 alone, the shaders and the picture of 0091 (pixel for pixel: see Verified). One Info line when the variable is set (and one when the device cannot blit), and "Game textures: mipmaps on, N images with a chain, X MB with the levels (Y MB at level 0)" in the [mem] lines (the first and every 50 chains, and the renderer's memory line).
+Verified (PC, doctest, clang 19 + libc++, lavapipe): written first against stubs and seen failing: gpu_texture_test 4 cases (48 assertions), env_option_test 1 (1), gpu_fragment_key_test 1 (6), gpu_backend_targets_test 2 (99: the chain's averages, level by level, in order and in the prelude, regenerated after a new upload; one level records nothing; a non-square chain), gpu_sampling_test 4 more cases (15) on top of the 6 (32) it fails at baseline. With the change: all pass except the baseline failures, identical to a tree without this patch: gpu_sampling_test 6 cases/32 assertions, gpu_tev_test 9/83, gpu_compose_test 2/4, gpu_gx_test 2/2, gpu_pipeline_test 1/2, gpu_queue_test 1/2, input_live_test 2/2, platform_test 1 (vkprobe_test does not compile). G1 does not move (svc 083bb72d, ipc 221f8e01, state 3263684a). Village, camera turning (E147's input, frames 2300 to 2351, 3x, error against a 6x reference): flicker energy 432.2 -> 295.0 (-32 %) with the archive, 466.2 -> 285.5 (-39 %) without it; the game-textured interiors 661 -> 278; MH4N_GAME_MIPS=0 reproduces 0091 pixel for pixel (0 of 44.9 million pixels differ). The picture is softer where the chain is read: mean luma gradient 21.9 -> 19.9 over the frame and 48.7 -> 37.0 on the ground in front of the hunter (no anisotropy: a grazing surface is blurred along one axis). Pipeline keys: 314 known with and without the switch, with and without the archive (the same keys; 0 new); with the archive the 95 stored SPIR-V entries are the same as 0091's, without it 65 of 95 change their text (the lod_free units now compute the level), compiled once and cached. Memory in the village without an archive: 131 images with a chain, 32 MB with the levels against 24 MB at level 0; with the archive only the 14 images the pack does not replace (2 MB, 1 MB at level 0). Validation layer: 0 VUIDs, no synchronisation hazards (the BestPractices warnings are the ones 0091 had). The NRO compiles with 0 warnings.
+NOT verified: the console (the picture, the cost of the blits at each upload, the lookups' extra derivatives in the shaders that were lod_free, the first run's compile of the changed shaders, the memory at the real budget); a game that rewrites a big texture every frame (the chain is regenerated each time: no cap yet); the sharpness loss on hardware (anisotropy for game images and a negative level bias are the options if it is too soft).
+Section 7: native_gpu.cpp, the sampling files, backend rhi.h, targets/ops.cpp and core/device.cpp and the tests gpu_texture_test, env_option_test, gpu_fragment_key_test, gpu_sampling_test and gpu_backend_targets_test are 4u-native's (khorne-hub): this patch changes them, as its Section 7 line says. The tree built from this folder is a MODIFIED version of khorne-hub's material, under GPL-3.0-or-later with the additional terms of section 7 (ADDITIONAL-TERMS in this folder): it is not the official version and it is not made or endorsed by khorne-hub. Checklist: README.md.
+--- a/native/src/gpu/backend/core/device.cpp
++++ b/native/src/gpu/backend/core/device.cpp
+@@ -78,6 +78,13 @@ Probe ProbePhysicalDevice(VkPhysicalDevice device, u32 index, VkSurfaceKHR surfa
+     caps.max_texel_buffer_elements = props.limits.maxTexelBufferElements;
+     // (device creation enables samplerAnisotropy where the device has it: wanted_features below)
+     caps.max_sampler_anisotropy = probe.features.samplerAnisotropy != VK_FALSE ? std::max(props.limits.maxSamplerAnisotropy, 1.0f) : 1.0f;
++    {  // (S7-06n, 0092: Recorder::GenerateMips blits RGBA8 level to level with a linear filter; the Vulkan spec makes it mandatory, the device is asked anyway)
++        VkFormatProperties rgba8 = {};
++        vkGetPhysicalDeviceFormatProperties(device, VK_FORMAT_R8G8B8A8_UNORM, &rgba8);
++        constexpr VkFormatFeatureFlags kBlitLinear =
++            VK_FORMAT_FEATURE_BLIT_SRC_BIT | VK_FORMAT_FEATURE_BLIT_DST_BIT | VK_FORMAT_FEATURE_SAMPLED_IMAGE_FILTER_LINEAR_BIT;
++        caps.rgba8_linear_blit = (rgba8.optimalTilingFeatures & kBlitLinear) == kBlitLinear;
++    }
+     caps.uniform_buffer_offset_alignment = static_cast<u32>(props.limits.minUniformBufferOffsetAlignment);
+     caps.storage_buffer_offset_alignment = static_cast<u32>(props.limits.minStorageBufferOffsetAlignment);
+     caps.max_uniform_buffer_range = props.limits.maxUniformBufferRange;
+--- a/native/src/gpu/backend/rhi.h
++++ b/native/src/gpu/backend/rhi.h
+@@ -240,6 +240,9 @@ struct Capabilities {
+     // The most samples a sampler may take for anisotropic filtering (the device's limit when it has the feature and it is on, else 1:
+     // no anisotropy). S7-06l, 0091: the HD pack's images with mipmaps may ask for it (MH4N_HD_ANISO).
+     float max_sampler_anisotropy = 1.0f;
++    // RGBA8 can be the source and the destination of a blit with a linear filter (Recorder::GenerateMips): the format's optimal-tiling
++    // features have BLIT_SRC, BLIT_DST and SAMPLED_IMAGE_FILTER_LINEAR. S7-06n, 0092: the game's textures may get a chain of mipmaps.
++    bool rgba8_linear_blit = false;
+     // From the device's limits: a uniform or storage buffer binding's offset is a multiple of the first, and
+     // its range is at most the second (BindingSet::SetUniformBuffer and SetStorageBuffer check them).
+     u32 uniform_buffer_offset_alignment = 256;
+@@ -995,6 +998,12 @@ public:
+     // transitions of each image on each side): the images are copied in GENERAL. Outside a pass.
+     void CopyImages(std::span<const ImageCopyJob> jobs);
+     void Blit(const Image& src, Image& dst, std::span<const ImageBlitRegion> regions, bool linear);
++    // Fills every level above 0 of a colour image from level 0 (S7-06n, 0092): each level is a linear blit of the one above, down to the
++    // 1x1 level, all layers, the image in GENERAL as every operation leaves it. One barrier between two blits (the level just written to
++    // the next blit's read) in place of the two full-image transitions a Blit of the image onto itself makes, so a chain of n levels is
++    // n - 1 blits, n - 2 level barriers and the two transitions around them. The image needs more than one level and a format that
++    // blits with a linear filter (Capabilities::rgba8_linear_blit for RGBA8); an image with one level records nothing. Works in the prelude.
++    void GenerateMips(Image& image);
+     void ClearImage(Image& image, const ClearValue& value, u32 mip_level = 0, u32 layer = 0);
+     void CopyBufferToImage(const Buffer& src, Image& dst, std::span<const BufferImageRegion> regions);
+     void CopyImageToBuffer(const Image& src, Buffer& dst, std::span<const BufferImageRegion> regions);
+--- a/native/src/gpu/backend/targets/ops.cpp
++++ b/native/src/gpu/backend/targets/ops.cpp
+@@ -159,6 +159,46 @@ void Recorder::Blit(const Image& src, Image& dst, std::span<const ImageBlitRegio
+     if (!same) Transition(r, d, RenderTextureLayout::GENERAL);
+ }
+ 
++void Recorder::GenerateMips(Image& image) {
++    Impl& r = *impl_;
++    Image::Impl& img = image.impl();
++    if (img.mip_levels < 2) return;
++    Settle(r);
++    Acquire(r, img);
++    RHI_TARGETS_REQUIRE(!IsDepth(img), "GenerateMips needs a colour image");
++    // Level 0 (and whatever else was written) visible to the first blit, the image in GENERAL, where a blit may read one level and write
++    // the next of the same image: the only dependency between two blits is the one level just written, so one barrier on that level
++    // (transfer write to transfer read) is all there is between them, and the transition after the last makes the chain visible to
++    // whatever follows, as every operation does
++    Transition(r, img, RenderTextureLayout::GENERAL);
++    VkCommandBuffer commands = r.vulkan_list()->vk;
++    const VkImageAspectFlags aspect = AspectOf(img);
++    for (u32 level = 1; level < img.mip_levels; ++level) {
++        VkImageBlit blit = {};
++        blit.srcSubresource = {aspect, level - 1, 0, img.layers};
++        blit.dstSubresource = {aspect, level, 0, img.layers};
++        blit.srcOffsets[1] = {static_cast<s32>(std::max(img.width >> (level - 1), 1u)), static_cast<s32>(std::max(img.height >> (level - 1), 1u)), 1};
++        blit.dstOffsets[1] = {static_cast<s32>(std::max(img.width >> level, 1u)), static_cast<s32>(std::max(img.height >> level, 1u)), 1};
++        vkCmdBlitImage(commands, img.vulkan()->vk, VK_IMAGE_LAYOUT_GENERAL, img.vulkan()->vk, VK_IMAGE_LAYOUT_GENERAL, 1, &blit,
++                       VK_FILTER_LINEAR);
++        if (level + 1 < img.mip_levels) {
++            VkImageMemoryBarrier barrier = {};
++            barrier.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
++            barrier.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
++            barrier.dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT;
++            barrier.oldLayout = VK_IMAGE_LAYOUT_GENERAL;
++            barrier.newLayout = VK_IMAGE_LAYOUT_GENERAL;
++            barrier.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
++            barrier.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
++            barrier.image = img.vulkan()->vk;
++            barrier.subresourceRange = {aspect, level, 1, 0, img.layers};
++            vkCmdPipelineBarrier(commands, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, nullptr, 0, nullptr, 1,
++                                 &barrier);
++        }
++    }
++    Transition(r, img, RenderTextureLayout::GENERAL);
++}
++
+ void Recorder::ClearImage(Image& image, const ClearValue& value, u32 mip_level, u32 layer) {
+     Impl& r = *impl_;
+     Image::Impl& img = image.impl();
+--- a/native/src/gpu/fragment/sampling/sampling.cpp
++++ b/native/src/gpu/fragment/sampling/sampling.cpp
+@@ -266,6 +266,20 @@ float LodBiasOf(u32 lod_word) {
+     return static_cast<float>(bias) / 256.0f;
+ }
+ 
++bool GameMipsUseLevels(u32 min_filter) {
++    return min_filter != 0;
++}
++
++GameMipRange GameMipRangeOf(u32 lod_min, u32 lod_max, u32 levels) {
++    const u32 last = levels > 1 ? levels - 1 : 0;
++    if (lod_min == 0 && lod_max == 0) {
++        return {0.0f, static_cast<float>(last)};  // the game names no range: the whole chain
++    }
++    const u32 lo = std::min(lod_min, last);
++    const u32 hi = std::max(std::min(lod_max, last), lo);
++    return {static_cast<float>(lo), static_cast<float>(hi)};
++}
++
+ rhi::SamplerDesc SamplerDescOf(const SamplerParams& params, const rhi::Capabilities& caps) {
+     auto filter = [](u32 f) { return f != 0 ? rhi::Filter::Linear : rhi::Filter::Nearest; };
+     // pica_to_vk.h's WrapMode table, with the two differences this feature owns (see the top of the file): the modes 4 and 5
+@@ -305,6 +319,20 @@ rhi::SamplerDesc SamplerDescOf(const SamplerParams& params, const rhi::Capabilit
+         desc.min_lod = 0.0f;
+         desc.max_lod = static_cast<float>(params.hd_levels - 1);
+         desc.max_anisotropy = std::clamp(static_cast<float>(params.anisotropy), 1.0f, std::max(caps.max_sampler_anisotropy, 1.0f));
++    } else if (params.game_levels > 1) {
++        // A game image with a chain made on the GPU (S7-06n, 0092). A unit that may use it (GameMipsUseLevels) reads its levels, trilinearly,
++        // over the range the game names (GameMipRangeOf), the PICA's filters and wraps as they were and no anisotropy; any other reads
++        // level 0 alone, as its image's single level made it read, whatever the PICA's range says (the image has levels now, and Vulkan
++        // would honour a range of 0 to 4)
++        if (GameMipsUseLevels(params.min_filter)) {
++            const GameMipRange range = GameMipRangeOf(params.lod_min, params.lod_max, params.game_levels);
++            desc.mip_filter = rhi::Filter::Linear;
++            desc.min_lod = range.min_lod;
++            desc.max_lod = range.max_lod;
++        } else {
++            desc.min_lod = 0.0f;
++            desc.max_lod = 0.0f;
++        }
+     }
+     return desc;
+ }
+@@ -322,12 +350,30 @@ SamplerParams SamplerKeyOf(const SamplerParams& wanted, const rhi::Capabilities&
+         key.lod_max = 0;
+         key.mip_filter = 1;
+         key.anisotropy = static_cast<u32>(std::clamp(static_cast<float>(key.anisotropy), 1.0f, std::max(caps.max_sampler_anisotropy, 1.0f)));
++        key.game_levels = 0;  // (an image is an HD one or a game one)
+     } else {
+         // (a game image, or an HD one with one level: the HD fields are nothing to it)
+         key.hd_levels = 0;
+         key.anisotropy = 1;
+-        if (key.lod_max < key.lod_min) {
+-            key.lod_max = key.lod_min;
++        if (key.game_levels > 1) {
++            // a game image with a chain (S7-06n, 0092): a unit that may use it reads the levels of its range on the chain (the range as
++            // the sampler takes it, so the same sampler is one key; the PICA's mip filter is nothing to it); any other unit reads level 0,
++            // which is the sampler of range 0 to 0 (not the PICA's: on a chain a range of 0 to 4 would read levels)
++            if (GameMipsUseLevels(key.min_filter)) {
++                const GameMipRange range = GameMipRangeOf(key.lod_min, key.lod_max, key.game_levels);
++                key.lod_min = static_cast<u32>(range.min_lod);
++                key.lod_max = static_cast<u32>(range.max_lod);
++                key.mip_filter = 1;
++            } else {
++                key.game_levels = 0;
++                key.lod_min = 0;
++                key.lod_max = 0;
++            }
++        } else {
++            key.game_levels = 0;
++            if (key.lod_max < key.lod_min) {
++                key.lod_max = key.lod_min;
++            }
+         }
+     }
+     return key;
+--- a/native/src/gpu/fragment/sampling/sampling.h
++++ b/native/src/gpu/fragment/sampling/sampling.h
+@@ -64,6 +64,10 @@ struct SamplerParams {
+     // (1 off; the device's limit and a device without the feature take it down)
+     u32 hd_levels = 0;
+     u32 anisotropy = 1;
++    // The game's own image with a chain of mipmaps made on the GPU (S7-06n, 0092): its level count when the unit is bound to one (more than
++    // one), else 0. Whether the sampler takes the levels is GameMipsUseLevels's call; when it does not the sampler reads level 0 alone
++    // (what the image's single level gave before), whatever the PICA's level range says.
++    u32 game_levels = 0;
+     friend bool operator==(const SamplerParams&, const SamplerParams&) = default;
+     friend auto operator<=>(const SamplerParams&, const SamplerParams&) = default;
+ };
+@@ -72,6 +76,17 @@ struct SamplerParams {
+ SamplerParams SamplerParamsOf(const u32* regs, u32 unit);
+ inline SamplerParams SamplerParamsOf(const pica::PicaState& state, u32 unit) { return SamplerParamsOf(state.regs.data(), unit); }
+ 
++// True when a unit may read the levels of a game image's chain (S7-06n, 0092): the PICA's minification filter is linear. A unit that asked
++// for nearest wants its texels as they are (the interface, fonts, sprites, the PS1 style): it reads level 0 alone, as before
++bool GameMipsUseLevels(u32 min_filter);
++
++// The levels a unit reads on a chain of `levels` (more than one): the range the game names (min_level, max_level, taken up to the
++// chain's last level, the top raised to the bottom), and the whole chain when it names none (both 0)
++struct GameMipRange {
++    float min_lod = 0.0f, max_lod = 0.0f;
++};
++GameMipRange GameMipRangeOf(u32 lod_min, u32 lod_max, u32 levels);
++
+ // The LOD bias of a unit (lod word bits 0-12, signed fixed 1.4.8) in levels: `tex_lod_bias[unit]`.
+ float LodBiasOf(u32 lod_word);
+ 
+--- /dev/null
++++ b/native/src/gpu/native/game_mips.h
+@@ -0,0 +1,107 @@
++// The game's own textures with mipmaps (MH4 Genesis S7-06n, 0092). The renderer decodes a game texture from guest memory to RGBA8 and uploads
++// it as one level; the PICA's textures in memory have levels only when the game asks for them, and the renderer never read them. With the
++// camera moving, a distant textured surface minified by several texels a pixel shimmers (E147: 47 % of the flicker left after 0091). The
++// image now gets a full chain, made ON THE GPU after each upload of its level 0 (rhi::Recorder::GenerateMips: linear blits level to level),
++// and the lookups sample it trilinearly with the level of detail the shader computes (DeviceProfile::lod_all_units).
++//
++// Pure decisions only, here, so the PC can test them:
++//   - the switch MH4N_GAME_MIPS=0 (exactly "0"; read once at the renderer's start, logged when set): level 0 alone, as 0091;
++//   - the number of levels of an image and the bytes with them (the texture budget counts them, as 0091 does for the HD images);
++//   - which images get a chain at all (the verdict) and which sampler may use the levels (sampling.h: GameMipsUseLevels);
++//   - whether the lookups compute their level of detail (the HD archive's levels, or the game's chains).
++#pragma once
++
++#include <algorithm>
++#include <bit>
++#include <string>
++
++#include <fmt/format.h>
++
++#include "mh4n/types.h"
++
++namespace mh4n::gpu::native {
++
++// The least side of a texture that gets a chain: a smaller one (a palette strip, a ramp a shader indexes with a coordinate that moves
++// fast, an icon) is read texel by texel and a mipmap would only blur it.
++inline constexpr u32 kGameMipMinSide = 8;
++
++inline bool GameMipsSwitchedOff(const char* v) {
++    return v != nullptr && v[0] == '0' && v[1] == '\0';
++}
++
++// The levels of a full chain: the longest side halved to 1 (the 1 + floor(log2(longest side)) of Vulkan)
++inline u32 GameMipLevelCount(u32 width, u32 height) {
++    return static_cast<u32>(std::bit_width(std::max({width, height, 1u})));
++}
++
++// A level's side: halved, never under 1
++inline u32 GameMipDim(u32 side, u32 level) {
++    return level >= 32 ? 1u : std::max(side >> level, 1u);
++}
++
++enum class GameMipVerdict : u8 {
++    Chain,         // the image gets its levels
++    SwitchedOff,   // MH4N_GAME_MIPS=0
++    Cube,          // a cube map (first version: not)
++    Depth,         // a depth format
++    NoBlit,        // the device cannot blit RGBA8 with a linear filter
++    Tiny,          // a side under kGameMipMinSide
++    RenderTarget,  // the memory is (also) a colour target's: the GPU draws into it, the game reads it back
++};
++
++struct GameMipCase {
++    u32 width = 0, height = 0;
++    bool cube = false;
++    bool depth = false;            // a depth format
++    bool overlaps_target = false;  // the texture's memory is a render target's, or part of one
++    bool blit = true;              // rhi::Capabilities::rgba8_linear_blit
++    bool on = true;                // the switch
++};
++
++// The first reason that holds, in this order: the switch, the kind of image (cube, depth), the device, the size, the memory
++inline GameMipVerdict GameMipVerdictOf(const GameMipCase& c) {
++    if (!c.on) return GameMipVerdict::SwitchedOff;
++    if (c.cube) return GameMipVerdict::Cube;
++    if (c.depth) return GameMipVerdict::Depth;
++    if (!c.blit) return GameMipVerdict::NoBlit;
++    if (std::min(c.width, c.height) < kGameMipMinSide) return GameMipVerdict::Tiny;
++    if (c.overlaps_target) return GameMipVerdict::RenderTarget;
++    return GameMipVerdict::Chain;
++}
++
++// The levels the image is made with: the chain's, or 1
++inline u32 GameMipLevelsFor(const GameMipCase& c) {
++    return GameMipVerdictOf(c) == GameMipVerdict::Chain ? GameMipLevelCount(c.width, c.height) : 1u;
++}
++
++// The bytes of an RGBA8 image with `levels` levels (and `layers` layers): what the budget counts
++inline u64 GameMipBytes(u32 width, u32 height, u32 levels, u32 layers = 1) {
++    if (width == 0 || height == 0) return 0;
++    u64 texels = 0;
++    for (u32 level = 0; level < std::max(levels, 1u); ++level) {
++        texels += u64{GameMipDim(width, level)} * GameMipDim(height, level);
++    }
++    return texels * 4 * std::max(layers, 1u);
++}
++
++// True when the lookups must compute their level of detail: an HD archive with levels is loaded, or the game's images have chains
++inline bool GameMipsLodAllUnits(bool hd_mips_active, bool game_mips_on) {
++    return hd_mips_active || game_mips_on;
++}
++
++// The Info line for the switch's value (null or empty: nothing is said)
++inline std::string GameMipsEnvLine(const char* v) {
++    if (v == nullptr || *v == '\0') return {};
++    if (GameMipsSwitchedOff(v)) {
++        return "Game textures: MH4N_GAME_MIPS=0 (diagnostic), the game's images have level 0 alone (no mipmaps)";
++    }
++    return fmt::format("Game textures: MH4N_GAME_MIPS={} is not 0: the mipmaps stay on (only 0 turns them off)", v);
++}
++
++// The summary line (the memory logs): the images that have a chain, the bytes they take with it, and level 0's alone
++inline std::string GameMipsSummary(u64 images, u64 bytes_with_levels, u64 bytes_level0) {
++    return fmt::format("Game textures: mipmaps on, {} images with a chain, {} MB with the levels ({} MB at level 0)", images,
++                       bytes_with_levels >> 20, bytes_level0 >> 20);
++}
++
++}  // namespace mh4n::gpu::native
+--- a/native/src/gpu/native/native_gpu.cpp
++++ b/native/src/gpu/native/native_gpu.cpp
+@@ -65,6 +65,7 @@
+ #include "gpu/fragment/tables.h"
+ #include "gpu/gx/engine.h"
+ #include "gpu/native/compose.h"
++#include "gpu/native/game_mips.h"
+ #include "gpu/native/hd_textures.h"
+ #include "gpu/native/pipeline_builder.h"
+ #include "gpu/native/memory_budget.h"
+@@ -831,6 +832,7 @@ struct TexImage {
+     std::shared_ptr<rhi::Image> image;
+     int hd = -1;  // the HD pack's file the image holds (HdTextures), -1 the game's own texture
+     bool hd_ready = false;  // its pixels uploaded: the same file's are never read again for it
++    bool game_chain = false;  // a game texture whose image has a chain of mipmaps made on the GPU (S7-06n, 0092: game_mips.h)
+     u32 width = 0, height = 0;  // the image's size (a pack's texture: its file's)
+     std::array<u32, 6> generation{};  // of the cache's decoded face the image holds
+     u64 bytes = 0;
+@@ -2120,7 +2122,18 @@ private:
+                 }
+             }
+             hd_.Load(packs, options_.options.Has("--deterministic"), bc7, mips);  // (BC7: a KTX2's, 1.0.2)
+-            profile_.lod_all_units = hd_.mips_active();  // (the lookups compute the level of detail: DeviceProfile::lod_all_units)
++            // The game's own textures with mipmaps (S7-06n, 0092; game_mips.h): on unless MH4N_GAME_MIPS=0 (exactly), and on a device that
++            // blits RGBA8 with a linear filter (every Vulkan one does); the lookups compute their level for them as for the HD archive's
++            const char* game_mips_env = std::getenv("MH4N_GAME_MIPS");
++            game_mips_ = !GameMipsSwitchedOff(game_mips_env);
++            game_mips_blit_ = caps.rgba8_linear_blit;
++            if (const std::string line = GameMipsEnvLine(game_mips_env); !line.empty()) {
++                MH4N_LOG(Info, kLog, "{}", line);
++            }
++            if (game_mips_ && !game_mips_blit_) {
++                MH4N_LOG(Info, kLog, "Game textures: the device cannot blit RGBA8 with a linear filter, the game's images have level 0 alone (no mipmaps)");
++            }
++            profile_.lod_all_units = GameMipsLodAllUnits(hd_.mips_active(), GameMipsOn());  // (the lookups compute the level of detail: DeviceProfile::lod_all_units)
+             if (hd_.active()) {
+                 MH4N_LOG(Info, kLog, "{}", HdMipsSummary(mips, hd_.archive_stats().mip_entries, hd_aniso_, caps.max_sampler_anisotropy));
+             }
+@@ -5078,6 +5091,7 @@ private:
+             }
+             texture_bytes_ -= it->second.bytes;
+             if (it->second.hd >= 0) hd_.Gone(it->second.bytes);
++            GameChainGone(it->second);
+             backend_->Retire(it->second.image, last_submit_);
+             texture_images_.erase(it);
+             ++textures_released_;
+@@ -5240,7 +5254,7 @@ private:
+                  "[mem] the renderer: resident {} MB ({:+}; own {}, files {}); GPU allocator {} MB in {} blocks ({} MB in {} "
+                  "allocations); textures: {} images {} MB (up to {}; {} let go so far), {} cache entries with {} MB decoded ({} "
+                  "gone unused, {} decoded again for an image, {} caught by the spot check, {} of them by the rolling one, {} "
+-                 "failed); targets {} MB{}",
++                 "failed); targets {} MB{}{}",
+                  m.resident_kb / 1024, (m.resident_kb - first_resident_kb_) / 1024, m.anon_kb / 1024, m.file_kb / 1024,
+                  use.block_bytes >> 20, use.blocks, use.allocation_bytes >> 20, use.allocations, texture_images_.size(),
+                  texture_bytes_ >> 20, TextureBudgetBytes() >> 20, textures_released_, texture_cache_->size(),
+@@ -5248,7 +5262,8 @@ private:
+                  hd_.active() ? fmt::format("; HD packs: {} images {} MB (up to {} MB; {} let go, {} draws waited for room so far){}",
+                                             hd_.images(), hd_.image_bytes() >> 20, HdBudgetBytes() >> 20, hd_idle_released_,
+                                             hd_room_waits_, hd_.LoaderStats())
+-                              : std::string());
++                              : std::string(),
++                 game_mip_images_ > 0 ? fmt::format("; {}", GameMipsSummary(game_mip_images_, game_mip_bytes_, game_mip_bytes0_)) : std::string());
+     }
+ 
+     // Uploads one decoded face into `image` (submitting the recording once when the staging ring is full). False on failure.
+@@ -5269,11 +5284,13 @@ private:
+     // counters count an image once, at its level 0
+     bool UploadFace(rhi::Image& image, u32 layer, u32 width, u32 height, std::span<const u8> rgba, bool ahead = false, u32 mip = 0) {
+         EnsureRecording();
++        last_upload_ahead_ = false;
+         if (ahead && UploadAheadOn() && !AbOffFor("uploads")) {
+             rec_->BeginPrelude();
+             const rhi::Result<void> r = fragment::sampling::UploadRgba8(*rec_, *staging_ring_, image, mip, layer, width, height, rgba);
+             rec_->EndPrelude();
+             if (r.ok()) {
++                last_upload_ahead_ = true;
+                 if (mip == 0) {
+                     ++frame_.texture_uploads;
+                     ++frame_.uploads_ahead;
+@@ -5371,9 +5388,48 @@ private:
+         return true;
+     }
+ 
++    bool GameMipsOn() const { return game_mips_ && game_mips_blit_; }
++
++    // The chain of a game image whose level 0 UploadFace has just uploaded (S7-06n, 0092; Recorder::GenerateMips): after the upload, where
++    // the upload went (the prelude for an upload ahead of the recording, which runs before everything the recording holds, else in order)
++    void GenerateGameMips(rhi::Image& image) {
++        EnsureRecording();
++        if (last_upload_ahead_) {
++            rec_->BeginPrelude();
++            rec_->GenerateMips(image);
++            rec_->EndPrelude();
++        } else {
++            composer_->EndPass(*rec_);
++            rec_->GenerateMips(image);
++        }
++    }
++
++    // True when the memory of a texture is (partly) a render target's: the GPU draws into it (a shadow or reflection map, a picture the
++    // game reads back as a texture), and its pixels are the picture's. Such a texture has no chain (game_mips.h, RenderTarget)
++    bool TextureOverlapsTarget(const std::vector<const texture::TextureRef*>& faces) const {
++        for (const texture::TextureRef* f : faces) {
++            const u64 begin = f->paddr, end = begin + texture::EncodedBytes(f->format, f->width, f->height);
++            for (const auto& t : targets_) {
++                if (begin < u64{t->paddr} + t->bytes && u64{t->paddr} < end) {
++                    return true;
++                }
++            }
++        }
++        return false;
++    }
++
++    void GameChainGone(const TexImage& entry) {
++        if (entry.game_chain) {
++            --game_mip_images_;
++            game_mip_bytes_ -= entry.bytes;
++            game_mip_bytes0_ -= u64{entry.width} * entry.height * 4;
++        }
++    }
++
+     // The image of a texture (one 2D face or the six of a cube), decoded by the cache and uploaded when new or changed.
+     // Null when the memory cannot be read or decoded.
+     rhi::Image* TextureImage(const std::vector<const texture::TextureRef*>& faces) {
++        game_mip_image_ = nullptr;
+         TexImageKey key;
+         key.cube = faces.size() == 6;
+         const texture::TextureRef& first = *faces[0];
+@@ -5498,6 +5554,7 @@ private:
+             (it->second.width != image_w || it->second.height != image_h || it->second.hd >= 0 || hd_file >= 0)) {
+             texture_bytes_ -= it->second.bytes;
+             if (it->second.hd >= 0) hd_.Gone(it->second.bytes);
++            GameChainGone(it->second);
+             if (SwapRetiresAfterSubmit(it->second.stamp, recording_serial_)) {
+                 // (the open recording may read the old image, a draw of it or a copy into it: it goes once that recording is
+                 // submitted, as the other images the recording may use; S7-06k, 0088. Against last_submit_ it could be freed
+@@ -5518,6 +5575,18 @@ private:
+             desc.width = image_w;
+             desc.height = image_h;
+             desc.mip_levels = hd != nullptr ? hd->levels : 1;  // (an HD image with its mipmaps: S7-06l, 0091)
++            if (hd == nullptr) {
++                // The game's own texture: a chain of mipmaps made on the GPU after each upload of level 0, where game_mips.h says so (S7-06n,
++                // 0092). Every texture of this path is decoded to RGBA8 (a depth format is a target's), so none is a depth one
++                GameMipCase mip_case;
++                mip_case.width = image_w, mip_case.height = image_h;
++                mip_case.cube = key.cube;
++                mip_case.depth = false;
++                mip_case.overlaps_target = game_mips_ && TextureOverlapsTarget(faces);
++                mip_case.blit = game_mips_blit_;
++                mip_case.on = game_mips_;
++                desc.mip_levels = GameMipLevelsFor(mip_case);
++            }
+             desc.cube = key.cube;
+             desc.layers = key.cube ? 6 : 1;
+             desc.name = key.cube ? "pica cube texture" : "pica texture";
+@@ -5546,8 +5615,18 @@ private:
+             entry.image = *image;
+             entry.hd = hd_file;
+             entry.width = image_w, entry.height = image_h;
+-            entry.bytes = hd != nullptr ? hd->bytes() : static_cast<u64>(image_w) * image_h * 4 * faces.size();
++            entry.bytes = hd != nullptr ? hd->bytes() : GameMipBytes(image_w, image_h, desc.mip_levels, static_cast<u32>(faces.size()));
++            entry.game_chain = hd == nullptr && desc.mip_levels > 1;
+             texture_bytes_ += entry.bytes;
++            if (entry.game_chain) {  // (the chain counts in the budget: about a third more than level 0)
++                ++game_mip_images_;
++                game_mip_bytes_ += entry.bytes;
++                game_mip_bytes0_ += u64{image_w} * image_h * 4;
++                if (game_mip_made_++ % 50 == 0) {
++                    MH4N_LOG(Info, "Memory", "[mem] {} (all textures {} MB, up to {} MB before the least used go)",
++                             GameMipsSummary(game_mip_images_, game_mip_bytes_, game_mip_bytes0_), texture_bytes_ >> 20, TextureBudgetBytes() >> 20);
++                }
++            }
+             if (hd_file >= 0) {
+                 hd_.Made(entry.bytes);
+                 if (hd_.images() % 50 == 1) {
+@@ -5596,6 +5675,9 @@ private:
+             } else {
+                 uploaded = UploadFace(*entry.image, static_cast<u32>(i), first.width, first.height, decoded[i]->rgba8,
+                                       unread_here && entry.stamp == recording_serial_);
++                if (uploaded && entry.game_chain) {
++                    GenerateGameMips(*entry.image);  // (the game rewrites its textures: the chain follows each upload of level 0)
++                }
+             }
+             frame_.upload_us += NowUs() - upload_start;
+             if (!uploaded) {
+@@ -5610,6 +5692,9 @@ private:
+         for (size_t i = 0; i < faces.size() && uploaded_any; ++i) {
+             texture_cache_->ReleasePixels(key.faces[i]);  // (the image holds them now)
+         }
++        if (entry.game_chain) {
++            game_mip_image_ = entry.image.get();
++        }
+         return entry.image.get();
+     }
+ 
+@@ -6535,10 +6620,15 @@ private:
+             ++frame_.ps1_binds;
+         }
+         if (image->MipLevels() > 1) {
+-            // An HD pack's image with its mipmaps (S7-06l, 0091): its own levels, trilinearly, and the anisotropy asked for (the shader
+-            // computes the level of detail: DeviceProfile::lod_all_units); the game's images have one level and keep the PICA's sampler
+-            sampler_params.hd_levels = image->MipLevels();
+-            sampler_params.anisotropy = hd_aniso_;
++            if (image == game_mip_image_) {
++                // A game texture with its chain (S7-06n, 0092): the sampler takes the levels where the unit may (SamplerKeyOf), else level 0 alone
++                sampler_params.game_levels = image->MipLevels();
++            } else {
++                // An HD pack's image with its mipmaps (S7-06l, 0091): its own levels, trilinearly, and the anisotropy asked for (the shader
++                // computes the level of detail: DeviceProfile::lod_all_units); the game's images without a chain keep the PICA's sampler
++                sampler_params.hd_levels = image->MipLevels();
++                sampler_params.anisotropy = hd_aniso_;
++            }
+         }
+         rhi::Result<std::shared_ptr<rhi::Sampler>> sampler = samplers_->Get(sampler_params);
+         if (!sampler.ok()) {
+@@ -8527,6 +8617,12 @@ private:
+     HdTextures hd_;                       // HD texture packs (hd_textures.h)
+     u64 hd_band_bytes_ = kHdBandDefaultBytes;  // the most one copy of an HD upload takes (MH4N_HD_BAND_KB, S7-06k, 0089)
+     u32 hd_aniso_ = 1;                    // the anisotropy the HD images with levels ask for (MH4N_HD_ANISO, S7-06l, 0091; 1: off)
++    // The game's own textures with mipmaps (S7-06n, 0092; game_mips.h): MH4N_GAME_MIPS is not 0, the device blits RGBA8 linearly
++    bool game_mips_ = true, game_mips_blit_ = false;
++    const rhi::Image* game_mip_image_ = nullptr;  // the image TextureImage last returned, when it holds a chain (BindUnit's sampler)
++    bool last_upload_ahead_ = false;              // UploadFace's last upload went into the prelude (the chain follows it there)
++    u64 game_mip_images_ = 0, game_mip_bytes_ = 0, game_mip_bytes0_ = 0;  // the images with a chain now, their bytes with levels and at level 0
++    u64 game_mip_made_ = 0;                       // the chains made so far (a [mem] line at the first and every 50)
+     // PS1 style's pixelated textures (SetPs1Textures, Ps1World, Ps1Small): the level of the draw being bound, the last one
+     // logged, the smaller copies, those replaced and waiting to go, their bytes, a scratch buffer, the kinds logged
+     int ps1_level_ = 0, ps1_told_ = 0;
+--- a/native/tests/env_option_test.cpp
++++ b/native/tests/env_option_test.cpp
+@@ -4,6 +4,7 @@
+ 
+ #include <string>
+ 
++#include "gpu/native/game_mips.h"
+ #include "mh4n/env_option.h"
+ 
+ using mh4n::EnvAssignment;
+@@ -95,3 +96,15 @@ TEST_CASE("env_option: MH4U_ is a prefix like MH4N_: no bare prefix, no lookalik
+     CHECK(foreign.error.find("MH4N_") != std::string::npos);
+     CHECK(foreign.error.find("MH4U_") != std::string::npos);
+ }
++
++TEST_CASE("env_option: MH4N_GAME_MIPS=0 reaches the renderer as the switch that turns the game's mipmaps off (S7-06n, 0092)") {
++    const EnvAssignment off = ParseEnvAssignment("MH4N_GAME_MIPS=0");
++    REQUIRE(off.ok);
++    CHECK(off.name == "MH4N_GAME_MIPS");
++    CHECK(mh4n::gpu::native::GameMipsSwitchedOff(off.value.c_str()));
++    for (const char* other : {"MH4N_GAME_MIPS=1", "MH4N_GAME_MIPS=", "MH4N_GAME_MIPS=00", "MH4N_GAME_MIPS=off"}) {
++        const EnvAssignment a = ParseEnvAssignment(other);
++        REQUIRE(a.ok);
++        CHECK_FALSE(mh4n::gpu::native::GameMipsSwitchedOff(a.value.c_str()));
++    }
++}
+--- a/native/tests/gpu_backend_targets_test.cpp
++++ b/native/tests/gpu_backend_targets_test.cpp
+@@ -591,6 +591,89 @@ TEST_CASE("images/copies_blits_and_mip_generation_within_one_image") {
+     CHECK(Texel(ReadBack(*backend, *image, 1, 1, 4, ImageAspect::Color, 3), 1, 0, 0) == green);
+ }
+ 
++// ---- mip generation (S7-06n, 0092) -----------------------------------------------------------------------------
++
++namespace {
++
++// An 8x8 RGBA8 image whose texel (x, y) is {200 left of x = 4 else 0, 100 above y = 4 else 0, 40, 255}: every 2x2 block lies in one
++// quarter, so each level is the exact average of the one above, worked out by hand (the comments of the case)
++std::vector<u8> QuarterTexels(u8 left, u8 top) {
++    std::vector<u8> data;
++    for (u32 y = 0; y < 8; ++y) {
++        for (u32 x = 0; x < 8; ++x) {
++            data.insert(data.end(), {u8(x < 4 ? left : 0), u8(y < 4 ? top : 0), u8(40), u8(255)});
++        }
++    }
++    return data;
++}
++
++}  // namespace
++
++TEST_CASE("images/generate_mips_averages_each_level_from_the_one_above_and_again_after_a_new_upload") {
++    std::shared_ptr<Backend> backend = MakeBackend();
++    if (!backend) return;
++    CHECK(backend->Caps().rgba8_linear_blit);  // RGBA8 blits with a linear filter on every Vulkan device
++    std::shared_ptr<Image> image = MakeImage(*backend, Format::Rgba8Unorm, 8, 8, false, 4);  // levels 8, 4, 2, 1
++    for (const bool prelude : {false, true}) {
++        CAPTURE(prelude);
++        for (const auto& [left, top] : {std::pair<u8, u8>{200, 100}, {100, 60}}) {
++            CAPTURE(int(left));
++            Recorder rec = backend->BeginRecording();
++            if (prelude) rec.BeginPrelude();
++            BufferImageRegion region;
++            region.image_rect = Rect{0, 0, 8, 8};
++            REQUIRE(UploadToImage(*backend, rec, *image, region, QuarterTexels(left, top)).ok());
++            rec.GenerateMips(*image);
++            if (prelude) rec.EndPrelude();
++            Run(*backend, std::move(rec));
++            // level 0 is what was uploaded
++            CHECK(ReadBack(*backend, *image, 8, 8, 4) == QuarterTexels(left, top));
++            // level 1 (4x4): the left two columns have red = left, the right two 0; the top two rows green = top, the bottom two 0
++            const std::vector<u8> l1 = ReadBack(*backend, *image, 4, 4, 4, ImageAspect::Color, 1);
++            for (u32 y = 0; y < 4; ++y) {
++                for (u32 x = 0; x < 4; ++x) {
++                    CHECK(Texel(l1, 4, x, y) == std::array<u8, 4>{u8(x < 2 ? left : 0), u8(y < 2 ? top : 0), 40, 255});
++                }
++            }
++            // level 2 (2x2): the same, each texel one quarter of the image
++            const std::vector<u8> l2 = ReadBack(*backend, *image, 2, 2, 4, ImageAspect::Color, 2);
++            for (u32 y = 0; y < 2; ++y) {
++                for (u32 x = 0; x < 2; ++x) {
++                    CHECK(Texel(l2, 2, x, y) == std::array<u8, 4>{u8(x == 0 ? left : 0), u8(y == 0 ? top : 0), 40, 255});
++                }
++            }
++            // level 3 (1x1): the mean of the four quarters, red = left / 2 and green = top / 2 ... of the quarters' (left + 0 + left + 0) / 4
++            const std::array<u8, 4> l3 = Texel(ReadBack(*backend, *image, 1, 1, 4, ImageAspect::Color, 3), 1, 0, 0);
++            CHECK(std::abs(int(l3[0]) - int(left) / 2) <= 1);
++            CHECK(std::abs(int(l3[1]) - int(top) / 2) <= 1);
++            CHECK(l3[2] == 40);
++            CHECK(l3[3] == 255);
++        }
++    }
++}
++
++TEST_CASE("images/generate_mips_on_an_image_with_one_level_records_nothing_and_a_non_square_chain_ends_at_one_texel") {
++    std::shared_ptr<Backend> backend = MakeBackend();
++    if (!backend) return;
++    std::shared_ptr<Image> one = MakeImage(*backend, Format::Rgba8Unorm, 4, 4);
++    {
++        Recorder rec = backend->BeginRecording();
++        rec.ClearImage(*one, Color(1, 0, 0, 1), 0);
++        rec.GenerateMips(*one);
++        Run(*backend, std::move(rec));
++        CHECK(Texel(ReadBack(*backend, *one, 4, 4, 4), 4, 3, 3) == std::array<u8, 4>{255, 0, 0, 255});
++    }
++    // 8x2: levels 8x2, 4x1, 2x1, 1x1, all one colour
++    std::shared_ptr<Image> strip = MakeImage(*backend, Format::Rgba8Unorm, 8, 2, false, 4);
++    CHECK(strip->MipLevels() == 4);
++    Recorder rec = backend->BeginRecording();
++    rec.ClearImage(*strip, Color(0, 1, 0, 1), 0);
++    rec.GenerateMips(*strip);
++    Run(*backend, std::move(rec));
++    CHECK(Texel(ReadBack(*backend, *strip, 4, 1, 4, ImageAspect::Color, 1), 4, 3, 0) == std::array<u8, 4>{0, 255, 0, 255});
++    CHECK(Texel(ReadBack(*backend, *strip, 1, 1, 4, ImageAspect::Color, 3), 1, 0, 0) == std::array<u8, 4>{0, 255, 0, 255});
++}
++
+ // ---- passes ---------------------------------------------------------------------------------------------------
+ 
+ namespace {
+--- a/native/tests/gpu_fragment_key_test.cpp
++++ b/native/tests/gpu_fragment_key_test.cpp
+@@ -27,6 +27,7 @@
+ #include "gpu/fragment/state.h"
+ #include "gpu/fragment/tables.h"
+ #include "gpu/fragment/uniforms.h"
++#include "gpu/native/game_mips.h"
+ #include "gpu/native/pipeline_key.h"
+ #include "gpu/native/vertex_input.h"
+ #include "gpu/pica/state.h"
+@@ -1182,3 +1183,31 @@ TEST_CASE("key/lod_all_units_is_a_profile_matter: the generator's copy computes
+     CHECK(DeviceProfile{} == plain);
+     CHECK_FALSE(all == plain);
+ }
++
++TEST_CASE("key/game_mips_set_the_profile_flag_not_the_key: 0 new keys, the shaders of a run without either are as they were (S7-06n, 0092)") {
++    FragmentKey key;
++    key.texture.set_texture0_type(re::TextureType::Texture2D);
++    key.texture.set_lod_free(0, 1);
++    key.texture.set_lod_free(1, 1);
++    for (const bool hd : {false, true}) {
++        for (const bool game : {false, true}) {
++            CAPTURE(hd);
++            CAPTURE(game);
++            DeviceProfile profile;
++            profile.lod_all_units = mh4n::gpu::native::GameMipsLodAllUnits(hd, game);
++            FragmentKey copy = key;
++            copy.ApplyProfile(profile);
++            const u32 want = (hd || game) ? 0 : 1;  // the generator's copy computes the level when either has levels
++            CHECK(copy.texture.lod_free(0) == want);
++            CHECK(copy.texture.lod_free(1) == want);
++            CHECK(key.texture.lod_free(0) == 1);  // the key itself (what pipelines and their list go by) is untouched
++            CHECK(key.texture.lod_free(1) == 1);
++        }
++    }
++    // with neither the profile is the default one: the key's text is 0091's without an archive
++    CHECK(DeviceProfile{} == [] {
++        DeviceProfile p;
++        p.lod_all_units = mh4n::gpu::native::GameMipsLodAllUnits(false, false);
++        return p;
++    }());
++}
+--- a/native/tests/gpu_sampling_test.cpp
++++ b/native/tests/gpu_sampling_test.cpp
+@@ -94,6 +94,7 @@
+ #include <memory>
+ #include <string>
+ #include <thread>
++#include <tuple>
+ #include <vector>
+ 
+ #include "gpu/cpuvertex/cpu_vertex.h"
+@@ -1864,3 +1865,125 @@ TEST_CASE("sampling/hd_mips: with lod_all_units a lod_free unit computes its lev
+     // the ubershader never knew the bit: the flag does not change it
+     CHECK(GenerateUberGlsl(ShaderPass::Normal, plain) == GenerateUberGlsl(ShaderPass::Normal, all));
+ }
++
++// ---- the game's own images with mipmaps (S7-06n, 0092) ---------------------------------------------------------------
++
++TEST_CASE("sampling/game_mips: a unit reads the chain when it asks for linear minification; nearest wants its texels as they are") {
++    CHECK(sampling::GameMipsUseLevels(1));
++    CHECK_FALSE(sampling::GameMipsUseLevels(0));
++}
++
++TEST_CASE("sampling/game_mips: the levels a unit reads are the game's own range where it names one, the whole chain where it names none") {
++    using R = sampling::GameMipRange;
++    const auto same = [](R a, R b) { return a.min_lod == b.min_lod && a.max_lod == b.max_lod; };
++    CHECK(same(sampling::GameMipRangeOf(0, 0, 9), R{0.0f, 8.0f}));    // no range named: every level of a 9-level chain
++    CHECK(same(sampling::GameMipRangeOf(0, 4, 9), R{0.0f, 4.0f}));    // the game's own top level
++    CHECK(same(sampling::GameMipRangeOf(0, 15, 9), R{0.0f, 8.0f}));   // (never past the chain)
++    CHECK(same(sampling::GameMipRangeOf(2, 5, 9), R{2.0f, 5.0f}));
++    CHECK(same(sampling::GameMipRangeOf(3, 0, 9), R{3.0f, 3.0f}));    // (max under min: raised to it, as Vulkan needs)
++    CHECK(same(sampling::GameMipRangeOf(15, 15, 9), R{8.0f, 8.0f}));
++    CHECK(same(sampling::GameMipRangeOf(0, 0, 2), R{0.0f, 1.0f}));
++}
++
++TEST_CASE("sampling/game_mips: a sampler for a game image with a chain trilinear over its range where the unit may; else level 0 alone") {
++    rhi::Capabilities caps;
++    caps.max_sampler_anisotropy = 16.0f;
++    sampling::SamplerParams pica;  // linear minification, nearest magnification, repeat, nearest between levels, no range named
++    pica.mag_filter = 0;
++    pica.min_filter = 1;
++    pica.mip_filter = 0;
++    pica.wrap_s = sampling::kRepeat;
++    pica.wrap_t = sampling::kMirroredRepeat;
++
++    // a game image with 9 levels and no range named: levels 0 to 8, linear between them, the PICA's filters and wraps as they were
++    sampling::SamplerParams chain = pica;
++    chain.game_levels = 9;
++    chain.anisotropy = 8;  // (the HD pack's switch: nothing to a game image)
++    rhi::SamplerDesc d = sampling::SamplerDescOf(chain, caps);
++    CHECK(d.mip_filter == rhi::Filter::Linear);
++    CHECK(d.min_lod == 0.0f);
++    CHECK(d.max_lod == 8.0f);
++    CHECK(d.max_anisotropy == 1.0f);
++    CHECK(d.min_filter == rhi::Filter::Linear);
++    CHECK(d.mag_filter == rhi::Filter::Nearest);
++    CHECK(d.address_u == rhi::AddressMode::Repeat);
++    CHECK(d.address_v == rhi::AddressMode::MirroredRepeat);
++
++    // the game names a range: its range, on the chain
++    sampling::SamplerParams named = chain;
++    named.lod_min = 1, named.lod_max = 3;
++    d = sampling::SamplerDescOf(named, caps);
++    CHECK(d.min_lod == 1.0f);
++    CHECK(d.max_lod == 3.0f);
++    CHECK(d.mip_filter == rhi::Filter::Linear);
++
++    // a unit that asks for nearest minification: level 0 alone, whatever the PICA's range says
++    for (const auto& [lod_min, lod_max] : {std::pair<u32, u32>{0, 0}, {0, 4}, {2, 3}}) {
++        sampling::SamplerParams x = chain;
++        x.min_filter = 0, x.lod_min = lod_min, x.lod_max = lod_max;
++        d = sampling::SamplerDescOf(x, caps);
++        CHECK(d.min_lod == 0.0f);
++        CHECK(d.max_lod == 0.0f);
++        CHECK(d.min_filter == rhi::Filter::Nearest);
++        CHECK(d.address_u == rhi::AddressMode::Repeat);
++    }
++
++    // one level or none is a game image as before: the PICA's levels and mip filter
++    sampling::SamplerParams one = pica;
++    one.lod_min = 1, one.lod_max = 2, one.game_levels = 1;
++    d = sampling::SamplerDescOf(one, caps);
++    CHECK(d.min_lod == 1.0f);
++    CHECK(d.max_lod == 2.0f);
++    CHECK(d.mip_filter == rhi::Filter::Nearest);
++    one.game_levels = 0;
++    CHECK(sampling::SamplerDescOf(one, caps).max_lod == 2.0f);
++
++    // an HD image's levels win: the sampler of an image cannot be both
++    sampling::SamplerParams both = pica;
++    both.hd_levels = 12, both.game_levels = 5, both.anisotropy = 4;
++    d = sampling::SamplerDescOf(both, caps);
++    CHECK(d.max_lod == 11.0f);
++    CHECK(d.max_anisotropy == 4.0f);
++}
++
++TEST_CASE("sampling/game_mips: the sampler cache keys a chain by the levels it reads, and a nearest unit by what it reads: level 0") {
++    rhi::Capabilities caps;
++    caps.max_sampler_anisotropy = 4.0f;
++    sampling::SamplerParams a;
++    a.mag_filter = a.min_filter = 1;
++    // a chain with no range named, and one that names the chain's top level: the same sampler; the mip filter and anisotropy are nothing to it
++    sampling::SamplerParams x = a, y = a;
++    x.game_levels = 9;
++    y.game_levels = 9, y.lod_max = 8, y.mip_filter = 1, y.anisotropy = 16;
++    CHECK(sampling::SamplerKeyOf(x, caps) == sampling::SamplerKeyOf(y, caps));
++    CHECK_FALSE(sampling::SamplerKeyOf(x, caps) == sampling::SamplerKeyOf(a, caps));  // not the single-level sampler
++    y.lod_max = 4;  // another range
++    CHECK_FALSE(sampling::SamplerKeyOf(x, caps) == sampling::SamplerKeyOf(y, caps));
++    y.lod_max = 0, y.game_levels = 7;  // another chain
++    CHECK_FALSE(sampling::SamplerKeyOf(x, caps) == sampling::SamplerKeyOf(y, caps));
++    // the key makes the same sampler as the parameters do
++    for (const sampling::SamplerParams& p : {x, y}) {
++        const rhi::SamplerDesc direct = sampling::SamplerDescOf(p, caps), keyed = sampling::SamplerDescOf(sampling::SamplerKeyOf(p, caps), caps);
++        CHECK(direct.min_lod == keyed.min_lod);
++        CHECK(direct.max_lod == keyed.max_lod);
++        CHECK(direct.mip_filter == keyed.mip_filter);
++    }
++    // a nearest unit with a chain is the sampler of one that reads level 0: the key of a single-level image with the range 0 to 0
++    sampling::SamplerParams nearest = a;
++    nearest.min_filter = 0, nearest.game_levels = 9, nearest.lod_max = 4;
++    sampling::SamplerParams level0 = a;
++    level0.min_filter = 0;
++    CHECK(sampling::SamplerKeyOf(nearest, caps) == sampling::SamplerKeyOf(level0, caps));
++    sampling::SamplerParams own_range = level0;  // ... and not that of one whose range is 0 to 4: on a chain that would read levels
++    own_range.lod_max = 4;
++    CHECK_FALSE(sampling::SamplerKeyOf(nearest, caps) == sampling::SamplerKeyOf(own_range, caps));
++    // one level: as before, the HD fields and the game's are nothing to it
++    sampling::SamplerParams one = a;
++    one.game_levels = 1;
++    CHECK(sampling::SamplerKeyOf(one, caps) == sampling::SamplerKeyOf(a, caps));
++    // an HD image keeps its own key whatever game_levels says
++    sampling::SamplerParams hd = a, hd_and_game = a;
++    hd.hd_levels = 12;
++    hd_and_game.hd_levels = 12, hd_and_game.game_levels = 9;
++    CHECK(sampling::SamplerKeyOf(hd, caps) == sampling::SamplerKeyOf(hd_and_game, caps));
++}
+--- a/native/tests/gpu_texture_test.cpp
++++ b/native/tests/gpu_texture_test.cpp
+@@ -64,6 +64,7 @@
+ #include "gpu/texture/hash.h"
+ #include "gpu/texture/tex_hashes.h"
+ #include "gpu/texture/texture_regs.h"
++#include "gpu/native/game_mips.h"
+ #include "gpu_capture/capture_host.h"
+ #include "gpu_capture/mgpu.h"
+ #include "gpu_capture/player.h"
+@@ -1265,3 +1266,106 @@ TEST_CASE("--check tex-hashes: the text format, and the default output file") {
+                                         out, err) == 0);
+     CHECK(fs::exists(capture.string() + ".tex-hashes.txt"));
+ }
++
++// ---- the game's own textures with mipmaps (S7-06n, 0092) ----
++
++TEST_CASE("game mips: the chain's levels, their sides and the bytes the budget counts") {
++    namespace native = mh4n::gpu::native;
++    // 1 + floor(log2(the longest side)): 8 -> 8, 4, 2, 1
++    CHECK(native::GameMipLevelCount(8, 8) == 4);
++    CHECK(native::GameMipLevelCount(256, 256) == 9);
++    CHECK(native::GameMipLevelCount(1024, 1024) == 11);
++    CHECK(native::GameMipLevelCount(512, 8) == 10);  // a strip: the longer side counts
++    CHECK(native::GameMipLevelCount(8, 512) == 10);
++    CHECK(native::GameMipLevelCount(1, 1) == 1);
++    CHECK(native::GameMipLevelCount(0, 0) == 1);     // (nothing to halve: one level)
++    CHECK(native::GameMipLevelCount(24, 24) == 5);   // not a power of two: 24, 12, 6, 3, 1
++    // a level's side halves, never under 1
++    CHECK(native::GameMipDim(256, 0) == 256);
++    CHECK(native::GameMipDim(256, 3) == 32);
++    CHECK(native::GameMipDim(8, 3) == 1);
++    CHECK(native::GameMipDim(8, 9) == 1);
++    CHECK(native::GameMipDim(5, 1) == 2);
++    // the bytes of RGBA8 with the levels: 8x8 -> 256 + 64 + 16 + 4, one level is level 0's
++    CHECK(native::GameMipBytes(8, 8, 1) == 256);
++    CHECK(native::GameMipBytes(8, 8, 4) == 340);
++    CHECK(native::GameMipBytes(256, 256, 9) == 262144 + 65536 + 16384 + 4096 + 1024 + 256 + 64 + 16 + 4);
++    CHECK(native::GameMipBytes(512, 8, 10) == 512 * 8 * 4 + 256 * 4 * 4 + 128 * 2 * 4 + 64 * 1 * 4 + 32 * 4 + 16 * 4 + 8 * 4 + 4 * 4 + 2 * 4 + 1 * 4);
++    CHECK(native::GameMipBytes(8, 8, 4, 6) == 340 * 6);  // layers
++    CHECK(native::GameMipBytes(0, 8, 1) == 0);
++    // about a third more than level 0's
++    CHECK(native::GameMipBytes(1024, 1024, 11) == 5592404);  // (4^11 - 1) / 3 texels of 4 bytes: 4/3 of level 0's 4 MB, 4 bytes short of it
++    CHECK(native::GameMipBytes(1024, 1024, 11) * 3 + 16 > native::GameMipBytes(1024, 1024, 1) * 4);
++}
++
++TEST_CASE("game mips: the switch is exactly 0, and says so in one line") {
++    namespace native = mh4n::gpu::native;
++    CHECK(native::GameMipsSwitchedOff("0"));
++    CHECK_FALSE(native::GameMipsSwitchedOff(nullptr));  // not set: the chains
++    CHECK_FALSE(native::GameMipsSwitchedOff(""));
++    CHECK_FALSE(native::GameMipsSwitchedOff("1"));
++    CHECK_FALSE(native::GameMipsSwitchedOff("00"));
++    CHECK_FALSE(native::GameMipsSwitchedOff("off"));
++    CHECK_FALSE(native::GameMipsSwitchedOff(" 0"));
++    CHECK(native::GameMipsEnvLine(nullptr).empty());
++    CHECK(native::GameMipsEnvLine("").empty());
++    CHECK(native::GameMipsEnvLine("0") ==
++          "Game textures: MH4N_GAME_MIPS=0 (diagnostic), the game's images have level 0 alone (no mipmaps)");
++    CHECK(native::GameMipsEnvLine("1") == "Game textures: MH4N_GAME_MIPS=1 is not 0: the mipmaps stay on (only 0 turns them off)");
++    CHECK(native::GameMipsSummary(134, 35651584, 25165824) ==
++          "Game textures: mipmaps on, 134 images with a chain, 34 MB with the levels (24 MB at level 0)");
++    CHECK(native::GameMipsSummary(0, 0, 0) == "Game textures: mipmaps on, 0 images with a chain, 0 MB with the levels (0 MB at level 0)");
++}
++
++TEST_CASE("game mips: which images get a chain") {
++    namespace native = mh4n::gpu::native;
++    using V = native::GameMipVerdict;
++    native::GameMipCase c;
++    c.width = c.height = 256;
++    CHECK(native::GameMipVerdictOf(c) == V::Chain);
++    CHECK(native::GameMipLevelsFor(c) == 9);
++    // the floor: a side under 8 and the image has none; 8 is the smallest that has
++    c.width = c.height = 8;
++    CHECK(native::GameMipVerdictOf(c) == V::Chain);
++    CHECK(native::GameMipLevelsFor(c) == 4);
++    c.width = 4, c.height = 4;
++    CHECK(native::GameMipVerdictOf(c) == V::Tiny);
++    CHECK(native::GameMipLevelsFor(c) == 1);
++    c.width = 256, c.height = 1;  // a ramp read texel by texel along one axis
++    CHECK(native::GameMipVerdictOf(c) == V::Tiny);
++    c.width = 7, c.height = 256;
++    CHECK(native::GameMipVerdictOf(c) == V::Tiny);
++    c.width = 1024, c.height = 8;
++    CHECK(native::GameMipVerdictOf(c) == V::Chain);
++    CHECK(native::GameMipLevelsFor(c) == 11);
++    c.width = c.height = 64;
++    // each exclusion alone
++    native::GameMipCase x = c;
++    x.on = false;
++    CHECK(native::GameMipVerdictOf(x) == V::SwitchedOff);
++    CHECK(native::GameMipLevelsFor(x) == 1);
++    x = c, x.cube = true;
++    CHECK(native::GameMipVerdictOf(x) == V::Cube);
++    CHECK(native::GameMipLevelsFor(x) == 1);
++    x = c, x.depth = true;
++    CHECK(native::GameMipVerdictOf(x) == V::Depth);
++    x = c, x.overlaps_target = true;
++    CHECK(native::GameMipVerdictOf(x) == V::RenderTarget);
++    CHECK(native::GameMipLevelsFor(x) == 1);
++    x = c, x.blit = false;
++    CHECK(native::GameMipVerdictOf(x) == V::NoBlit);
++    CHECK(native::GameMipLevelsFor(x) == 1);
++    // the switch outranks everything (off is off, whatever else holds); a cube outranks a tiny one
++    x = c, x.on = false, x.cube = true, x.overlaps_target = true;
++    CHECK(native::GameMipVerdictOf(x) == V::SwitchedOff);
++    x = c, x.cube = true, x.width = 4, x.height = 4;
++    CHECK(native::GameMipVerdictOf(x) == V::Cube);
++}
++
++TEST_CASE("game mips: the lookups compute their level for an HD archive's levels or the game's chains, and for nothing else") {
++    namespace native = mh4n::gpu::native;
++    CHECK_FALSE(native::GameMipsLodAllUnits(false, false));
++    CHECK(native::GameMipsLodAllUnits(true, false));  // 0091's rule, as it was
++    CHECK(native::GameMipsLodAllUnits(false, true));
++    CHECK(native::GameMipsLodAllUnits(true, true));
++}
