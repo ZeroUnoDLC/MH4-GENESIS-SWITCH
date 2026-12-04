@@ -1,0 +1,491 @@
+S7-06r / 0096 (new in this folder; applies after 0095): FSR 1 once for each new picture. The compositor runs 0095's two passes (EASU, RCAS) only when the top screen's picture is new (or the region of it, the size it is shown at or the sharpness changed); on a repeat it shows the image the passes made the first time, 1:1, with no pass. What is shown is byte for byte what 0095 shows. The game's pipelines, their keys and their stored shaders do not change, and neither does anything the guest sees.
+What. (1) present/fsr1.h: `ReuseSwitchedOff` (MH4N_FSR_REUSE=0, exactly), `ReuseKey` (the picture's generation, the region of the image that is the screen, the size it is shown at, the sharpness), `CanReuse` (on, an image kept for the same source image object, a generation that is not 0, and an equal key), the two Info lines (`ReuseEnvLine`, `ReuseStartLine`), all with tests. (2) present/compositor.{h,cpp}: `FsrOptions::reuse` (default true); the compositor keeps what its `fsr_out` image holds (a weak pointer to the source image, and the key); `Compose` makes the key from the top screen (`ScreenImage::timeline_value` for a backend image, 0 for CPU pixels) and, when `CanReuse` says so, draws the screen from the kept `fsr_out` (kept alive until the submission has passed, as 0095 does for the images it makes) and counts one reuse; else it runs the passes as in 0095 and keeps the new key; a new pair of images (the size changed) forgets what was kept, and so does a pass that fails halfway. (3) include/mh4n/fsr_stats.h: `reused`; native_gpu.cpp adds `fsr_reused` to the frame counters (MH4N_GPU_COUNTERS), next to `fsr_passes` and `fsr_px`, and takes it to zero with them. (4) horizon_display.cpp: reads MH4N_FSR_REUSE once with the other FSR options, and the Info lines.
+Why. E155 (console, 2x, `--layout single`, the field, the last 90 seconds): with MH4N_FSR=0 the display presented 61 a second and dropped 0; with FSR (0095) it presented 42 and dropped 19; with FSR and the edge anti-aliasing (0093) 36 and 25; published was 61 a second in all three. The game makes 32 to 37 new pictures a second, but `fsr_passes` reached 120 in 60 VBlanks: 0095 ran the passes on every composition, the repeats of the same picture included, the compositions took longer than a frame, and the presenter (a thread of its own, whose cost the renderer's GPU time does not show) dropped the frames it had no time for. The passes' output depends only on the picture, the region of it that is the screen, the size it is shown at and the sharpness, so a repeat can show what the passes made the first time.
+Why this way (what says a picture is new). The producer already numbers its pictures: `ScreenImage::timeline_value` is the timeline value of the submission that drew the picture. The renderer's `ReadImageScreen` gives `s.ready`, which each display transfer sets to `last_submit_` right after `FlushRecording()` submitted the recording that draws the upright picture: a submission for every picture, so the value grows with every new picture and is the same for every repeat of it (the display publishes the same value again at a VBlank with no new transfer). The renderer never draws into an image the display still holds (it uses a spare), and when it draws into one again the value is larger; so a missed change (a stale, frozen top screen) needs two pictures with the same value, which two submissions never have. No new counter had to be added to the producer. The key is that value, the source image's identity and the rest of what made the output. The identity is a weak pointer (comparing control blocks with `owner_before`: it cannot be mistaken for a new image made at the same address, and it keeps nothing alive, which matters because the renderer decides what it may rewrite by who holds the image). A picture without a generation is never known to be the same: CPU pixels (`--screens-zero-copy off`) and a timeline value of 0 take the passes every time, as 0095 (a false "new" costs a pass, a false "same" would freeze the screen). The alternatives looked at and not taken: the frame's `sequence` (it counts frames published, and a repeat has a new one); a counter bumped by the producer on every write (more code in every path of the renderer, for a number that already exists); the display_mem picture id (it is the guest address, which does not change from one picture to the next). The kept image is written by one submission and read by later ones of the same queue (the same pattern as every other image the compositor reads, which the backend keeps in order), and is never rewritten while a reader could still need it (the images are replaced only when the size changes, and the old ones are kept alive until the submission has passed).
+How to turn off. `MH4N_FSR_REUSE=0` (exactly "0", the entry's `--env`): the passes run on every composition, as in 0095 (see Verified); `MH4N_FSR=0` as before turns the whole of FSR off. Info lines, from the display at start-up: "FSR 1: reuse on (the two passes run once for each new top picture; a repeat shows the kept image)" (or "reuse off ..."), and one more when the variable is set ("FSR 1: MH4N_FSR_REUSE=0 (diagnostic), the two passes run on every composition (the way of 0095)"). Cost: the counter `fsr_reused` (next to `fsr_passes` and `fsr_px`: compositions that showed the kept image).
+Verified (PC, doctest, clang 19 + libc++, lavapipe): written first against stubs and seen failing: present_fsr_test 20 cases of which 6 failed (12 assertions of 9158: the pure reuse decisions and the device cases, the stubs reusing nothing) and env_option_test 1 case (1 assertion); with the change present_fsr_test 20/20 (9158 assertions) and env_option_test 12/12 (160): the switch, `CanReuse` with every field changed alone, the Info lines, and on the device with backend images that carry a generation: the same generation twice or three times runs the passes once and the repeats are byte for byte the first picture (and the same as with the reuse off); a new generation written in place into the same image runs the passes again and shows the new content (not frozen); another image object with its own generation, another region, another size shown at, another picture size, another sharpness: the passes run again, and that one is kept again; MH4N_FSR_REUSE=0: the passes on every composition, the same bytes as the reuse's and as the same picture given as CPU pixels; CPU pixels and a timeline value of 0: never reused; FSR off, a ratio under 1.1 and the bottom screen: as in 0095 (the bottom screen never takes the passes; its backend image with a generation, shown twice with the top, gives the same bytes and one reuse). bottom_1x_test 16/16, unchanged. The rest of the PC suite fails only where it already failed, identical to a tree without this patch: gpu_sampling_test 6 cases/32 assertions, gpu_tev_test 9/83, gpu_compose_test 2/4, gpu_gx_test 2/2, gpu_pipeline_test 1/2, gpu_queue_test 1/2, input_live_test 2/2, platform_test 1 (rooms_test is flaky, common_test is a death test run bare, vkprobe_test does not compile). G1 does not move (svc 083bb72d, ipc 221f8e01, state 3263684a). At 3x the village with the camera turning (E147's input, frames 2300 to 2351, archive, `--layout single`) gave 52 shots identical byte for byte to S7-06p's run of 0094 (0 of 44.9 million pixels differ). At 2x (`--screens-zero-copy on`, the render thread off, MH4N_GPU_COUNTERS=30; 83 counters lines of 30 VBlanks, the same input) the passes follow the new pictures and not the compositions: the lines where the game made 15 new frames in 30 VBlanks have `fsr_passes` 30 and `fsr_reused` 15 (two passes for each new picture, the other 15 compositions reused), and 25 frames: 42 and 6; with MH4N_FSR_REUSE=0 the same scene has `fsr_passes` 46 to 60 in 30 VBlanks and `fsr_reused` 0. On the PC the renderer (a software driver) is slower than the display, so most compositions are of new pictures: over the run 4128 passes and 131 reuses against 4336 and 0 without the reuse; the console's regime (61 VBlanks a second for 32 to 37 new frames) is not what lavapipe makes. What is shown: `--shots` hold the internal picture and say nothing of the composition, so the shown picture was compared with `--display-dump` (every 10th composed picture), the display waiting for each picture (MH4N_SCREEN_WAIT=1) so that the pictures do not depend on the GPU's timing: with the reuse on and off the 52 shots are identical (0 of 52 differ) and 80 of the 81 composed dumps are identical byte for byte; the other (the 1430th composition) differs in 57,154 pixels by up to 98 levels, and is a different moment of the game (it is not equal to the neighbouring compositions of either run, and the 2x runs are not the same from run to run: 0095 already saw two runs of MH4N_FSR=0 differ in 13 of 52 shots), which this run cannot tell from a stale picture; the byte identity of the repeats is what the device cases prove. Validation layer, a 2x run with FSR and the reuse on: 0 VUIDs, no synchronisation hazards (46 warnings of the same kinds as 0095's run). Pipeline keys: 314 known at 3x and at 2x, with and without the reuse (equal as sets once the first four bytes of each record, which differ run to run, are left out; 0 new); the 95 stored SPIR-V entries and the 114 vertex entries are the same, entry for entry, in all of them. With the render thread ON (the console's default; `--render-thread on`, `--screens-zero-copy on`, 2x, the same village input): the display chain (DisplayMemGpu and the native renderer inside it) is made and run on the render thread (queue_gpu.cpp:122 builds the wrapped GPU there; QueueGpu::VBlank forwards to it at queue_gpu.cpp:410), so `BuildImageScreen` (display_mem.cpp:628) calls `ReadImageScreen` (native_gpu.cpp:1466) on the same thread that records the draws and the display transfers, in the order the game asked: the value the compositor gets is the same `s.ready` (native_gpu.cpp:5101, `entry->ready = last_submit_` right after `FlushRecording()`) as with the thread off; the queue wrapper does not forward, copy or republish it; it changes at each display transfer into that screen, and two pictures cannot share it (each transfer's draw is in a submission of its own, and `ReadImageScreen` flushes any recording whose value is not yet submitted). Counters, 208 lines of 30 VBlanks (published 6245 for 2350 game frames: many repeats, the console's regime): with reuse `fsr_passes` 3064 and `fsr_reused` 444 (for instance 15 new frames in 30 VBlanks: 28 to 30 passes and 7 to 10 reused), without it (MH4N_FSR_REUSE=0) 3818 and 0. A same-run check, which does not depend on two runs being alike (a scratch build of the compositor, not part of this patch: on every composition the key said was a repeat it ran the passes as 0095 does, copied the kept image and the fresh output to the CPU and compared them): 400 repeats compared in one run of the village, 0 mismatching. Run to run with the thread on nothing is comparable (even the internal `--shots` of two runs with the reuse on and off differ in all 52, and so do all the composed dumps), so the dumps cannot show anything there. Validation layer, the same run with the thread on: 0 VUIDs, no synchronisation hazards. The NRO compiles with 0 warnings.
+NOT verified: the console (that the presents go back near 61 a second with FSR on, which is what this is for; the cost of a composition that only draws the kept image; whether `timeline_value` behaves there as the code says: its timelines are the console driver's); that the scratch check (400 repeats, 0 mismatching) would have caught a stale picture (it was not tried against a deliberately broken key); `--screens-zero-copy off`, the shared-slot and the CPU-pixel paths (never reused by design: they behave as 0095); the large layout and a wide top screen; the edge anti-aliasing at 2x (0093, which stays where it is: its own cost, about 2 ms in E155, is not touched).
+Section 7: horizon_display.cpp, compositor.h, compositor.cpp, native_gpu.cpp and the test env_option_test.cpp are 4u-native's (khorne-hub): this patch changes them, as its Section 7 line says; fsr1.h, fsr_stats.h and present_fsr_test.cpp are files of this folder (0095's). The shaders and their AMD (MIT) notice are 0095's and do not change (THIRD-PARTY-FSR1). The tree built from this folder is a MODIFIED version of khorne-hub's material, under GPL-3.0-or-later with the additional terms of section 7 (ADDITIONAL-TERMS in this folder): it is not the official version and it is not made or endorsed by khorne-hub. Checklist: README.md.
+--- a/native/src/present/fsr1.h
++++ b/native/src/present/fsr1.h
+@@ -75,6 +75,57 @@
+     }
+     s.value = static_cast<float>(d < 0.0 ? 0.0 : (d > 1.0 ? 1.0 : d));
+     return s;
++}
++
++// ---- (S7-06r, 0096) once for each new picture -----------------------------------------------------------------------------------
++//
++// E155 (console, 2x, `--layout single`, the field): the presenter composes every VBlank (61 a second) but the game makes 32 to 37 new
++// pictures a second, so 0095's two passes ran on every composition, repeats included (`fsr_passes` 120 in 60 VBlanks), the compositions took
++// longer than a frame and the presenter dropped 19 a second (42 presented against 61 with MH4N_FSR=0). The passes' output depends only on the
++// picture, the region of it that is the screen, the size it is shown at and the sharpness, so a repeat can show the image the passes made
++// the first time.
++//
++// What says a picture is new: the display's own number for it, `ScreenImage::timeline_value`, the timeline value of the submission that drew
++// it (the renderer's ReadImageScreen gives `s.ready`, set by each display transfer after the recording that draws the picture is
++// submitted: a submission for each picture, so it grows with every new one and is the same for every repeat of it; the renderer never draws
++// into an image the display still holds, and a picture drawn in place again has a larger value). With the image's identity (kept by the
++// compositor as a weak pointer: its control block cannot be reused while that lives) and the rest of what made the output, that is the key.
++// A picture with no such number (CPU pixels, or a value of 0) is never known to be the same: a false "new" costs a pass, a false "same"
++// would freeze the screen.
++
++// MH4N_FSR_REUSE=0 (exactly): the two passes run on every composition, as in 0095
++inline bool ReuseSwitchedOff(const char* v) {
++    return v != nullptr && v[0] == '0' && v[1] == '\0';
++}
++
++// Everything but the image's identity that the output of the passes depends on
++struct ReuseKey {
++    u64 timeline = 0;                // the picture's generation (0: none)
++    u32 x = 0, y = 0;                // the region of the image that is the screen
++    u32 width = 0, height = 0;
++    u32 dst_width = 0, dst_height = 0;  // the size it is shown at
++    float sharpness = 0.0f;
++    friend bool operator==(const ReuseKey&, const ReuseKey&) = default;
++};
++
++// `have_kept`: an image was made for the same source image object and is still the one the compositor holds
++inline bool CanReuse(bool reuse_on, bool have_kept, const ReuseKey& kept, const ReuseKey& now) {
++    return reuse_on && have_kept && now.timeline != 0 && kept == now;
++}
++
++inline std::string ReuseEnvLine(const char* v) {
++    if (v == nullptr || *v == '\0') {
++        return {};
++    }
++    if (ReuseSwitchedOff(v)) {
++        return "FSR 1: MH4N_FSR_REUSE=0 (diagnostic), the two passes run on every composition (the way of 0095)";
++    }
++    return fmt::format("FSR 1: MH4N_FSR_REUSE={} is not 0: the reuse stays on (only 0 turns it off)", v);
++}
++
++inline std::string ReuseStartLine(bool on) {
++    return on ? "FSR 1: reuse on (the two passes run once for each new top picture; a repeat shows the kept image)"
++              : "FSR 1: reuse off (the two passes run on every composition)";
+ }
+ 
+ struct Case {
+--- a/native/include/mh4n/fsr_stats.h
++++ b/native/include/mh4n/fsr_stats.h
+@@ -12,6 +12,7 @@
+ 
+ struct FsrStats {
+     std::atomic<u64> passes{0};  // full-screen passes of FSR 1 (an upscaled picture is two: EASU, then RCAS)
++    std::atomic<u64> reused{0};  // (S7-06r, 0096) compositions that showed the kept image without the passes: a repeat of the same picture
+     std::atomic<u64> px{0};      // the pixels they wrote (two passes over a 1200x720 picture: 1,728,000)
+ };
+ 
+--- a/native/src/present/compositor.h
++++ b/native/src/present/compositor.h
+@@ -42,6 +42,8 @@
+ struct FsrOptions {
+     bool on = false;
+     float sharpness = fsr1::kDefaultSharpness;  // 0..1: RCAS's stops are 2 - 2 x sharpness
++    // (S7-06r, 0096) the passes run once for each new picture; a repeat shows the kept image (MH4N_FSR_REUSE=0: on every composition, as 0095)
++    bool reuse = true;
+ };
+ 
+ struct ComposeOptions {
+--- a/native/src/present/compositor.cpp
++++ b/native/src/present/compositor.cpp
+@@ -107,6 +107,10 @@
+     bool fsr_tried = false;
+     std::shared_ptr<rhi::Image> fsr_mid, fsr_out;
+     u32 fsr_width = 0, fsr_height = 0;
++    // (S7-06r, 0096) what `fsr_out` holds: the source image object it was made from (weak: the compositor keeps nothing alive for it) and the key
++    std::weak_ptr<const void> fsr_kept_source;
++    fsr1::ReuseKey fsr_kept_key;
++    bool fsr_kept = false;
+     // the last sizes the Info line said (a line at the first picture and at each change of the sizes, at most 12 in all)
+     u32 fsr_said[4] = {};
+     int fsr_said_applies = -1;
+@@ -169,6 +173,7 @@
+         if (fsr_mid != nullptr && fsr_out != nullptr && fsr_width == w && fsr_height == h) {
+             return true;
+         }
++        fsr_kept = false;  // (a new image holds nothing yet)
+         if (fsr_mid != nullptr) keep.push_back(std::move(fsr_mid));
+         if (fsr_out != nullptr) keep.push_back(std::move(fsr_out));
+         fsr_mid.reset();
+@@ -483,6 +488,28 @@
+         s.NoteFsr(fsr_case, applies, options.fsr.sharpness);
+         if (applies && s.EnsureFsrPipelines() && s.EnsureFsrImages(fsr_case.dst_width, fsr_case.dst_height, *result.frame_images_)) {
+             const u32 dw = fsr_case.dst_width, dh = fsr_case.dst_height;
++            // (S7-06r, 0096) is this the picture `fsr_out` holds already? Only a backend image with a generation can say so.
++            fsr1::ReuseKey key;
++            key.timeline = top.screen->IsBackendImage() ? top.screen->timeline_value : 0;
++            key.x = static_cast<u32>(top.src.x), key.y = static_cast<u32>(top.src.y);
++            key.width = fsr_case.src_width, key.height = fsr_case.src_height;
++            key.dst_width = dw, key.dst_height = dh;
++            key.sharpness = options.fsr.sharpness;
++            const bool same_image = s.fsr_kept && !s.fsr_kept_source.owner_before(top.screen->image) &&
++                                    !top.screen->image.owner_before(s.fsr_kept_source);
++            if (fsr1::CanReuse(options.fsr.reuse, same_image, s.fsr_kept_key, key)) {
++                top_shown.src.image = s.fsr_out.get();
++                top_shown.src.x = 0;
++                top_shown.src.y = 0;
++                top_shown.src.width = dw;
++                top_shown.src.height = dh;
++                top_shown.src.rotated = false;
++                top_shown.src.scaled_width = dw;
++                top_shown.src.scaled_height = dh;
++                result.frame_images_->push_back(s.fsr_out);  // (kept alive until this submission has passed: the passes' image may be replaced meanwhile)
++                GlobalFsrStats().reused.fetch_add(1, std::memory_order_relaxed);
++            } else {
++            s.fsr_kept = false;  // (the passes below write it: until they have, it holds nothing)
+             const auto fsr_pass = [&](rhi::Pipeline& fsr_pipeline, const rhi::Image& input, rhi::Image& output, const float con[4],
+                                       const float area[4]) {
+                 FsrVertex v[4];
+@@ -540,6 +567,10 @@
+                 FsrStats& stats = GlobalFsrStats();
+                 stats.passes.fetch_add(2, std::memory_order_relaxed);
+                 stats.px.fetch_add(2 * u64{dw} * dh, std::memory_order_relaxed);
++                s.fsr_kept_source = top.screen->image;
++                s.fsr_kept_key = key;
++                s.fsr_kept = true;
++            }
+             }
+         }
+     }
+--- a/native/src/horizon_display/horizon_display.cpp
++++ b/native/src/horizon_display/horizon_display.cpp
+@@ -341,6 +341,7 @@
+     config->dump_dir = options.GetString("--display-dump", "");
+     config->fsr.on = !present::fsr1::SwitchedOff(std::getenv("MH4N_FSR"));
+     config->fsr.sharpness = present::fsr1::ParseSharpness(std::getenv("MH4N_FSR_SHARPNESS")).value;
++    config->fsr.reuse = !present::fsr1::ReuseSwitchedOff(std::getenv("MH4N_FSR_REUSE"));  // (S7-06r, 0096)
+     try {
+         config->dump_every = static_cast<u32>(std::max<u64>(1, options.GetUInt("--display-dump-every", 60)));
+     } catch (const OptionError& e) {
+@@ -475,6 +476,12 @@
+         MH4N_LOG(Info, kLog, "{}", line);
+     }
+     MH4N_LOG(Info, kLog, "{}", present::fsr1::StartLine(config.fsr.on, config.fsr.sharpness));
++    if (const std::string line = present::fsr1::ReuseEnvLine(std::getenv("MH4N_FSR_REUSE")); !line.empty()) {
++        MH4N_LOG(Info, kLog, "{}", line);
++    }
++    if (config.fsr.on) {
++        MH4N_LOG(Info, kLog, "{}", present::fsr1::ReuseStartLine(config.fsr.reuse));
++    }
+ #if !defined(__SWITCH__)
+     if (!config.dump_dir.empty()) {
+         const rhi::Result<void> dumping = s.presenter->DumpTo(config.dump_dir, config.dump_every);
+--- a/native/src/gpu/native/native_gpu.cpp
++++ b/native/src/gpu/native/native_gpu.cpp
+@@ -1719,6 +1719,7 @@
+         frame_ = FrameCounters{};
+         present::GlobalFsrStats().passes.store(0, std::memory_order_relaxed);
+         present::GlobalFsrStats().px.store(0, std::memory_order_relaxed);
++        present::GlobalFsrStats().reused.store(0, std::memory_order_relaxed);
+         vertex_reuse_.ClearCounters();
+         tally_passes_ = rhi::Tally().render_passes.load();
+         tally_transitions_ = rhi::Tally().transitions.load();
+@@ -1819,6 +1820,8 @@
+         // their GPU cost is the frame's GPU time with MH4N_FSR=0 against without
+         add("fsr_passes", present::GlobalFsrStats().passes.load(std::memory_order_relaxed));
+         add("fsr_px", present::GlobalFsrStats().px.load(std::memory_order_relaxed));
++        // (S7-06r, 0096) compositions that showed the image the passes made for the same picture, without running them again
++        add("fsr_reused", present::GlobalFsrStats().reused.load(std::memory_order_relaxed));
+         add("target_pictures", frame_.target_pictures);
+         add("target_write_handovers", frame_.target_write_handovers);
+         add("target_vblank_handovers", frame_.target_vblank_handovers);
+--- a/native/tests/present_fsr_test.cpp
++++ b/native/tests/present_fsr_test.cpp
+@@ -183,6 +183,54 @@
+     CHECK(vs.find("gl_Position") != std::string::npos);
+ }
+ 
++TEST_CASE("fsr1/the_reuse_switch_is_exactly_0") {
++    CHECK(ReuseSwitchedOff("0"));
++    CHECK_FALSE(ReuseSwitchedOff(nullptr));
++    CHECK_FALSE(ReuseSwitchedOff(""));
++    CHECK_FALSE(ReuseSwitchedOff("1"));
++    CHECK_FALSE(ReuseSwitchedOff("00"));
++    CHECK_FALSE(ReuseSwitchedOff("off"));
++}
++
++TEST_CASE("fsr1/a_picture_is_shown_from_the_kept_image_only_when_everything_that_made_it_is_the_same_and_the_picture_has_a_generation") {
++    ReuseKey k;
++    k.timeline = 42, k.x = 0, k.y = 0, k.width = 800, k.height = 480, k.dst_width = 1200, k.dst_height = 720, k.sharpness = 0.8f;
++    CHECK(CanReuse(true, true, k, k));
++    CHECK_FALSE(CanReuse(false, true, k, k));  // MH4N_FSR_REUSE=0
++    CHECK_FALSE(CanReuse(true, false, k, k));  // nothing kept yet (or the kept image was made again)
++    // each field alone, changed: the passes run again
++    ReuseKey n = k;
++    n.timeline = 43;
++    CHECK_FALSE(CanReuse(true, true, k, n));  // a new picture of the producer
++    n = k, n.x = 8;
++    CHECK_FALSE(CanReuse(true, true, k, n));
++    n = k, n.y = 8;
++    CHECK_FALSE(CanReuse(true, true, k, n));
++    n = k, n.width = 400;
++    CHECK_FALSE(CanReuse(true, true, k, n));
++    n = k, n.height = 240;
++    CHECK_FALSE(CanReuse(true, true, k, n));
++    n = k, n.dst_width = 1068;
++    CHECK_FALSE(CanReuse(true, true, k, n));
++    n = k, n.dst_height = 640;
++    CHECK_FALSE(CanReuse(true, true, k, n));
++    n = k, n.sharpness = 0.5f;
++    CHECK_FALSE(CanReuse(true, true, k, n));
++    // a picture with no generation (timeline value 0: CPU pixels, or nothing to wait for) is never known to be the same: a false "new" costs a pass, a false "same" freezes the screen
++    ReuseKey z = k;
++    z.timeline = 0;
++    CHECK_FALSE(CanReuse(true, true, z, z));
++}
++
++TEST_CASE("fsr1/the_reuse_info_lines") {
++    CHECK(ReuseEnvLine(nullptr).empty());
++    CHECK(ReuseEnvLine("").empty());
++    CHECK(ReuseEnvLine("0") == "FSR 1: MH4N_FSR_REUSE=0 (diagnostic), the two passes run on every composition (the way of 0095)");
++    CHECK(ReuseEnvLine("1") == "FSR 1: MH4N_FSR_REUSE=1 is not 0: the reuse stays on (only 0 turns it off)");
++    CHECK(ReuseStartLine(true) == "FSR 1: reuse on (the two passes run once for each new top picture; a repeat shows the kept image)");
++    CHECK(ReuseStartLine(false) == "FSR 1: reuse off (the two passes run on every composition)");
++}
++
+ // ---- the passes in the compositor ----------------------------------------------------------------------------------------
+ 
+ #if !__has_include("platform.h")
+@@ -435,4 +483,223 @@
+     for (u32 i = 0; i < kDst * kDst; ++i) CHECK(in_region[i * 4 + 1] == in_region[i * 4]);  // no magenta (its green is 0, its red 255)
+ }
+ 
++
++// ---- (S7-06r, 0096) once for each new picture ---------------------------------------------------------------------------------
++
++namespace {
++
++// A backend-image screen like the renderer's: its pixels uploaded in a submission whose timeline value the frame carries
++struct Picture {
++    std::shared_ptr<rhi::Image> image;
++    u32 side = 0;
++};
++
++Picture MakePicture(Env& env, u32 side) {
++    Picture p;
++    p.side = side;
++    rhi::ImageDesc desc;
++    desc.format = rhi::Format::Rgba8Unorm;
++    desc.width = side;
++    desc.height = side;
++    desc.name = "fsr reuse test picture";
++    rhi::Result<std::shared_ptr<rhi::Image>> image = env.backend->CreateImage(desc);
++    REQUIRE_MESSAGE(image.ok(), image.error());
++    p.image = *image;
++    return p;
++}
++
++// Writes `pixels` (side x side RGBA) into the picture and returns the submission's timeline value (the picture's generation)
++rhi::TimelineValue Write(Env& env, Picture& p, const std::vector<u8>& pixels) {
++    rhi::Recorder rec = env.backend->BeginRecording();
++    rhi::BufferImageRegion copy;
++    copy.image_rect = rhi::Rect{0, 0, p.side, p.side};
++    REQUIRE(rhi::UploadToImage(*env.backend, rec, *p.image, copy, std::span<const u8>(pixels.data(), pixels.size())).ok());
++    const rhi::TimelineValue value = env.backend->Submit(std::move(rec));
++    env.backend->WaitIdle(value);
++    return value;
++}
++
++pr::DisplayFrame FrameOf(const Picture& p, rhi::TimelineValue value, u32 x = 0, u32 y = 0, u32 w = 0, u32 h = 0) {
++    pr::DisplayFrame frame;
++    pr::ScreenImage top;
++    top.image = p.image;
++    top.region = pr::ImageRegion{x, y, w != 0 ? w : p.side, h != 0 ? h : p.side};
++    top.width = top.region.width;
++    top.height = top.region.height;
++    top.timeline_value = value;
++    frame.top = top;
++    return frame;
++}
++
++pr::ComposeOptions Opts(bool reuse, float sharpness = 0.8f) {
++    pr::ComposeOptions options = Linear(true, sharpness);
++    options.fsr.reuse = reuse;
++    return options;
++}
++
++struct Counts {
++    u64 passes, reused;
++};
++Counts Now() {
++    return {pr::GlobalFsrStats().passes.load(), pr::GlobalFsrStats().reused.load()};
++}
++
++std::vector<u8> Inverted(const std::vector<u8>& pixels) {
++    std::vector<u8> out = pixels;
++    for (size_t i = 0; i < out.size(); i += 4) out[i] = out[i + 1] = out[i + 2] = static_cast<u8>(255 - out[i]);
++    return out;
++}
++
++}  // namespace
++
++TEST_CASE("fsr1 reuse/the_same_generation_twice_runs_the_passes_once_and_shows_the_same_bytes") {
++    std::unique_ptr<Env> env = MakeEnv();
++    if (!env) return;
++    Picture pic = MakePicture(*env, kSrc);
++    const rhi::TimelineValue gen = Write(*env, pic, *DiagonalPicture(kSrc));
++    const pr::DisplayFrame frame = FrameOf(pic, gen);
++    const Counts c0 = Now();
++    const std::vector<u8> first = Compose(*env, kDst, kDst, frame, TopOnly(kDst, kDst), Opts(true));
++    const Counts c1 = Now();
++    CHECK(c1.passes == c0.passes + 2);
++    CHECK(c1.reused == c0.reused);
++    const std::vector<u8> second = Compose(*env, kDst, kDst, frame, TopOnly(kDst, kDst), Opts(true));
++    const std::vector<u8> third = Compose(*env, kDst, kDst, frame, TopOnly(kDst, kDst), Opts(true));
++    const Counts c2 = Now();
++    CHECK(c2.passes == c1.passes);  // no pass on the repeats
++    CHECK(c2.reused == c1.reused + 2);
++    CHECK(second == first);
++    CHECK(third == first);
++    // and it is the picture the passes make (a compositor that never reuses gives the same bytes)
++    CHECK(Compose(*env, kDst, kDst, frame, TopOnly(kDst, kDst), Opts(false)) == first);
++}
++
++TEST_CASE("fsr1 reuse/a_new_generation_of_the_same_image_runs_the_passes_again_and_shows_the_new_content") {
++    std::unique_ptr<Env> env = MakeEnv();
++    if (!env) return;
++    Picture pic = MakePicture(*env, kSrc);
++    const std::vector<u8> a = *DiagonalPicture(kSrc);
++    const rhi::TimelineValue g1 = Write(*env, pic, a);
++    const std::vector<u8> first = Compose(*env, kDst, kDst, FrameOf(pic, g1), TopOnly(kDst, kDst), Opts(true));
++    // the producer writes the same image again (in place): a new timeline value
++    const rhi::TimelineValue g2 = Write(*env, pic, Inverted(a));
++    REQUIRE(g2 > g1);
++    const Counts c0 = Now();
++    const std::vector<u8> second = Compose(*env, kDst, kDst, FrameOf(pic, g2), TopOnly(kDst, kDst), Opts(true));
++    const Counts c1 = Now();
++    CHECK(c1.passes == c0.passes + 2);
++    CHECK(c1.reused == c0.reused);
++    CHECK(second != first);  // not frozen on the old picture
++    CHECK(second == Compose(*env, kDst, kDst, FrameOf(pic, g2), TopOnly(kDst, kDst), Opts(false)));
++    // another image object with its own generation
++    Picture other = MakePicture(*env, kSrc);
++    const rhi::TimelineValue g3 = Write(*env, other, a);
++    const Counts c2 = Now();
++    const std::vector<u8> third = Compose(*env, kDst, kDst, FrameOf(other, g3), TopOnly(kDst, kDst), Opts(true));
++    CHECK(Now().passes == c2.passes + 2);
++    CHECK(third == first);
++}
++
++TEST_CASE("fsr1 reuse/a_different_region_size_or_sharpness_runs_the_passes_again") {
++    std::unique_ptr<Env> env = MakeEnv();
++    if (!env) return;
++    Picture pic = MakePicture(*env, 2 * kSrc);  // a bigger image: regions of it
++    std::vector<u8> bytes(static_cast<size_t>(2 * kSrc) * 2 * kSrc * 4);
++    for (u32 y = 0; y < 2 * kSrc; ++y)
++        for (u32 x = 0; x < 2 * kSrc; ++x) {
++            u8* at = &bytes[(static_cast<size_t>(y) * 2 * kSrc + x) * 4];
++            at[0] = at[1] = at[2] = static_cast<u8>(((x + 2 * y) * 5) % 251);
++            at[3] = 255;
++        }
++    const rhi::TimelineValue gen = Write(*env, pic, bytes);
++    const std::vector<u8> base = Compose(*env, kDst, kDst, FrameOf(pic, gen, 0, 0, kSrc, kSrc), TopOnly(kDst, kDst), Opts(true));
++    Counts c = Now();
++    // the same generation and region again: reused
++    Compose(*env, kDst, kDst, FrameOf(pic, gen, 0, 0, kSrc, kSrc), TopOnly(kDst, kDst), Opts(true));
++    CHECK(Now().passes == c.passes);
++    c = Now();
++    // another region of the same image and generation
++    const std::vector<u8> moved = Compose(*env, kDst, kDst, FrameOf(pic, gen, 8, 4, kSrc, kSrc), TopOnly(kDst, kDst), Opts(true));
++    CHECK(Now().passes == c.passes + 2);
++    CHECK(moved != base);
++    c = Now();
++    // another size it is shown at (and a different picture size)
++    Compose(*env, 40, 40, FrameOf(pic, gen, 8, 4, kSrc, kSrc), TopOnly(40, 40), Opts(true));
++    CHECK(Now().passes == c.passes + 2);
++    c = Now();
++    Compose(*env, 40, 40, FrameOf(pic, gen, 8, 4, 20, 20), TopOnly(40, 40), Opts(true));
++    CHECK(Now().passes == c.passes + 2);
++    c = Now();
++    // another sharpness
++    Compose(*env, 40, 40, FrameOf(pic, gen, 8, 4, 20, 20), TopOnly(40, 40), Opts(true, 0.3f));
++    CHECK(Now().passes == c.passes + 2);
++    c = Now();
++    Compose(*env, 40, 40, FrameOf(pic, gen, 8, 4, 20, 20), TopOnly(40, 40), Opts(true, 0.3f));
++    CHECK(Now().passes == c.passes);  // and that one is kept again
++}
++
++TEST_CASE("fsr1 reuse/MH4N_FSR_REUSE_0_runs_the_passes_on_every_composition_with_the_same_bytes_as_0095") {
++    std::unique_ptr<Env> env = MakeEnv();
++    if (!env) return;
++    Picture pic = MakePicture(*env, kSrc);
++    const rhi::TimelineValue gen = Write(*env, pic, *DiagonalPicture(kSrc));
++    const pr::DisplayFrame frame = FrameOf(pic, gen);
++    const Counts c0 = Now();
++    const std::vector<u8> a = Compose(*env, kDst, kDst, frame, TopOnly(kDst, kDst), Opts(false));
++    const std::vector<u8> b = Compose(*env, kDst, kDst, frame, TopOnly(kDst, kDst), Opts(false));
++    const std::vector<u8> c = Compose(*env, kDst, kDst, frame, TopOnly(kDst, kDst), Opts(false));
++    CHECK(Now().passes == c0.passes + 6);
++    CHECK(Now().reused == c0.reused);
++    CHECK(b == a);
++    CHECK(c == a);
++    // the same picture as CPU pixels (0095's input of the earlier cases) is the same picture
++    CHECK(Compose(*env, kDst, kDst, CpuFrame(kSrc), TopOnly(kDst, kDst), Opts(false)) == a);
++}
++
++TEST_CASE("fsr1 reuse/a_picture_without_a_generation_is_never_reused_and_off_or_a_small_ratio_or_the_bottom_screen_are_as_before") {
++    std::unique_ptr<Env> env = MakeEnv();
++    if (!env) return;
++    // CPU pixels: no generation
++    const Counts c0 = Now();
++    Compose(*env, kDst, kDst, CpuFrame(kSrc), TopOnly(kDst, kDst), Opts(true));
++    Compose(*env, kDst, kDst, CpuFrame(kSrc), TopOnly(kDst, kDst), Opts(true));
++    CHECK(Now().passes == c0.passes + 4);
++    CHECK(Now().reused == c0.reused);
++    // a backend image shown with timeline value 0
++    Picture pic = MakePicture(*env, kSrc);
++    Write(*env, pic, *DiagonalPicture(kSrc));
++    const Counts c1 = Now();
++    Compose(*env, kDst, kDst, FrameOf(pic, 0), TopOnly(kDst, kDst), Opts(true));
++    Compose(*env, kDst, kDst, FrameOf(pic, 0), TopOnly(kDst, kDst), Opts(true));
++    CHECK(Now().passes == c1.passes + 4);
++    // off, and a ratio under 1.1: no pass, nothing reused
++    const rhi::TimelineValue gen = Write(*env, pic, *DiagonalPicture(kSrc));
++    const Counts c2 = Now();
++    pr::ComposeOptions off = Opts(true);
++    off.fsr.on = false;
++    Compose(*env, kDst, kDst, FrameOf(pic, gen), TopOnly(kDst, kDst), off);
++    Compose(*env, kDst, kDst, FrameOf(pic, gen), TopOnly(kDst, kDst), off);
++    Compose(*env, 25, 25, FrameOf(pic, gen), TopOnly(25, 25), Opts(true));
++    Compose(*env, 25, 25, FrameOf(pic, gen), TopOnly(25, 25), Opts(true));
++    CHECK(Now().passes == c2.passes);
++    CHECK(Now().reused == c2.reused);
++    // the bottom screen as a backend image with a generation: never upscaled, never counted as reused
++    pr::DisplayFrame frame = FrameOf(pic, gen);
++    frame.bottom = frame.top;
++    sl::Layout layout;
++    layout.width = kDst;
++    layout.height = 2 * kDst;
++    layout.top_shown = layout.bottom_shown = true;
++    layout.top = sl::Rect{0, 0, kDst, kDst};
++    layout.bottom = sl::Rect{0, kDst, kDst, 2 * kDst};
++    layout.bottom_crop = sl::RectF{0.0f, 0.0f, 1.0f, 1.0f};
++    const Counts c3 = Now();
++    const std::vector<u8> one = Compose(*env, kDst, 2 * kDst, frame, layout, Opts(true));
++    const std::vector<u8> two = Compose(*env, kDst, 2 * kDst, frame, layout, Opts(true));
++    CHECK(Now().passes == c3.passes + 2);  // the top screen's, once
++    CHECK(Now().reused == c3.reused + 1);
++    CHECK(two == one);
++    CHECK(one == Compose(*env, kDst, 2 * kDst, frame, layout, Opts(false)));
++}
++
+ #endif
+--- a/native/tests/env_option_test.cpp
++++ b/native/tests/env_option_test.cpp
+@@ -155,3 +155,15 @@
+     CHECK(sharp.name == "MH4N_FSR_SHARPNESS");
+     CHECK(mh4n::present::fsr1::ParseSharpness(sharp.value.c_str()).value == doctest::Approx(0.5f));
+ }
++
++TEST_CASE("env_option: MH4N_FSR_REUSE=0 reaches the presenter as the reuse's switch (S7-06r, 0096)") {
++    const EnvAssignment off = ParseEnvAssignment("MH4N_FSR_REUSE=0");
++    REQUIRE(off.ok);
++    CHECK(off.name == "MH4N_FSR_REUSE");
++    CHECK(mh4n::present::fsr1::ReuseSwitchedOff(off.value.c_str()));
++    for (const char* other : {"MH4N_FSR_REUSE=1", "MH4N_FSR_REUSE=", "MH4N_FSR_REUSE=00", "MH4N_FSR_REUSE=off"}) {
++        const EnvAssignment a = ParseEnvAssignment(other);
++        REQUIRE(a.ok);
++        CHECK_FALSE(mh4n::present::fsr1::ReuseSwitchedOff(a.value.c_str()));
++    }
++}
