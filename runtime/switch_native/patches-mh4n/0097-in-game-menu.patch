@@ -1,18 +1,18 @@
 S7-06t / 0097 (new in this folder; applies after 0096): an in-game menu, opened with L3, to choose the internal resolution (2x or 3x), FSR 1 (on or off, and its sharpness) and the edge smoothing. Phase 1 of ADR-007 (option C): the choice is saved to switch/mh4g/native/settings.ini and applied on the next start; the live change is phase 2. With it the NRO also starts with NO arguments (from the Switch's own menu, without nxlink): it builds the command line from the settings file and a default one.
-What. (1) include/mh4n/settings.h (new, pure): Settings {scale 2 or 3, default 2; fsr on; fsr_sharpness 0.0 to 1.0 in tenths, default 0.8; aa on}; Parse (tolerant: unknown keys, lines that are not key=value, comments, CRLF and values that are not understood are ignored, the scale is clamped to 2..3, the sharpness to 0..1 and to the tenth), Serialize, ToArguments (`--scale N`, and a variable only for what differs from the defaults: MH4N_FSR=0, MH4N_AA=0, MH4N_FSR_SHARPNESS only with FSR on and not 0.8), MergeArguments, Effective (what will run: the file, replaced by the command line's last --scale and by the variables), DescribeEffective, DefaultCommandLine, RestartArguments and NextLoadString. (2) include/mh4n/menu_model.h (new, pure): the list (Resolución 2x/3x, FSR Sí/No, Nitidez de FSR 0.0 to 1.0 in steps of 0.1 and greyed out while FSR is No, Suavizado de bordes Sí/No; the actions Guardar y reiniciar, Guardar, Cancelar), its navigation (up/down wrap and skip the greyed row, left/right change, A flips or accepts, B and L3 close and throw the changes away), the lines with "ahora 2x, al reiniciar 3x" next to what changed (Latin-1 characters only, kept in UTF-8), and the Repeater that turns held buttons into edges and repeats (400 ms, then every 100 ms, directions only). (3) include/mh4n/menu_state.h (new, pure): the InputGate in front of the game's controls and the flags between the menu and the entry. (4) include/mh4n/font8x8.h (new): the glyphs of Basic Latin and of Latin-1 (accents, n with a tilde, the inverted marks) of font8x8 by Daniel Hepper, PUBLIC DOMAIN (THIRD-PARTY-FONT8X8), and a UTF-8 decoder. (5) src/horizon_menu/ (new module): menu_scene.h (pure: the panel, the selected line's bar and one glyph quad per visible character, 3x on 1280x720, 2x or 1x on smaller targets, the scale from the target's size only), menu_layer.{h,cpp} (a present::UiLayer through rhi only: one pipeline for each target format, one vertex ring, no texture and no descriptor; each glyph quad carries its 8 bytes and the fragment shader tests the pixel's bit and discards the rest; the panel is blended over the compositor's picture), menu_controller.{h,cpp} (model, layer, the game's clock, the gate and the file; Install), menu_pad.{h,cpp} (Horizon only: the menu's own PadState on a thread of its own, about every 16 ms, L3 edge, d-pad and left stick). (6) present.h and compositor.cpp: UiLayer gains RecordFor(recorder, w, h, format) whose default calls Record, and the compositor calls it with the target's format (a layer that makes its own pipeline needs the format, which is RGBA or BGRA by the device). (7) horizon_input.cpp: while the menu is open the game's next reading is empty (no buttons, sticks or touch), and after it closes what is still held stays hidden until it is let go (InputGate::Hides, asked once for each game frame read). (8) horizon_display.cpp (+ CMakeLists): horizon_menu::Install at the end of the presenter's boot step, so that the menu's finisher runs before the presenter is stopped. (9) switch_entry.cpp: reads the settings file ONLY when the program starts with no runner arguments (or only --env; settings::PlanStart): with arguments (nxlink, a measurement run) the file is not read at all and only the command line counts; in that case it prints "mh4n-switch: settings: command line only, settings.ini not read: ..." and otherwise "mh4n-switch: settings: settings.ini (started without arguments, file found|not found): ...". With no arguments it uses DefaultCommandLine, which is the game folder, --code static, --user, the console's audio, input and display (the expansion of --play and --view), --pipeline-dir, --layout single and --set 0:single_screen=on, plus MH4N_TEXTURE_PACKS when switch/mh4g/native/hdpack exists, and copies switch/mh4g/native/playbase to the user folder the first time if the user folder does not exist; puts the file's options BEFORE the command line's and sets the file's variables with setenv(..., 0) after every --env; prints one line "mh4n-switch: settings: ..." with what runs and where it came from; tells the menu whether envHasNextLoad() is true; after the run, when "Guardar y reiniciar" asked for it and the run ended with status 0, calls envSetNextLoad(argv[0], ...): started with no arguments, with none again (it reads the file); started with arguments, with the arguments it got minus `--fresh-user SRC DST`, with `--scale` and the three variables the menu manages (MH4N_FSR, MH4N_FSR_SHARPNESS, MH4N_AA, as `--env` with explicit values 1/0 and tenths) replaced or added for the new choices (settings::RestartArgumentsWith; the menu writes the file in both cases). The menu's texts: after "Guardar" in a run started with arguments «Guardado: se usa al abrir desde el menú HOME»; with no arguments «Guardado. Se aplica al abrir el juego de nuevo.»; when the relaunch is not possible «Guardado. Vuelve a abrir el juego para aplicar.» (in a run started with arguments the HOME text, which is the true one there). (10) runner/CMakeLists.txt: the module joins the NRO's list apart from the cached one.
+What. (1) include/mh4n/settings.h (new, pure): Settings {scale 2 or 3, default 2; fsr OFF by default (session 14: at 2x in the field the game made 34 frames a second and the screen 60 presents a second without FSR, against ~40 presents with it and about 6 ms of GPU a frame for FSR); fsr_sharpness 0.0 to 1.0 in tenths, default 0.8; aa on}; Parse (tolerant: unknown keys, lines that are not key=value, comments, CRLF and values that are not understood are ignored, the scale is clamped to 2..3, the sharpness to 0..1 and to the tenth), Serialize, ToArguments (`--scale N` and the three variables ALWAYS, with explicit values: MH4N_FSR=0|1, MH4N_FSR_SHARPNESS=x.x, MH4N_AA=0|1, so the start with no arguments never depends on the renderer's own defaults, which stay what they are for the runs that give none: RendererDefaults, 1x, FSR on, smoothing on), MergeArguments, Effective (what will run: the file, replaced by the command line's last --scale and by the variables), DescribeEffective, DefaultCommandLine, RestartArguments and NextLoadString. (2) include/mh4n/menu_model.h (new, pure): the list (Resolución 2x/3x, FSR Sí/No, Nitidez de FSR 0.0 to 1.0 in steps of 0.1 and greyed out while FSR is No, Suavizado de bordes Sí/No; the actions Guardar y reiniciar, Guardar, Cancelar), its navigation (up/down wrap and skip the greyed row, left/right change, A flips or accepts, B and L3 close and throw the changes away), the lines with "ahora 2x, al reiniciar 3x" next to what changed (Latin-1 characters only, kept in UTF-8), and the Repeater that turns held buttons into edges and repeats (400 ms, then every 100 ms, directions only). (3) include/mh4n/menu_state.h (new, pure): the InputGate in front of the game's controls and the flags between the menu and the entry. (4) include/mh4n/font8x8.h (new): the glyphs of Basic Latin and of Latin-1 (accents, n with a tilde, the inverted marks) of font8x8 by Daniel Hepper, PUBLIC DOMAIN (THIRD-PARTY-FONT8X8), and a UTF-8 decoder. (5) src/horizon_menu/ (new module): menu_scene.h (pure: the panel, the selected line's bar and one glyph quad per visible character, 3x on 1280x720, 2x or 1x on smaller targets, the scale from the target's size only), menu_layer.{h,cpp} (a present::UiLayer through rhi only: one pipeline for each target format, one vertex ring, no texture and no descriptor; each glyph quad carries its 8 bytes and the fragment shader tests the pixel's bit and discards the rest; the panel is blended over the compositor's picture), menu_controller.{h,cpp} (model, layer, the game's clock, the gate and the file; Install), menu_pad.{h,cpp} (Horizon only: the menu's own PadState on a thread of its own, about every 16 ms, L3 edge, d-pad and left stick). (6) present.h and compositor.cpp: UiLayer gains RecordFor(recorder, w, h, format) whose default calls Record, and the compositor calls it with the target's format (a layer that makes its own pipeline needs the format, which is RGBA or BGRA by the device). (7) horizon_input.cpp: while the menu is open the game's next reading is empty (no buttons, sticks or touch), and after it closes what is still held stays hidden until it is let go (InputGate::Hides, asked once for each game frame read). (8) horizon_display.cpp (+ CMakeLists): horizon_menu::Install at the end of the presenter's boot step, so that the menu's finisher runs before the presenter is stopped. (9) switch_entry.cpp: reads the settings file ONLY when the program starts with no runner arguments (or only --env; settings::PlanStart): with arguments (nxlink, a measurement run) the file is not read at all and only the command line counts; in that case it prints "mh4n-switch: settings: command line only, settings.ini not read: ..." and otherwise "mh4n-switch: settings: settings.ini (started without arguments, file found|not found): ...". With no arguments it uses DefaultCommandLine, which is the game folder, --code static, --frames 4294967295 (the runtime stops after 10 s of game time with neither --frames nor --ms, kDefaultStopMs; with --frames and no --ms it has no time limit: the first console run of the default line ended after 10 s), --user, the console's audio, input and display (the expansion of --play and --view), --pipeline-dir, --layout single and --set 0:single_screen=on, plus MH4N_TEXTURE_PACKS when switch/mh4g/native/hdpack exists, and copies switch/mh4g/native/playbase to the user folder the first time if the user folder does not exist; puts the file's options BEFORE the command line's and sets the file's variables with setenv(..., 0) after every --env; prints one line "mh4n-switch: settings: ..." with what runs and where it came from; tells the menu whether envHasNextLoad() is true; after the run, when "Guardar y reiniciar" asked for it and the run ended with status 0, calls envSetNextLoad(argv[0], ...): started with no arguments, with none again (it reads the file); started with arguments, with the arguments it got minus `--fresh-user SRC DST`, with `--scale` and the three variables the menu manages (MH4N_FSR, MH4N_FSR_SHARPNESS, MH4N_AA, as `--env` with explicit values 1/0 and tenths) replaced or added for the new choices (settings::RestartArgumentsWith; the menu writes the file in both cases). The menu's texts: after "Guardar" in a run started with arguments «Guardado: se usa al abrir desde el menú HOME»; with no arguments «Guardado. Se aplica al abrir el juego de nuevo.»; when the relaunch is not possible «Guardado. Vuelve a abrir el juego para aplicar.» (in a run started with arguments the HOME text, which is the true one there). (10) runner/CMakeLists.txt: the module joins the NRO's list apart from the cached one.
 Why this way. ADR-007 (docs/decisions/ADR-007-menu-dentro-del-juego.md): the renderer fixes `scale_` when it is made, so phase 1 applies the choice on restart, as `--scale` always did, and the menu, the button and the file stay the same for phase 2. The compositor already has the hook (UiLayer, Presenter::SetUiLayer) that nobody used; the layer goes to the presenter only while the menu is open, so a closed menu costs nothing and changes no picture. No Dear ImGui (about 43 thousand foreign lines and a change of vulkan_access.h, which is frozen, for the render pass): one pipeline, one ring, glyphs as bits in the vertices. The pad is read by the menu's own thread because the game's source reads it once for each game frame and no frame passes while the game is paused (GameClock::Pause, which does not make the time up). The file's options go before the command line's because the runner keeps the last value of an option; the file's variables are set without overwriting so that `--env` wins; only what differs from the defaults is turned into an argument, so a file with the defaults changes nothing. The file is read only without arguments (the director's decision), so a measurement run never depends on what is on the SD card; the line "mh4n-switch: settings: ..." says where the settings came from and what runs.
-How to turn off. MH4N_MENU=0 (`--env MH4N_MENU=0`): no menu, no pad thread, nothing installed. No settings file: the defaults (2x, FSR on at 0.8, smoothing on). MH4N_MENU_SHOW=1 opens the menu at the start without stopping the game and MH4N_MENU_FILE=<path> reads and writes another file, MH4N_MENU_WITH_ARGS=1 makes the menu behave as in a run started with arguments (the PC runner always has some) and MH4N_MENU_PRESS="right,down,accept" presses those buttons once it is open (PC aids: a run with --display --display-dump shows the menu in the dumps). The nxlink command line the previous sessions used still works as it did (the file only adds --scale and the variables when they are not given).
-Verified (PC, doctest, clang 19 + libc++, lavapipe): written first against stubs and seen failing: settings_test 15 cases of which 13 failed (136 assertions of 256), menu_model_test 13 cases of which 13 failed (46 of 73), horizon_menu_test 5 cases of which 4 failed (15 of 76866; the stub layer drew nothing); settings_test with the default command line written in the runner's own words was seen failing again (1 case, 8 assertions) before it was fixed. The director's second round (the file only without arguments, the restart with arguments, the three texts) was written first against stubs and seen failing too: settings_test 17 cases of which 3 failed (PlanStart, DescribeEffective, RestartArgumentsWith), menu_model_test 1 case failed (the texts) and 1 more for ParseKeys (the PC aid's parser). With the change: settings_test 17/17 (24105 assertions: PlanStart with arguments ignores a file that exists and differs, RestartArgumentsWith replaces or adds --scale and each of the three --env without duplicates, strips --fresh-user with its two operands and keeps every other argument in order; and the defaults, Parse, the tolerance, the clamps, Serialize then Parse for every value, ToArguments, MergeArguments, the precedence of the command line and of the variables over the file, the entry's line, the default command line without any test option and without an identifier, the arguments of the restart without --fresh-user and the string for envSetNextLoad), menu_model_test 14/14 (1815, the three save texts and that every line fits the panel among them: the navigation with the greyed row, the values and their ends, A, every action, the restart that is not available, the text in Latin-1 only with a glyph for every character, the styles, the Repeater's edges and repeats, the InputGate also when the menu opened and closed with no frame in between, the glyphs, the UTF-8 decoder) and horizon_menu_test 6/6 (77462: the scene at 1280x720 and at five other sizes; on lavapipe the layer's pixels, the whole 1280x720 target, are those of the scene within 2 levels on an RGBA and on a BGRA target, with the accents, the n with a tilde and the inverted marks; no lines draws nothing). The rest of the PC suite fails only where it already failed (present_test 23/23 with the new RecordFor): gpu_sampling_test 6 cases/32 assertions, gpu_tev_test 9/83, gpu_compose_test 2/4, gpu_gx_test 2/2, gpu_pipeline_test 1/2, gpu_queue_test 1/2, input_live_test 2/2, platform_test 1 (common_test is a death test run bare, vkprobe_test does not compile; rooms_test passed this time). G1 does not move (svc 083bb72d, ipc 221f8e01, state 3263684a). With the menu closed, the 3x village with the camera turning (frames 2300 to 2351, `--layout single`) gave 52 shots identical byte for byte to S7-06p's. The menu on a run (2x, `--display --display-dump`, MH4N_MENU_SHOW=1): the composed 1280x720 picture shows the panel over the village, the yellow bar on the selected line, the accents of "Resolución" and "Sí", "ahora 2x, al reiniciar 3x" and the greyed "Nitidez de FSR", with the file's pending changes and without a file. The NRO compiles with 0 warnings (the entry, the pad thread and the module are in it).
+How to turn off. MH4N_MENU=0 (`--env MH4N_MENU=0`): no menu, no pad thread, nothing installed. No settings file: the menu's defaults (2x, FSR off, smoothing on). MH4N_MENU_SHOW=1 opens the menu at the start without stopping the game and MH4N_MENU_FILE=<path> reads and writes another file, MH4N_MENU_WITH_ARGS=1 makes the menu behave as in a run started with arguments (the PC runner always has some) and MH4N_MENU_PRESS="right,down,accept" presses those buttons once it is open (PC aids: a run with --display --display-dump shows the menu in the dumps). The nxlink command line the previous sessions used still works as it did (the file only adds --scale and the variables when they are not given).
+Verified (PC, doctest, clang 19 + libc++, lavapipe): written first against stubs and seen failing: settings_test 15 cases of which 13 failed (136 assertions of 256), menu_model_test 13 cases of which 13 failed (46 of 73), horizon_menu_test 5 cases of which 4 failed (15 of 76866; the stub layer drew nothing); settings_test with the default command line written in the runner's own words was seen failing again (1 case, 8 assertions) before it was fixed. The director's third round (session 14: the menu's default is FSR off, ToArguments always explicit, the default line's --frames) was written first against stubs and seen failing too (settings_test 19 cases of which 5 failed, 11 assertions); settings_test 19/19 (24119). The director's second round (the file only without arguments, the restart with arguments, the three texts) was written first against stubs and seen failing too: settings_test 17 cases of which 3 failed (PlanStart, DescribeEffective, RestartArgumentsWith), menu_model_test 1 case failed (the texts) and 1 more for ParseKeys (the PC aid's parser). With the change: settings_test 17/17 (24105 assertions: PlanStart with arguments ignores a file that exists and differs, RestartArgumentsWith replaces or adds --scale and each of the three --env without duplicates, strips --fresh-user with its two operands and keeps every other argument in order; and the defaults, Parse, the tolerance, the clamps, Serialize then Parse for every value, ToArguments, MergeArguments, the precedence of the command line and of the variables over the file, the entry's line, the default command line without any test option and without an identifier, the arguments of the restart without --fresh-user and the string for envSetNextLoad), menu_model_test 14/14 (1815, the three save texts and that every line fits the panel among them: the navigation with the greyed row, the values and their ends, A, every action, the restart that is not available, the text in Latin-1 only with a glyph for every character, the styles, the Repeater's edges and repeats, the InputGate also when the menu opened and closed with no frame in between, the glyphs, the UTF-8 decoder) and horizon_menu_test 6/6 (77462: the scene at 1280x720 and at five other sizes; on lavapipe the layer's pixels, the whole 1280x720 target, are those of the scene within 2 levels on an RGBA and on a BGRA target, with the accents, the n with a tilde and the inverted marks; no lines draws nothing). The rest of the PC suite fails only where it already failed (present_test 23/23 with the new RecordFor): gpu_sampling_test 6 cases/32 assertions, gpu_tev_test 9/83, gpu_compose_test 2/4, gpu_gx_test 2/2, gpu_pipeline_test 1/2, gpu_queue_test 1/2, input_live_test 2/2, platform_test 1 (common_test is a death test run bare, vkprobe_test does not compile; rooms_test passed this time). G1 does not move (svc 083bb72d, ipc 221f8e01, state 3263684a). With the menu closed, the 3x village with the camera turning (frames 2300 to 2351, `--layout single`) gave 52 shots identical byte for byte to S7-06p's. The menu on a run (2x, `--display --display-dump`, MH4N_MENU_SHOW=1): the composed 1280x720 picture shows the panel over the village, the yellow bar on the selected line, the accents of "Resolución" and "Sí", "ahora 2x, al reiniciar 3x" and the greyed "Nitidez de FSR", with the file's pending changes and without a file. The NRO compiles with 0 warnings (the entry, the pad thread and the module are in it).
 NOT verified: the console. L3 opening and closing the menu and the pad thread's reading (and that a second PadState on another thread is fine); that the game pauses and the sound goes quiet and comes back with GameClock::Pause (and that no time is made up); that nothing held leaks into the game when the menu closes; the first open's hitch (the pipeline is made on the presenter's thread, glslang and the driver, the first time); how it reads on the handheld screen; the file written to the SD; "Guardar y reiniciar" (envSetNextLoad with this NRO, the quoting of the arguments in hbloader, whether the relaunched program starts well after the arena is given back) and the nxlink stdio of a relaunched program (it is lost); HOME and the console's suspension with the menu open; the start with no arguments from hbmenu (the default command line, the copy of the user folder, MH4N_TEXTURE_PACKS); the audio quiet on the menu. envSetNextLoad with the arguments of a run started with arguments (the rewritten --scale and --env). The default command line's user folder is switch/mh4g/native/user-play, seeded once from playbase (the director's decision); the layer on the Switch is drawn once for each redraw, not each frame.
 Section 7: include/mh4n/present.h and src/present/compositor.cpp are 4u-native's (khorne-hub): this patch changes them (a virtual with a default in UiLayer and one call in the compositor), as its Section 7 line says. horizon_input.cpp, horizon_display.cpp and its CMakeLists.txt, switch_entry.cpp and the Horizon block of runner/CMakeLists.txt are files of this folder. Everything else is new and ours (settings.h, menu_model.h, menu_state.h, the horizon_menu module and the three tests) except the glyph tables inside font8x8.h: font8x8 by Daniel Hepper, public domain (https://github.com/dhepper/font8x8), based on the public domain VGA fonts of Marcel Sondaar and IBM; its notice is kept in the header of font8x8.h and in THIRD-PARTY-FONT8X8 of this folder. Public domain is compatible with GPL-3.0-or-later. The tree built from this folder is a MODIFIED version of khorne-hub's material, under GPL-3.0-or-later with the additional terms of section 7 (ADDITIONAL-TERMS in this folder): it is not the official version and it is not made or endorsed by khorne-hub. Checklist: README.md.
 --- /dev/null
 +++ b/native/include/mh4n/settings.h
-@@ -0,0 +1,336 @@
+@@ -0,0 +1,352 @@
 +// (MH4 Genesis S7-06t, 0097; ADR-007) The settings of the picture that the in-game menu saves, and how the Horizon entry takes them.
 +//
 +// The file is switch/mh4g/native/settings.ini (key=value, one per line), written in place by the menu and read when the program starts:
 +//     scale=2           2 or 3, the internal resolution (the runner's --scale N)
-+//     fsr=on            on or off (MH4N_FSR=0 turns it off)
++//     fsr=off           on or off (the menu's default is off: MH4N_FSR=1 or 0 are given explicitly)
 +//     fsr_sharpness=0.8 0.0 to 1.0, in steps of 0.1 (MH4N_FSR_SHARPNESS)
 +//     aa=on             on or off, the edge smoothing (MH4N_AA=0 turns it off)
 +// Reading is tolerant: an unknown key, a line that is not key=value, a comment (# or ;) and a value that is not understood are ignored (the
@@ -21,7 +21,7 @@ Section 7: include/mh4n/present.h and src/present/compositor.cpp are 4u-native's
 +// WHO WINS. The command line wins over the file, and the environment (`--env MH4N_FSR=0`) over the file:
 +//   - the file's options are put BEFORE the command line's (MergeArguments) and the runner's parser keeps the last value of an option;
 +//   - the file's variables are set with setenv(name, value, overwrite = 0) after every `--env`, so they never replace one;
-+//   - only what differs from the defaults is turned into an argument or a variable (ToArguments), so a file with the defaults changes nothing.
++//   - ToArguments always gives --scale and the three variables with explicit values, so the start never depends on the renderer's defaults.
 +// Effective works out which values will run, for the line "mh4n-switch: settings ..." and for the menu's "ahora ..." text.
 +//
 +// With NO arguments the NRO starts from DefaultCommandLine (the game with the console's devices and layout) plus the file: that is how it
@@ -54,9 +54,11 @@ Section 7: include/mh4n/present.h and src/present/compositor.cpp are 4u-native's
 +inline constexpr float kDefaultSharpness = 0.8f;
 +inline constexpr int kSharpnessSteps = 10;  // tenths
 +
++// The menu's defaults: 2x, FSR OFF, edge smoothing on (the director's decision after session 14: at 2x in the field the game made 34 frames a second
++// and the screen showed 60 presents a second without FSR, against ~40 presents with it, and FSR costs about 6 ms of GPU a frame).
 +struct Settings {
 +    u32 scale = kDefaultScale;
-+    bool fsr = true;
++    bool fsr = false;
 +    float sharpness = kDefaultSharpness;
 +    bool aa = true;
 +    friend bool operator==(const Settings&, const Settings&) = default;
@@ -174,16 +176,27 @@ Section 7: include/mh4n/present.h and src/present/compositor.cpp are 4u-native's
 +    return out;
 +}
 +
++// What the renderer does when it is given no option and no variable (the nxlink runs of the measurement sessions): 1x, FSR on at 0.8, smoothing on.
++// It is NOT the menu's default (Settings{}), which is why the menu always gives its choices explicitly (ToArguments).
++inline Settings RendererDefaults() {
++    Settings s;
++    s.scale = 1;
++    s.fsr = true;
++    s.sharpness = kDefaultSharpness;
++    s.aa = true;
++    return s;
++}
++
++// `--scale N` and the three variables, ALWAYS, with explicit values (MH4N_FSR=0|1, MH4N_FSR_SHARPNESS=x.x, MH4N_AA=0|1): the start with no arguments never
++// depends on the renderer's own defaults, which stay what they are for the runs that give none of them.
 +inline Arguments ToArguments(const Settings& s) {
 +    Arguments out;
 +    out.args = {"--scale", std::to_string(s.scale)};
-+    if (!s.fsr) out.env.push_back({"MH4N_FSR", "0"});
-+    if (!s.aa) out.env.push_back({"MH4N_AA", "0"});
-+    if (s.fsr && SharpnessTenths(s.sharpness) != SharpnessTenths(kDefaultSharpness)) {
-+        char value[16];
-+        std::snprintf(value, sizeof value, "%.1f", static_cast<double>(s.sharpness));
-+        out.env.push_back({"MH4N_FSR_SHARPNESS", value});
-+    }
++    char sharpness[16];
++    std::snprintf(sharpness, sizeof sharpness, "%.1f", static_cast<double>(s.sharpness));
++    out.env.push_back({"MH4N_FSR", s.fsr ? "1" : "0"});
++    out.env.push_back({"MH4N_FSR_SHARPNESS", sharpness});
++    out.env.push_back({"MH4N_AA", s.aa ? "1" : "0"});
 +    return out;
 +}
 +
@@ -241,7 +254,7 @@ Section 7: include/mh4n/present.h and src/present/compositor.cpp are 4u-native's
 +    StartPlan plan;
 +    if (!without_arguments) {
 +        plan.source = Source::CommandLine;
-+        plan.applied.scale = 1;  // what the renderer runs at with no --scale; the command line and the variables say the rest
++        plan.applied = RendererDefaults();  // what the renderer runs with no --scale and no variable; the command line and the variables say the rest
 +        return plan;
 +    }
 +    plan.source = Source::DefaultStart;
@@ -310,7 +323,10 @@ Section 7: include/mh4n/present.h and src/present/compositor.cpp are 4u-native's
 +    // and --gpu native-display --display)
 +    out.args = {"switch/mh4g/native/game", "--code",   "static",  "--user",  kDefaultUserFolder, "--audio",
 +                "horizon",                 "--input-source", "horizon", "--gpu", "native-display", "--display",
-+                "--pipeline-dir",          "switch/mh4g/native/cache", "--layout", "single", "--set", "0:single_screen=on"};
++                "--pipeline-dir",          "switch/mh4g/native/cache", "--layout", "single", "--set", "0:single_screen=on",
++                // The runtime stops after 10 s of game time when it has neither --frames nor --ms (kDefaultStopMs); with --frames and no --ms it
++                // has no time limit and stops when the frame counter reaches N. 2^32 - 1 frames is more than two years at 60 a second.
++                "--frames",                "4294967295"};
 +    if (have_hdpack) out.env.push_back({"MH4N_TEXTURE_PACKS", kDefaultHdpackFolder});
 +    return out;
 +}
@@ -1691,7 +1707,7 @@ Section 7: include/mh4n/present.h and src/present/compositor.cpp are 4u-native's
 +    // renderer runs at 1x) and the variables (the entry set the file's own with setenv(..., 0), and ToArguments sets only what differs from the
 +    // defaults), over the renderer's defaults. The file is what will run NEXT time, not what runs now.
 +    const std::optional<std::string> scale = runtime.GetOptions().Get("--scale");
-+    options.running = settings::Effective(settings::Settings{}, {"--scale", scale ? *scale : "1"}, std::getenv("MH4N_FSR"),
++    options.running = settings::Effective(settings::RendererDefaults(), {"--scale", scale ? *scale : "1"}, std::getenv("MH4N_FSR"),
 +                                          std::getenv("MH4N_FSR_SHARPNESS"), std::getenv("MH4N_AA"));
 +    if (with_arguments) {
 +        options.saved = options.running;
@@ -2017,6 +2033,15 @@ Section 7: include/mh4n/present.h and src/present/compositor.cpp are 4u-native's
      }
      {
          // S7-06f (0084): after every --env (the user's choice wins) and before the runtime installs the hooks, which read these once
+@@ -545,7 +619,7 @@
+         const u64 ticks = ticks_after - ticks_before;  // the run only: not the timer probe, the copy of the user folder or the hashes
+         const double cpu_ms = static_cast<double>(armTicksToNs(ticks)) / 1e6;
+         Say("mh4n-switch: scheduler thread CPU %.1f ms, wall %.1f ms", cpu_ms, wall_ms);
+-        if (frames > 0) {
++        if (frames > 0 && frames < 4294967295.0) {  // (the default command line's --frames is a limit that is never reached)
+             Say(", per frame (%.0f frames): CPU %.3f ms, wall %.3f ms", frames, cpu_ms / frames, wall_ms / frames);
+         }
+         Say("\n");
 @@ -553,6 +627,29 @@
          Say("mh4n-switch: wall %.1f ms (thread tick count unavailable)\n", wall_ms);
      }
@@ -2060,7 +2085,7 @@ Section 7: include/mh4n/present.h and src/present/compositor.cpp are 4u-native's
          set(nxvk_support
 --- /dev/null
 +++ b/native/tests/settings_test.cpp
-@@ -0,0 +1,332 @@
+@@ -0,0 +1,361 @@
 +// mh4n/settings.h: the file of the in-game menu (switch/mh4g/native/settings.ini), what it turns into, and who wins when the command line
 +// and the file disagree (MH4 Genesis S7-06t, 0097; ADR-007). Pure functions; synthetic data only.
 +#include <doctest/doctest.h>
@@ -2069,7 +2094,12 @@ Section 7: include/mh4n/present.h and src/present/compositor.cpp are 4u-native's
 +#include <string>
 +#include <vector>
 +
++#include "mh4n/options.h"
 +#include "mh4n/settings.h"
++#if __has_include("schedule.h")
++#include "schedule.h"
++#define MH4N_TEST_HAVE_SCHEDULE 1
++#endif
 +
 +using namespace mh4n::settings;
 +using mh4n::u32;
@@ -2089,10 +2119,10 @@ Section 7: include/mh4n/present.h and src/present/compositor.cpp are 4u-native's
 +}
 +}  // namespace
 +
-+TEST_CASE("settings: the defaults are 2x, FSR on at 0.8, edge smoothing on") {
++TEST_CASE("settings: the menu's defaults are 2x, FSR OFF (sharpness 0.8 for when it is on), edge smoothing on") {
 +    const Settings s;
 +    CHECK(s.scale == 2);
-+    CHECK(s.fsr);
++    CHECK_FALSE(s.fsr);
 +    CHECK(s.sharpness == doctest::Approx(0.8f));
 +    CHECK(s.aa);
 +}
@@ -2108,7 +2138,7 @@ Section 7: include/mh4n/present.h and src/present/compositor.cpp are 4u-native's
 +TEST_CASE("settings: Parse is tolerant: unknown keys, bad lines, comments, blanks and CRLF are ignored") {
 +    const Settings s = Parse("# a comment\r\n; another\r\n\r\nwhat=ever\r\nnot a pair\r\n  scale = 3  \r\n=\r\nfsr=maybe\r\naa=\r\n");
 +    CHECK(s.scale == 3);
-+    CHECK(s.fsr);  // "maybe" is not a word: the default stays
++    CHECK_FALSE(s.fsr);  // "maybe" is not a word: the default (off) stays
 +    CHECK(s.aa);   // empty: the default stays
 +    CHECK(Parse("").scale == 2);
 +    CHECK(Parse("\xff\xfe\x01garbage").scale == 2);
@@ -2169,32 +2199,38 @@ Section 7: include/mh4n/present.h and src/present/compositor.cpp are 4u-native's
 +    CHECK(Serialize(Settings{}).find("scale=2\n") != std::string::npos);
 +}
 +
-+TEST_CASE("settings: ToArguments gives --scale N and sets a variable only for what is off or not the default") {
-+    Settings s;
++TEST_CASE("settings: ToArguments always gives explicit values: --scale N and the three variables, so the start never depends on the renderer's defaults") {
++    Settings s;  // the defaults: 2x, FSR off, 0.8, smoothing on
 +    Arguments a = ToArguments(s);
 +    CHECK(a.args == std::vector<std::string>{"--scale", "2"});
-+    CHECK(a.env.empty());
++    CHECK(a.env.size() == 3);
++    CHECK(HasEnv(a, "MH4N_FSR", "0"));
++    CHECK(HasEnv(a, "MH4N_FSR_SHARPNESS", "0.8"));
++    CHECK(HasEnv(a, "MH4N_AA", "1"));
 +
 +    s.scale = 3;
-+    s.fsr = false;
-+    s.aa = false;
-+    a = ToArguments(s);
-+    CHECK(a.args == std::vector<std::string>{"--scale", "3"});
-+    CHECK(HasEnv(a, "MH4N_FSR", "0"));
-+    CHECK(HasEnv(a, "MH4N_AA", "0"));
-+    CHECK_FALSE(HasEnvName(a, "MH4N_FSR_SHARPNESS"));  // FSR is off: its sharpness means nothing
-+
 +    s.fsr = true;
-+    s.aa = true;
++    s.aa = false;
 +    s.sharpness = 0.5f;
 +    a = ToArguments(s);
-+    CHECK(a.env.size() == 1);
++    CHECK(a.args == std::vector<std::string>{"--scale", "3"});
++    CHECK(a.env.size() == 3);
++    CHECK(HasEnv(a, "MH4N_FSR", "1"));
 +    CHECK(HasEnv(a, "MH4N_FSR_SHARPNESS", "0.5"));
++    CHECK(HasEnv(a, "MH4N_AA", "0"));
 +
 +    s.sharpness = 0.0f;
 +    CHECK(HasEnv(ToArguments(s), "MH4N_FSR_SHARPNESS", "0.0"));
-+    s.sharpness = 0.8f;
-+    CHECK(ToArguments(s).env.empty());
++    s.fsr = false;  // off: the sharpness is still given (it means nothing, and nothing depends on a default)
++    CHECK(HasEnv(ToArguments(s), "MH4N_FSR_SHARPNESS", "0.0"));
++}
++
++TEST_CASE("settings: RendererDefaults are what the renderer does with no option: 1x, FSR on at 0.8, smoothing on") {
++    const Settings d = RendererDefaults();
++    CHECK(d.scale == 1);
++    CHECK(d.fsr);
++    CHECK(d.sharpness == doctest::Approx(0.8f));
++    CHECK(d.aa);
 +}
 +
 +TEST_CASE("settings: MergeArguments puts the file's options before the command line's, so the last value (the command line's) wins") {
@@ -2366,7 +2402,7 @@ Section 7: include/mh4n/present.h and src/present/compositor.cpp are 4u-native's
 +    CHECK(has("--pipeline-dir"));
 +    CHECK(has("--layout"));
 +    CHECK(has("single"));
-+    for (const char* test_only : {"--fresh-user", "--frames", "--observable", "--audio-print", "--input-dump"}) {
++    for (const char* test_only : {"--fresh-user", "--observable", "--audio-print", "--input-dump"}) {
 +        CHECK_FALSE(has(test_only));
 +    }
 +    CHECK_FALSE(HasEnvName(d, "MH4N_GPU_COUNTERS"));
@@ -2393,9 +2429,27 @@ Section 7: include/mh4n/present.h and src/present/compositor.cpp are 4u-native's
 +    CHECK(NextLoadString({"sdmc:/switch/my game.nro", "x y", ""}) == "\"sdmc:/switch/my game.nro\" \"x y\" \"\"");
 +    CHECK(NextLoadString({}) == "");
 +}
++
++#if defined(MH4N_TEST_HAVE_SCHEDULE)
++TEST_CASE("settings: the default command line parses, has no time limit and a stop frame that no game reaches") {
++    // Without --frames and --ms the runtime stops after 10 s of game time (kDefaultStopMs): the first console run of the default line ended so.
++    // With --frames and no --ms there is no time limit (the runtime's Limits::no_time_limit), and the stop is the frame counter reaching N.
++    const Arguments d = DefaultCommandLine(false);
++    const mh4n::Options options = mh4n::ParseOptions("runner", d.args);
++    REQUIRE(options.ok());
++    CHECK_FALSE(options.Has("--ms"));
++    REQUIRE(options.Has("--frames"));
++    Schedule::Plan plan;
++    std::string error;
++    REQUIRE_MESSAGE(Schedule::ParseFrames(*options.Get("--frames"), plan, error), error);
++    CHECK(plan.has_stop_frame);
++    CHECK_FALSE(plan.has_stop_ms);  // (the runtime: no_time_limit() is has_stop_frame && !has_stop_ms)
++    CHECK(plan.stop_frame >= 4000000000u);  // 60 frames a second for more than two years
++}
++#endif
 --- /dev/null
 +++ b/native/tests/menu_model_test.cpp
-@@ -0,0 +1,364 @@
+@@ -0,0 +1,369 @@
 +// mh4n/menu_model.h, menu_state.h and font8x8.h: the in-game menu's decisions, without a screen or a console (MH4 Genesis S7-06t, 0097;
 +// ADR-007): the list and its navigation, the edges and repeats of the buttons, the gate that keeps the game from seeing them, and the
 +// glyphs of the text. Synthetic data only.
@@ -2429,6 +2483,11 @@ Section 7: include/mh4n/present.h and src/present/compositor.cpp are 4u-native's
 +    }
 +    return nullptr;
 +}
++Settings Base() {
++    Settings s;
++    s.fsr = true;  // (the menu's default is off; these tests walk the FSR row from on)
++    return s;
++}
 +Settings With(u32 scale, bool fsr, float sharp, bool aa) {
 +    Settings s;
 +    s.scale = scale;
@@ -2447,12 +2506,12 @@ Section 7: include/mh4n/present.h and src/present/compositor.cpp are 4u-native's
 +    CHECK(m.Pending().scale == 3);
 +    CHECK(m.Running().scale == 2);
 +    CHECK(m.Dirty());
-+    Menu same(Settings{}, Settings{}, true);
++    Menu same(Base(), Base(), true);
 +    CHECK_FALSE(same.Dirty());
 +}
 +
 +TEST_CASE("menu: down and up walk the rows, wrapping, and skip the sharpness while FSR is off") {
-+    Menu m(Settings{}, Settings{}, true);
++    Menu m(Base(), Base(), true);
 +    const Row order[] = {Row::Fsr, Row::Sharpness, Row::Aa, Row::SaveAndRestart, Row::Save, Row::Cancel, Row::Resolution};
 +    for (Row r : order) {
 +        m.Press(kDown);
@@ -2471,7 +2530,7 @@ Section 7: include/mh4n/present.h and src/present/compositor.cpp are 4u-native's
 +}
 +
 +TEST_CASE("menu: left and right change the value of the row, and stop at the ends") {
-+    Menu m(Settings{}, Settings{}, true);
++    Menu m(Base(), Base(), true);
 +    m.Press(kRight);
 +    CHECK(m.Pending().scale == 3);
 +    m.Press(kRight);
@@ -2502,7 +2561,7 @@ Section 7: include/mh4n/present.h and src/present/compositor.cpp are 4u-native's
 +}
 +
 +TEST_CASE("menu: A flips a yes/no and the resolution; on the sharpness it does nothing") {
-+    Menu m(Settings{}, Settings{}, true);
++    Menu m(Base(), Base(), true);
 +    CHECK(m.Press(kAccept) == Action::None);
 +    CHECK(m.Pending().scale == 3);
 +    CHECK(m.Press(kAccept) == Action::None);
@@ -2523,12 +2582,12 @@ Section 7: include/mh4n/present.h and src/present/compositor.cpp are 4u-native's
 +        REQUIRE(m.Selected() == row);
 +    };
 +    SUBCASE("save and restart") {
-+        Menu m(Settings{}, Settings{}, true);
++        Menu m(Base(), Base(), true);
 +        go_to(m, Row::SaveAndRestart);
 +        CHECK(m.Press(kAccept) == Action::SaveAndRestart);
 +    }
 +    SUBCASE("without a way to restart, that row only saves, and the status says to open the game again") {
-+        Menu m(Settings{}, With(3, true, 0.8f, true), false);
++        Menu m(Base(), With(3, true, 0.8f, true), false);
 +        go_to(m, Row::SaveAndRestart);
 +        CHECK(m.Press(kAccept) == Action::Save);
 +        m.NoteSaved(true, false);
@@ -2545,7 +2604,7 @@ Section 7: include/mh4n/present.h and src/present/compositor.cpp are 4u-native's
 +                CHECK(chars <= 48);  // the panel's widest line at 3x
 +            }
 +        };
-+        Menu m(Settings{}, With(3, true, 0.8f, true), true, true);
++        Menu m(Base(), With(3, true, 0.8f, true), true, true);
 +        go_to(m, Row::Save);
 +        CHECK(m.Press(kAccept) == Action::Save);
 +        m.NoteSaved(true, false);
@@ -2553,40 +2612,40 @@ Section 7: include/mh4n/present.h and src/present/compositor.cpp are 4u-native's
 +        CHECK(m.Status().find("reiniciar") == std::string::npos);
 +        CHECK(m.Status().find("se aplica") == std::string::npos);
 +        texts_fit(m);
-+        Menu cannot(Settings{}, With(3, true, 0.8f, true), false, true);
++        Menu cannot(Base(), With(3, true, 0.8f, true), false, true);
 +        go_to(cannot, Row::SaveAndRestart);
 +        CHECK(cannot.Press(kAccept) == Action::Save);
 +        cannot.NoteSaved(true, false);
 +        CHECK(cannot.Status().find("menú HOME") != std::string::npos);
 +        texts_fit(cannot);
 +        // started without arguments: Guardar applies to the next start, and the no-restart text fits as well
-+        Menu plain(Settings{}, With(3, true, 0.8f, true), true, false);
++        Menu plain(Base(), With(3, true, 0.8f, true), true, false);
 +        go_to(plain, Row::Save);
 +        plain.Press(kAccept);
 +        plain.NoteSaved(true, false);
 +        CHECK(plain.Status().find("Se aplica al abrir el juego de nuevo") != std::string::npos);
 +        texts_fit(plain);
-+        Menu none(Settings{}, With(3, true, 0.8f, true), false, false);
++        Menu none(Base(), With(3, true, 0.8f, true), false, false);
 +        go_to(none, Row::SaveAndRestart);
 +        none.Press(kAccept);
 +        none.NoteSaved(true, false);
 +        texts_fit(none);
 +        // and a restart that does happen
-+        Menu go(Settings{}, With(3, true, 0.8f, true), true, true);
++        Menu go(Base(), With(3, true, 0.8f, true), true, true);
 +        go_to(go, Row::SaveAndRestart);
 +        CHECK(go.Press(kAccept) == Action::SaveAndRestart);
 +        go.NoteSaved(true, true);
 +        CHECK(go.Status().find("Reiniciando") != std::string::npos);
 +    }
 +    SUBCASE("save only") {
-+        Menu m(Settings{}, Settings{}, true);
++        Menu m(Base(), Base(), true);
 +        go_to(m, Row::Save);
 +        CHECK(m.Press(kAccept) == Action::Save);
 +        m.NoteSaved(true, false);
 +        CHECK(m.Status().find("Guardado") != std::string::npos);
 +    }
 +    SUBCASE("a failed save says so") {
-+        Menu m(Settings{}, Settings{}, true);
++        Menu m(Base(), Base(), true);
 +        go_to(m, Row::Save);
 +        m.Press(kAccept);
 +        m.NoteSaved(false, false);
@@ -2594,13 +2653,13 @@ Section 7: include/mh4n/present.h and src/present/compositor.cpp are 4u-native's
 +    }
 +    SUBCASE("cancel, B and L3 close, and what was changed is thrown away") {
 +        for (u32 button : {kBack, kToggle}) {
-+            Menu m(Settings{}, With(2, true, 0.8f, true), true);
++            Menu m(Base(), With(2, true, 0.8f, true), true);
 +            m.Press(kRight);
 +            CHECK(m.Pending().scale == 3);
 +            CHECK(m.Press(button) == Action::Close);
 +            CHECK(m.Pending().scale == 2);
 +        }
-+        Menu m(Settings{}, Settings{}, true);
++        Menu m(Base(), Base(), true);
 +        m.Press(kRight);
 +        go_to(m, Row::Cancel);
 +        CHECK(m.Press(kAccept) == Action::Close);
@@ -2608,7 +2667,7 @@ Section 7: include/mh4n/present.h and src/present/compositor.cpp are 4u-native's
 +        CHECK(m.Selected() == Row::Resolution);  // it opens on the first row again
 +    }
 +    SUBCASE("nothing pressed does nothing") {
-+        Menu m(Settings{}, Settings{}, true);
++        Menu m(Base(), Base(), true);
 +        CHECK(m.Press(0) == Action::None);
 +    }
 +}
@@ -2625,7 +2684,7 @@ Section 7: include/mh4n/present.h and src/present/compositor.cpp are 4u-native's
 +    CHECK(all.find("Nitidez de FSR") != std::string::npos);
 +    CHECK(all.find("Guardar y reiniciar") != std::string::npos);
 +
-+    Menu none(Settings{}, Settings{}, true);
++    Menu none(Base(), Base(), true);
 +    CHECK(Joined(none).find("ahora") == std::string::npos);  // nothing changes: no hint
 +
 +    // every character is one the font has (Latin-1: no multiplication sign, arrow or em dash)
@@ -2762,7 +2821,7 @@ Section 7: include/mh4n/present.h and src/present/compositor.cpp are 4u-native's
 +}
 --- /dev/null
 +++ b/native/tests/horizon_menu_test.cpp
-@@ -0,0 +1,250 @@
+@@ -0,0 +1,251 @@
 +// horizon_menu: where the in-game menu's text goes on the 1280x720 screen (menu_scene.h), and that the layer draws it over the screens through
 +// rhi (menu_layer.cpp, on a software Vulkan driver) exactly as the scene says: the panel blended over what is under it, the selected line's
 +// bar, and the glyphs of the font, accents and the n with a tilde included (MH4 Genesis S7-06t, 0097; ADR-007). Synthetic data only.
@@ -2795,6 +2854,7 @@ Section 7: include/mh4n/present.h and src/present/compositor.cpp are 4u-native's
 +
 +std::vector<mh4n::menu::Line> SampleLines() {
 +    mh4n::settings::Settings running;
++    running.fsr = true;
 +    mh4n::settings::Settings pending;
 +    pending.scale = 3;
 +    pending.fsr = false;

@@ -1,0 +1,476 @@
+S7-06v / 0098 (new in this folder; applies after 0097): every thread the program starts is stopped and joined before the Horizon entry returns from main. Before this, returning from main under hbloader left threads running in memory the next NRO had taken, and the console said "the software closed because of an error" (Atmosphere report 2168-0001, an instruction abort in the loader's process, two of our threads faulting fetching instructions from the unmapped NRO). It was never seen before because every run ended with HOME and Close, which kills the process; it showed in the console session 14 after "Guardar y reiniciar" (envSetNextLoad: ok, EXIT status=0) and after the start with no arguments. A report from before 0097 has the same two-thread shape: this is not the menu's doing.
+What. (1) include/mh4n/thread_shutdown.h (new, header only): Add(stop function) and Run() (the last added first, once each). (2) gpu/texture/decode.cpp (DecodePool, the texture decoder's thread pool, whose three detached threads waited on a condition variable for the life of the process): its threads now leave their loop when told to stop (after the work already queued), count themselves out, and the pool registers its Stop with thread_shutdown; Stop waits (5 s at most) until they have left, and after it every For runs on the caller's thread alone, with the same result. (3) runner/switch_entry.cpp: the wrap of pthread_create (which sees every thread of the program: std::thread, the driver's thrd_create) keeps a list of the start routines of the threads that have not returned; after the runner returns the entry runs thread_shutdown::Run(), waits until the detached threads have exited and ends the reaper, and prints one line to stdout and run.txt: "mh4n-switch: threads alive at exit: N (expected 1); of the program's own: K not returned, D detached not exited" followed by the start routines' addresses of the ones that did not return (N is the kernel's count, svcGetThreadList on the process, when the loader allows the call; without it the line says so and counts the program's own). The reaper (the thread that joins the detached threads) is the one that slept for ever in a loop (svcSleepThread every 100 ms, 20 ms now); it is "thread B" of the two reports: it is the only svcSleepThread of the program's own threads, called from __thread_entry with shallow frames; it now ends when told. The threads that were already joined by the destructor of what owns them (the runtime's timer thread and stall guard, the presenter's, the renderer's queue, the pipeline saver and check, the audio's, the menu's pad thread, the statistics line's) are listed in the report of this patch; a test shows the runtime leaves only the calling thread.
+Why this way. Under hbloader nothing ends the program's other threads when main returns; the only safe rule is that none is left. The pool was written to be "never destroyed" because glibc blocks at exit destroying a condition variable under waiting threads (S7-02); a stop that is asked for and waited for before main returns has neither problem. The wrap is the one place that sees all the threads, the driver's included, so the line at exit reports what is left whoever made it.
+How to turn off. Nothing to turn off: it runs once at the end. The line at exit always prints.
+Verified (PC, doctest, clang 19 + libc++): written first against stubs and seen failing: thread_exit_test 2 cases of 2 failed (4 assertions of 8: the registry, and the pool's two decoder threads still alive after the shutdown, counted in /proc/self/task); with the change thread_exit_test 2/2 (the registry runs the last added first and once; the pool's threads are gone after Run, and a 512x512 decode gives the same bytes before and after, on the caller's thread); runtime_test 31/31 with a new case (a whole run, with the stall guard on, leaves only the calling thread once the runtime is destroyed: it passed at once, which says the runtime's own threads were never the ones left). The suites of 0097 and the rest of the PC suite are as they were; G1 does not move; with the menu closed the 3x village shots are identical byte for byte to S7-06p's. The NRO compiles with 0 warnings.
+NOT verified: the console (the line at exit: that it says 1 thread, and which routine if not; that envSetNextLoad then starts the next NRO and the console no longer says "the software closed because of an error"; the start from hbmenu with no arguments; that svcGetThreadList is allowed with the process's own handle, else the line counts the program's own threads only); a thread that the driver's own code (NXVK) makes and never ends would be reported there, not fixed here; the threads of the net hubs and the pacing trace's writer are detached loops that the console run does not start (no network, no MH4N_PACING_TRACE).
+Section 7: gpu/texture/decode.cpp is derived from Azahar's texture_decode.cpp and 4u-native's (khorne-hub), as its own header says: this patch changes the DecodePool in it (GPL-3.0-or-later with the additional terms of section 7 as the rest of that file). runner/switch_entry.cpp and tests/runtime_test.cpp: the first is a file of this folder (since 0030), the second 4u-native's (khorne-hub), which this patch changes by adding one test case; thread_shutdown.h and thread_exit_test.cpp are new and ours. The tree built from this folder is a MODIFIED version of khorne-hub's material, under GPL-3.0-or-later with the additional terms of section 7 (ADDITIONAL-TERMS in this folder): it is not the official version and it is not made or endorsed by khorne-hub. Checklist: README.md.
+--- /dev/null
++++ b/native/include/mh4n/thread_shutdown.h
+@@ -0,0 +1,49 @@
++// (MH4 Genesis S7-06v, 0098) What stops the threads that "live as long as the process", before main returns.
++//
++// Under hbloader, returning from main does not end the program's other threads: the loader unloads the NRO and starts the next one in the same
++// memory, and a thread that is still running faults fetching its next instruction (Atmosphere's report 2168-0001, an instruction abort in the
++// loader's process: the console says "the software closed because of an error"). Every thread the program starts has to be stopped and joined first.
++// The runtime's own threads are joined by the destructors of what owns them. A pool that was written to be "never destroyed" (the texture decoder's:
++// its detached threads wait on a condition variable that glibc cannot destroy under them) registers here what stops it, and the Horizon entry
++// (runner/switch_entry.cpp) calls Run() after the runner returns. Header only; any thread.
++#pragma once
++
++#include <functional>
++#include <mutex>
++#include <utility>
++#include <vector>
++
++namespace mh4n::thread_shutdown {
++
++namespace detail {
++struct State {
++    std::mutex mutex;
++    std::vector<std::function<void()>> functions;
++};
++inline State& Get() {
++    static State* state = new State;  // (never destroyed: a registration may come from a thread that outlives static destruction)
++    return *state;
++}
++}  // namespace detail
++
++// `stop` must make the threads of the caller's pool end (and wait until they have, a moment is enough: the entry waits for the threads themselves).
++inline void Add(std::function<void()> stop) {
++    detail::State& state = detail::Get();
++    std::lock_guard lock(state.mutex);
++    state.functions.push_back(std::move(stop));
++}
++
++// Calls everything added, the last added first, once each (a second Run calls what was added since).
++inline void Run() {
++    std::vector<std::function<void()>> todo;
++    {
++        detail::State& state = detail::Get();
++        std::lock_guard lock(state.mutex);
++        todo.swap(state.functions);
++    }
++    for (auto it = todo.rbegin(); it != todo.rend(); ++it) {
++        (*it)();
++    }
++}
++
++}  // namespace mh4n::thread_shutdown
+--- a/native/src/gpu/texture/decode.cpp
++++ b/native/src/gpu/texture/decode.cpp
+@@ -16,6 +16,8 @@
+ #include "../../common/host_cores.h"
+ 
+ #include <algorithm>
++#include <atomic>
++#include <chrono>
+ #include <condition_variable>
+ #include <cstdlib>
+ #include <cstring>
+@@ -26,6 +28,7 @@
+ #include <utility>
+ #include <vector>
+ #include "mh4n/host_thread_name.h"
++#include "mh4n/thread_shutdown.h"
+ 
+ namespace mh4n::gpu::texture {
+ namespace {
+@@ -41,9 +44,17 @@
+         static DecodePool* const pool = new DecodePool;
+         return *pool;
+     }
++    // (S7-06v, 0098) Ends the threads and waits until each has left its loop, for the Horizon entry: under hbloader a thread still running when main
++    // returns faults in the next program's memory. After it every For runs on the caller's thread alone.
++    void Stop() {
++        std::unique_lock lock(mutex_);
++        stopping_ = true;
++        work_.notify_all();
++        gone_.wait_for(lock, std::chrono::seconds(5), [this] { return alive_ == 0; });
++    }
+     // fn(begin, end) over [0, count), split in up to threads + 1 parts
+     void For(u32 count, const std::function<void(u32, u32)>& fn) {
+-        const u32 parts = std::min<u32>(count, static_cast<u32>(threads_) + 1);
++        const u32 parts = stopped_.load(std::memory_order_acquire) ? 1u : std::min<u32>(count, static_cast<u32>(threads_) + 1);
+         if (parts <= 1) {
+             fn(0, count);
+             return;
+@@ -76,6 +87,7 @@
+         const char* v = std::getenv("MH4N_DECODE_THREADS");
+         const unsigned cores = HostCoreCount();  // (S7-02: 3 on Horizon: one helper thread, off the scheduler's core)
+         threads_ = v != nullptr ? static_cast<unsigned>(std::max(0, std::atoi(v))) : std::min(3u, cores > 2 ? cores - 2 : 0u);
++        alive_ = threads_;
+         for (unsigned i = 0; i < threads_; ++i) {
+             std::thread([this] {
+                 SetHostThreadName("mh4n-decode");
+@@ -83,19 +95,33 @@
+                     std::function<void()> job;
+                     {
+                         std::unique_lock lock(mutex_);
+-                        work_.wait(lock, [this] { return !queue_.empty(); });
++                        work_.wait(lock, [this] { return !queue_.empty() || stopping_; });
++                        if (queue_.empty()) {  // stopping, and the work that was queued is done
++                            if (--alive_ == 0) {
++                                stopped_.store(true, std::memory_order_release);
++                            }
++                            gone_.notify_all();
++                            return;
++                        }
+                         job = std::move(queue_.front());
+                         queue_.pop_front();
+                     }
+                     job();
+                 }
+-            }).detach();  // (they live as long as the process: nothing to join at exit)
++            }).detach();  // (the Horizon entry's reaper joins them once they have returned: Stop, through thread_shutdown, ends them before main does)
++        }
++        if (threads_ > 0) {
++            thread_shutdown::Add([this] { Stop(); });
+         }
+     }
+     std::mutex mutex_;
+     std::condition_variable work_;
++    std::condition_variable gone_;
+     std::deque<std::function<void()>> queue_;
+     unsigned threads_ = 0;
++    unsigned alive_ = 0;
++    bool stopping_ = false;
++    std::atomic<bool> stopped_{false};  // every thread has left: For works on the caller's thread alone
+ };
+ 
+ // A texture of at least this many texels is decoded by DecodePool's threads too: ETC1's, and the others' (cheaper a
+--- a/native/runner/switch_entry.cpp
++++ b/native/runner/switch_entry.cpp
+@@ -62,6 +62,7 @@
+ #include <cstdint>
+ #include <cstdio>
+ #include <cstdlib>
++#include <atomic>
+ #include <cstring>
+ #include <deque>
+ #include <filesystem>
+@@ -79,6 +80,7 @@
+ #include "mh4n/pipeline_fallback_default.h"
+ #include "mh4n/menu_state.h"
+ #include "mh4n/settings.h"
++#include "mh4n/thread_shutdown.h"
+ 
+ // S7-04: libnx gives a thread made without a stack size 128 KiB (__syscall_thread_create), and every std::thread is made so
+ // (libstdc++ passes no attributes). Linux gives 8 MiB and Android about 1 MiB, and the code here was written for them: glslang's
+@@ -88,22 +90,69 @@
+ // pthread_create of the program here, NXVK's own threads included (Mesa's thrd_create); a thread whose attributes name no size gets
+ // kThreadStack, one that asks for a size keeps it.
+ extern "C" int __real_pthread_create(pthread_t* thread, const pthread_attr_t* attr, void* (*start)(void*), void* arg);
++// (S7-06v, 0098) Under hbloader returning from main does not end the program's other threads: the next NRO takes the memory and a thread that is
++// still running faults (Atmosphere's report 2168-0001, the console's "the software closed because of an error"; it was seen after `envSetNextLoad`
++// and after a start from hbmenu, and never before because every earlier run ended with HOME and Close, which kills the process). So the entry counts
++// the threads whose routine has not returned (this wrap sees every pthread_create of the program: std::thread, the driver's thrd_create), stops
++// and joins them before it returns (thread_shutdown, the reaper below) and prints what is left.
++namespace {
++std::mutex g_live_mutex;
++std::vector<void*> g_live_routines;  // the start routines of the threads made and not yet returned
++
++struct StartInfo {
++    void* (*start)(void*);
++    void* arg;
++};
++
++void* CountedThreadEntry(void* raw) {
++    const StartInfo info = *static_cast<StartInfo*>(raw);
++    delete static_cast<StartInfo*>(raw);
++    void* result = info.start(info.arg);
++    std::lock_guard lock(g_live_mutex);
++    for (auto it = g_live_routines.begin(); it != g_live_routines.end(); ++it) {
++        if (*it == reinterpret_cast<void*>(info.start)) {
++            g_live_routines.erase(it);
++            break;
++        }
++    }
++    return result;
++}
++}  // namespace
++
+ extern "C" int __wrap_pthread_create(pthread_t* thread, const pthread_attr_t* attr, void* (*start)(void*), void* arg) {
+     constexpr std::size_t kThreadStack = std::size_t{2} << 20;
+     std::size_t size = 0;
++    pthread_attr_t sized;
++    bool made_attr = false;
+     if (attr != nullptr && pthread_attr_getstacksize(attr, &size) == 0 && size != 0) {
+-        return __real_pthread_create(thread, attr, start, arg);
+-    }
+-    pthread_attr_t sized;
+-    if (attr != nullptr) {
+-        sized = *attr;
++        sized = *attr;  // asks for a size: it keeps it
+     } else {
+-        pthread_attr_init(&sized);
+-    }
+-    pthread_attr_setstacksize(&sized, kThreadStack);
+-    const int result = __real_pthread_create(thread, &sized, start, arg);
+-    if (attr == nullptr) {
++        if (attr != nullptr) {
++            sized = *attr;
++        } else {
++            pthread_attr_init(&sized);
++            made_attr = true;
++        }
++        pthread_attr_setstacksize(&sized, kThreadStack);
++    }
++    {
++        std::lock_guard lock(g_live_mutex);
++        g_live_routines.push_back(reinterpret_cast<void*>(start));
++    }
++    auto* info = new StartInfo{start, arg};
++    const int result = __real_pthread_create(thread, &sized, CountedThreadEntry, info);
++    if (made_attr) {
+         pthread_attr_destroy(&sized);
++    }
++    if (result != 0) {
++        delete info;
++        std::lock_guard lock(g_live_mutex);
++        for (auto it = g_live_routines.begin(); it != g_live_routines.end(); ++it) {
++            if (*it == reinterpret_cast<void*>(start)) {
++                g_live_routines.erase(it);
++                break;
++            }
++        }
+     }
+     return result;
+ }
+@@ -120,12 +169,14 @@
+ std::mutex g_detached_mutex;
+ std::vector<pthread_t> g_detached;  // detached and not yet seen to exit
+ bool g_reaper_started = false;
++pthread_t g_reaper_thread;
++std::atomic<bool> g_reaper_stop{false};
+ 
+ void* ReapDetachedThreads(void*) {
+     mh4n::KeepThisThreadOffSchedulerCore();
+     std::vector<pthread_t> exited;
+     for (;;) {
+-        svcSleepThread(100'000'000);  // every 100 ms
++        const bool stopping = g_reaper_stop.load();  // (read before the pass: the pass that ends the thread comes after the stop was asked)
+         {
+             std::lock_guard lock(g_detached_mutex);
+             for (auto it = g_detached.begin(); it != g_detached.end();) {
+@@ -142,8 +193,54 @@
+             pthread_join(thread, nullptr);
+         }
+         exited.clear();
++        if (stopping) {
++            break;
++        }
++        svcSleepThread(20'000'000);  // every 20 ms
+     }
+     return nullptr;
++}
++
++// (S7-06v, 0098) At the end, after the pools were told to stop (thread_shutdown): waits until the detached threads have exited and been joined, then
++// ends the reaper itself (it was the one thread that slept for ever in a loop, "thread B" of the reports). Returns how many detached threads are
++// still running after `timeout_ms`.
++std::size_t StopDetachedThreads(int timeout_ms) {
++    {
++        std::lock_guard lock(g_detached_mutex);
++        if (!g_reaper_started) {
++            return 0;
++        }
++    }
++    const auto end = std::chrono::steady_clock::now() + std::chrono::milliseconds(timeout_ms);
++    for (;;) {
++        std::size_t left = 0;
++        {
++            std::lock_guard lock(g_detached_mutex);
++            left = g_detached.size();
++        }
++        if (left == 0 || std::chrono::steady_clock::now() >= end) {
++            break;
++        }
++        svcSleepThread(10'000'000);
++    }
++    g_reaper_stop.store(true);
++    pthread_join(g_reaper_thread, nullptr);
++    std::lock_guard lock(g_detached_mutex);
++    return g_detached.size();
++}
++
++// How many threads the process has now, as the kernel counts them (svcGetThreadList with the process's own handle, when the loader allows the
++// call), else -1; and the threads this program made whose routine has not returned.
++int ProcessThreadCount() {
++    if (!envIsSyscallHinted(0x66)) {
++        return -1;
++    }
++    u64 ids[128];
++    s32 count = 0;
++    if (R_FAILED(svcGetThreadList(&count, ids, 128, CUR_PROCESS_HANDLE))) {
++        return -1;
++    }
++    return count;
+ }
+ }  // namespace
+ 
+@@ -153,8 +250,7 @@
+         pthread_attr_t attr;
+         pthread_attr_init(&attr);
+         pthread_attr_setstacksize(&attr, std::size_t{64} << 10);  // (a size of its own: __wrap_pthread_create keeps it)
+-        pthread_t reaper;
+-        const int made = pthread_create(&reaper, &attr, ReapDetachedThreads, nullptr);
++        const int made = pthread_create(&g_reaper_thread, &attr, ReapDetachedThreads, nullptr);
+         pthread_attr_destroy(&attr);
+         if (made != 0) {
+             return made;
+@@ -581,6 +677,10 @@
+     args.push_back(nullptr);
+     const int status = mh4u_runner_main(static_cast<int>(args.size()) - 1, args.data());
+     const double wall_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
++    // (S7-06v, 0098) Every thread of the program ends before main returns: the runtime's own are joined by what owns them (it has returned); the
++    // pools that were never destroyed (the texture decoder's) are told to stop, and the detached threads are waited for and joined.
++    mh4n::thread_shutdown::Run();
++    const std::size_t detached_left = StopDetachedThreads(5000);
+     u64 ticks_after = 0;  // before the hashes below, which are CPU of this thread too
+     const bool have_ticks_after = R_SUCCEEDED(svcGetInfo(&ticks_after, InfoType_ThreadTickCount, envGetMainThreadHandle(), TickCountInfo_Total));
+     std::fflush(stdout);
+@@ -627,6 +727,28 @@
+         Say("mh4n-switch: wall %.1f ms (thread tick count unavailable)\n", wall_ms);
+     }
+     Say("mh4n-switch: arena backing returned: %s\n", mh4n_horizon_arena_shutdown() ? "yes" : "NO");
++    {
++        // one line, to stdout and run.txt: the kernel's count when the loader lets the entry ask, and the threads this program made that have not returned
++        const int alive = ProcessThreadCount();
++        std::size_t live = 0;
++        std::string routines;
++        {
++            std::lock_guard lock(g_live_mutex);
++            live = g_live_routines.size();
++            for (std::size_t i = 0; i < g_live_routines.size() && i < 8; ++i) {
++                char hex[24];
++                std::snprintf(hex, sizeof hex, " %p", g_live_routines[i]);
++                routines += hex;
++            }
++        }
++        if (alive >= 0) {
++            Say("mh4n-switch: threads alive at exit: %d (expected 1); of the program's own: %zu not returned, %zu detached not exited%s\n", alive, live,
++                        detached_left, routines.c_str());
++        } else {
++            Say("mh4n-switch: threads alive at exit: %zu (expected 1; the kernel's count is not available): %zu of the program's own not returned, %zu detached not exited%s\n",
++                        live + 1, live, detached_left, routines.c_str());
++        }
++    }
+     if (mh4n::menu::RestartRequested().load() && status == 0) {
+         // (MH4 Genesis S7-06t, 0097) "Guardar y reiniciar" (the menu has written the file). Started with no arguments: the same NRO with none, which
+         // reads the file again. Started with arguments: the arguments it got, minus the options that must run once (`--fresh-user SRC DST`), with
+--- /dev/null
++++ b/native/tests/thread_exit_test.cpp
+@@ -0,0 +1,75 @@
++// mh4n/thread_shutdown.h and the thread pool of the texture decoder: every host thread the program starts is stopped before it returns from main
++// (MH4 Genesis S7-06v, 0098). Under hbloader, returning from main does not end the program's other threads: they go on in memory that the next NRO
++// has taken, and the console says "the software closed because of an error" (Atmosphere 2168-0001, an instruction abort). So a pool that "lives as long
++// as the process" has to be told to stop and to be joined before main returns. Synthetic data only.
++#include <doctest/doctest.h>
++
++#include <chrono>
++#include <cstdlib>
++#include <filesystem>
++#include <string>
++#include <thread>
++#include <vector>
++
++#include "gpu/texture/decode.h"
++#include "mh4n/thread_shutdown.h"
++
++namespace {
++
++// The program's threads now (Linux: the tasks of this process); 0 where it cannot be told.
++std::size_t ThreadsNow() {
++#if defined(__linux__)
++    std::size_t n = 0;
++    for (const auto& entry : std::filesystem::directory_iterator("/proc/self/task")) {
++        (void)entry;
++        ++n;
++    }
++    return n;
++#else
++    return 0;
++#endif
++}
++
++// A thread that has returned leaves /proc/self/task a moment later.
++bool WaitForThreads(std::size_t want, int timeout_ms) {
++    const auto end = std::chrono::steady_clock::now() + std::chrono::milliseconds(timeout_ms);
++    while (std::chrono::steady_clock::now() < end) {
++        if (ThreadsNow() <= want) return true;
++        std::this_thread::sleep_for(std::chrono::milliseconds(10));
++    }
++    return ThreadsNow() <= want;
++}
++
++}  // namespace
++
++TEST_CASE("thread_shutdown: Run calls what was added once, last added first") {
++    std::vector<int> order;
++    mh4n::thread_shutdown::Add([&] { order.push_back(1); });
++    mh4n::thread_shutdown::Add([&] { order.push_back(2); });
++    mh4n::thread_shutdown::Run();
++    CHECK(order == std::vector<int>{2, 1});
++    mh4n::thread_shutdown::Run();  // nothing left
++    CHECK(order == std::vector<int>{2, 1});
++}
++
++#if defined(__linux__)
++TEST_CASE("the texture decoder's pool: its threads are gone after the shutdown, and a decode still works") {
++    namespace tx = mh4n::gpu::texture;
++    ::setenv("MH4N_DECODE_THREADS", "2", 1);  // before the pool is made: it reads it once
++    const std::size_t before = ThreadsNow();
++    const mh4n::u32 w = 512, h = 512;
++    std::vector<mh4n::u8> source(tx::EncodedBytes(tx::Format::RGBA8, w, h), 0x5A);
++    std::vector<mh4n::u8> a;
++    REQUIRE(tx::DecodeToRgba8(source.data(), source.size(), w, h, tx::Format::RGBA8, a));
++    REQUIRE(ThreadsNow() >= before + 2);  // the pool made its threads (the test would prove nothing otherwise)
++
++    mh4n::thread_shutdown::Run();
++    CHECK_MESSAGE(WaitForThreads(before, 3000), "threads now " << ThreadsNow() << ", before the pool " << before);
++
++    // after the shutdown the decoder works on the calling thread alone, with the same result
++    std::vector<mh4n::u8> b;
++    REQUIRE(tx::DecodeToRgba8(source.data(), source.size(), w, h, tx::Format::RGBA8, b));
++    CHECK(a == b);
++    CHECK(ThreadsNow() <= before);
++}
++#endif
+--- a/native/tests/runtime_test.cpp
++++ b/native/tests/runtime_test.cpp
+@@ -474,6 +474,35 @@
+ }
+ 
+ // ---- the end of the run ---------------------------------------------------------------------------
++
++#if defined(__linux__)
++namespace {
++std::size_t ThreadsOfThisProcess() {
++    std::size_t n = 0;
++    for (const auto& entry : std::filesystem::directory_iterator("/proc/self/task")) {
++        (void)entry;
++        ++n;
++    }
++    return n;
++}
++}  // namespace
++
++// (MH4 Genesis S7-06v, 0098) Under hbloader the program's other threads outlive main and fault in the next NRO's memory: after a whole run, with the
++// timer thread, the stall guard and the scheduler's helpers, only the calling thread may remain once the runtime is gone.
++TEST_CASE("a run to its end leaves only the calling thread once the runtime is destroyed") {
++    TempDir dir;
++    const std::size_t before = ThreadsOfThisProcess();
++    {
++        Fixture f;
++        CHECK(BootWith(f, dir, {"--stall-pause", "50"}, [&] { ExitProcess(f.runtime); }) == 0);
++    }
++    const auto end = std::chrono::steady_clock::now() + std::chrono::seconds(3);
++    while (ThreadsOfThisProcess() > before && std::chrono::steady_clock::now() < end) {
++        std::this_thread::sleep_for(std::chrono::milliseconds(10));
++    }
++    CHECK(ThreadsOfThisProcess() == before);
++}
++#endif
+ 
+ TEST_CASE("exit statuses: the process exits, svcBreak, a failing thread, a time limit, a request") {
+     TempDir dir;
