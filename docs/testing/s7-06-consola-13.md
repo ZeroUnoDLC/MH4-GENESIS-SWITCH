@@ -1,6 +1,6 @@
 # S7-06, sesión de consola 13: FSR una sola vez por cuadro nuevo (`0096`)
 
-Estado: **guía**, del 4 de diciembre.
+Estado: **hecha** (4 de diciembre, S1 y S2; [E157](../EXPERIMENTOS.md)). `0096` gana poco: aun sin él, FSR corría ~2 veces por cuadro nuevo. El límite es lo que cuesta cada FSR: con él, el presentador no pasa de ~35–40 imágenes por segundo. En S1 hubo un parpadeo azul, una sola vez, al cargar la aldea; en S2, no. Guía del 4 de diciembre.
 
 La sesión tiene una pregunta: **¿con `0096` el presentador vuelve a mostrar ~60 imágenes por segundo con FSR y el suavizado, sin que la pantalla de arriba se congele?**
 
