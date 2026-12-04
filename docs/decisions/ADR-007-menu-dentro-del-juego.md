@@ -2,6 +2,18 @@
 
 **Estado:** aceptada por el director el 2026-12-04 (la opción C, con el diseño recomendado y sin 1×). El paso A está en `0097` ([E159](../EXPERIMENTOS.md)); el mismo día el director cerró sus tres preguntas abiertas (la carpeta de la partida, cuándo vale el archivo y el texto del aviso), que se ven abajo. La condición de revisión está al final.
 
+**Cambio del 4 de diciembre, tras la [sesión 15](../testing/s7-06-consola-15.md) ([E163](../EXPERIMENTOS.md)).**
+- **Qué pasó:** el programa relanzado con «Guardar y reiniciar» se cierra con un error cerca de la pantalla de título, sin informe de Atmosphère. Se cumplió la condición 2.
+- **Qué decidió el director:** en lugar de quedarse con «Guardar», pasar directo al **paso B**. Todo se aplica en el momento, también la resolución.
+- **Cómo queda el menú:**
+  - se quita «Guardar y reiniciar» (y con él `envSetNextLoad`);
+  - lo elegido se aplica en caliente y se guarda en el archivo, que sigue valiendo sólo para el arranque sin argumentos.
+- **Lo que hace falta:**
+  - **la resolución:** vaciar y rehacer las imágenes de destino en plena partida, sin perder lo dibujado una sola vez (el error del HUD de Dekopon);
+  - **una prueba en la PC:** cambia la escala en marcha y compara contra una corrida que arrancó en esa escala;
+  - **una sola sesión de consola al final**, con todo junto.
+- **El relanzamiento:** su falla queda registrada en E163, sin corregir: el menú ya no lo usa.
+
 **Contexto.**
 - Hoy la resolución, FSR y el suavizado se eligen con la línea de `nxlink` (`--scale N`, `MH4N_FSR=0`, `MH4N_AA=0`) y quedan fijos hasta cerrar el juego.
 - Sin argumentos, el NRO no arranca: dice «no arguments» y sale con 2 (`runner/switch_entry.cpp:452`). Un NRO que se abra desde el menú de la Switch necesita una configuración por defecto.
