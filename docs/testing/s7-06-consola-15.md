@@ -1,6 +1,6 @@
 # S7-06, sesión de consola 15: el menú, después de corregir la salida (`0097` y `0098`)
 
-Estado: **guía**, del 5 de diciembre.
+Estado: **hecha** (4 de diciembre; [E163](../EXPERIMENTOS.md)). No queda ningún hilo al salir, el relanzamiento ocurre, y el arranque desde la lista juega sin cortarse. Pero el programa relanzado se cierra con un error cerca de la pantalla de título, sin informe de Atmosphère: se cumple la condición 2 del ADR-007. B apretado y HOME con el menú abierto quedaron sin probar. Guía del 5 de diciembre.
 
 La sesión tiene una pregunta: **¿el menú funciona entero en la consola?** Se abre y se cierra con L3, pausa el juego, no deja pasar botones, se lee en portátil, sobrevive a HOME, y «Guardar y reiniciar» relanza el juego sin error, con o sin la PC.
 
