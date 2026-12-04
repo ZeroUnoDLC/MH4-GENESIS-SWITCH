@@ -1,6 +1,6 @@
 # S7-06, sesión de consola 12: FSR 1 a 2× (`0095`)
 
-Estado: **guía**, del 4 de diciembre.
+Estado: **hecha** (4 de diciembre, R1 libre, R1b, R2 y R3; [E155](../EXPERIMENTOS.md)). Para el director, 2× con FSR se ve más nítido, y con el suavizado (R3) es lo que mejor se siente. FSR casi no cambia la GPU del *renderer*: lo paga el presentador, que lo repite en cada imagen y baja de 60 a 42 imágenes por segundo (36 con el suavizado). El suavizado a 2× cuesta ~2 ms. La consola usa la imagen panorámica: la línea de arranque dice 848x480 a 1272x720, no 800x480 a 1200x720. R1 fue juego libre y se repitió con el recorrido fijo como R1b. Guía del 4 de diciembre.
 
 La sesión tiene tres preguntas:
 
