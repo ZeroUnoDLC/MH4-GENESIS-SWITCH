@@ -18,16 +18,19 @@ De dónde salen las preguntas: en la [sesión 10](s7-06-consola-10.md) ([E151](.
 - **La GPU a 460,8 MHz con sys-clk**.
 - **El *hotspot* encendido** durante la sesión y apagado después. Sin `--shots`.
 
-## La sesión (~20 min)
+## La sesión (~30 min)
 
-Las tres corridas hacen **el mismo recorrido**: la aldea, ~3 minutos, girando la cámara en el mismo lugar que en la sesión 10.
+Las tres corridas hacen **el mismo recorrido**, para que se puedan comparar:
+
+1. **La aldea, ~2 min,** caminando siempre por el mismo circuito. En la aldea la cámara sigue al cazador y no se puede girar.
+2. **La primera zona del campo, ~2 min,** girando la cámara siempre en el mismo lugar. Ahí la cámara sí gira, y la GPU trabaja más.
 
 | Paso | Qué hacés vos | Qué manda el agente | Tiempo |
 |---|---|---|---|
 | 0 | *Hotspot* encendido, Switch en portátil, GPU a 460,8 MHz. **Arranque en frío** (HOME, **X**, **Cerrar**, **R**, **Y**). Pasale al agente la IP que muestra el cargador | — | 3 min |
-| Q1 | **Con `0094`.** La aldea ~3 min, girando la cámara. Cerrá con HOME y **Cerrar** | La línea **Q1** | ~5 min |
-| Q2 | **Arranque en frío. Sin la reutilización.** El mismo recorrido. Cerrá igual | La línea **Q2** | ~5 min |
-| Q3 | **Arranque en frío. A 2×.** El mismo recorrido; mirá también cuánto se nota la menor resolución. Cerrá igual | La línea **Q3** | ~5 min |
+| Q1 | **Con `0094`.** El recorrido: la aldea por el circuito y la primera zona del campo girando la cámara. Cerrá con HOME y **Cerrar** | La línea **Q1** | ~7 min |
+| Q2 | **Arranque en frío. Sin la reutilización.** El mismo recorrido. Cerrá igual | La línea **Q2** | ~7 min |
+| Q3 | **Arranque en frío. A 2×.** El mismo recorrido; mirá también cuánto se nota la menor resolución. Cerrá igual | La línea **Q3** | ~7 min |
 | Fin | Volvé la GPU a su frecuencia normal y apagá el *hotspot* | — | 1 min |
 
 ## Las líneas de `nxlink` (desde `artifacts/S7-06p-20261203/view/send/`)
