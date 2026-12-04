@@ -1,6 +1,6 @@
 # S7-06, sesión de consola 11: la reutilización de vértices (`0094`) y la escala 2
 
-Estado: **pendiente**. Guía del 4 de diciembre.
+Estado: **hecha** (4 de diciembre, Q1, Q2 y Q3; [E153](../EXPERIMENTOS.md)). `0094` ayuda poco (~1 ms de CPU del *renderer* en la aldea). A 2× la GPU trabaja la mitad (~14 contra ~31 ms en el campo), pero se ve más borroso. Guía del 4 de diciembre.
 
 La sesión tiene dos preguntas:
 
