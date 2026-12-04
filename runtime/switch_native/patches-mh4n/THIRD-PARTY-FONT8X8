@@ -1,0 +1,30 @@
+Third-party notice: font8x8 (8x8 monochrome bitmap font)
+
+Used by patch 0097 (in-game-menu): the glyph tables of the in-game menu's text, in native/include/mh4n/font8x8.h (the rows of Basic Latin,
+U+0020 to U+007E, and of Latin-1, U+00A0 to U+00FF, which the Spanish text of the menu needs: accents, the n with a tilde, the inverted
+marks). The tables are copied as they are, in the same order; everything else in that header (the lookup, the UTF-8 decoder) is ours.
+
+Origin
+  font8x8_basic.h and font8x8_ext_latin.h of font8x8
+  https://github.com/dhepper/font8x8
+  Author: Daniel Hepper <daniel@hepper.net>
+  Licence: Public Domain
+
+  Their own header says:
+    8x8 monochrome bitmap fonts for rendering
+    Author: Daniel Hepper <daniel@hepper.net>
+    License: Public Domain
+    Based on:
+      Summary: font8x8.h
+      8x8 monochrome bitmap fonts for rendering
+      Author: Marcel Sondaar, International Business Machines (public domain VGA fonts)
+      License: Public Domain
+      Fetched from: http://dimensionalrift.homelinux.net/combuster/mos3/?p=viewsource&file=/modules/gfx/font8_8.asm
+
+Where the notice is kept
+  - in the header of native/include/mh4n/font8x8.h (the patch);
+  - in this file, which goes next to ADDITIONAL-TERMS in any package or source that is handed out, and on the "Credits and licences" page (S7-03).
+
+Compatibility
+  Public domain: no condition. It sits inside a GPL-3.0-or-later work without a conflict; the notice above is kept as a courtesy and as the
+  record of where the table comes from.

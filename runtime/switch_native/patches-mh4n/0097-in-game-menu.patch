@@ -1,0 +1,2739 @@
+S7-06t / 0097 (new in this folder; applies after 0096): an in-game menu, opened with L3, to choose the internal resolution (2x or 3x), FSR 1 (on or off, and its sharpness) and the edge smoothing. Phase 1 of ADR-007 (option C): the choice is saved to switch/mh4g/native/settings.ini and applied on the next start; the live change is phase 2. With it the NRO also starts with NO arguments (from the Switch's own menu, without nxlink): it builds the command line from the settings file and a default one.
+What. (1) include/mh4n/settings.h (new, pure): Settings {scale 2 or 3, default 2; fsr on; fsr_sharpness 0.0 to 1.0 in tenths, default 0.8; aa on}; Parse (tolerant: unknown keys, lines that are not key=value, comments, CRLF and values that are not understood are ignored, the scale is clamped to 2..3, the sharpness to 0..1 and to the tenth), Serialize, ToArguments (`--scale N`, and a variable only for what differs from the defaults: MH4N_FSR=0, MH4N_AA=0, MH4N_FSR_SHARPNESS only with FSR on and not 0.8), MergeArguments, Effective (what will run: the file, replaced by the command line's last --scale and by the variables), DescribeEffective, DefaultCommandLine, RestartArguments and NextLoadString. (2) include/mh4n/menu_model.h (new, pure): the list (Resolución 2x/3x, FSR Sí/No, Nitidez de FSR 0.0 to 1.0 in steps of 0.1 and greyed out while FSR is No, Suavizado de bordes Sí/No; the actions Guardar y reiniciar, Guardar, Cancelar), its navigation (up/down wrap and skip the greyed row, left/right change, A flips or accepts, B and L3 close and throw the changes away), the lines with "ahora 2x, al reiniciar 3x" next to what changed (Latin-1 characters only, kept in UTF-8), and the Repeater that turns held buttons into edges and repeats (400 ms, then every 100 ms, directions only). (3) include/mh4n/menu_state.h (new, pure): the InputGate in front of the game's controls and the flags between the menu and the entry. (4) include/mh4n/font8x8.h (new): the glyphs of Basic Latin and of Latin-1 (accents, n with a tilde, the inverted marks) of font8x8 by Daniel Hepper, PUBLIC DOMAIN (THIRD-PARTY-FONT8X8), and a UTF-8 decoder. (5) src/horizon_menu/ (new module): menu_scene.h (pure: the panel, the selected line's bar and one glyph quad per visible character, 3x on 1280x720, 2x or 1x on smaller targets, the scale from the target's size only), menu_layer.{h,cpp} (a present::UiLayer through rhi only: one pipeline for each target format, one vertex ring, no texture and no descriptor; each glyph quad carries its 8 bytes and the fragment shader tests the pixel's bit and discards the rest; the panel is blended over the compositor's picture), menu_controller.{h,cpp} (model, layer, the game's clock, the gate and the file; Install), menu_pad.{h,cpp} (Horizon only: the menu's own PadState on a thread of its own, about every 16 ms, L3 edge, d-pad and left stick). (6) present.h and compositor.cpp: UiLayer gains RecordFor(recorder, w, h, format) whose default calls Record, and the compositor calls it with the target's format (a layer that makes its own pipeline needs the format, which is RGBA or BGRA by the device). (7) horizon_input.cpp: while the menu is open the game's next reading is empty (no buttons, sticks or touch), and after it closes what is still held stays hidden until it is let go (InputGate::Hides, asked once for each game frame read). (8) horizon_display.cpp (+ CMakeLists): horizon_menu::Install at the end of the presenter's boot step, so that the menu's finisher runs before the presenter is stopped. (9) switch_entry.cpp: reads the settings file; with no runner arguments (or only --env) uses DefaultCommandLine, which is the game folder, --code static, --user, the console's audio, input and display (the expansion of --play and --view), --pipeline-dir, --layout single and --set 0:single_screen=on, plus MH4N_TEXTURE_PACKS when switch/mh4g/native/hdpack exists, and copies switch/mh4g/native/playbase to the user folder the first time if the user folder does not exist; puts the file's options BEFORE the command line's and sets the file's variables with setenv(..., 0) after every --env; prints one line "mh4n-switch: settings: ..." with what runs and where it came from; tells the menu whether envHasNextLoad() is true; after the run, when "Guardar y reiniciar" asked for it and the run ended with status 0, calls envSetNextLoad(argv[0], the arguments the program got without `--fresh-user SRC DST`) (the default line starts again with none). (10) runner/CMakeLists.txt: the module joins the NRO's list apart from the cached one.
+Why this way. ADR-007 (docs/decisions/ADR-007-menu-dentro-del-juego.md): the renderer fixes `scale_` when it is made, so phase 1 applies the choice on restart, as `--scale` always did, and the menu, the button and the file stay the same for phase 2. The compositor already has the hook (UiLayer, Presenter::SetUiLayer) that nobody used; the layer goes to the presenter only while the menu is open, so a closed menu costs nothing and changes no picture. No Dear ImGui (about 43 thousand foreign lines and a change of vulkan_access.h, which is frozen, for the render pass): one pipeline, one ring, glyphs as bits in the vertices. The pad is read by the menu's own thread because the game's source reads it once for each game frame and no frame passes while the game is paused (GameClock::Pause, which does not make the time up). The file's options go before the command line's because the runner keeps the last value of an option; the file's variables are set without overwriting so that `--env` wins; only what differs from the defaults is turned into an argument, so a file with the defaults changes nothing. A new `--scale` on a measurement run's command line wins, but a settings file left on the SD by the menu does apply to a later nxlink run that does not give the option: the line "mh4n-switch: settings: ..." says what runs.
+How to turn off. MH4N_MENU=0 (`--env MH4N_MENU=0`): no menu, no pad thread, nothing installed. No settings file: the defaults (2x, FSR on at 0.8, smoothing on). MH4N_MENU_SHOW=1 opens the menu at the start without stopping the game and MH4N_MENU_FILE=<path> reads and writes another file (PC aids: a run with --display --display-dump shows the menu in the dumps). The nxlink command line the previous sessions used still works as it did (the file only adds --scale and the variables when they are not given).
+Verified (PC, doctest, clang 19 + libc++, lavapipe): written first against stubs and seen failing: settings_test 15 cases of which 13 failed (136 assertions of 256), menu_model_test 13 cases of which 13 failed (46 of 73), horizon_menu_test 5 cases of which 4 failed (15 of 76866; the stub layer drew nothing); settings_test with the default command line written in the runner's own words was seen failing again (1 case, 8 assertions) before it was fixed. With the change: settings_test 15/15 (24057 assertions: the defaults, Parse, the tolerance, the clamps, Serialize then Parse for every value, ToArguments, MergeArguments, the precedence of the command line and of the variables over the file, the entry's line, the default command line without any test option and without an identifier, the arguments of the restart without --fresh-user and the string for envSetNextLoad), menu_model_test 13/13 (1737: the navigation with the greyed row, the values and their ends, A, every action, the restart that is not available, the text in Latin-1 only with a glyph for every character, the styles, the Repeater's edges and repeats, the InputGate also when the menu opened and closed with no frame in between, the glyphs, the UTF-8 decoder) and horizon_menu_test 6/6 (77462: the scene at 1280x720 and at five other sizes; on lavapipe the layer's pixels, the whole 1280x720 target, are those of the scene within 2 levels on an RGBA and on a BGRA target, with the accents, the n with a tilde and the inverted marks; no lines draws nothing). The rest of the PC suite fails only where it already failed (present_test 23/23 with the new RecordFor): gpu_sampling_test 6 cases/32 assertions, gpu_tev_test 9/83, gpu_compose_test 2/4, gpu_gx_test 2/2, gpu_pipeline_test 1/2, gpu_queue_test 1/2, input_live_test 2/2, platform_test 1 (common_test is a death test run bare, vkprobe_test does not compile; rooms_test passed this time). G1 does not move (svc 083bb72d, ipc 221f8e01, state 3263684a). With the menu closed, the 3x village with the camera turning (frames 2300 to 2351, `--layout single`) gave 52 shots identical byte for byte to S7-06p's. The menu on a run (2x, `--display --display-dump`, MH4N_MENU_SHOW=1): the composed 1280x720 picture shows the panel over the village, the yellow bar on the selected line, the accents of "Resolución" and "Sí", "ahora 2x, al reiniciar 3x" and the greyed "Nitidez de FSR", with the file's pending changes and without a file. The NRO compiles with 0 warnings (the entry, the pad thread and the module are in it).
+NOT verified: the console. L3 opening and closing the menu and the pad thread's reading (and that a second PadState on another thread is fine); that the game pauses and the sound goes quiet and comes back with GameClock::Pause (and that no time is made up); that nothing held leaks into the game when the menu closes; the first open's hitch (the pipeline is made on the presenter's thread, glslang and the driver, the first time); how it reads on the handheld screen; the file written to the SD; "Guardar y reiniciar" (envSetNextLoad with this NRO, the quoting of the arguments in hbloader, whether the relaunched program starts well after the arena is given back) and the nxlink stdio of a relaunched program (it is lost); HOME and the console's suspension with the menu open; the start with no arguments from hbmenu (the default command line, the copy of the user folder, MH4N_TEXTURE_PACKS); the audio quiet on the menu. The default command line's user folder (switch/mh4g/native/user-play) and its seed (playbase) are a decision of the director; the layer on the Switch is drawn once for each redraw, not each frame.
+Section 7: include/mh4n/present.h and src/present/compositor.cpp are 4u-native's (khorne-hub): this patch changes them (a virtual with a default in UiLayer and one call in the compositor), as its Section 7 line says. horizon_input.cpp, horizon_display.cpp and its CMakeLists.txt, switch_entry.cpp and the Horizon block of runner/CMakeLists.txt are files of this folder. Everything else is new and ours (settings.h, menu_model.h, menu_state.h, the horizon_menu module and the three tests) except the glyph tables inside font8x8.h: font8x8 by Daniel Hepper, public domain (https://github.com/dhepper/font8x8), based on the public domain VGA fonts of Marcel Sondaar and IBM; its notice is kept in the header of font8x8.h and in THIRD-PARTY-FONT8X8 of this folder. Public domain is compatible with GPL-3.0-or-later. The tree built from this folder is a MODIFIED version of khorne-hub's material, under GPL-3.0-or-later with the additional terms of section 7 (ADDITIONAL-TERMS in this folder): it is not the official version and it is not made or endorsed by khorne-hub. Checklist: README.md.
+--- /dev/null
++++ b/native/include/mh4n/settings.h
+@@ -0,0 +1,271 @@
++// (MH4 Genesis S7-06t, 0097; ADR-007) The settings of the picture that the in-game menu saves, and how the Horizon entry takes them.
++//
++// The file is switch/mh4g/native/settings.ini (key=value, one per line), written in place by the menu and read when the program starts:
++//     scale=2           2 or 3, the internal resolution (the runner's --scale N)
++//     fsr=on            on or off (MH4N_FSR=0 turns it off)
++//     fsr_sharpness=0.8 0.0 to 1.0, in steps of 0.1 (MH4N_FSR_SHARPNESS)
++//     aa=on             on or off, the edge smoothing (MH4N_AA=0 turns it off)
++// Reading is tolerant: an unknown key, a line that is not key=value, a comment (# or ;) and a value that is not understood are ignored (the
++// default stays), a scale is clamped to 2..3 and a sharpness to 0..1.
++//
++// WHO WINS. The command line wins over the file, and the environment (`--env MH4N_FSR=0`) over the file:
++//   - the file's options are put BEFORE the command line's (MergeArguments) and the runner's parser keeps the last value of an option;
++//   - the file's variables are set with setenv(name, value, overwrite = 0) after every `--env`, so they never replace one;
++//   - only what differs from the defaults is turned into an argument or a variable (ToArguments), so a file with the defaults changes nothing.
++// Effective works out which values will run, for the line "mh4n-switch: settings ..." and for the menu's "ahora ..." text.
++//
++// With NO arguments the NRO starts from DefaultCommandLine (the game with the console's devices and layout) plus the file: that is how it
++// runs when it is opened from the Switch's menu, without nxlink. Test-only options (--fresh-user, --frames, --observable, --audio-print, the
++// counters) are not part of it.
++//
++// Pure: no libnx, no file access (the entry reads and writes the file), so the PC tests it (tests/settings_test.cpp). Synthetic data only.
++#pragma once
++
++#include <cctype>
++#include <cmath>
++#include <cstdio>
++#include <cstdlib>
++#include <string>
++#include <string_view>
++#include <vector>
++
++#include "mh4n/types.h"
++
++namespace mh4n::settings {
++
++inline constexpr const char* kFile = "switch/mh4g/native/settings.ini";
++// The save folder of the program opened with no arguments, and the folder it is copied from the first time (the director decides both: ADR-007).
++inline constexpr const char* kDefaultUserFolder = "switch/mh4g/native/user-play";
++inline constexpr const char* kDefaultUserSeedFolder = "switch/mh4g/native/playbase";
++inline constexpr const char* kDefaultHdpackFolder = "switch/mh4g/native/hdpack";
++inline constexpr u32 kMinScale = 2;
++inline constexpr u32 kMaxScale = 3;
++inline constexpr u32 kDefaultScale = 2;
++inline constexpr float kDefaultSharpness = 0.8f;
++inline constexpr int kSharpnessSteps = 10;  // tenths
++
++struct Settings {
++    u32 scale = kDefaultScale;
++    bool fsr = true;
++    float sharpness = kDefaultSharpness;
++    bool aa = true;
++    friend bool operator==(const Settings&, const Settings&) = default;
++};
++
++struct EnvVar {
++    std::string name;
++    std::string value;
++};
++
++// Options for the runner (after the program's name) and variables for setenv.
++struct Arguments {
++    std::vector<std::string> args;
++    std::vector<EnvVar> env;
++};
++
++namespace detail {
++
++inline std::string_view Trim(std::string_view s) {
++    while (!s.empty() && (s.front() == ' ' || s.front() == '\t' || s.front() == '\r')) s.remove_prefix(1);
++    while (!s.empty() && (s.back() == ' ' || s.back() == '\t' || s.back() == '\r')) s.remove_suffix(1);
++    return s;
++}
++
++inline std::string Lower(std::string_view s) {
++    std::string out(s);
++    for (char& c : out) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
++    return out;
++}
++
++// 0 = not a number (empty, a sign, a letter, a trailing letter). Digits only; a long run saturates instead of overflowing.
++inline bool ParseUnsigned(std::string_view s, u64* out) {
++    if (s.empty()) return false;
++    u64 value = 0;
++    for (const char c : s) {
++        if (c < '0' || c > '9') return false;
++        value = value * 10 + static_cast<u64>(c - '0');
++        if (value > 1'000'000'000ull) value = 1'000'000'000ull;
++    }
++    *out = value;
++    return true;
++}
++
++// 1 on, 0 off, -1 not a word
++inline int ParseWord(std::string_view s) {
++    const std::string v = Lower(Trim(s));
++    if (v == "on" || v == "1" || v == "yes" || v == "true" || v == "si") return 1;
++    if (v == "off" || v == "0" || v == "no" || v == "false") return 0;
++    return -1;
++}
++
++inline bool ParseDouble(std::string_view s, double* out) {
++    const std::string text(Trim(s));
++    if (text.empty()) return false;
++    const char first = text[0];
++    if (!((first >= '0' && first <= '9') || first == '.' || first == '-' || first == '+')) return false;
++    char* end = nullptr;
++    const double d = std::strtod(text.c_str(), &end);
++    if (end == text.c_str() || *end != '\0' || !std::isfinite(d)) return false;
++    *out = d;
++    return true;
++}
++
++}  // namespace detail
++
++// A sharpness on the menu's steps: clamped to 0..1, to the nearest tenth.
++inline float RoundSharpness(double value) {
++    if (value < 0.0) value = 0.0;
++    if (value > 1.0) value = 1.0;
++    return static_cast<float>(std::lround(value * kSharpnessSteps + 1e-9)) / static_cast<float>(kSharpnessSteps);
++}
++
++inline int SharpnessTenths(float sharpness) {
++    return static_cast<int>(std::lround(static_cast<double>(sharpness) * kSharpnessSteps));
++}
++
++inline Settings Parse(std::string_view text) {
++    Settings s;
++    while (!text.empty()) {
++        const std::size_t newline = text.find('\n');
++        std::string_view line = detail::Trim(text.substr(0, newline));
++        text = newline == std::string_view::npos ? std::string_view{} : text.substr(newline + 1);
++        if (line.empty() || line[0] == '#' || line[0] == ';') continue;
++        const std::size_t equals = line.find('=');
++        if (equals == std::string_view::npos) continue;
++        const std::string key = detail::Lower(detail::Trim(line.substr(0, equals)));
++        const std::string_view value = detail::Trim(line.substr(equals + 1));
++        if (key == "scale") {
++            u64 n = 0;
++            if (detail::ParseUnsigned(value, &n)) {
++                s.scale = n < kMinScale ? kMinScale : (n > kMaxScale ? kMaxScale : static_cast<u32>(n));
++            }
++        } else if (key == "fsr") {
++            if (const int w = detail::ParseWord(value); w >= 0) s.fsr = w == 1;
++        } else if (key == "aa") {
++            if (const int w = detail::ParseWord(value); w >= 0) s.aa = w == 1;
++        } else if (key == "fsr_sharpness") {
++            double d = 0;
++            if (detail::ParseDouble(value, &d)) s.sharpness = RoundSharpness(d);
++        }
++    }
++    return s;
++}
++
++inline std::string Serialize(const Settings& s) {
++    char sharpness[16];
++    std::snprintf(sharpness, sizeof sharpness, "%.1f", static_cast<double>(s.sharpness));
++    std::string out;
++    out += "# MH4 Genesis: the picture of the game. The in-game menu (L3) writes this file; it is read when the game starts.\n";
++    out += "# scale: 2 or 3. fsr, aa: on or off. fsr_sharpness: 0.0 to 1.0. The command line of the program wins over this file.\n";
++    out += "scale=" + std::to_string(s.scale) + "\n";
++    out += std::string("fsr=") + (s.fsr ? "on" : "off") + "\n";
++    out += std::string("fsr_sharpness=") + sharpness + "\n";
++    out += std::string("aa=") + (s.aa ? "on" : "off") + "\n";
++    return out;
++}
++
++inline Arguments ToArguments(const Settings& s) {
++    Arguments out;
++    out.args = {"--scale", std::to_string(s.scale)};
++    if (!s.fsr) out.env.push_back({"MH4N_FSR", "0"});
++    if (!s.aa) out.env.push_back({"MH4N_AA", "0"});
++    if (s.fsr && SharpnessTenths(s.sharpness) != SharpnessTenths(kDefaultSharpness)) {
++        char value[16];
++        std::snprintf(value, sizeof value, "%.1f", static_cast<double>(s.sharpness));
++        out.env.push_back({"MH4N_FSR_SHARPNESS", value});
++    }
++    return out;
++}
++
++// argv[0], the file's options, then the command line's own: the runner keeps the last value of an option, so the command line wins.
++inline std::vector<std::string> MergeArguments(const std::string& program, const std::vector<std::string>& from_file,
++                                               const std::vector<std::string>& command_line) {
++    std::vector<std::string> out;
++    out.push_back(program);
++    out.insert(out.end(), from_file.begin(), from_file.end());
++    out.insert(out.end(), command_line.begin(), command_line.end());
++    return out;
++}
++
++// What will run: the file's settings, replaced by what the command line (--scale N, the last valid one, clamped to the renderer's 1..10) and the
++// variables (getenv's answers; nullptr when not set) say. The variables are read after the file's own were set with setenv(..., 0), so they
++// already carry the file; the same rules as the renderer's: only an exact "0" turns FSR and the smoothing off, a sharpness that is not a number
++// is the default.
++inline Settings Effective(const Settings& file, const std::vector<std::string>& command_line, const char* env_fsr, const char* env_sharpness,
++                          const char* env_aa) {
++    Settings s = file;
++    for (std::size_t i = 0; i + 1 < command_line.size(); ++i) {
++        if (command_line[i] == "--scale") {
++            u64 n = 0;
++            if (detail::ParseUnsigned(command_line[i + 1], &n)) {
++                s.scale = n < 1 ? 1 : (n > 10 ? 10 : static_cast<u32>(n));
++            }
++        }
++    }
++    if (env_fsr != nullptr) s.fsr = std::string_view(env_fsr) != "0";
++    if (env_aa != nullptr) s.aa = std::string_view(env_aa) != "0";
++    if (env_sharpness != nullptr) {
++        double d = 0;
++        if (detail::ParseDouble(env_sharpness, &d)) {
++            s.sharpness = static_cast<float>(d < 0.0 ? 0.0 : (d > 1.0 ? 1.0 : d));
++        } else {
++            s.sharpness = kDefaultSharpness;
++        }
++    }
++    return s;
++}
++
++// The entry's one line (without the newline).
++inline std::string DescribeEffective(const Settings& s, bool file_found) {
++    char sharpness[16];
++    std::snprintf(sharpness, sizeof sharpness, "%.1f", static_cast<double>(s.sharpness));
++    std::string line = "mh4n-switch: settings: scale " + std::to_string(s.scale) + ", FSR " + (s.fsr ? "on" : "off");
++    if (s.fsr) line += std::string(" (sharpness ") + sharpness + ")";
++    line += std::string(", edge smoothing ") + (s.aa ? "on" : "off");
++    line += std::string(" (file ") + (file_found ? "found: " : "not found: ") + kFile + "; the command line and --env win over it)";
++    return line;
++}
++
++// The command line of the program opened from the Switch's menu, with no arguments (after the program's name). The folders are those of the
++// project's play sessions under switch/mh4g/native/; the user folder is the save and is a decision of the director (ADR-007's hand-off).
++// `have_hdpack`: the folder of the HD textures exists (the entry looks), and then MH4N_TEXTURE_PACKS points to it.
++inline Arguments DefaultCommandLine(bool have_hdpack) {
++    Arguments out;
++    // (`--play` and `--view` are the entry's shorthands, expanded before the runner reads the line: --audio horizon --input-source horizon
++    // and --gpu native-display --display)
++    out.args = {"switch/mh4g/native/game", "--code",   "static",  "--user",  kDefaultUserFolder, "--audio",
++                "horizon",                 "--input-source", "horizon", "--gpu", "native-display", "--display",
++                "--pipeline-dir",          "switch/mh4g/native/cache", "--layout", "single", "--set", "0:single_screen=on"};
++    if (have_hdpack) out.env.push_back({"MH4N_TEXTURE_PACKS", kDefaultHdpackFolder});
++    return out;
++}
++
++// The command line for the next start, from the one this run got: without the options that must happen once (`--fresh-user SRC DST` copies
++// the user folder over the save; the other one-shot work is not asked for in play).
++inline std::vector<std::string> RestartArguments(const std::vector<std::string>& argv) {
++    std::vector<std::string> out;
++    for (std::size_t i = 0; i < argv.size(); ++i) {
++        if (i > 0 && argv[i] == "--fresh-user") {
++            i += 2;  // its two values (the loop's own ++i takes the third step)
++            continue;
++        }
++        out.push_back(argv[i]);
++    }
++    return out;
++}
++
++// The one string that libnx's envSetNextLoad takes: the program's path and its arguments, blank separated; one with a blank (or an empty one)
++// in double quotes, as hbloader reads them.
++inline std::string NextLoadString(const std::vector<std::string>& argv) {
++    std::string out;
++    for (std::size_t i = 0; i < argv.size(); ++i) {
++        if (i > 0) out += ' ';
++        const bool quote = argv[i].empty() || argv[i].find_first_of(" \t") != std::string::npos;
++        if (quote) out += '"';
++        out += argv[i];
++        if (quote) out += '"';
++    }
++    return out;
++}
++
++}  // namespace mh4n::settings
+--- /dev/null
++++ b/native/include/mh4n/menu_model.h
+@@ -0,0 +1,247 @@
++// (MH4 Genesis S7-06t, 0097; ADR-007) The in-game menu's decisions: the list, its navigation and the text of its lines, and the edges and
++// repeats of the buttons that drive it. Pure (no libnx, no Vulkan, no clock of its own), so the PC tests it (tests/menu_model_test.cpp).
++//
++// The list: Resolución (2x or 3x), FSR (Sí or No), Nitidez de FSR (0.0 to 1.0 in steps of 0.1, greyed out while FSR is No), Suavizado de bordes
++// (Sí or No), and the actions Guardar y reiniciar, Guardar and Cancelar. Up and down walk the rows (skipping a greyed one, wrapping), left and
++// right change a value, A accepts (it flips a yes/no and the resolution), B and L3 close without saving. Each changed value shows what runs now
++// next to what will run after the restart ("ahora 2x, al reiniciar 3x"). The text is Latin-1 only (the font's range), kept in UTF-8: no
++// multiplication sign, arrow or em dash.
++//
++// What the menu does with an action (write the file, end the run) is the caller's (horizon_menu/menu_controller.cpp): Press returns it.
++#pragma once
++
++#include <algorithm>
++#include <string>
++#include <vector>
++
++#include "mh4n/settings.h"
++#include "mh4n/types.h"
++
++namespace mh4n::menu {
++
++// The menu's own buttons, as bits (the Horizon pad thread maps the console's to them).
++enum Button : u32 {
++    kUp = 1u << 0,
++    kDown = 1u << 1,
++    kLeft = 1u << 2,
++    kRight = 1u << 3,
++    kAccept = 1u << 4,  // A
++    kBack = 1u << 5,    // B
++    kToggle = 1u << 6,  // L3: opens the menu, and closes it
++};
++inline constexpr u32 kDirections = kUp | kDown | kLeft | kRight;
++
++enum class Row : u8 { Resolution, Fsr, Sharpness, Aa, SaveAndRestart, Save, Cancel };
++inline constexpr int kRowCount = 7;
++
++enum class Action : u8 { None, Close, Save, SaveAndRestart };
++
++enum class Style : u8 { Title, Normal, Selected, Disabled, Hint, Status, Footer };
++struct Line {
++    std::string text;  // UTF-8, Latin-1 characters only
++    Style style = Style::Normal;
++};
++
++class Menu {
++public:
++    // `running`: what runs now. `pending`: what the file says (what will run after a restart); the menu starts from it.
++    // `can_restart`: the console can start the program again (libnx's envHasNextLoad).
++    Menu(const settings::Settings& running, const settings::Settings& pending, bool can_restart)
++        : running_(running), initial_(pending), pending_(pending), can_restart_(can_restart) {}
++
++    // Back to how it opens: the file's values, the first row, no message.
++    void Reset() {
++        pending_ = initial_;
++        selected_ = 0;
++        status_.clear();
++        wanted_restart_ = false;
++    }
++
++    // `pressed`: the buttons pressed since the last call (edges and repeats, see Repeater). The first one that makes an action ends the call.
++    Action Press(u32 pressed) {
++        for (const u32 bit : {kUp, kDown, kLeft, kRight, kAccept, kBack, kToggle}) {
++            if ((pressed & bit) == 0) continue;
++            const Action a = Handle(bit);
++            if (a != Action::None) return a;
++        }
++        return Action::None;
++    }
++
++    // The caller's answer to Save and SaveAndRestart: the file was written (or not), and the run ends now (`restarting`) or not.
++    void NoteSaved(bool ok, bool restarting) {
++        if (!ok) {
++            status_ = "No se pudo guardar en la tarjeta SD.";
++            return;
++        }
++        initial_ = pending_;
++        if (restarting) {
++            status_ = "Guardado. Reiniciando...";
++        } else if (wanted_restart_) {
++            status_ = "Guardado. Abrí el juego de nuevo para aplicar.";
++        } else {
++            status_ = "Guardado. Se aplica al abrir el juego de nuevo.";
++        }
++    }
++
++    const settings::Settings& Pending() const { return pending_; }
++    const settings::Settings& Running() const { return running_; }
++    Row Selected() const { return static_cast<Row>(selected_); }
++    bool Dirty() const { return !(pending_ == running_); }
++    const std::string& Status() const { return status_; }
++    bool CanRestart() const { return can_restart_; }
++
++    bool Enabled(Row row) const { return row != Row::Sharpness || pending_.fsr; }
++
++    std::vector<Line> Lines() const {
++        std::vector<Line> lines;
++        lines.push_back({"Imagen del juego", Style::Title});
++        lines.push_back({"", Style::Normal});
++        const auto sel = [&](Row r) { return Selected() == r; };
++        const auto row_style = [&](Row r) { return !Enabled(r) ? Style::Disabled : (sel(r) ? Style::Selected : Style::Normal); };
++        const auto value_row = [&](Row r, const char* label, const std::string& value, const std::string& hint) {
++            lines.push_back({Pad(label, 24) + (sel(r) ? "< " + value + " >" : value), row_style(r)});
++            if (!hint.empty()) lines.push_back({"  " + hint, Style::Hint});
++        };
++        const auto changed = [](const std::string& now, const std::string& next) { return "ahora " + now + ", al reiniciar " + next; };
++
++        value_row(Row::Resolution, "Resolución", Scale(pending_), pending_.scale != running_.scale ? changed(Scale(running_), Scale(pending_)) : "");
++        value_row(Row::Fsr, "FSR", YesNo(pending_.fsr), pending_.fsr != running_.fsr ? changed(YesNo(running_.fsr), YesNo(pending_.fsr)) : "");
++        value_row(Row::Sharpness, "Nitidez de FSR", Tenths(pending_.sharpness),
++                  pending_.fsr && settings::SharpnessTenths(pending_.sharpness) != settings::SharpnessTenths(running_.sharpness)
++                      ? changed(Tenths(running_.sharpness), Tenths(pending_.sharpness))
++                      : "");
++        value_row(Row::Aa, "Suavizado de bordes", YesNo(pending_.aa), pending_.aa != running_.aa ? changed(YesNo(running_.aa), YesNo(pending_.aa)) : "");
++        lines.push_back({"", Style::Normal});
++        lines.push_back({"Guardar y reiniciar", sel(Row::SaveAndRestart) ? Style::Selected : Style::Normal});
++        lines.push_back({"Guardar", sel(Row::Save) ? Style::Selected : Style::Normal});
++        lines.push_back({"Cancelar", sel(Row::Cancel) ? Style::Selected : Style::Normal});
++        lines.push_back({"", Style::Normal});
++        if (!status_.empty()) lines.push_back({status_, Style::Status});
++        lines.push_back({"Arriba/Abajo: elegir   Izq./Der.: cambiar", Style::Footer});
++        lines.push_back({"A: aceptar   B o L3: cerrar", Style::Footer});
++        return lines;
++    }
++
++private:
++    static std::string Pad(const std::string& text, std::size_t width) {
++        // (the width in characters: the accented ones are two bytes in UTF-8)
++        std::size_t chars = 0;
++        for (const char c : text) chars += (static_cast<unsigned char>(c) & 0xC0) != 0x80;
++        return chars >= width ? text + " " : text + std::string(width - chars, ' ');
++    }
++    static std::string Scale(const settings::Settings& s) { return std::to_string(s.scale) + "x"; }
++    static std::string YesNo(bool v) { return v ? "Sí" : "No"; }
++    static std::string Tenths(float v) {
++        const int t = settings::SharpnessTenths(v);
++        return std::to_string(t / 10) + "." + std::to_string(t % 10);
++    }
++
++    void MoveSelection(int step) {
++        for (int i = 0; i < kRowCount; ++i) {
++            selected_ = (selected_ + step + kRowCount) % kRowCount;
++            if (Enabled(static_cast<Row>(selected_))) return;
++        }
++    }
++
++    // left/right/A on a value row. `direction`: -1, +1 or 0 (A: flip)
++    void Change(int direction) {
++        switch (Selected()) {
++        case Row::Resolution:
++            pending_.scale = direction < 0 ? settings::kMinScale
++                             : direction > 0 ? settings::kMaxScale
++                                             : (pending_.scale == settings::kMinScale ? settings::kMaxScale : settings::kMinScale);
++            break;
++        case Row::Fsr:
++            pending_.fsr = direction == 0 ? !pending_.fsr : direction > 0;
++            break;
++        case Row::Sharpness:
++            if (direction != 0) {
++                const int t = std::clamp(settings::SharpnessTenths(pending_.sharpness) + direction, 0, settings::kSharpnessSteps);
++                pending_.sharpness = static_cast<float>(t) / static_cast<float>(settings::kSharpnessSteps);
++            }
++            break;
++        case Row::Aa:
++            pending_.aa = direction == 0 ? !pending_.aa : direction > 0;
++            break;
++        default:
++            break;
++        }
++    }
++
++    Action Handle(u32 bit) {
++        switch (bit) {
++        case kUp:
++            MoveSelection(-1);
++            break;
++        case kDown:
++            MoveSelection(+1);
++            break;
++        case kLeft:
++            Change(-1);
++            break;
++        case kRight:
++            Change(+1);
++            break;
++        case kAccept:
++            switch (Selected()) {
++            case Row::SaveAndRestart:
++                wanted_restart_ = true;
++                return can_restart_ ? Action::SaveAndRestart : Action::Save;
++            case Row::Save:
++                wanted_restart_ = false;
++                return Action::Save;
++            case Row::Cancel:
++                Reset();
++                return Action::Close;
++            default:
++                Change(0);
++                break;
++            }
++            break;
++        case kBack:
++        case kToggle:
++            Reset();
++            return Action::Close;
++        default:
++            break;
++        }
++        return Action::None;
++    }
++
++    settings::Settings running_;
++    settings::Settings initial_;
++    settings::Settings pending_;
++    bool can_restart_;
++    bool wanted_restart_ = false;
++    int selected_ = 0;
++    std::string status_;
++};
++
++// The buttons the menu reads: a press is one edge, and a held direction repeats after a delay (kDelayMs, then every kEveryMs). A, B and L3 do
++// not repeat. `held` are the menu's button bits now; `now_ms` a monotonic time.
++class Repeater {
++public:
++    static constexpr u64 kDelayMs = 400;
++    static constexpr u64 kEveryMs = 100;
++
++    u32 Update(u32 held, u64 now_ms) {
++        u32 pressed = held & ~previous_;
++        for (int i = 0; i < 4; ++i) {
++            const u32 bit = 1u << i;
++            if ((pressed & bit) != 0) {
++                next_[i] = now_ms + kDelayMs;
++            } else if ((held & bit) != 0 && now_ms >= next_[i]) {
++                pressed |= bit;
++                next_[i] = now_ms + kEveryMs;
++            }
++        }
++        previous_ = held;
++        return pressed;
++    }
++
++private:
++    u32 previous_ = 0;
++    u64 next_[4] = {0, 0, 0, 0};
++};
++
++}  // namespace mh4n::menu
+--- /dev/null
++++ b/native/include/mh4n/menu_state.h
+@@ -0,0 +1,70 @@
++// (MH4 Genesis S7-06t, 0097; ADR-007) What the in-game menu shares with the rest of the program, in one header with no libnx and no Vulkan:
++//   - the gate in front of the game's controls: the Horizon input source (horizon_devices/horizon_input.cpp) asks it, once for each game
++//     frame it reads, whether the game may see the buttons, sticks and touches. It must not while the menu is open, and after the menu
++//     closes it must not see a button that is still down (the B that closed it, the A of "Cancelar") until everything has been let go;
++//   - the flags between the menu and the entry (runner/switch_entry.cpp): whether this console can start the program again
++//     (`envHasNextLoad`), whether "Guardar y reiniciar" was chosen, and the request to end the run, which the scheduler's own thread carries out
++//     at its next game frame (Runtime::RequestExit is not for other threads).
++// Everything is an atomic: the menu's pad thread writes, the scheduler's thread and the entry read.
++#pragma once
++
++#include <atomic>
++
++namespace mh4n::menu {
++
++class InputGate {
++public:
++    // The menu opened (before the game is paused) / closed.
++    void Opened() {
++        release_pending_.store(false, std::memory_order_relaxed);
++        open_.store(true, std::memory_order_release);
++    }
++    void Closed() {
++        release_pending_.store(true, std::memory_order_relaxed);
++        open_.store(false, std::memory_order_release);
++    }
++    bool IsOpen() const { return open_.load(std::memory_order_acquire); }
++
++    // True when the game's controls must read as untouched. `something_held`: a button, a stick out of its centre or a finger is down now.
++    // After the menu closes the answer stays true until the first call with nothing held; then it is false until the menu opens again.
++    bool Hides(bool something_held) {
++        if (open_.load(std::memory_order_acquire)) {
++            return true;
++        }
++        if (release_pending_.load(std::memory_order_relaxed)) {
++            if (!something_held) {
++                release_pending_.store(false, std::memory_order_relaxed);
++                return false;
++            }
++            return true;
++        }
++        return false;
++    }
++
++private:
++    std::atomic<bool> open_{false};
++    std::atomic<bool> release_pending_{false};
++};
++
++inline InputGate& Gate() {
++    static InputGate* gate = new InputGate;  // (never destroyed: the input source and the menu thread may outlive static destruction)
++    return *gate;
++}
++
++// Set by the entry before the run: libnx's envHasNextLoad() (the console can start the program again with new arguments).
++inline std::atomic<bool>& RestartAvailable() {
++    static std::atomic<bool>* flag = new std::atomic<bool>(false);
++    return *flag;
++}
++// Set by the menu: "Guardar y reiniciar" was chosen and the file is written. The entry reads it after the run.
++inline std::atomic<bool>& RestartRequested() {
++    static std::atomic<bool>* flag = new std::atomic<bool>(false);
++    return *flag;
++}
++// Set by the menu: end the run (status 0) at the next game frame.
++inline std::atomic<bool>& ExitRequested() {
++    static std::atomic<bool>* flag = new std::atomic<bool>(false);
++    return *flag;
++}
++
++}  // namespace mh4n::menu
+--- /dev/null
++++ b/native/include/mh4n/font8x8.h
+@@ -0,0 +1,279 @@
++// (MH4 Genesis S7-06t, 0097) The 8x8 bitmap font of the in-game menu (ADR-007): the glyphs of Basic Latin (U+0020 to U+007E) and of
++// Latin-1 (U+00A0 to U+00FF: the accents and the n with a tilde that the Spanish text needs), and a decoder of the UTF-8 text of the menu.
++//
++// The glyph tables are font8x8_basic and font8x8_ext_latin by Daniel Hepper (https://github.com/dhepper/font8x8), PUBLIC DOMAIN,
++// themselves based on the public domain VGA fonts of Marcel Sondaar and IBM. Their notice stays here and in
++// runtime/switch_native/patches-mh4n/THIRD-PARTY-FONT8X8. Each glyph is 8 rows of one byte; bit 0 is the leftmost pixel of the row.
++//
++// Pure: no libnx, no Vulkan, so the PC tests it (tests/menu_model_test.cpp). Written for this port: the tables are the only part copied.
++#pragma once
++
++#include <cstddef>
++#include <string>
++
++#include "mh4n/types.h"
++
++namespace mh4n::font8x8 {
++
++namespace detail {
++// font8x8_basic, U+0020 to U+007E
++inline constexpr unsigned char kBasic[95][8] = {
++    {0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00},  // U+0020
++    {0x18, 0x3C, 0x3C, 0x18, 0x18, 0x00, 0x18, 0x00},  // U+0021
++    {0x36, 0x36, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00},  // U+0022
++    {0x36, 0x36, 0x7F, 0x36, 0x7F, 0x36, 0x36, 0x00},  // U+0023
++    {0x0C, 0x3E, 0x03, 0x1E, 0x30, 0x1F, 0x0C, 0x00},  // U+0024
++    {0x00, 0x63, 0x33, 0x18, 0x0C, 0x66, 0x63, 0x00},  // U+0025
++    {0x1C, 0x36, 0x1C, 0x6E, 0x3B, 0x33, 0x6E, 0x00},  // U+0026
++    {0x06, 0x06, 0x03, 0x00, 0x00, 0x00, 0x00, 0x00},  // U+0027
++    {0x18, 0x0C, 0x06, 0x06, 0x06, 0x0C, 0x18, 0x00},  // U+0028
++    {0x06, 0x0C, 0x18, 0x18, 0x18, 0x0C, 0x06, 0x00},  // U+0029
++    {0x00, 0x66, 0x3C, 0xFF, 0x3C, 0x66, 0x00, 0x00},  // U+002A
++    {0x00, 0x0C, 0x0C, 0x3F, 0x0C, 0x0C, 0x00, 0x00},  // U+002B
++    {0x00, 0x00, 0x00, 0x00, 0x00, 0x0C, 0x0C, 0x06},  // U+002C
++    {0x00, 0x00, 0x00, 0x3F, 0x00, 0x00, 0x00, 0x00},  // U+002D
++    {0x00, 0x00, 0x00, 0x00, 0x00, 0x0C, 0x0C, 0x00},  // U+002E
++    {0x60, 0x30, 0x18, 0x0C, 0x06, 0x03, 0x01, 0x00},  // U+002F
++    {0x3E, 0x63, 0x73, 0x7B, 0x6F, 0x67, 0x3E, 0x00},  // U+0030
++    {0x0C, 0x0E, 0x0C, 0x0C, 0x0C, 0x0C, 0x3F, 0x00},  // U+0031
++    {0x1E, 0x33, 0x30, 0x1C, 0x06, 0x33, 0x3F, 0x00},  // U+0032
++    {0x1E, 0x33, 0x30, 0x1C, 0x30, 0x33, 0x1E, 0x00},  // U+0033
++    {0x38, 0x3C, 0x36, 0x33, 0x7F, 0x30, 0x78, 0x00},  // U+0034
++    {0x3F, 0x03, 0x1F, 0x30, 0x30, 0x33, 0x1E, 0x00},  // U+0035
++    {0x1C, 0x06, 0x03, 0x1F, 0x33, 0x33, 0x1E, 0x00},  // U+0036
++    {0x3F, 0x33, 0x30, 0x18, 0x0C, 0x0C, 0x0C, 0x00},  // U+0037
++    {0x1E, 0x33, 0x33, 0x1E, 0x33, 0x33, 0x1E, 0x00},  // U+0038
++    {0x1E, 0x33, 0x33, 0x3E, 0x30, 0x18, 0x0E, 0x00},  // U+0039
++    {0x00, 0x0C, 0x0C, 0x00, 0x00, 0x0C, 0x0C, 0x00},  // U+003A
++    {0x00, 0x0C, 0x0C, 0x00, 0x00, 0x0C, 0x0C, 0x06},  // U+003B
++    {0x18, 0x0C, 0x06, 0x03, 0x06, 0x0C, 0x18, 0x00},  // U+003C
++    {0x00, 0x00, 0x3F, 0x00, 0x00, 0x3F, 0x00, 0x00},  // U+003D
++    {0x06, 0x0C, 0x18, 0x30, 0x18, 0x0C, 0x06, 0x00},  // U+003E
++    {0x1E, 0x33, 0x30, 0x18, 0x0C, 0x00, 0x0C, 0x00},  // U+003F
++    {0x3E, 0x63, 0x7B, 0x7B, 0x7B, 0x03, 0x1E, 0x00},  // U+0040
++    {0x0C, 0x1E, 0x33, 0x33, 0x3F, 0x33, 0x33, 0x00},  // U+0041
++    {0x3F, 0x66, 0x66, 0x3E, 0x66, 0x66, 0x3F, 0x00},  // U+0042
++    {0x3C, 0x66, 0x03, 0x03, 0x03, 0x66, 0x3C, 0x00},  // U+0043
++    {0x1F, 0x36, 0x66, 0x66, 0x66, 0x36, 0x1F, 0x00},  // U+0044
++    {0x7F, 0x46, 0x16, 0x1E, 0x16, 0x46, 0x7F, 0x00},  // U+0045
++    {0x7F, 0x46, 0x16, 0x1E, 0x16, 0x06, 0x0F, 0x00},  // U+0046
++    {0x3C, 0x66, 0x03, 0x03, 0x73, 0x66, 0x7C, 0x00},  // U+0047
++    {0x33, 0x33, 0x33, 0x3F, 0x33, 0x33, 0x33, 0x00},  // U+0048
++    {0x1E, 0x0C, 0x0C, 0x0C, 0x0C, 0x0C, 0x1E, 0x00},  // U+0049
++    {0x78, 0x30, 0x30, 0x30, 0x33, 0x33, 0x1E, 0x00},  // U+004A
++    {0x67, 0x66, 0x36, 0x1E, 0x36, 0x66, 0x67, 0x00},  // U+004B
++    {0x0F, 0x06, 0x06, 0x06, 0x46, 0x66, 0x7F, 0x00},  // U+004C
++    {0x63, 0x77, 0x7F, 0x7F, 0x6B, 0x63, 0x63, 0x00},  // U+004D
++    {0x63, 0x67, 0x6F, 0x7B, 0x73, 0x63, 0x63, 0x00},  // U+004E
++    {0x1C, 0x36, 0x63, 0x63, 0x63, 0x36, 0x1C, 0x00},  // U+004F
++    {0x3F, 0x66, 0x66, 0x3E, 0x06, 0x06, 0x0F, 0x00},  // U+0050
++    {0x1E, 0x33, 0x33, 0x33, 0x3B, 0x1E, 0x38, 0x00},  // U+0051
++    {0x3F, 0x66, 0x66, 0x3E, 0x36, 0x66, 0x67, 0x00},  // U+0052
++    {0x1E, 0x33, 0x07, 0x0E, 0x38, 0x33, 0x1E, 0x00},  // U+0053
++    {0x3F, 0x2D, 0x0C, 0x0C, 0x0C, 0x0C, 0x1E, 0x00},  // U+0054
++    {0x33, 0x33, 0x33, 0x33, 0x33, 0x33, 0x3F, 0x00},  // U+0055
++    {0x33, 0x33, 0x33, 0x33, 0x33, 0x1E, 0x0C, 0x00},  // U+0056
++    {0x63, 0x63, 0x63, 0x6B, 0x7F, 0x77, 0x63, 0x00},  // U+0057
++    {0x63, 0x63, 0x36, 0x1C, 0x1C, 0x36, 0x63, 0x00},  // U+0058
++    {0x33, 0x33, 0x33, 0x1E, 0x0C, 0x0C, 0x1E, 0x00},  // U+0059
++    {0x7F, 0x63, 0x31, 0x18, 0x4C, 0x66, 0x7F, 0x00},  // U+005A
++    {0x1E, 0x06, 0x06, 0x06, 0x06, 0x06, 0x1E, 0x00},  // U+005B
++    {0x03, 0x06, 0x0C, 0x18, 0x30, 0x60, 0x40, 0x00},  // U+005C
++    {0x1E, 0x18, 0x18, 0x18, 0x18, 0x18, 0x1E, 0x00},  // U+005D
++    {0x08, 0x1C, 0x36, 0x63, 0x00, 0x00, 0x00, 0x00},  // U+005E
++    {0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0xFF},  // U+005F
++    {0x0C, 0x0C, 0x18, 0x00, 0x00, 0x00, 0x00, 0x00},  // U+0060
++    {0x00, 0x00, 0x1E, 0x30, 0x3E, 0x33, 0x6E, 0x00},  // U+0061
++    {0x07, 0x06, 0x06, 0x3E, 0x66, 0x66, 0x3B, 0x00},  // U+0062
++    {0x00, 0x00, 0x1E, 0x33, 0x03, 0x33, 0x1E, 0x00},  // U+0063
++    {0x38, 0x30, 0x30, 0x3E, 0x33, 0x33, 0x6E, 0x00},  // U+0064
++    {0x00, 0x00, 0x1E, 0x33, 0x3F, 0x03, 0x1E, 0x00},  // U+0065
++    {0x1C, 0x36, 0x06, 0x0F, 0x06, 0x06, 0x0F, 0x00},  // U+0066
++    {0x00, 0x00, 0x6E, 0x33, 0x33, 0x3E, 0x30, 0x1F},  // U+0067
++    {0x07, 0x06, 0x36, 0x6E, 0x66, 0x66, 0x67, 0x00},  // U+0068
++    {0x0C, 0x00, 0x0E, 0x0C, 0x0C, 0x0C, 0x1E, 0x00},  // U+0069
++    {0x30, 0x00, 0x30, 0x30, 0x30, 0x33, 0x33, 0x1E},  // U+006A
++    {0x07, 0x06, 0x66, 0x36, 0x1E, 0x36, 0x67, 0x00},  // U+006B
++    {0x0E, 0x0C, 0x0C, 0x0C, 0x0C, 0x0C, 0x1E, 0x00},  // U+006C
++    {0x00, 0x00, 0x33, 0x7F, 0x7F, 0x6B, 0x63, 0x00},  // U+006D
++    {0x00, 0x00, 0x1F, 0x33, 0x33, 0x33, 0x33, 0x00},  // U+006E
++    {0x00, 0x00, 0x1E, 0x33, 0x33, 0x33, 0x1E, 0x00},  // U+006F
++    {0x00, 0x00, 0x3B, 0x66, 0x66, 0x3E, 0x06, 0x0F},  // U+0070
++    {0x00, 0x00, 0x6E, 0x33, 0x33, 0x3E, 0x30, 0x78},  // U+0071
++    {0x00, 0x00, 0x3B, 0x6E, 0x66, 0x06, 0x0F, 0x00},  // U+0072
++    {0x00, 0x00, 0x3E, 0x03, 0x1E, 0x30, 0x1F, 0x00},  // U+0073
++    {0x08, 0x0C, 0x3E, 0x0C, 0x0C, 0x2C, 0x18, 0x00},  // U+0074
++    {0x00, 0x00, 0x33, 0x33, 0x33, 0x33, 0x6E, 0x00},  // U+0075
++    {0x00, 0x00, 0x33, 0x33, 0x33, 0x1E, 0x0C, 0x00},  // U+0076
++    {0x00, 0x00, 0x63, 0x6B, 0x7F, 0x7F, 0x36, 0x00},  // U+0077
++    {0x00, 0x00, 0x63, 0x36, 0x1C, 0x36, 0x63, 0x00},  // U+0078
++    {0x00, 0x00, 0x33, 0x33, 0x33, 0x3E, 0x30, 0x1F},  // U+0079
++    {0x00, 0x00, 0x3F, 0x19, 0x0C, 0x26, 0x3F, 0x00},  // U+007A
++    {0x38, 0x0C, 0x0C, 0x07, 0x0C, 0x0C, 0x38, 0x00},  // U+007B
++    {0x18, 0x18, 0x18, 0x00, 0x18, 0x18, 0x18, 0x00},  // U+007C
++    {0x07, 0x0C, 0x0C, 0x38, 0x0C, 0x0C, 0x07, 0x00},  // U+007D
++    {0x6E, 0x3B, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00},  // U+007E
++};
++// font8x8_ext_latin, U+00A0 to U+00FF
++inline constexpr unsigned char kLatin1[96][8] = {
++    {0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00},  // U+00A0
++    {0x18, 0x18, 0x00, 0x18, 0x18, 0x18, 0x18, 0x00},  // U+00A1
++    {0x18, 0x18, 0x7E, 0x03, 0x03, 0x7E, 0x18, 0x18},  // U+00A2
++    {0x1C, 0x36, 0x26, 0x0F, 0x06, 0x67, 0x3F, 0x00},  // U+00A3
++    {0x00, 0x00, 0x63, 0x3E, 0x36, 0x3E, 0x63, 0x00},  // U+00A4
++    {0x33, 0x33, 0x1E, 0x3F, 0x0C, 0x3F, 0x0C, 0x0C},  // U+00A5
++    {0x18, 0x18, 0x18, 0x00, 0x18, 0x18, 0x18, 0x00},  // U+00A6
++    {0x7C, 0xC6, 0x1C, 0x36, 0x36, 0x1C, 0x33, 0x1E},  // U+00A7
++    {0x33, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00},  // U+00A8
++    {0x3C, 0x42, 0x99, 0x85, 0x85, 0x99, 0x42, 0x3C},  // U+00A9
++    {0x3C, 0x36, 0x36, 0x7C, 0x00, 0x00, 0x00, 0x00},  // U+00AA
++    {0x00, 0xCC, 0x66, 0x33, 0x66, 0xCC, 0x00, 0x00},  // U+00AB
++    {0x00, 0x00, 0x00, 0x3F, 0x30, 0x30, 0x00, 0x00},  // U+00AC
++    {0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00},  // U+00AD
++    {0x3C, 0x42, 0x9D, 0xA5, 0x9D, 0xA5, 0x42, 0x3C},  // U+00AE
++    {0x7E, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00},  // U+00AF
++    {0x1C, 0x36, 0x36, 0x1C, 0x00, 0x00, 0x00, 0x00},  // U+00B0
++    {0x18, 0x18, 0x7E, 0x18, 0x18, 0x00, 0x7E, 0x00},  // U+00B1
++    {0x1C, 0x30, 0x18, 0x0C, 0x3C, 0x00, 0x00, 0x00},  // U+00B2
++    {0x1C, 0x30, 0x18, 0x30, 0x1C, 0x00, 0x00, 0x00},  // U+00B3
++    {0x18, 0x0C, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00},  // U+00B4
++    {0x00, 0x00, 0x66, 0x66, 0x66, 0x3E, 0x06, 0x03},  // U+00B5
++    {0xFE, 0xDB, 0xDB, 0xDE, 0xD8, 0xD8, 0xD8, 0x00},  // U+00B6
++    {0x00, 0x00, 0x00, 0x18, 0x18, 0x00, 0x00, 0x00},  // U+00B7
++    {0x00, 0x00, 0x00, 0x00, 0x00, 0x18, 0x30, 0x1E},  // U+00B8
++    {0x08, 0x0C, 0x08, 0x1C, 0x00, 0x00, 0x00, 0x00},  // U+00B9
++    {0x1C, 0x36, 0x36, 0x1C, 0x00, 0x00, 0x00, 0x00},  // U+00BA
++    {0x00, 0x33, 0x66, 0xCC, 0x66, 0x33, 0x00, 0x00},  // U+00BB
++    {0xC3, 0x63, 0x33, 0xBD, 0xEC, 0xF6, 0xF3, 0x03},  // U+00BC
++    {0xC3, 0x63, 0x33, 0x7B, 0xCC, 0x66, 0x33, 0xF0},  // U+00BD
++    {0x03, 0xC4, 0x63, 0xB4, 0xDB, 0xAC, 0xE6, 0x80},  // U+00BE
++    {0x0C, 0x00, 0x0C, 0x06, 0x03, 0x33, 0x1E, 0x00},  // U+00BF
++    {0x07, 0x00, 0x1C, 0x36, 0x63, 0x7F, 0x63, 0x00},  // U+00C0
++    {0x70, 0x00, 0x1C, 0x36, 0x63, 0x7F, 0x63, 0x00},  // U+00C1
++    {0x1C, 0x36, 0x00, 0x3E, 0x63, 0x7F, 0x63, 0x00},  // U+00C2
++    {0x6E, 0x3B, 0x00, 0x3E, 0x63, 0x7F, 0x63, 0x00},  // U+00C3
++    {0x63, 0x1C, 0x36, 0x63, 0x7F, 0x63, 0x63, 0x00},  // U+00C4
++    {0x0C, 0x0C, 0x00, 0x1E, 0x33, 0x3F, 0x33, 0x00},  // U+00C5
++    {0x7C, 0x36, 0x33, 0x7F, 0x33, 0x33, 0x73, 0x00},  // U+00C6
++    {0x1E, 0x33, 0x03, 0x33, 0x1E, 0x18, 0x30, 0x1E},  // U+00C7
++    {0x07, 0x00, 0x3F, 0x06, 0x1E, 0x06, 0x3F, 0x00},  // U+00C8
++    {0x38, 0x00, 0x3F, 0x06, 0x1E, 0x06, 0x3F, 0x00},  // U+00C9
++    {0x0C, 0x12, 0x3F, 0x06, 0x1E, 0x06, 0x3F, 0x00},  // U+00CA
++    {0x36, 0x00, 0x3F, 0x06, 0x1E, 0x06, 0x3F, 0x00},  // U+00CB
++    {0x07, 0x00, 0x1E, 0x0C, 0x0C, 0x0C, 0x1E, 0x00},  // U+00CC
++    {0x38, 0x00, 0x1E, 0x0C, 0x0C, 0x0C, 0x1E, 0x00},  // U+00CD
++    {0x0C, 0x12, 0x00, 0x1E, 0x0C, 0x0C, 0x1E, 0x00},  // U+00CE
++    {0x33, 0x00, 0x1E, 0x0C, 0x0C, 0x0C, 0x1E, 0x00},  // U+00CF
++    {0x3F, 0x66, 0x6F, 0x6F, 0x66, 0x66, 0x3F, 0x00},  // U+00D0
++    {0x3F, 0x00, 0x33, 0x37, 0x3F, 0x3B, 0x33, 0x00},  // U+00D1
++    {0x0E, 0x00, 0x18, 0x3C, 0x66, 0x3C, 0x18, 0x00},  // U+00D2
++    {0x70, 0x00, 0x18, 0x3C, 0x66, 0x3C, 0x18, 0x00},  // U+00D3
++    {0x3C, 0x66, 0x18, 0x3C, 0x66, 0x3C, 0x18, 0x00},  // U+00D4
++    {0x6E, 0x3B, 0x00, 0x3E, 0x63, 0x63, 0x3E, 0x00},  // U+00D5
++    {0xC3, 0x18, 0x3C, 0x66, 0x66, 0x3C, 0x18, 0x00},  // U+00D6
++    {0x00, 0x36, 0x1C, 0x08, 0x1C, 0x36, 0x00, 0x00},  // U+00D7
++    {0x5C, 0x36, 0x73, 0x7B, 0x6F, 0x36, 0x1D, 0x00},  // U+00D8
++    {0x0E, 0x00, 0x66, 0x66, 0x66, 0x66, 0x3C, 0x00},  // U+00D9
++    {0x70, 0x00, 0x66, 0x66, 0x66, 0x66, 0x3C, 0x00},  // U+00DA
++    {0x3C, 0x66, 0x00, 0x66, 0x66, 0x66, 0x3C, 0x00},  // U+00DB
++    {0x33, 0x00, 0x33, 0x33, 0x33, 0x33, 0x1E, 0x00},  // U+00DC
++    {0x70, 0x00, 0x66, 0x66, 0x3C, 0x18, 0x18, 0x00},  // U+00DD
++    {0x0F, 0x06, 0x3E, 0x66, 0x66, 0x3E, 0x06, 0x0F},  // U+00DE
++    {0x00, 0x1E, 0x33, 0x1F, 0x33, 0x1F, 0x03, 0x03},  // U+00DF
++    {0x07, 0x00, 0x1E, 0x30, 0x3E, 0x33, 0x7E, 0x00},  // U+00E0
++    {0x38, 0x00, 0x1E, 0x30, 0x3E, 0x33, 0x7E, 0x00},  // U+00E1
++    {0x7E, 0xC3, 0x3C, 0x60, 0x7C, 0x66, 0xFC, 0x00},  // U+00E2
++    {0x6E, 0x3B, 0x1E, 0x30, 0x3E, 0x33, 0x7E, 0x00},  // U+00E3
++    {0x33, 0x00, 0x1E, 0x30, 0x3E, 0x33, 0x7E, 0x00},  // U+00E4
++    {0x0C, 0x0C, 0x1E, 0x30, 0x3E, 0x33, 0x7E, 0x00},  // U+00E5
++    {0x00, 0x00, 0xFE, 0x30, 0xFE, 0x33, 0xFE, 0x00},  // U+00E6
++    {0x00, 0x00, 0x1E, 0x03, 0x03, 0x1E, 0x30, 0x1C},  // U+00E7
++    {0x07, 0x00, 0x1E, 0x33, 0x3F, 0x03, 0x1E, 0x00},  // U+00E8
++    {0x38, 0x00, 0x1E, 0x33, 0x3F, 0x03, 0x1E, 0x00},  // U+00E9
++    {0x7E, 0xC3, 0x3C, 0x66, 0x7E, 0x06, 0x3C, 0x00},  // U+00EA
++    {0x33, 0x00, 0x1E, 0x33, 0x3F, 0x03, 0x1E, 0x00},  // U+00EB
++    {0x07, 0x00, 0x0E, 0x0C, 0x0C, 0x0C, 0x1E, 0x00},  // U+00EC
++    {0x1C, 0x00, 0x0E, 0x0C, 0x0C, 0x0C, 0x1E, 0x00},  // U+00ED
++    {0x3E, 0x63, 0x1C, 0x18, 0x18, 0x18, 0x3C, 0x00},  // U+00EE
++    {0x33, 0x00, 0x0E, 0x0C, 0x0C, 0x0C, 0x1E, 0x00},  // U+00EF
++    {0x1B, 0x0E, 0x1B, 0x30, 0x3E, 0x33, 0x1E, 0x00},  // U+00F0
++    {0x00, 0x1F, 0x00, 0x1F, 0x33, 0x33, 0x33, 0x00},  // U+00F1
++    {0x00, 0x07, 0x00, 0x1E, 0x33, 0x33, 0x1E, 0x00},  // U+00F2
++    {0x00, 0x38, 0x00, 0x1E, 0x33, 0x33, 0x1E, 0x00},  // U+00F3
++    {0x1E, 0x33, 0x00, 0x1E, 0x33, 0x33, 0x1E, 0x00},  // U+00F4
++    {0x6E, 0x3B, 0x00, 0x1E, 0x33, 0x33, 0x1E, 0x00},  // U+00F5
++    {0x00, 0x33, 0x00, 0x1E, 0x33, 0x33, 0x1E, 0x00},  // U+00F6
++    {0x18, 0x18, 0x00, 0x7E, 0x00, 0x18, 0x18, 0x00},  // U+00F7
++    {0x00, 0x60, 0x3C, 0x76, 0x7E, 0x6E, 0x3C, 0x06},  // U+00F8
++    {0x00, 0x07, 0x00, 0x33, 0x33, 0x33, 0x7E, 0x00},  // U+00F9
++    {0x00, 0x38, 0x00, 0x33, 0x33, 0x33, 0x7E, 0x00},  // U+00FA
++    {0x1E, 0x33, 0x00, 0x33, 0x33, 0x33, 0x7E, 0x00},  // U+00FB
++    {0x00, 0x33, 0x00, 0x33, 0x33, 0x33, 0x7E, 0x00},  // U+00FC
++    {0x00, 0x38, 0x00, 0x33, 0x33, 0x3E, 0x30, 0x1F},  // U+00FD
++    {0x00, 0x00, 0x06, 0x3E, 0x66, 0x3E, 0x06, 0x00},  // U+00FE
++    {0x00, 0x33, 0x00, 0x33, 0x33, 0x3E, 0x30, 0x1F},  // U+00FF
++};
++}  // namespace detail
++
++// Whether the font has a glyph for the code point (Basic Latin without the controls and DEL, and Latin-1 from U+00A0).
++inline bool HasGlyph(u32 code_point) {
++    return (code_point >= 0x20 && code_point <= 0x7E) || (code_point >= 0xA0 && code_point <= 0xFF);
++}
++
++// The 8 rows of the glyph, or those of '?' when the font has none.
++inline const unsigned char* Glyph(u32 code_point) {
++    if (code_point >= 0x20 && code_point <= 0x7E) {
++        return detail::kBasic[code_point - 0x20];
++    }
++    if (code_point >= 0xA0 && code_point <= 0xFF) {
++        return detail::kLatin1[code_point - 0xA0];
++    }
++    return detail::kBasic['?' - 0x20];
++}
++
++struct Decoded {
++    u32 code_point = '?';
++    std::size_t length = 0;  // bytes used; 0 only at the end of the text
++};
++
++// The character of `text` at byte `at`: ASCII, and the sequences of two to four bytes (the font has no glyph beyond U+00FF: Glyph answers
++// '?'). A byte that cannot start a sequence, or a sequence that is cut short or badly continued, is '?' with length 1.
++inline Decoded DecodeUtf8(const std::string& text, std::size_t at) {
++    Decoded out;
++    if (at >= text.size()) {
++        out.length = 0;
++        return out;
++    }
++    const unsigned char c = static_cast<unsigned char>(text[at]);
++    out.length = 1;
++    if (c < 0x80) {
++        out.code_point = c;
++        return out;
++    }
++    std::size_t need = 0;
++    u32 value = 0;
++    if ((c & 0xE0) == 0xC0) {
++        need = 1, value = c & 0x1F;
++    } else if ((c & 0xF0) == 0xE0) {
++        need = 2, value = c & 0x0F;
++    } else if ((c & 0xF8) == 0xF0) {
++        need = 3, value = c & 0x07;
++    } else {
++        return out;
++    }
++    if (at + need >= text.size()) {
++        return out;
++    }
++    for (std::size_t i = 1; i <= need; ++i) {
++        const unsigned char next = static_cast<unsigned char>(text[at + i]);
++        if ((next & 0xC0) != 0x80) {
++            return out;
++        }
++        value = (value << 6) | (next & 0x3F);
++    }
++    out.code_point = value;
++    out.length = need + 1;
++    return out;
++}
++
++}  // namespace mh4n::font8x8
+--- a/native/include/mh4n/present.h
++++ b/native/include/mh4n/present.h
+@@ -295,6 +295,12 @@
+     // backend's command recorder (N2-26), opaque here; the target is `target_width` x
+     // `target_height` pixels.
+     virtual void Record(void* recorder, u32 target_width, u32 target_height) = 0;
++    // (MH4 Genesis S7-06t, 0097) The same call with the format of the target (an `rhi::Format` as a number): a layer that makes its own pipeline needs it,
++    // and a swapchain image is RGBA or BGRA by the device. The compositor calls this one; the default calls Record, so a layer that only
++    // overrides Record is called as before.
++    virtual void RecordFor(void* recorder, u32 target_width, u32 target_height, u32 /*target_format*/) {
++        Record(recorder, target_width, target_height);
++    }
+ };
+ 
+ // ---- which GPUs show their screens ------------------------------------------------------------
+--- /dev/null
++++ b/native/src/horizon_menu/CMakeLists.txt
+@@ -0,0 +1,20 @@
++# mh4n_horizon_menu (MH4 Genesis S7-06t, 0097; ADR-007): the in-game menu of the Horizon runner, opened with L3. The pure parts are headers
++# (include/mh4n/settings.h, menu_model.h, menu_state.h, font8x8.h) and src/horizon_menu/menu_scene.h; what is built here is the layer that draws
++# the menu through rhi into the compositor's UiLayer (menu_layer.cpp, tested on the PC with lavapipe) and the controller that joins the
++# model, the layer, the game's clock and the settings file (menu_controller.cpp). The console's pad thread (menu_pad.cpp, libnx) builds only
++# for Horizon. The headers are included as "horizon_menu/<name>.h".
++set(horizon_menu_sources menu_layer.cpp menu_controller.cpp)
++if (MH4N_SWITCH)
++    list(APPEND horizon_menu_sources menu_pad.cpp)
++endif()
++mh4n_module(
++    SOURCES ${horizon_menu_sources}
++    DEPENDS
++        mh4n_runtime
++        mh4n_swapchain
++        mh4n_present
++        mh4n_gpu_backend_core
++    THIRD_PARTY
++        mh4n_fmt
++)
++target_include_directories(mh4n_horizon_menu PUBLIC "${MH4N_SRC_DIR}")
+--- /dev/null
++++ b/native/src/horizon_menu/menu_scene.h
+@@ -0,0 +1,112 @@
++// (MH4 Genesis S7-06t, 0097; ADR-007) Where the in-game menu's text goes on the screen: a panel in the middle of the target, a bar behind the selected
++// line and one 8x8 glyph for each visible character, each glyph an integer number of pixels bigger (3x on the console's 1280x720 screen, 2x or 1x on
++// smaller ones). Pure (no Vulkan): the PC tests it (tests/horizon_menu_test.cpp) and checks the layer's pixels against it.
++//
++// The scale depends on the target's size only, from the largest menu the model can make (kMaxColumns x kMaxLines), so the panel does not jump
++// from one size to another when a message appears.
++#pragma once
++
++#include <algorithm>
++#include <vector>
++
++#include "mh4n/font8x8.h"
++#include "mh4n/menu_model.h"
++#include "mh4n/types.h"
++
++namespace mh4n::horizon_menu {
++
++struct Rgba {
++    u8 r = 0, g = 0, b = 0, a = 0;
++};
++struct Box {
++    int x = 0, y = 0, w = 0, h = 0;
++};
++// A glyph's top-left corner; it covers 8 x scale pixels on each side.
++struct GlyphDraw {
++    int x = 0, y = 0;
++    u32 code_point = 0;
++    Rgba color;
++};
++struct Scene {
++    int scale = 1;
++    Box panel;
++    Rgba panel_color;
++    std::vector<Box> highlights;
++    Rgba highlight_color;
++    std::vector<GlyphDraw> glyphs;
++};
++
++inline constexpr int kMaxColumns = 48;  // the longest line the menu makes (a status message), in characters
++inline constexpr int kMaxLines = 20;    // the most lines it makes
++inline constexpr int kFitPercent = 96;  // of the target, in each direction
++
++// The panel's measures for glyphs `scale` times bigger: the line is the glyph plus a gap, the margins are one glyph wide and one and a half high.
++inline int LineHeight(int scale) { return 10 * scale; }
++inline int MarginX(int scale) { return 8 * scale; }
++inline int MarginY(int scale) { return 12 * scale; }
++
++inline int ChooseScale(u32 target_w, u32 target_h) {
++    for (int scale = 3; scale > 1; --scale) {
++        const long long w = static_cast<long long>(kMaxColumns) * 8 * scale + 2LL * MarginX(scale);
++        const long long h = static_cast<long long>(kMaxLines) * LineHeight(scale) + 2LL * MarginY(scale);
++        if (w * 100 <= static_cast<long long>(target_w) * kFitPercent && h * 100 <= static_cast<long long>(target_h) * kFitPercent) {
++            return scale;
++        }
++    }
++    return 1;
++}
++
++inline Rgba ColorOf(menu::Style style) {
++    switch (style) {
++    case menu::Style::Title: return {255, 215, 96, 255};
++    case menu::Style::Selected: return {16, 16, 24, 255};  // dark on the bar
++    case menu::Style::Disabled: return {112, 116, 128, 255};
++    case menu::Style::Hint: return {150, 205, 255, 255};
++    case menu::Style::Status: return {130, 255, 150, 255};
++    case menu::Style::Footer: return {170, 178, 196, 255};
++    case menu::Style::Normal: break;
++    }
++    return {236, 238, 244, 255};
++}
++
++inline Scene BuildScene(const std::vector<menu::Line>& lines, u32 target_w, u32 target_h) {
++    Scene scene;
++    scene.scale = ChooseScale(target_w, target_h);
++    scene.panel_color = {10, 16, 40, 218};
++    scene.highlight_color = {255, 200, 48, 255};
++    const int s = scene.scale;
++    std::size_t columns = 1;
++    for (const menu::Line& line : lines) {
++        std::size_t chars = 0;
++        for (std::size_t at = 0; at < line.text.size();) {
++            const font8x8::Decoded d = font8x8::DecodeUtf8(line.text, at);
++            at += d.length;
++            ++chars;
++        }
++        columns = std::max(columns, chars);
++    }
++    const int w = static_cast<int>(columns) * 8 * s + 2 * MarginX(s);
++    const int h = static_cast<int>(lines.size()) * LineHeight(s) + 2 * MarginY(s);
++    scene.panel = {(static_cast<int>(target_w) - w) / 2, (static_cast<int>(target_h) - h) / 2, w, h};
++    int y = scene.panel.y + MarginY(s);
++    for (const menu::Line& line : lines) {
++        if (line.style == menu::Style::Selected) {
++            // the bar: a little wider than the text on each side, and a pixel (scaled) above and below it
++            scene.highlights.push_back({scene.panel.x + s, y - s, scene.panel.w - 2 * s, 8 * s + 2 * s});
++        }
++        int x = scene.panel.x + MarginX(s);
++        const Rgba color = ColorOf(line.style);
++        for (std::size_t at = 0; at < line.text.size();) {
++            const font8x8::Decoded d = font8x8::DecodeUtf8(line.text, at);
++            at += d.length;
++            if (d.code_point != ' ') {
++                scene.glyphs.push_back({x, y, d.code_point, color});
++            }
++            x += 8 * s;
++        }
++        y += LineHeight(s);
++    }
++    return scene;
++}
++
++}  // namespace mh4n::horizon_menu
+--- /dev/null
++++ b/native/src/horizon_menu/menu_layer.h
+@@ -0,0 +1,45 @@
++// (MH4 Genesis S7-06t, 0097; ADR-007) The in-game menu drawn over the screens: a present::UiLayer that the compositor calls last, on the present
++// thread, with the target's pass open (present/compositor.h). Through rhi only: one pipeline of its own for each target format, one vertex ring, no
++// texture and no descriptor. Each glyph is a quad whose vertices carry its 8 bytes and its colour; the fragment shader tests the bit of the
++// pixel and discards the rest (the panel and the bar are quads with every bit set). The panel is blended over what the compositor drew.
++//
++// SetLines (any thread) hands the lines over; no lines draws nothing. The layer is given to Presenter::SetUiLayer while the menu is open.
++#pragma once
++
++#include <map>
++#include <memory>
++#include <mutex>
++#include <vector>
++
++#include "gpu/backend/rhi.h"
++#include "mh4n/menu_model.h"
++#include "mh4n/present.h"
++
++namespace mh4n::horizon_menu {
++
++class MenuLayer final : public present::UiLayer {
++public:
++    explicit MenuLayer(std::shared_ptr<gpu::rhi::Backend> backend);
++    ~MenuLayer() override;
++    MenuLayer(const MenuLayer&) = delete;
++    MenuLayer& operator=(const MenuLayer&) = delete;
++
++    void SetLines(std::vector<menu::Line> lines);
++
++    // present::UiLayer. Record assumes an RGBA target; the compositor calls RecordFor with the real format.
++    void Record(void* recorder, u32 target_width, u32 target_height) override;
++    void RecordFor(void* recorder, u32 target_width, u32 target_height, u32 target_format) override;
++
++    // Times it drew (tests, the log).
++    u64 Draws() const;
++
++private:
++    struct State;
++    std::shared_ptr<gpu::rhi::Backend> backend_;
++    std::unique_ptr<State> state_;
++    mutable std::mutex mutex_;
++    std::vector<menu::Line> lines_;
++    u64 draws_ = 0;
++};
++
++}  // namespace mh4n::horizon_menu
+--- /dev/null
++++ b/native/src/horizon_menu/menu_layer.cpp
+@@ -0,0 +1,222 @@
++// (MH4 Genesis S7-06t, 0097) See menu_layer.h. Written for this port; nothing here comes from 4u-native, Azahar or Dear ImGui.
++#include "horizon_menu/menu_layer.h"
++
++#include <cstddef>
++#include <cstring>
++
++#include "horizon_menu/menu_scene.h"
++#include "mh4n/font8x8.h"
++#include "mh4n/log.h"
++#include "present/shader_compile.h"
++
++namespace mh4n::horizon_menu {
++
++namespace rhi = ::mh4n::gpu::rhi;
++
++namespace {
++
++constexpr const char* kLog = "HorizonMenu";
++
++struct Vertex {
++    float pos[2];  // the target's NDC
++    float uv[2];   // the pixel's place in the glyph, 0..8 across the quad (a filled quad: 0.5, 0.5)
++    u8 rows_a[4];  // the glyph's rows 0..3, bit 0 the leftmost pixel
++    u8 rows_b[4];  // rows 4..7
++    u8 color[4];
++};
++static_assert(sizeof(Vertex) == 28);
++
++constexpr u64 kRingSize = 256 * 1024;
++
++const char* const kVertexShader = R"(#version 450
++layout(location = 0) in vec2 in_pos;
++layout(location = 1) in vec2 in_uv;
++layout(location = 2) in uvec4 in_a;
++layout(location = 3) in uvec4 in_b;
++layout(location = 4) in uvec4 in_c;
++layout(location = 0) out vec2 v_uv;
++layout(location = 1) flat out uvec4 v_a;
++layout(location = 2) flat out uvec4 v_b;
++layout(location = 3) flat out uvec4 v_c;
++void main() {
++    gl_Position = vec4(in_pos, 0.0, 1.0);
++    v_uv = in_uv;
++    v_a = in_a;
++    v_b = in_b;
++    v_c = in_c;
++}
++)";
++
++const char* const kFragmentShader = R"(#version 450
++layout(location = 0) in vec2 v_uv;
++layout(location = 1) flat in uvec4 v_a;
++layout(location = 2) flat in uvec4 v_b;
++layout(location = 3) flat in uvec4 v_c;
++layout(location = 0) out vec4 out_color;
++void main() {
++    int x = clamp(int(floor(v_uv.x)), 0, 7);
++    int y = clamp(int(floor(v_uv.y)), 0, 7);
++    uint row = y < 4 ? v_a[y] : v_b[y - 4];
++    if (((row >> uint(x)) & 1u) == 0u) {
++        discard;
++    }
++    out_color = vec4(v_c) / 255.0;
++}
++)";
++
++void Fill(Vertex* out, const Box& box, u32 target_w, u32 target_h, const unsigned char* rows, bool glyph, Rgba color) {
++    const double w = target_w, h = target_h;
++    // two triangles: top-left, top-right, bottom-left, bottom-left... (0 1 2) (2 1 3)
++    static constexpr int kCorner[6] = {0, 1, 2, 2, 1, 3};
++    for (int i = 0; i < 6; ++i) {
++        const int c = kCorner[i];
++        const int sx = c & 1, sy = c >> 1;
++        Vertex& v = out[i];
++        v.pos[0] = static_cast<float>(2.0 * (box.x + sx * box.w) / w - 1.0);
++        v.pos[1] = static_cast<float>(2.0 * (box.y + sy * box.h) / h - 1.0);
++        v.uv[0] = glyph ? static_cast<float>(sx * 8) : 0.5f;
++        v.uv[1] = glyph ? static_cast<float>(sy * 8) : 0.5f;
++        for (int r = 0; r < 4; ++r) {
++            v.rows_a[r] = rows[r];
++            v.rows_b[r] = rows[4 + r];
++        }
++        v.color[0] = color.r, v.color[1] = color.g, v.color[2] = color.b, v.color[3] = color.a;
++    }
++}
++
++}  // namespace
++
++struct MenuLayer::State {
++    std::vector<u32> vertex_spirv;
++    std::vector<u32> fragment_spirv;
++    bool compiled = false;
++    bool failed = false;
++    std::map<rhi::Format, std::shared_ptr<rhi::Pipeline>> pipelines;
++    std::unique_ptr<rhi::Ring> ring;
++    std::vector<Vertex> scratch;
++};
++
++MenuLayer::MenuLayer(std::shared_ptr<rhi::Backend> backend) : backend_(std::move(backend)), state_(std::make_unique<State>()) {}
++
++MenuLayer::~MenuLayer() {
++    if (backend_ && (state_->ring || !state_->pipelines.empty())) {
++        backend_->WaitIdle();  // the last composition may still be on the GPU, reading the ring and using the pipeline
++    }
++}
++
++void MenuLayer::SetLines(std::vector<menu::Line> lines) {
++    std::lock_guard lock(mutex_);
++    lines_ = std::move(lines);
++}
++
++u64 MenuLayer::Draws() const {
++    std::lock_guard lock(mutex_);
++    return draws_;
++}
++
++void MenuLayer::Record(void* recorder, u32 target_width, u32 target_height) {
++    RecordFor(recorder, target_width, target_height, static_cast<u32>(rhi::Format::Rgba8Unorm));
++}
++
++void MenuLayer::RecordFor(void* recorder_ptr, u32 target_width, u32 target_height, u32 target_format) {
++    std::vector<menu::Line> lines;
++    {
++        std::lock_guard lock(mutex_);
++        lines = lines_;
++    }
++    State& s = *state_;
++    if (lines.empty() || s.failed || target_width == 0 || target_height == 0) {
++        return;
++    }
++    rhi::Recorder& recorder = *static_cast<rhi::Recorder*>(recorder_ptr);
++    const rhi::Format format = static_cast<rhi::Format>(target_format);
++
++    if (!s.compiled) {
++        std::string error;
++        if (!present::CompileGlsl(present::GlslStage::Vertex, kVertexShader, s.vertex_spirv, error) ||
++            !present::CompileGlsl(present::GlslStage::Fragment, kFragmentShader, s.fragment_spirv, error)) {
++            MH4N_LOG(Error, kLog, "the menu's shaders do not compile: {}", error);
++            s.failed = true;
++            return;
++        }
++        rhi::Result<std::unique_ptr<rhi::Ring>> ring = backend_->CreateRing(kRingSize, rhi::BufferUsage::Vertex, "menu vertices");
++        if (!ring.ok()) {
++            MH4N_LOG(Error, kLog, "the menu's vertex ring: {}", ring.error());
++            s.failed = true;
++            return;
++        }
++        s.ring = std::move(*ring);
++        s.compiled = true;
++    }
++    auto found = s.pipelines.find(format);
++    if (found == s.pipelines.end()) {
++        rhi::GraphicsPipelineDesc desc;
++        desc.vertex.spirv = s.vertex_spirv;
++        desc.fragment.spirv = s.fragment_spirv;
++        desc.vertex_layout.bindings = {{0, sizeof(Vertex), false}};
++        desc.vertex_layout.attributes = {
++            {0, 0, rhi::Format::Rg32Float, offsetof(Vertex, pos)},   {1, 0, rhi::Format::Rg32Float, offsetof(Vertex, uv)},
++            {2, 0, rhi::Format::Rgba8Uint, offsetof(Vertex, rows_a)}, {3, 0, rhi::Format::Rgba8Uint, offsetof(Vertex, rows_b)},
++            {4, 0, rhi::Format::Rgba8Uint, offsetof(Vertex, color)},
++        };
++        desc.topology = rhi::Topology::TriangleList;
++        desc.color_format = format;
++        // src * a + dst * (1 - a) on the colour; the target's alpha stays what it was
++        desc.state.blend_enabled = true;
++        desc.state.src_color = rhi::BlendFactor::SrcAlpha;
++        desc.state.dst_color = rhi::BlendFactor::OneMinusSrcAlpha;
++        desc.state.color_op = rhi::BlendOp::Add;
++        desc.state.src_alpha = rhi::BlendFactor::Zero;
++        desc.state.dst_alpha = rhi::BlendFactor::One;
++        desc.name = "menu";
++        rhi::Result<std::shared_ptr<rhi::Pipeline>> made = backend_->CreateGraphicsPipeline(desc);
++        if (!made.ok()) {
++            MH4N_LOG(Error, kLog, "the menu's pipeline for format {}: {}", static_cast<int>(format), made.error());
++            s.failed = true;
++            return;
++        }
++        found = s.pipelines.emplace(format, *made).first;
++    }
++
++    const Scene scene = BuildScene(lines, target_width, target_height);
++    static const unsigned char kSolid[8] = {0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF};
++    const std::size_t quads = 1 + scene.highlights.size() + scene.glyphs.size();
++    std::size_t capacity = static_cast<std::size_t>(kRingSize / (6 * sizeof(Vertex)));
++    s.scratch.assign(std::min(quads, capacity) * 6, Vertex{});
++    std::size_t n = 0;
++    auto add = [&](const Box& box, const unsigned char* rows, bool glyph, Rgba color) {
++        if (n < s.scratch.size() / 6) {
++            Fill(&s.scratch[n * 6], box, target_width, target_height, rows, glyph, color);
++            ++n;
++        }
++    };
++    add(scene.panel, kSolid, false, scene.panel_color);
++    for (const Box& box : scene.highlights) add(box, kSolid, false, scene.highlight_color);
++    for (const GlyphDraw& g : scene.glyphs) {
++        add({g.x, g.y, 8 * scene.scale, 8 * scene.scale}, font8x8::Glyph(g.code_point), true, g.color);
++    }
++    const std::size_t bytes = n * 6 * sizeof(Vertex);
++    rhi::Result<rhi::RingAllocation> allocation = s.ring->Map(bytes, 16);
++    if (!allocation.ok()) {
++        MH4N_LOG(Error, kLog, "the menu's vertex ring: {}", allocation.error());
++        return;
++    }
++    std::memcpy(allocation->data.data(), s.scratch.data(), bytes);
++    if (!s.ring->Commit(bytes).ok()) {
++        MH4N_LOG(Error, kLog, "the menu's vertex ring cannot commit");
++        return;
++    }
++    recorder.SetPipeline(*found->second);
++    const rhi::VertexBufferBinding binding{s.ring->GetBuffer().get(), allocation->offset};
++    recorder.SetVertexBuffers(0, std::span<const rhi::VertexBufferBinding>(&binding, 1));
++    rhi::Viewport viewport;
++    viewport.width = static_cast<float>(target_width);
++    viewport.height = static_cast<float>(target_height);
++    recorder.SetViewport(viewport);
++    recorder.SetScissor(rhi::Rect{0, 0, target_width, target_height});
++    recorder.Draw(static_cast<u32>(n * 6));
++    std::lock_guard lock(mutex_);
++    ++draws_;
++}
++
++}  // namespace mh4n::horizon_menu
+--- /dev/null
++++ b/native/src/horizon_menu/menu_controller.h
+@@ -0,0 +1,75 @@
++// (MH4 Genesis S7-06t, 0097; ADR-007) The in-game menu's glue: the model (mh4n/menu_model.h), the layer that draws it (menu_layer.h), the game's clock,
++// the gate in front of the game's controls (mh4n/menu_state.h) and the settings file (mh4n/settings.h).
++//
++//   open  (L3):   the gate hides the controls, the game's clock stops (GameClock::Pause: no frames, no sound), the layer goes to the presenter's
++//                 SetUiLayer and the presenter redraws the last picture with the menu over it;
++//   keys:         the pad thread (menu_pad.cpp, Horizon) feeds Press with the edges and repeats of the buttons; every change redraws;
++//   Guardar:      Settings written in place to the file (fopen "wb"), the menu stays open and says so;
++//   Guardar y reiniciar: the same, then the run ends at the scheduler's next game frame (ExitRequested, which the entry turns into
++//                 envSetNextLoad) after the clock runs again; the entry reads RestartRequested;
++//   close (B, L3, Cancelar): the layer goes away, the gate keeps hiding what is still held until it is let go, the clock runs again.
++// Nothing of this exists in the run until the menu is opened: the layer is given to the presenter only while it is open.
++//
++// Options of the program, all optional: MH4N_MENU=0 (environment) leaves the menu out of the run; MH4N_MENU_SHOW=1 opens it at the start without
++// stopping the game (a PC aid: a run with --display --display-dump shows the menu in the dumps); MH4N_MENU_FILE=<path> reads and writes another
++// settings file than switch/mh4g/native/settings.ini (a PC aid).
++#pragma once
++
++#include <memory>
++#include <mutex>
++#include <string>
++
++#include "gpu/backend/rhi.h"
++#include "horizon_menu/menu_layer.h"
++#include "mh4n/menu_model.h"
++#include "mh4n/runtime.h"
++#include "mh4n/settings.h"
++#include "swapchain/presenter.h"
++
++namespace mh4n::horizon_menu {
++
++class Controller {
++public:
++    struct Options {
++        settings::Settings running;  // what runs now
++        settings::Settings saved;    // what the file says
++        bool can_restart = false;
++        bool pause_game = true;
++        std::string file;            // the settings file
++    };
++    Controller(Runtime& runtime, swapchain::Presenter& presenter, std::shared_ptr<gpu::rhi::Backend> backend, Options options);
++    ~Controller();
++    Controller(const Controller&) = delete;
++    Controller& operator=(const Controller&) = delete;
++
++    bool IsOpen() const;
++    void Open();
++    void Close();
++    // The buttons pressed since the last call (menu::Button bits). Any thread. Closed: only L3 does something (it opens the menu).
++    void Press(u32 pressed);
++    // The run is over: the layer goes away and the clock is left alone. Before the presenter is stopped.
++    void Shutdown();
++
++private:
++    void OpenLocked();
++    void CloseLocked();
++    void Refresh();
++    void Save(bool restart);
++
++    Runtime& runtime_;
++    swapchain::Presenter& presenter_;
++    std::shared_ptr<gpu::rhi::Backend> backend_;
++    Options options_;
++    std::unique_ptr<MenuLayer> layer_;
++    mutable std::mutex mutex_;
++    menu::Menu menu_;
++    bool open_ = false;
++    bool we_paused_ = false;
++    bool dead_ = false;
++};
++
++// Reads the settings file and the program's options, makes the controller, and (Horizon) starts the pad thread. Called by the display module
++// once the presenter exists, at the end of its boot step, so that this module's finisher runs before the presenter is stopped.
++void Install(Runtime& runtime, swapchain::Presenter& presenter, std::shared_ptr<gpu::rhi::Backend> backend);
++
++}  // namespace mh4n::horizon_menu
+--- /dev/null
++++ b/native/src/horizon_menu/menu_controller.cpp
+@@ -0,0 +1,220 @@
++// (MH4 Genesis S7-06t, 0097) See menu_controller.h. Written for this port.
++#include "horizon_menu/menu_controller.h"
++
++#include <cstdio>
++#include <cstdlib>
++#include <cstring>
++#include <fstream>
++#include <optional>
++#include <sstream>
++
++#include "horizon_menu/menu_pad.h"
++#include "mh4n/log.h"
++#include "mh4n/menu_state.h"
++#include "mh4n/registry.h"
++
++namespace mh4n::horizon_menu {
++
++namespace {
++
++constexpr const char* kLog = "HorizonMenu";
++
++// In place (the SD card's files are overwritten, never renamed over: the rule of every file of this port that the console keeps).
++bool WriteFile(const std::string& path, const std::string& text) {
++    std::FILE* file = std::fopen(path.c_str(), "wb");
++    if (file == nullptr) {
++        return false;
++    }
++    const bool wrote = std::fwrite(text.data(), 1, text.size(), file) == text.size();
++    return std::fclose(file) == 0 && wrote;
++}
++
++bool ReadFile(const std::string& path, std::string* text) {
++    std::ifstream in(path, std::ios::binary);
++    if (!in) {
++        return false;
++    }
++    std::ostringstream all;
++    all << in.rdbuf();
++    *text = all.str();
++    return true;
++}
++
++bool EnvIs(const char* name, const char* value) {
++    const char* v = std::getenv(name);
++    return v != nullptr && std::strcmp(v, value) == 0;
++}
++
++}  // namespace
++
++Controller::Controller(Runtime& runtime, swapchain::Presenter& presenter, std::shared_ptr<gpu::rhi::Backend> backend, Options options)
++    : runtime_(runtime),
++      presenter_(presenter),
++      backend_(std::move(backend)),
++      options_(std::move(options)),
++      layer_(std::make_unique<MenuLayer>(backend_)),
++      menu_(options_.running, options_.saved, options_.can_restart) {}
++
++Controller::~Controller() {
++    Shutdown();
++}
++
++bool Controller::IsOpen() const {
++    std::lock_guard lock(mutex_);
++    return open_;
++}
++
++void Controller::Refresh() {
++    layer_->SetLines(menu_.Lines());
++    presenter_.RequestRedraw();
++}
++
++void Controller::OpenLocked() {
++    if (open_ || dead_) {
++        return;
++    }
++    menu_.Reset();
++    menu::Gate().Opened();  // first: from here the game's next reading is empty
++    if (options_.pause_game && !runtime_.Clock().Paused()) {
++        runtime_.Clock().Pause();
++        we_paused_ = true;
++    }
++    open_ = true;
++    layer_->SetLines(menu_.Lines());
++    presenter_.SetUiLayer(layer_.get());
++    presenter_.RequestRedraw();
++    MH4N_LOG(Info, kLog, "menu open{}", we_paused_ ? " (the game is paused)" : "");
++}
++
++void Controller::CloseLocked() {
++    if (!open_) {
++        return;
++    }
++    presenter_.SetUiLayer(nullptr);  // waits for a composition in progress: after it the layer is not called again
++    layer_->SetLines({});
++    menu::Gate().Closed();  // what is still held stays hidden from the game until it is let go
++    if (we_paused_) {
++        runtime_.Clock().Resume();
++        we_paused_ = false;
++    }
++    open_ = false;
++    presenter_.RequestRedraw();  // the last picture again, without the menu
++    MH4N_LOG(Info, kLog, "menu closed");
++}
++
++void Controller::Open() {
++    std::lock_guard lock(mutex_);
++    OpenLocked();
++}
++
++void Controller::Close() {
++    std::lock_guard lock(mutex_);
++    CloseLocked();
++}
++
++void Controller::Save(bool restart) {
++    const bool ok = WriteFile(options_.file, settings::Serialize(menu_.Pending()));
++    MH4N_LOG(Info, kLog, "settings {} {}: {}", options_.file, ok ? "written" : "NOT written", settings::Serialize(menu_.Pending()).size());
++    menu_.NoteSaved(ok, ok && restart);
++    if (ok && restart) {
++        menu::RestartRequested().store(true);
++        menu::ExitRequested().store(true);
++        // the game must run again to reach the frame where the exit is carried out; the menu stays up and the gate shut until the process ends
++        if (we_paused_) {
++            runtime_.Clock().Resume();
++            we_paused_ = false;
++        }
++    }
++}
++
++void Controller::Press(u32 pressed) {
++    std::lock_guard lock(mutex_);
++    if (dead_) {
++        return;
++    }
++    if (!open_) {
++        if ((pressed & menu::kToggle) != 0) {
++            OpenLocked();
++        }
++        return;
++    }
++    if (menu::ExitRequested().load()) {
++        return;  // restarting: nothing else to choose
++    }
++    switch (menu_.Press(pressed)) {
++    case menu::Action::Close:
++        CloseLocked();
++        return;
++    case menu::Action::Save:
++        Save(false);
++        break;
++    case menu::Action::SaveAndRestart:
++        Save(true);
++        break;
++    case menu::Action::None:
++        break;
++    }
++    Refresh();
++}
++
++void Controller::Shutdown() {
++    std::lock_guard lock(mutex_);
++    if (dead_) {
++        return;
++    }
++    dead_ = true;
++    if (open_) {
++        presenter_.SetUiLayer(nullptr);
++        open_ = false;
++        if (we_paused_) {
++            runtime_.Clock().Resume();
++            we_paused_ = false;
++        }
++    }
++    layer_.reset();  // (waits for the device: the last composition may still be reading its ring)
++}
++
++void Install(Runtime& runtime, swapchain::Presenter& presenter, std::shared_ptr<gpu::rhi::Backend> backend) {
++    if (EnvIs("MH4N_MENU", "0")) {
++        MH4N_LOG(Info, kLog, "the menu is left out (MH4N_MENU=0)");
++        return;
++    }
++    const char* file_override = std::getenv("MH4N_MENU_FILE");
++    Controller::Options options;
++    options.file = file_override != nullptr && *file_override != '\0' ? file_override : settings::kFile;
++    std::string text;
++    const bool found = ReadFile(options.file, &text);
++    options.saved = settings::Parse(text);
++    // What runs is what the renderer was given: --scale (on Horizon the entry always gives one: the file's or the command line's; with none the
++    // renderer runs at 1x) and the variables (the entry set the file's own with setenv(..., 0), and ToArguments sets only what differs from the
++    // defaults), over the renderer's defaults. The file is what will run NEXT time, not what runs now.
++    const std::optional<std::string> scale = runtime.GetOptions().Get("--scale");
++    options.running = settings::Effective(settings::Settings{}, {"--scale", scale ? *scale : "1"}, std::getenv("MH4N_FSR"),
++                                          std::getenv("MH4N_FSR_SHARPNESS"), std::getenv("MH4N_AA"));
++    options.can_restart = menu::RestartAvailable().load();
++    const bool show = EnvIs("MH4N_MENU_SHOW", "1");
++    options.pause_game = !show;
++    MH4N_LOG(Info, kLog, "menu ready (L3 opens it): settings file {} {}, restart {}", options.file, found ? "found" : "not found",
++             options.can_restart ? "available" : "not available");
++
++    auto controller = std::make_shared<Controller>(runtime, presenter, std::move(backend), std::move(options));
++    runtime.OnFrame([&runtime](u32, u64) {
++        if (menu::ExitRequested().load()) {
++            runtime.RequestExit(0, "menu: save and restart");  // on the scheduler's thread, as the quit combo's
++        }
++    });
++#if defined(__SWITCH__)
++    auto stop_pad = std::make_shared<std::function<void()>>(StartPadThread(*controller));
++    runtime.OnFinish([controller, stop_pad] {
++        (*stop_pad)();
++        controller->Shutdown();
++    });
++#else
++    runtime.OnFinish([controller] { controller->Shutdown(); });
++#endif
++    if (show) {
++        controller->Open();
++    }
++}
++
++}  // namespace mh4n::horizon_menu
+--- /dev/null
++++ b/native/src/horizon_menu/menu_pad.h
+@@ -0,0 +1,20 @@
++// (MH4 Genesis S7-06t, 0097) The menu's own reading of the console's pad (Horizon only). The game's input source reads the pad once for each game
++// frame, and no frames pass while the menu has the game paused, so the menu reads it by itself: its own PadState on a thread of its own, about
++// every 16 ms, which maps the console's buttons to the menu's, turns them into edges and repeats (menu::Repeater) and calls Controller::Press.
++// L3 (the left stick pressed) is the menu's button; it is not one of the 3DS's.
++#pragma once
++
++#if defined(__SWITCH__)
++
++#include <functional>
++
++#include "horizon_menu/menu_controller.h"
++
++namespace mh4n::horizon_menu {
++
++// Starts the thread; the returned function stops it and joins it.
++std::function<void()> StartPadThread(Controller& controller);
++
++}  // namespace mh4n::horizon_menu
++
++#endif
+--- /dev/null
++++ b/native/src/horizon_menu/menu_pad.cpp
+@@ -0,0 +1,63 @@
++// (MH4 Genesis S7-06t, 0097) See menu_pad.h. Horizon only (libnx).
++#if defined(__SWITCH__)
++
++#include <switch.h>
++
++#include <atomic>
++#include <chrono>
++#include <memory>
++#include <thread>
++
++#include "horizon_menu/menu_pad.h"
++#include "mh4n/host_thread_name.h"
++#include "mh4n/menu_model.h"
++
++namespace mh4n::horizon_menu {
++
++namespace {
++
++// The console's buttons held (the d-pad and the left stick's four directions, A, B, and L3) as the menu's.
++u32 MenuButtons(u64 held) {
++    u32 out = 0;
++    if ((held & (HidNpadButton_Up | HidNpadButton_StickLUp)) != 0) out |= menu::kUp;
++    if ((held & (HidNpadButton_Down | HidNpadButton_StickLDown)) != 0) out |= menu::kDown;
++    if ((held & (HidNpadButton_Left | HidNpadButton_StickLLeft)) != 0) out |= menu::kLeft;
++    if ((held & (HidNpadButton_Right | HidNpadButton_StickLRight)) != 0) out |= menu::kRight;
++    if ((held & HidNpadButton_A) != 0) out |= menu::kAccept;
++    if ((held & HidNpadButton_B) != 0) out |= menu::kBack;
++    if ((held & HidNpadButton_StickL) != 0) out |= menu::kToggle;
++    return out;
++}
++
++}  // namespace
++
++std::function<void()> StartPadThread(Controller& controller) {
++    auto stop = std::make_shared<std::atomic<bool>>(false);
++    auto thread = std::make_shared<std::thread>([&controller, stop] {
++        SetHostThreadName("mh4n-menu");  // (the entry's namer moves a named thread off the scheduler's core)
++        padConfigureInput(1, HidNpadStyleSet_NpadStandard);
++        PadState pad;
++        padInitializeDefault(&pad);
++        menu::Repeater repeater;
++        const auto start = std::chrono::steady_clock::now();
++        while (!stop->load()) {
++            padUpdate(&pad);
++            const u64 now_ms = static_cast<u64>(std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - start).count());
++            const u32 pressed = repeater.Update(MenuButtons(padGetButtons(&pad)), now_ms);
++            if (pressed != 0) {
++                controller.Press(pressed);
++            }
++            std::this_thread::sleep_for(std::chrono::milliseconds(16));
++        }
++    });
++    return [stop, thread] {
++        stop->store(true);
++        if (thread->joinable()) {
++            thread->join();
++        }
++    };
++}
++
++}  // namespace mh4n::horizon_menu
++
++#endif
+--- a/native/src/present/compositor.cpp
++++ b/native/src/present/compositor.cpp
+@@ -460,7 +460,7 @@
+         whole.height = static_cast<float>(target_h);
+         recorder.SetViewport(whole);
+         recorder.SetScissor(rhi::Rect{0, 0, target_w, target_h});
+-        options.ui->Record(&recorder, target_w, target_h);
++        options.ui->RecordFor(&recorder, target_w, target_h, static_cast<u32>(target.GetFormat()));
+     }
+     return result;
+ }
+--- a/native/src/horizon_display/horizon_display.cpp
++++ b/native/src/horizon_display/horizon_display.cpp
+@@ -69,6 +69,7 @@
+ #include "screen_layout/layout_slot.h"
+ #include "screen_layout/screen_layout.h"
+ #include "swapchain/presenter.h"
++#include "horizon_menu/menu_controller.h"
+ 
+ namespace mh4n::gpu::native {
+ long AvailableMemoryKb();  // process_memory.cpp: on Horizon newlib's heap minus what is allocated
+@@ -536,6 +537,8 @@
+         present::SetSharedBackend({});
+         state.backend.reset();  // (the renderer still holds its own reference until the GPU is destroyed)
+     });
++    // (MH4 Genesis S7-06t, 0097; ADR-007) the in-game menu, opened with L3. Last, so that its finisher (reverse order) runs before the one above stops the presenter.
++    horizon_menu::Install(rt, *s.presenter, s.backend);
+ }
+ 
+ MH4N_REGISTER(BootStep, "horizon_display.backend", BootStep{Phase::Devices, MakeBackend});
+--- a/native/src/horizon_display/CMakeLists.txt
++++ b/native/src/horizon_display/CMakeLists.txt
+@@ -21,6 +21,7 @@
+         mh4n_gpu_backend_sync
+         mh4n_gpu_native
+         mh4n_platform
++        mh4n_horizon_menu
+     THIRD_PARTY
+         mh4n_fmt
+ )
+--- a/native/src/horizon_devices/horizon_input.cpp
++++ b/native/src/horizon_devices/horizon_input.cpp
+@@ -35,6 +35,7 @@
+ #include "horizon_devices/layout_touch.h"
+ #include "mh4n/host.h"
+ #include "mh4n/log.h"
++#include "mh4n/menu_state.h"
+ #include "mh4n/options.h"
+ #include "mh4n/registry.h"
+ #include "mh4n/runtime.h"
+@@ -123,14 +124,23 @@
+         const HidAnalogStickState left = padGetStickPos(&pad_, 0);
+         const HidAnalogStickState right = padGetStickPos(&pad_, 1);
+         HidTouchScreenState touch{};
+-        const bool touching = hidGetTouchScreenStates(&touch, 1) != 0 && touch.count > 0;
++        bool touching = hidGetTouchScreenStates(&touch, 1) != 0 && touch.count > 0;
++
++        // (MH4 Genesis S7-06t, 0097; ADR-007) the in-game menu has the controls while it is open, and after it closes what is still down stays
++        // hidden until it is let go (mh4n/menu_state.h). The sticks are looked at before the dead zone: a stick moved out of the centre is "held".
++        const bool anything_held = (held_ & 0xFFFFull) != 0 || std::abs(left.x) > 8000 || std::abs(left.y) > 8000 || std::abs(right.x) > 8000 ||
++                                   std::abs(right.y) > 8000 || touching;
++        const bool hidden = menu::Gate().Hides(anything_held);
++        if (hidden) {
++            touching = false;
++        }
+ 
+         live_ = InputState{};
+-        live_.buttons = MapButtons(held_);
+-        live_.zl = Zl(held_);
+-        live_.zr = Zr(held_);
+-        const Stick circle = MapStick(left.x, left.y);
+-        const Stick cstick = MapStick(right.x, right.y);
++        live_.buttons = hidden ? 0u : MapButtons(held_);
++        live_.zl = !hidden && Zl(held_);
++        live_.zr = !hidden && Zr(held_);
++        const Stick circle = hidden ? Stick{} : MapStick(left.x, left.y);
++        const Stick cstick = hidden ? Stick{} : MapStick(right.x, right.y);
+         live_.circle_x = circle.x;
+         live_.circle_y = circle.y;
+         live_.cstick_x = cstick.x;
+--- a/native/runner/switch_entry.cpp
++++ b/native/runner/switch_entry.cpp
+@@ -63,6 +63,7 @@
+ #include <cstdio>
+ #include <cstdlib>
+ #include <cstring>
++#include <deque>
+ #include <filesystem>
+ #include <mutex>
+ #include <string>
+@@ -76,6 +77,8 @@
+ #include "mh4n/widescreen_default.h"
+ #include "mh4n/host_thread_name.h"
+ #include "mh4n/pipeline_fallback_default.h"
++#include "mh4n/menu_state.h"
++#include "mh4n/settings.h"
+ 
+ // S7-04: libnx gives a thread made without a stack size 128 KiB (__syscall_thread_create), and every std::thread is made so
+ // (libstdc++ passes no attributes). Linux gives 8 MiB and Android about 1 MiB, and the code here was written for them: glslang's
+@@ -356,6 +359,26 @@
+ }
+ 
+ 
++// (MH4 Genesis S7-06t, 0097) A small text file whole, false when it cannot be opened; and whether a path is a folder.
++bool ReadTextFile(const char* path, std::string& out) {
++    std::FILE* file = std::fopen(path, "rb");
++    if (file == nullptr) {
++        return false;
++    }
++    char chunk[1024];
++    std::size_t got = 0;
++    while ((got = std::fread(chunk, 1, sizeof chunk, file)) > 0 && out.size() < (1u << 16)) {
++        out.append(chunk, got);
++    }
++    std::fclose(file);
++    return true;
++}
++
++bool IsDirectory(const char* path) {
++    struct stat info;
++    return ::stat(path, &info) == 0 && S_ISDIR(info.st_mode);
++}
++
+ // The credits that section 7 of 4u-native's ADDITIONAL-TERMS (a: attribution, b: origin) asks for when the program starts. They
+ // go over stdout and run.txt, like every line of the entry. This is a modified version of khorne-hub's work: it says so, it does not
+ // call itself by the original's name, and it names the author and the official page. Keep these lines as they are
+@@ -376,6 +399,7 @@
+ #if defined(MH4N_NXVK)
+     ::setenv("NVK_I_WANT_A_BROKEN_VULKAN_DRIVER", "1", 1);  // NVK refuses to make a device without it (NXVK's smoke programs do the same)
+ #endif
++    const std::vector<std::string> original_argv(argv, argv + argc);  // (for the restart from the menu: 0097)
+     ::chdir("sdmc:/");
+     MakeDirs(kLogDir);
+     g_run_log = std::fopen(kRunLog, "w");
+@@ -449,10 +473,58 @@
+         }
+         args.push_back(argv[i]);
+     }
+-    if (args.size() < 2) {
+-        Say("mh4n-switch: no arguments: send the runner's command line with nxlink --args \"PROGRAM --code static ...\"\n");
+-        std::fflush(stdout);
+-        return 2;
++    // (MH4 Genesis S7-06t, 0097; ADR-007) The settings of the in-game menu (switch/mh4g/native/settings.ini) and the default command line.
++    //   - Opened with no arguments (from the Switch's own menu: no nxlink), the program starts with settings::DefaultCommandLine: the game with the
++    //     console's devices and layout, no test option. The variables it sets use setenv(..., 0): an `--env` of the same name wins.
++    //   - The file's options (--scale N) go BEFORE the command line's, where the runner's parser keeps the last value: the command line wins; the file's
++    //     variables (MH4N_FSR=0, MH4N_AA=0, MH4N_FSR_SHARPNESS, only what differs from the defaults) are set with setenv(..., 0) after every `--env`.
++    //   - One line says what runs: "mh4n-switch: settings: ...".
++    std::string settings_text;
++    const bool settings_found = ReadTextFile(mh4n::settings::kFile, settings_text);
++    const mh4n::settings::Settings file_settings = mh4n::settings::Parse(settings_text);
++    static std::deque<std::string> owned;  // (the strings that args points to and that are not argv's)
++    const auto own = [](const std::string& text) -> char* {
++        owned.push_back(text);
++        return owned.back().data();
++    };
++    const bool default_mode = args.size() < 2;
++    if (default_mode) {
++        const mh4n::settings::Arguments given = mh4n::settings::DefaultCommandLine(IsDirectory(mh4n::settings::kDefaultHdpackFolder));
++        for (const std::string& a : given.args) {
++            args.push_back(own(a));
++        }
++        for (const mh4n::settings::EnvVar& e : given.env) {
++            ::setenv(e.name.c_str(), e.value.c_str(), 0);
++        }
++        Say("mh4n-switch: no arguments: the default command line (the game, the console's devices, layout single; --env and the settings file still apply)\n");
++        if (!IsDirectory(mh4n::settings::kDefaultUserFolder) && IsDirectory(mh4n::settings::kDefaultUserSeedFolder)) {
++            std::error_code ec;
++            const bool ok = CopyTree(mh4n::settings::kDefaultUserSeedFolder, mh4n::settings::kDefaultUserFolder, ec);
++            Say("mh4n-switch: the user folder %s did not exist: copied from %s: %s\n", mh4n::settings::kDefaultUserFolder,
++                        mh4n::settings::kDefaultUserSeedFolder, ok ? "ok" : "FAILED");
++        }
++    }
++    std::vector<std::string> command_line;  // what the user (or the default) gave, without the file's options
++    for (std::size_t i = 1; i < args.size(); ++i) {
++        command_line.push_back(args[i]);
++    }
++    {
++        const mh4n::settings::Arguments from_file = mh4n::settings::ToArguments(file_settings);
++        std::vector<char*> merged;
++        merged.push_back(args[0]);
++        for (const std::string& a : from_file.args) {
++            merged.push_back(own(a));
++        }
++        merged.insert(merged.end(), args.begin() + 1, args.end());
++        args = merged;
++        for (const mh4n::settings::EnvVar& e : from_file.env) {
++            ::setenv(e.name.c_str(), e.value.c_str(), 0);
++        }
++        const mh4n::settings::Settings effective = mh4n::settings::Effective(file_settings, command_line, std::getenv("MH4N_FSR"),
++                                                                             std::getenv("MH4N_FSR_SHARPNESS"), std::getenv("MH4N_AA"));
++        Say("%s\n", mh4n::settings::DescribeEffective(effective, settings_found).c_str());
++        mh4n::menu::RestartAvailable().store(envHasNextLoad());
++        Say("mh4n-switch: restart from the menu: %s\n", envHasNextLoad() ? "available (envSetNextLoad)" : "NOT available (the menu says to open the game again)");
+     }
+     {
+         // S7-06f (0084): after every --env (the user's choice wins) and before the runtime installs the hooks, which read these once
+@@ -553,6 +625,22 @@
+         Say("mh4n-switch: wall %.1f ms (thread tick count unavailable)\n", wall_ms);
+     }
+     Say("mh4n-switch: arena backing returned: %s\n", mh4n_horizon_arena_shutdown() ? "yes" : "NO");
++    if (mh4n::menu::RestartRequested().load() && status == 0) {
++        // (MH4 Genesis S7-06t, 0097) "Guardar y reiniciar": the same NRO again with the arguments it was given, minus the options that must run once
++        // (`--fresh-user`); with none (the default command line) it starts the same way again. The file is read again at the start.
++        std::vector<std::string> next = mh4n::settings::RestartArguments(original_argv);
++        if (default_mode) {
++            next.resize(next.empty() ? 0 : 1);
++        }
++        if (next.empty() || !envHasNextLoad()) {
++            Say("mh4n-switch: restart asked but the console cannot start the program again: open it again by hand\n");
++        } else {
++            const std::string line = mh4n::settings::NextLoadString(next);
++            const Result rc = envSetNextLoad(next[0].c_str(), line.c_str());
++            Say("mh4n-switch: restart: envSetNextLoad(%s, %s): %s (0x%x)\n", next[0].c_str(), line.c_str(), R_SUCCEEDED(rc) ? "ok" : "FAILED",
++                        static_cast<unsigned>(rc));
++        }
++    }
+     Say("EXIT status=%d\n", status);
+     return status;  // close_socket: flush, socketExit (as every early return above)
+ }
+--- a/native/runner/CMakeLists.txt
++++ b/native/runner/CMakeLists.txt
+@@ -34,6 +34,8 @@
+             gpu_native gpu_pipeline gpu_fragment gpu_shader gpu_texture gpu_vertex gpu_cpuvertex gpu_fbops
+             gpu_backend_readback gpu_backend_shared gpu_backend_state gpu_backend_sync gpu_backend_targets
+             hdpack present swapchain horizon_display)
++        # (S7-06t, 0097) the in-game menu; appended apart from the list above, which a build directory keeps in its cache
++        list(APPEND MH4N_SWITCH_RUNNER_MODULES horizon_menu)
+         set(mh4n_renderer_third_party mh4n_rhi_plume mh4n_glslang mh4n_basisu mh4n_hdpack_bc7enc)  # (plume is a library of the tree, not a module: the headless NROs never needed it)
+         # The archives and the order are Dekopon's (externals/CMakeLists.txt), as in tools/vkprobe (0023).
+         set(nxvk_support
+--- /dev/null
++++ b/native/tests/settings_test.cpp
+@@ -0,0 +1,235 @@
++// mh4n/settings.h: the file of the in-game menu (switch/mh4g/native/settings.ini), what it turns into, and who wins when the command line
++// and the file disagree (MH4 Genesis S7-06t, 0097; ADR-007). Pure functions; synthetic data only.
++#include <doctest/doctest.h>
++
++#include <string>
++#include <vector>
++
++#include "mh4n/settings.h"
++
++using namespace mh4n::settings;
++using mh4n::u32;
++
++namespace {
++bool HasEnv(const Arguments& a, const std::string& name, const std::string& value) {
++    for (const EnvVar& e : a.env) {
++        if (e.name == name && e.value == value) return true;
++    }
++    return false;
++}
++bool HasEnvName(const Arguments& a, const std::string& name) {
++    for (const EnvVar& e : a.env) {
++        if (e.name == name) return true;
++    }
++    return false;
++}
++}  // namespace
++
++TEST_CASE("settings: the defaults are 2x, FSR on at 0.8, edge smoothing on") {
++    const Settings s;
++    CHECK(s.scale == 2);
++    CHECK(s.fsr);
++    CHECK(s.sharpness == doctest::Approx(0.8f));
++    CHECK(s.aa);
++}
++
++TEST_CASE("settings: Parse reads key=value lines") {
++    const Settings s = Parse("scale=3\nfsr=off\nfsr_sharpness=0.5\naa=no\n");
++    CHECK(s.scale == 3);
++    CHECK_FALSE(s.fsr);
++    CHECK(s.sharpness == doctest::Approx(0.5f));
++    CHECK_FALSE(s.aa);
++}
++
++TEST_CASE("settings: Parse is tolerant: unknown keys, bad lines, comments, blanks and CRLF are ignored") {
++    const Settings s = Parse("# a comment\r\n; another\r\n\r\nwhat=ever\r\nnot a pair\r\n  scale = 3  \r\n=\r\nfsr=maybe\r\naa=\r\n");
++    CHECK(s.scale == 3);
++    CHECK(s.fsr);  // "maybe" is not a word: the default stays
++    CHECK(s.aa);   // empty: the default stays
++    CHECK(Parse("").scale == 2);
++    CHECK(Parse("\xff\xfe\x01garbage").scale == 2);
++}
++
++TEST_CASE("settings: Parse clamps the scale to 2..3 and ignores what is not a number") {
++    CHECK(Parse("scale=1").scale == 2);
++    CHECK(Parse("scale=0").scale == 2);
++    CHECK(Parse("scale=7").scale == 3);
++    CHECK(Parse("scale=99999999999999999999").scale == 3);
++    CHECK(Parse("scale=-4").scale == 2);
++    CHECK(Parse("scale=three").scale == 2);
++    CHECK(Parse("scale=3x").scale == 2);
++}
++
++TEST_CASE("settings: Parse clamps the sharpness to 0..1 and keeps it on the menu's steps of 0.1") {
++    CHECK(Parse("fsr_sharpness=2").sharpness == doctest::Approx(1.0f));
++    CHECK(Parse("fsr_sharpness=-1").sharpness == doctest::Approx(0.0f));
++    CHECK(Parse("fsr_sharpness=0.85").sharpness == doctest::Approx(0.9f));
++    CHECK(Parse("fsr_sharpness=0.04").sharpness == doctest::Approx(0.0f));
++    CHECK(Parse("fsr_sharpness=nan").sharpness == doctest::Approx(0.8f));
++    CHECK(Parse("fsr_sharpness=abc").sharpness == doctest::Approx(0.8f));
++}
++
++TEST_CASE("settings: the words for on and off") {
++    for (const char* on : {"on", "1", "yes", "true", "ON", "Si"}) {
++        CHECK(Parse(std::string("fsr=off\nfsr=") + on + "\n").fsr);
++    }
++    for (const char* off : {"off", "0", "no", "false", "OFF", "No"}) {
++        CHECK_FALSE(Parse(std::string("fsr=") + off + "\n").fsr);
++    }
++}
++
++TEST_CASE("settings: the last line of a key wins") {
++    CHECK(Parse("scale=3\nscale=2\n").scale == 2);
++}
++
++TEST_CASE("settings: Serialize then Parse gives the same settings, and the file is plain ASCII with LF") {
++    for (u32 scale : {2u, 3u}) {
++        for (bool fsr : {false, true}) {
++            for (bool aa : {false, true}) {
++                for (int tenths = 0; tenths <= 10; ++tenths) {
++                    Settings s;
++                    s.scale = scale;
++                    s.fsr = fsr;
++                    s.aa = aa;
++                    s.sharpness = static_cast<float>(tenths) / 10.0f;
++                    const std::string text = Serialize(s);
++                    CHECK(Parse(text) == s);
++                    for (const char c : text) {
++                        CHECK(((c >= 0x20 && c < 0x7f) || c == '\n'));
++                    }
++                    CHECK(text.find('\r') == std::string::npos);
++                }
++            }
++        }
++    }
++    CHECK(Serialize(Settings{}).find("scale=2\n") != std::string::npos);
++}
++
++TEST_CASE("settings: ToArguments gives --scale N and sets a variable only for what is off or not the default") {
++    Settings s;
++    Arguments a = ToArguments(s);
++    CHECK(a.args == std::vector<std::string>{"--scale", "2"});
++    CHECK(a.env.empty());
++
++    s.scale = 3;
++    s.fsr = false;
++    s.aa = false;
++    a = ToArguments(s);
++    CHECK(a.args == std::vector<std::string>{"--scale", "3"});
++    CHECK(HasEnv(a, "MH4N_FSR", "0"));
++    CHECK(HasEnv(a, "MH4N_AA", "0"));
++    CHECK_FALSE(HasEnvName(a, "MH4N_FSR_SHARPNESS"));  // FSR is off: its sharpness means nothing
++
++    s.fsr = true;
++    s.aa = true;
++    s.sharpness = 0.5f;
++    a = ToArguments(s);
++    CHECK(a.env.size() == 1);
++    CHECK(HasEnv(a, "MH4N_FSR_SHARPNESS", "0.5"));
++
++    s.sharpness = 0.0f;
++    CHECK(HasEnv(ToArguments(s), "MH4N_FSR_SHARPNESS", "0.0"));
++    s.sharpness = 0.8f;
++    CHECK(ToArguments(s).env.empty());
++}
++
++TEST_CASE("settings: MergeArguments puts the file's options before the command line's, so the last value (the command line's) wins") {
++    const std::vector<std::string> merged = MergeArguments("prog.nro", {"--scale", "3"}, {"game", "--scale", "2", "--code", "static"});
++    CHECK(merged == std::vector<std::string>{"prog.nro", "--scale", "3", "game", "--scale", "2", "--code", "static"});
++    CHECK(MergeArguments("p", {}, {}) == std::vector<std::string>{"p"});
++}
++
++TEST_CASE("settings: Effective takes the command line over the file, and the environment over the file") {
++    Settings file;
++    file.scale = 3;
++    file.fsr = false;
++    file.aa = false;
++    file.sharpness = 0.4f;
++
++    SUBCASE("nothing given: the file") {
++        const Settings e = Effective(file, {"game", "--code", "static"}, nullptr, nullptr, nullptr);
++        CHECK(e == file);
++    }
++    SUBCASE("--scale on the command line wins, the last one of them, clamped to the renderer's 1..10") {
++        CHECK(Effective(file, {"game", "--scale", "2"}, nullptr, nullptr, nullptr).scale == 2);
++        CHECK(Effective(file, {"--scale", "5", "--scale", "1"}, nullptr, nullptr, nullptr).scale == 1);
++        CHECK(Effective(file, {"--scale", "50"}, nullptr, nullptr, nullptr).scale == 10);
++        CHECK(Effective(file, {"--scale", "x"}, nullptr, nullptr, nullptr).scale == 3);  // not a number: the renderer would refuse it; the file's is shown
++        CHECK(Effective(file, {"--scale"}, nullptr, nullptr, nullptr).scale == 3);
++    }
++    SUBCASE("the variables: only an exact 0 turns FSR and the smoothing off") {
++        const Settings e = Effective(file, {}, "1", "0.7", "yes");
++        CHECK(e.fsr);
++        CHECK(e.aa);
++        CHECK(e.sharpness == doctest::Approx(0.7f));
++        const Settings off = Effective(Settings{}, {}, "0", nullptr, "0");
++        CHECK_FALSE(off.fsr);
++        CHECK_FALSE(off.aa);
++    }
++    SUBCASE("a sharpness that is not a number is the default, one out of range is clamped") {
++        CHECK(Effective(file, {}, nullptr, "abc", nullptr).sharpness == doctest::Approx(0.8f));
++        CHECK(Effective(file, {}, nullptr, "7", nullptr).sharpness == doctest::Approx(1.0f));
++    }
++}
++
++TEST_CASE("settings: DescribeEffective is one line that says what runs and where it came from") {
++    Settings s;
++    s.scale = 3;
++    s.fsr = false;
++    const std::string line = DescribeEffective(s, true);
++    CHECK(line.rfind("mh4n-switch: settings", 0) == 0);
++    CHECK(line.find("scale 3") != std::string::npos);
++    CHECK(line.find("FSR off") != std::string::npos);
++    CHECK(line.find("edge smoothing on") != std::string::npos);
++    CHECK(line.find("file found") != std::string::npos);
++    CHECK(DescribeEffective(Settings{}, false).find("file not found") != std::string::npos);
++    CHECK(line.find('\n') == std::string::npos);
++}
++
++TEST_CASE("settings: the default command line is the game with the console's devices and layout, no test options") {
++    const Arguments d = DefaultCommandLine(false);
++    REQUIRE_FALSE(d.args.empty());
++    CHECK(d.args[0] == "switch/mh4g/native/game");
++    auto has = [&](const std::string& a) { for (const auto& x : d.args) if (x == a) return true; return false; };
++    CHECK(has("--code"));
++    CHECK(has("static"));
++    CHECK(has("--user"));
++    // (the entry expands --play and --view before the runner sees them: the default line is already in the runner's own words)
++    CHECK_FALSE(has("--play"));
++    CHECK_FALSE(has("--view"));
++    CHECK(has("--audio"));
++    CHECK(has("horizon"));
++    CHECK(has("--input-source"));
++    CHECK(has("--gpu"));
++    CHECK(has("native-display"));
++    CHECK(has("--display"));
++    CHECK(has("--pipeline-dir"));
++    CHECK(has("--layout"));
++    CHECK(has("single"));
++    for (const char* test_only : {"--fresh-user", "--frames", "--observable", "--audio-print", "--input-dump"}) {
++        CHECK_FALSE(has(test_only));
++    }
++    CHECK_FALSE(HasEnvName(d, "MH4N_GPU_COUNTERS"));
++    CHECK_FALSE(HasEnvName(d, "MH4N_TEXTURE_PACKS"));
++    CHECK(HasEnv(DefaultCommandLine(true), "MH4N_TEXTURE_PACKS", "switch/mh4g/native/hdpack"));
++    // no game data, no identifiers: only the folders of the project
++    for (const auto& x : d.args) {
++        CHECK(x.find("0004") == std::string::npos);
++    }
++}
++
++TEST_CASE("settings: RestartArguments takes out the options that must run once") {
++    const std::vector<std::string> argv = {"sdmc:/switch/game.nro", "--fresh-user", "a/base", "a/user", "a/game", "--code", "static",
++                                           "--play", "--scale", "3"};
++    const std::vector<std::string> out = RestartArguments(argv);
++    CHECK(out == std::vector<std::string>{"sdmc:/switch/game.nro", "a/game", "--code", "static", "--play", "--scale", "3"});
++    CHECK(RestartArguments({"p"}) == std::vector<std::string>{"p"});
++    CHECK(RestartArguments({"p", "--fresh-user", "a"}) == std::vector<std::string>{"p"});  // its two values missing: the rest goes too
++}
++
++TEST_CASE("settings: NextLoadString quotes what has a blank or nothing in it") {
++    CHECK(NextLoadString({"sdmc:/switch/a.nro"}) == "sdmc:/switch/a.nro");
++    CHECK(NextLoadString({"sdmc:/switch/a.nro", "--scale", "3"}) == "sdmc:/switch/a.nro --scale 3");
++    CHECK(NextLoadString({"sdmc:/switch/my game.nro", "x y", ""}) == "\"sdmc:/switch/my game.nro\" \"x y\" \"\"");
++    CHECK(NextLoadString({}) == "");
++}
+--- /dev/null
++++ b/native/tests/menu_model_test.cpp
+@@ -0,0 +1,312 @@
++// mh4n/menu_model.h, menu_state.h and font8x8.h: the in-game menu's decisions, without a screen or a console (MH4 Genesis S7-06t, 0097;
++// ADR-007): the list and its navigation, the edges and repeats of the buttons, the gate that keeps the game from seeing them, and the
++// glyphs of the text. Synthetic data only.
++#include <doctest/doctest.h>
++
++#include <string>
++#include <vector>
++
++#include "mh4n/font8x8.h"
++#include "mh4n/menu_model.h"
++#include "mh4n/menu_state.h"
++#include "mh4n/settings.h"
++
++using namespace mh4n::menu;
++using mh4n::settings::Settings;
++using mh4n::u32;
++
++namespace {
++std::string Joined(const Menu& m) {
++    std::string all;
++    for (const Line& l : m.Lines()) {
++        all += l.text + "\n";
++    }
++    return all;
++}
++const Line* Find(const Menu& m, const std::string& needle) {
++    static std::vector<Line> lines;
++    lines = m.Lines();
++    for (const Line& l : lines) {
++        if (l.text.find(needle) != std::string::npos) return &l;
++    }
++    return nullptr;
++}
++Settings With(u32 scale, bool fsr, float sharp, bool aa) {
++    Settings s;
++    s.scale = scale;
++    s.fsr = fsr;
++    s.sharpness = sharp;
++    s.aa = aa;
++    return s;
++}
++}  // namespace
++
++// ---- the list -------------------------------------------------------------------------------------------------------
++
++TEST_CASE("menu: it opens on the resolution with the pending values of the file") {
++    Menu m(With(2, true, 0.8f, true), With(3, true, 0.8f, true), true);
++    CHECK(m.Selected() == Row::Resolution);
++    CHECK(m.Pending().scale == 3);
++    CHECK(m.Running().scale == 2);
++    CHECK(m.Dirty());
++    Menu same(Settings{}, Settings{}, true);
++    CHECK_FALSE(same.Dirty());
++}
++
++TEST_CASE("menu: down and up walk the rows, wrapping, and skip the sharpness while FSR is off") {
++    Menu m(Settings{}, Settings{}, true);
++    const Row order[] = {Row::Fsr, Row::Sharpness, Row::Aa, Row::SaveAndRestart, Row::Save, Row::Cancel, Row::Resolution};
++    for (Row r : order) {
++        m.Press(kDown);
++        CHECK(m.Selected() == r);
++    }
++    m.Press(kUp);
++    CHECK(m.Selected() == Row::Cancel);
++
++    Menu off(With(2, false, 0.8f, true), With(2, false, 0.8f, true), true);
++    off.Press(kDown);
++    CHECK(off.Selected() == Row::Fsr);
++    off.Press(kDown);
++    CHECK(off.Selected() == Row::Aa);  // the sharpness is greyed out
++    off.Press(kUp);
++    CHECK(off.Selected() == Row::Fsr);
++}
++
++TEST_CASE("menu: left and right change the value of the row, and stop at the ends") {
++    Menu m(Settings{}, Settings{}, true);
++    m.Press(kRight);
++    CHECK(m.Pending().scale == 3);
++    m.Press(kRight);
++    CHECK(m.Pending().scale == 3);
++    m.Press(kLeft);
++    CHECK(m.Pending().scale == 2);
++    m.Press(kLeft);
++    CHECK(m.Pending().scale == 2);
++
++    m.Press(kDown);  // FSR
++    m.Press(kLeft);
++    CHECK_FALSE(m.Pending().fsr);
++    m.Press(kRight);
++    CHECK(m.Pending().fsr);
++
++    m.Press(kDown);  // sharpness: steps of a tenth, between 0 and 1
++    m.Press(kRight);
++    CHECK(m.Pending().sharpness == doctest::Approx(0.9f));
++    m.Press(kRight);
++    m.Press(kRight);
++    CHECK(m.Pending().sharpness == doctest::Approx(1.0f));
++    for (int i = 0; i < 15; ++i) m.Press(kLeft);
++    CHECK(m.Pending().sharpness == doctest::Approx(0.0f));
++
++    m.Press(kDown);  // edge smoothing
++    m.Press(kLeft);
++    CHECK_FALSE(m.Pending().aa);
++}
++
++TEST_CASE("menu: A flips a yes/no and the resolution; on the sharpness it does nothing") {
++    Menu m(Settings{}, Settings{}, true);
++    CHECK(m.Press(kAccept) == Action::None);
++    CHECK(m.Pending().scale == 3);
++    CHECK(m.Press(kAccept) == Action::None);
++    CHECK(m.Pending().scale == 2);
++    m.Press(kDown);
++    m.Press(kAccept);
++    CHECK_FALSE(m.Pending().fsr);
++    m.Press(kAccept);
++    CHECK(m.Pending().fsr);
++    m.Press(kDown);
++    m.Press(kAccept);
++    CHECK(m.Pending().sharpness == doctest::Approx(0.8f));
++}
++
++TEST_CASE("menu: the actions") {
++    auto go_to = [](Menu& m, Row row) {
++        for (int i = 0; i < 8 && m.Selected() != row; ++i) m.Press(kDown);
++        REQUIRE(m.Selected() == row);
++    };
++    SUBCASE("save and restart") {
++        Menu m(Settings{}, Settings{}, true);
++        go_to(m, Row::SaveAndRestart);
++        CHECK(m.Press(kAccept) == Action::SaveAndRestart);
++    }
++    SUBCASE("without a way to restart, that row only saves, and the status says to open the game again") {
++        Menu m(Settings{}, With(3, true, 0.8f, true), false);
++        go_to(m, Row::SaveAndRestart);
++        CHECK(m.Press(kAccept) == Action::Save);
++        m.NoteSaved(true, false);
++        CHECK(m.Status().find("Abrí el juego de nuevo para aplicar") != std::string::npos);
++    }
++    SUBCASE("save only") {
++        Menu m(Settings{}, Settings{}, true);
++        go_to(m, Row::Save);
++        CHECK(m.Press(kAccept) == Action::Save);
++        m.NoteSaved(true, false);
++        CHECK(m.Status().find("Guardado") != std::string::npos);
++    }
++    SUBCASE("a failed save says so") {
++        Menu m(Settings{}, Settings{}, true);
++        go_to(m, Row::Save);
++        m.Press(kAccept);
++        m.NoteSaved(false, false);
++        CHECK(m.Status().find("No se pudo guardar") != std::string::npos);
++    }
++    SUBCASE("cancel, B and L3 close, and what was changed is thrown away") {
++        for (u32 button : {kBack, kToggle}) {
++            Menu m(Settings{}, With(2, true, 0.8f, true), true);
++            m.Press(kRight);
++            CHECK(m.Pending().scale == 3);
++            CHECK(m.Press(button) == Action::Close);
++            CHECK(m.Pending().scale == 2);
++        }
++        Menu m(Settings{}, Settings{}, true);
++        m.Press(kRight);
++        go_to(m, Row::Cancel);
++        CHECK(m.Press(kAccept) == Action::Close);
++        CHECK(m.Pending().scale == 2);
++        CHECK(m.Selected() == Row::Resolution);  // it opens on the first row again
++    }
++    SUBCASE("nothing pressed does nothing") {
++        Menu m(Settings{}, Settings{}, true);
++        CHECK(m.Press(0) == Action::None);
++    }
++}
++
++TEST_CASE("menu: the text shows what runs now against what will run, in Latin-1 characters only") {
++    Menu m(With(2, true, 0.8f, true), With(3, false, 0.5f, false), true);
++    const std::string all = Joined(m);
++    CHECK(all.find("ahora 2x, al reiniciar 3x") != std::string::npos);
++    CHECK(all.find("ahora Sí, al reiniciar No") != std::string::npos);
++    CHECK(all.find("ahora 0.8") == std::string::npos);  // the sharpness is greyed out with FSR off: no hint
++    CHECK(Joined(Menu(With(2, true, 0.8f, true), With(2, true, 0.5f, true), true)).find("ahora 0.8, al reiniciar 0.5") != std::string::npos);
++    CHECK(all.find("Resolución") != std::string::npos);
++    CHECK(all.find("Suavizado de bordes") != std::string::npos);
++    CHECK(all.find("Nitidez de FSR") != std::string::npos);
++    CHECK(all.find("Guardar y reiniciar") != std::string::npos);
++
++    Menu none(Settings{}, Settings{}, true);
++    CHECK(Joined(none).find("ahora") == std::string::npos);  // nothing changes: no hint
++
++    // every character is one the font has (Latin-1: no multiplication sign, arrow or em dash)
++    for (const Menu* menu : {&m, &none}) {
++        for (const Line& line : menu->Lines()) {
++            std::size_t at = 0;
++            while (at < line.text.size()) {
++                const mh4n::font8x8::Decoded d = mh4n::font8x8::DecodeUtf8(line.text, at);
++                REQUIRE(d.length > 0);
++                at += d.length;
++                CHECK(d.code_point <= 0xFF);
++                CHECK(mh4n::font8x8::HasGlyph(d.code_point));
++            }
++        }
++    }
++}
++
++TEST_CASE("menu: styles say which line is selected and which is greyed out") {
++    Menu m(With(2, false, 0.8f, true), With(2, false, 0.8f, true), true);
++    int selected = 0;
++    for (const Line& l : m.Lines()) {
++        selected += l.style == Style::Selected;
++    }
++    CHECK(selected == 1);
++    const Line* sharp = Find(m, "Nitidez de FSR");
++    REQUIRE(sharp != nullptr);
++    CHECK(sharp->style == Style::Disabled);
++    CHECK(Find(m, "Resolución")->style == Style::Selected);
++}
++
++// ---- the buttons ----------------------------------------------------------------------------------------------------
++
++TEST_CASE("repeater: a press is one edge, a held direction repeats after a delay, the other buttons do not") {
++    Repeater r;
++    CHECK(r.Update(0, 0) == 0u);
++    CHECK(r.Update(kDown, 10) == kDown);
++    CHECK(r.Update(kDown, 20) == 0u);
++    CHECK(r.Update(kDown, 300) == 0u);
++    CHECK(r.Update(kDown, 420) == kDown);  // after the delay
++    CHECK(r.Update(kDown, 450) == 0u);
++    CHECK(r.Update(kDown, 530) == kDown);  // and every 100 ms
++    CHECK(r.Update(0, 540) == 0u);
++    CHECK(r.Update(kDown, 550) == kDown);  // released and pressed again: a new edge, a new delay
++    CHECK(r.Update(kDown, 700) == 0u);
++
++    Repeater a;
++    CHECK(a.Update(kAccept | kToggle, 0) == (kAccept | kToggle));
++    CHECK(a.Update(kAccept | kToggle, 2000) == 0u);  // A and L3 never repeat
++    CHECK(a.Update(kAccept | kToggle | kLeft, 2010) == kLeft);
++}
++
++TEST_CASE("repeater: a direction held when the menu opens counts as a press once") {
++    Repeater r;
++    CHECK(r.Update(kRight, 5000) == kRight);
++    CHECK(r.Update(kRight, 5010) == 0u);
++}
++
++// ---- the game does not see the buttons ------------------------------------------------------------------------------
++
++TEST_CASE("gate: the game sees nothing while the menu is open, and nothing held when it closed until it is let go") {
++    InputGate g;
++    CHECK_FALSE(g.Hides(true));  // closed and never opened: the game's input is as always
++    CHECK_FALSE(g.Hides(false));
++    g.Opened();
++    CHECK(g.IsOpen());
++    CHECK(g.Hides(false));
++    CHECK(g.Hides(true));
++    g.Closed();
++    CHECK_FALSE(g.IsOpen());
++    CHECK(g.Hides(true));    // B or A is still down
++    CHECK(g.Hides(true));
++    CHECK_FALSE(g.Hides(false));  // let go: from now on the game sees the controls again
++    CHECK_FALSE(g.Hides(true));   // and a new press is the game's
++}
++
++TEST_CASE("gate: opened and closed with no frame in between (the game was paused) still hides what is held") {
++    InputGate g;
++    g.Opened();
++    g.Closed();
++    CHECK(g.Hides(true));
++    CHECK_FALSE(g.Hides(false));
++}
++
++// ---- the glyphs -----------------------------------------------------------------------------------------------------
++
++TEST_CASE("font8x8: the glyphs of ASCII and Latin-1, a fallback for the rest") {
++    using namespace mh4n::font8x8;
++    const unsigned char* a = Glyph('A');
++    REQUIRE(a != nullptr);
++    // font8x8_basic 'A': 0x0C 0x1E 0x33 0x33 0x3F 0x33 0x33 0x00 (bit 0 is the leftmost pixel)
++    CHECK(a[0] == 0x0C);
++    CHECK(a[4] == 0x3F);
++    CHECK(a[7] == 0x00);
++    for (u32 cp : {0xE1u, 0xE9u, 0xEDu, 0xF3u, 0xFAu, 0xF1u, 0xD1u, 0xC1u, 0xBFu, 0xA1u}) {  // á é í ó ú ñ Ñ Á ¿ ¡
++        CHECK(HasGlyph(cp));
++        const unsigned char* g = Glyph(cp);
++        int ink = 0;
++        for (int i = 0; i < 8; ++i) ink += g[i] != 0;
++        CHECK(ink >= 3);
++    }
++    CHECK_FALSE(HasGlyph(0x2192));  // an arrow
++    CHECK(Glyph(0x2192) == Glyph('?'));
++    CHECK(Glyph(' ')[3] == 0);
++    CHECK(HasGlyph(' '));
++    // ñ and n differ, á and a differ
++    CHECK(std::string(reinterpret_cast<const char*>(Glyph(0xF1)), 8) != std::string(reinterpret_cast<const char*>(Glyph('n')), 8));
++    CHECK(std::string(reinterpret_cast<const char*>(Glyph(0xE1)), 8) != std::string(reinterpret_cast<const char*>(Glyph('a')), 8));
++}
++
++TEST_CASE("font8x8: DecodeUtf8 reads one or two bytes and says what it cannot read") {
++    using namespace mh4n::font8x8;
++    const std::string text = "aí\xC3\xB1\xE2\x86\x92z";  // a, í, ñ, U+2192, z
++    std::size_t at = 0;
++    std::vector<u32> cps;
++    while (at < text.size()) {
++        const Decoded d = DecodeUtf8(text, at);
++        REQUIRE(d.length > 0);
++        cps.push_back(d.code_point);
++        at += d.length;
++    }
++    CHECK(cps == std::vector<u32>{'a', 0xED, 0xF1, 0x2192, 'z'});
++    std::size_t bad = 0;
++    const Decoded d = DecodeUtf8(std::string("\xC3"), bad);  // cut short
++    CHECK(d.length == 1);
++    CHECK(d.code_point == '?');
++}
+--- /dev/null
++++ b/native/tests/horizon_menu_test.cpp
+@@ -0,0 +1,250 @@
++// horizon_menu: where the in-game menu's text goes on the 1280x720 screen (menu_scene.h), and that the layer draws it over the screens through
++// rhi (menu_layer.cpp, on a software Vulkan driver) exactly as the scene says: the panel blended over what is under it, the selected line's
++// bar, and the glyphs of the font, accents and the n with a tilde included (MH4 Genesis S7-06t, 0097; ADR-007). Synthetic data only.
++#include <doctest/doctest.h>
++
++#if !__has_include("platform.h")
++TEST_CASE("horizon_menu: needs port/src/platform.h around native/") {}
++#else
++
++#include <algorithm>
++#include <cmath>
++#include <cstdlib>
++#include <memory>
++#include <string>
++#include <vector>
++
++#include "horizon_menu/menu_layer.h"
++#include "horizon_menu/menu_scene.h"
++#include "mh4n/font8x8.h"
++#include "mh4n/menu_model.h"
++#include "support/vulkan_device.h"
++
++namespace rhi = ::mh4n::gpu::rhi;
++namespace hm = ::mh4n::horizon_menu;
++using mh4n::u32;
++using mh4n::u8;
++using mh4n::u64;
++
++namespace {
++
++std::vector<mh4n::menu::Line> SampleLines() {
++    mh4n::settings::Settings running;
++    mh4n::settings::Settings pending;
++    pending.scale = 3;
++    pending.fsr = false;
++    mh4n::menu::Menu menu(running, pending, true);
++    return menu.Lines();
++}
++
++bool Inside(const hm::Box& b, int x, int y) { return x >= b.x && y >= b.y && x < b.x + b.w && y < b.y + b.h; }
++
++}  // namespace
++
++TEST_CASE("menu scene: 3x glyphs on the console's 1280x720 screen, the panel centred and inside it") {
++    CHECK(hm::ChooseScale(1280, 720) == 3);
++    const hm::Scene scene = hm::BuildScene(SampleLines(), 1280, 720);
++    CHECK(scene.scale == 3);
++    CHECK(scene.panel.w > 0);
++    CHECK(scene.panel.x >= 0);
++    CHECK(scene.panel.y >= 0);
++    CHECK(scene.panel.x + scene.panel.w <= 1280);
++    CHECK(scene.panel.y + scene.panel.h <= 720);
++    CHECK(std::abs((scene.panel.x * 2 + scene.panel.w) - 1280) <= 2);  // centred
++    CHECK(std::abs((scene.panel.y * 2 + scene.panel.h) - 720) <= 2);
++    CHECK(scene.highlights.size() == 1);
++    for (const hm::GlyphDraw& g : scene.glyphs) {
++        CHECK(Inside(scene.panel, g.x, g.y));
++        CHECK(Inside(scene.panel, g.x + 8 * scene.scale - 1, g.y + 8 * scene.scale - 1));
++        CHECK(g.code_point != ' ');
++    }
++}
++
++TEST_CASE("menu scene: it has the glyph of every visible character, accents included") {
++    const hm::Scene scene = hm::BuildScene(SampleLines(), 1280, 720);
++    std::size_t visible = 0;
++    bool n_tilde = false, o_acute = false, i_acute = false;
++    for (const mh4n::menu::Line& line : SampleLines()) {
++        std::size_t at = 0;
++        while (at < line.text.size()) {
++            const auto d = mh4n::font8x8::DecodeUtf8(line.text, at);
++            at += d.length;
++            visible += d.code_point != ' ';
++            n_tilde = n_tilde || d.code_point == 0xF1;
++            o_acute = o_acute || d.code_point == 0xF3;
++            i_acute = i_acute || d.code_point == 0xED;
++        }
++    }
++    CHECK(scene.glyphs.size() == visible);
++    CHECK(o_acute);  // "Resolución"
++    CHECK(i_acute);  // "Sí"
++    (void)n_tilde;
++    bool has_o_acute = false;
++    for (const hm::GlyphDraw& g : scene.glyphs) has_o_acute = has_o_acute || g.code_point == 0xF3;
++    CHECK(has_o_acute);
++}
++
++TEST_CASE("menu scene: whatever the screen, the panel fits in it, and the scale does not depend on the text") {
++    const std::pair<u32, u32> sizes[] = {{1280, 720}, {1920, 1080}, {800, 480}, {640, 360}, {400, 240}};
++    for (const auto& [w, h] : sizes) {
++        const hm::Scene scene = hm::BuildScene(SampleLines(), w, h);
++        INFO(w << "x" << h);
++        CHECK(scene.scale >= 1);
++        CHECK(scene.scale == hm::ChooseScale(w, h));
++        CHECK(scene.panel.x >= 0);
++        CHECK(scene.panel.y >= 0);
++        CHECK(scene.panel.x + scene.panel.w <= static_cast<int>(w));
++        CHECK(scene.panel.y + scene.panel.h <= static_cast<int>(h));
++        const hm::Scene one = hm::BuildScene({{"A", mh4n::menu::Style::Normal}}, w, h);
++        CHECK(one.scale == scene.scale);
++    }
++}
++
++namespace {
++
++struct Pixel {
++    int r, g, b;
++};
++
++// What the layer must have drawn over a flat `base` colour, pixel by pixel.
++std::vector<Pixel> Expected(const hm::Scene& scene, u32 w, u32 h, Pixel base) {
++    std::vector<Pixel> out(static_cast<std::size_t>(w) * h, base);
++    auto blend = [](Pixel dst, hm::Rgba src) {
++        const double a = src.a / 255.0;
++        return Pixel{static_cast<int>(std::lround(src.r * a + dst.r * (1 - a))), static_cast<int>(std::lround(src.g * a + dst.g * (1 - a))),
++                     static_cast<int>(std::lround(src.b * a + dst.b * (1 - a)))};
++    };
++    for (u32 y = 0; y < h; ++y) {
++        for (u32 x = 0; x < w; ++x) {
++            Pixel& p = out[static_cast<std::size_t>(y) * w + x];
++            if (Inside(scene.panel, x, y)) p = blend(p, scene.panel_color);
++            for (const hm::Box& b : scene.highlights) {
++                if (Inside(b, x, y)) p = blend(p, scene.highlight_color);
++            }
++        }
++    }
++    for (const hm::GlyphDraw& g : scene.glyphs) {
++        const unsigned char* rows = mh4n::font8x8::Glyph(g.code_point);
++        for (int y = 0; y < 8 * scene.scale; ++y) {
++            for (int x = 0; x < 8 * scene.scale; ++x) {
++                if (((rows[y / scene.scale] >> (x / scene.scale)) & 1) == 0) continue;
++                const int px = g.x + x, py = g.y + y;
++                if (px < 0 || py < 0 || px >= static_cast<int>(w) || py >= static_cast<int>(h)) continue;
++                Pixel& p = out[static_cast<std::size_t>(py) * w + px];
++                p = blend(p, g.color);
++            }
++        }
++    }
++    return out;
++}
++
++struct Drawn {
++    std::vector<u8> pixels;  // as the target stores them
++    bool ok = false;
++};
++
++Drawn DrawOver(const std::shared_ptr<rhi::Backend>& backend, hm::MenuLayer& layer, rhi::Format format, u32 w, u32 h, float grey) {
++    Drawn out;
++    rhi::ImageDesc desc;
++    desc.format = format;
++    desc.width = w;
++    desc.height = h;
++    desc.name = "menu target";
++    rhi::Result<std::shared_ptr<rhi::Image>> target = backend->CreateImage(desc);
++    REQUIRE_MESSAGE(target.ok(), target.error());
++    rhi::Recorder rec = backend->BeginRecording();
++    rhi::TargetPassDesc pass;
++    pass.color = target->get();
++    pass.color_load = rhi::LoadOp::Clear;
++    pass.clear_color = {grey, grey, grey, 1.0f};
++    rec.BeginTargetPass(pass);
++    rhi::Viewport whole;
++    whole.width = static_cast<float>(w);
++    whole.height = static_cast<float>(h);
++    rec.SetViewport(whole);
++    rec.SetScissor(rhi::Rect{0, 0, w, h});
++    layer.RecordFor(&rec, w, h, static_cast<u32>(format));
++    const rhi::TimelineValue value = backend->Submit(std::move(rec));
++    backend->WaitIdle(value);
++    rhi::Result<std::vector<u8>> read = backend->ReadImage(**target, 0, 0, w, h);
++    REQUIRE_MESSAGE(read.ok(), read.error());
++    vkDeviceWaitIdle(rhi::Handles(*backend).device);
++    out.pixels = *read;
++    out.ok = out.pixels.size() == static_cast<std::size_t>(w) * h * 4;
++    return out;
++}
++
++}  // namespace
++
++TEST_CASE("menu layer: it draws the panel, the bar and the glyphs exactly as the scene says, on an RGBA and on a BGRA target") {
++    std::shared_ptr<rhi::Backend> backend = mh4n::test::RequireBackend();
++    if (!backend) return;
++    const u32 w = 1280, h = 720;
++    for (const rhi::Format format : {rhi::Format::Rgba8Unorm, rhi::Format::Bgra8Unorm}) {
++        INFO("format " << static_cast<int>(format));
++        const bool bgra = format == rhi::Format::Bgra8Unorm;
++        hm::MenuLayer layer(backend);
++        layer.SetLines(SampleLines());
++        const Drawn drawn = DrawOver(backend, layer, format, w, h, 0.5f);
++        REQUIRE(drawn.ok);
++        const hm::Scene scene = hm::BuildScene(SampleLines(), w, h);
++        const std::vector<Pixel> want = Expected(scene, w, h, Pixel{128, 128, 128});
++        u64 bad = 0, ink = 0;
++        std::string first;
++        for (u32 y = 0; y < h; ++y) {
++            for (u32 x = 0; x < w; ++x) {
++                const std::size_t at = (static_cast<std::size_t>(y) * w + x) * 4;
++                const Pixel got{drawn.pixels[at + (bgra ? 2 : 0)], drawn.pixels[at + 1], drawn.pixels[at + (bgra ? 0 : 2)]};
++                const Pixel& e = want[static_cast<std::size_t>(y) * w + x];
++                const int d = std::max({std::abs(got.r - e.r), std::abs(got.g - e.g), std::abs(got.b - e.b)});
++                ink += !Inside(scene.panel, x, y) ? 0 : (got.r != want[0].r);
++                if (d > 2 && bad++ == 0) first = std::to_string(x) + "," + std::to_string(y);
++            }
++        }
++        CHECK_MESSAGE(bad == 0, bad << " pixels differ; first at " << first);
++        CHECK(ink > 1000);  // there is text
++        // outside the panel nothing changed
++        CHECK(drawn.pixels[0] == 128);
++        CHECK(drawn.pixels[(static_cast<std::size_t>(h - 1) * w + (w - 1)) * 4] == 128);
++    }
++}
++
++TEST_CASE("menu layer: the n with a tilde, the accents and the inverted marks come out as the font has them") {
++    std::shared_ptr<rhi::Backend> backend = mh4n::test::RequireBackend();
++    if (!backend) return;
++    const u32 w = 1280, h = 720;
++    const std::vector<mh4n::menu::Line> lines = {{"Año ñandú ¿Sí? ¡Ñ!", mh4n::menu::Style::Normal},
++                                                 {"Resolución Nitidez", mh4n::menu::Style::Selected}};
++    hm::MenuLayer layer(backend);
++    layer.SetLines(lines);
++    const Drawn drawn = DrawOver(backend, layer, rhi::Format::Rgba8Unorm, w, h, 0.5f);
++    REQUIRE(drawn.ok);
++    const hm::Scene scene = hm::BuildScene(lines, w, h);
++    bool saw_n_tilde = false;
++    for (const hm::GlyphDraw& g : scene.glyphs) saw_n_tilde = saw_n_tilde || g.code_point == 0xF1 || g.code_point == 0xD1;
++    CHECK(saw_n_tilde);
++    const std::vector<Pixel> want = Expected(scene, w, h, Pixel{128, 128, 128});
++    u64 bad = 0;
++    for (u32 y = 0; y < h; ++y) {
++        for (u32 x = 0; x < w; ++x) {
++            const std::size_t at = (static_cast<std::size_t>(y) * w + x) * 4;
++            const Pixel& e = want[static_cast<std::size_t>(y) * w + x];
++            const int d = std::max({std::abs(drawn.pixels[at] - e.r), std::abs(drawn.pixels[at + 1] - e.g), std::abs(drawn.pixels[at + 2] - e.b)});
++            bad += d > 2;
++        }
++    }
++    CHECK(bad == 0);
++}
++
++TEST_CASE("menu layer: with no lines it draws nothing") {
++    std::shared_ptr<rhi::Backend> backend = mh4n::test::RequireBackend();
++    if (!backend) return;
++    hm::MenuLayer layer(backend);
++    const Drawn drawn = DrawOver(backend, layer, rhi::Format::Rgba8Unorm, 320, 240, 0.25f);
++    REQUIRE(drawn.ok);
++    for (std::size_t i = 0; i < drawn.pixels.size(); i += 4) {
++        REQUIRE(drawn.pixels[i] == 64);
++    }
++}
++
++#endif
