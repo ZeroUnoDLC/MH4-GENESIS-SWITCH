@@ -1,0 +1,953 @@
+S7-06p / 0094 (new in this folder; applies after 0093): the game's vertex buffers are copied into the GPU's memory once and bound again by every later draw of the same vertices until the game writes that memory, instead of being copied again in every frame. The picture is the same. Ported from khorne-hub's 4u-native 1.0.2.5 (commit 203e82f8, GPL-3.0-or-later; parent cd1b36ed, the base of this folder), which says "the game's 3D models were copied again for the graphics card in every frame, although most of them don't change from one frame to the next".
+What. Of khorne-hub's commit this patch takes the parts of it that are the reuse: in native_gpu.cpp the vertex cache (a room of MH4N_VERTEX_CACHE_MB, 24 MB by default, after the 16 MB vertex ring in the same VkBuffer so the pull draws reach both through one binding; a buffer read from guest memory of 512 bytes or more is copied there once and bound where it is, keyed by its guest pointer, vertex count and strides; the pull draws' index lists and triangle tables are kept in the same room by their place, length, index size and topology; the room is used in order and, when full, the recording is submitted, the GPU waited for and the table emptied); the invalidation (the copies of a range are let go wherever the texture cache is told the memory was written: the CPU's flush of it (FlushRegion, with and without a physical address), a GX fill, transfer or DMA by range or by register trigger, a target's write-back, an async transfer and a materialized framebuffer; and a 64-byte sample of the vertices (four places) is compared at each use as well); gpu/vertex/vertex_loader.h and .cpp (the physical address of a buffer's source and of a deferred index list, `source_paddr` and `index_source_paddr`, so a write can be matched by range); gpu/backend/rhi.h and core/buffers.cpp (CreateRing gets `tail_bytes`: the buffer is that much larger than the ring its allocator manages). Left out of khorne-hub's commit: everything outside mh4n/native and mh4n/port/src/hooks.cpp (the app, the changelog, the version), and hooks.cpp itself (the touch-HUD change, `hud_touch` and TouchMapShift: it has nothing to do with the reuse), and the counters `cpu_flushes` and `cpu_flush_kb` (their diagnostics of the CPU's flushes). New here: `gpu/native/vertex_reuse.h` (pure, all with tests: the switch, the room's size within the device's largest storage buffer, which buffers are kept, VertexReuseTable (hit, miss, the drop by range, the reset, the lists), the 64-byte sample, the counters and the Info lines) and `tests/gpu_vertex_reuse_test.cpp`; native_gpu.cpp uses the table instead of khorne-hub's own maps (same keys, same rules, so the behaviour is theirs); env_option_test.cpp gets a case for the switch. Counters (MH4N_GPU_COUNTERS, the `GPU.DisplayMem` lines): `vtx_copied_kb` (every byte the CPU copied for the GPU's vertex buffers, ring and room), `vtx_saved_kb` (bytes of buffers bound where an earlier copy is: nothing copied), and khorne-hub's own `vcache_hits`, `vcache_hit_kb`, `vcache_misses`, `vcache_copy_kb`, `vcache_drops`, `vcache_resets`, `vcache_entries`, `plcache_hits`, `plcache_misses`.
+Why. On the console the per-second logs show the GPU as the first limit and the renderer thread's CPU the second (render_cpu 19 to 24 ms of 33); the director chose to take this change in first with the picture identical. It copies about 1.4 MB of vertices a frame in the village (khorne-hub: about 1.3 MB) nearly all of them the same every frame; the CPU's work and the bus traffic of those copies go. It costs 24 MB of upload memory (the room) on the device; MH4N_VERTEX_CACHE_MB=<n> changes it (0 off, at most 256, and no more than the device's largest storage buffer leaves after the ring).
+How to turn off. `MH4N_VTX_REUSE=0` (exactly "0", the entry's `--env`): no room is made and every buffer is copied as before this patch (the code path of 0093). One Info line says so ("Vertex reuse: MH4N_VTX_REUSE=0 (diagnostic), every draw's vertex buffers are copied again, as before 1.0.2.5"; any other value is told "ignored (reuse stays on)"); at start-up another says "Vertex reuse: on, 24 MB after the 16 MB vertex ring (...)" or "Vertex reuse: off". MH4N_VERTEX_CACHE_MB=0 (khorne-hub's) and MH4N_AB_FEATURE=vcache also turn it off.
+Verified (PC, doctest, clang 19 + libc++, lavapipe): written first against stubs and seen failing: gpu_vertex_reuse_test 16 cases, 118 of 175 assertions failed (0 cases passed); with the change 16/16 (175 assertions: the switch, the room's size and its limits, which buffers, the Info lines, the sample, a buffer copied once and bound again, another key or spot a new copy, a write by the game inside the cached range (one byte inside, its first byte, its last byte, everything, a write that only touches its edges, a range past 2^32) lets the copy go and the next use copies again in new room while a neighbouring copy stays, the reset, the lists the same, the counters and the switch off copying everything and saving nothing) and env_option_test 10/10. The rest of the PC suite fails only where it already failed, identical to a tree without this patch: gpu_sampling_test 6 cases/32 assertions, gpu_tev_test 9/83, gpu_compose_test 2/4, gpu_gx_test 2/2, gpu_pipeline_test 1/2, gpu_queue_test 1/2, input_live_test 2/2, platform_test 1 (rooms_test is flaky, common_test is a death test run bare, vkprobe_test does not compile); 0 compiler warnings. G1 does not move (svc 083bb72d, ipc 221f8e01, state 3263684a). The picture: village, camera turning (E147's input, frames 2300 to 2351, 3x, archive), 52 shots with the reuse on and 52 with MH4N_VTX_REUSE=0: every one identical to S7-06o's run of 0093 (the PNG files are byte for byte the same, so 0 of 44.9 million pixels differ); a run with the validation layer (reuse on) gives the same 52 files too. Bytes copied for vertex buffers a frame, village (vblanks 2160 to 2340 of that run, the camera still; 128,100 pull-draw vertices a frame): 1395 KB with MH4N_VTX_REUSE=0, 31 KB with the reuse, 1363 KB a frame bound without a copy (over vblanks 2370 to 2490: 1375 to 1432 against 29 to 31 KB). Pipeline keys: 314 known with the reuse on and off (equal as sets once the first four bytes of each record, which differ run to run, are left out; 0 new); the 95 stored SPIR-V entries and the 114 vertex entries are the same, entry for entry. Validation layer: 0 VUIDs, no synchronisation hazards (only BestPractices warnings and Undefined-Value-ShaderOutputNotConsumed ones, none from this patch's code). The NRO compiles with 0 warnings.
+NOT verified: the console (the CPU saved, the GPU's time, the memory the 24 MB room takes on the Switch, whether the driver there takes the room in the same buffer as khorne-hub's Android/Mali targets do: lavapipe's times mean nothing for it); a game frame where the CPU writes vertices without a flush the renderer is told of (the 64-byte sample would catch only a change at its four places: the same limit khorne-hub's commit has; no scene here showed one); scenes other than the village and the first frames of the run (a quest, whose saving khorne-hub puts at about 0.4 MB); the room filling up in a long session (the reset path was not reached in these runs: vcache_resets stayed 0 in the village; only the table's reset is tested); the pull draws' list cache against a frame where the game rewrites an index list in place; the Android paths.
+Section 7: native_gpu.cpp, vertex_loader.h, vertex_loader.cpp, rhi.h, buffers.cpp and the test env_option_test.cpp are 4u-native's (khorne-hub): this patch changes them, as its Section 7 line says, and the vertex reuse in native_gpu.cpp is ported from khorne-hub's own 1.0.2.5 commit 203e82f8 (native_gpu.cpp, vertex_loader.cpp, vertex_loader.h, rhi.h, buffers.cpp); vertex_reuse.h and gpu_vertex_reuse_test.cpp are new files of this folder. The tree built from this folder is a MODIFIED version of khorne-hub's material, under GPL-3.0-or-later with the additional terms of section 7 (ADDITIONAL-TERMS in this folder): it is not the official version and it is not made or endorsed by khorne-hub. Checklist: README.md.
+--- a/native/src/gpu/backend/core/buffers.cpp
++++ b/native/src/gpu/backend/core/buffers.cpp
+@@ -361,9 +361,9 @@ static bool RingInHostMemory(BufferUsage usage) {
+     return host && !HasUsage(usage, BufferUsage::Transfer);
+ }
+ 
+-Result<std::unique_ptr<Ring>> Backend::CreateRing(u64 size, BufferUsage usage, std::string name) {
++Result<std::unique_ptr<Ring>> Backend::CreateRing(u64 size, BufferUsage usage, std::string name, u64 tail_bytes) {
+     BufferDesc desc;
+-    desc.size = size;
++    desc.size = size + tail_bytes;
+     desc.heap = Heap::Upload;
+     desc.usage = usage;
+     desc.name = std::move(name);
+--- a/native/src/gpu/backend/rhi.h
++++ b/native/src/gpu/backend/rhi.h
+@@ -1065,7 +1065,9 @@ public:
+     // ---- core: resources ----
+     Result<std::shared_ptr<Buffer>> CreateBuffer(const BufferDesc& desc);
+     // A ring buffer of `size` bytes in the Upload heap, usable as `usage` (Transfer is not needed).
+-    Result<std::unique_ptr<Ring>> CreateRing(u64 size, BufferUsage usage, std::string name = {});
++    // `tail_bytes`: the buffer is that much larger, past the ring's `size` (which its allocator manages): space the
++    // caller manages itself in the same buffer (native_gpu.cpp's vertex reuse; khorne-hub's 1.0.2.5).
++    Result<std::unique_ptr<Ring>> CreateRing(u64 size, BufferUsage usage, std::string name = {}, u64 tail_bytes = 0);
+     Result<std::shared_ptr<BindingSet>> CreateBindingSet(const BindingSetDesc& desc);
+     Result<std::shared_ptr<Pipeline>> CreateGraphicsPipeline(const GraphicsPipelineDesc& desc);
+     Result<std::shared_ptr<Pipeline>> CreateComputePipeline(const ComputePipelineDesc& desc);
+--- a/native/src/gpu/native/native_gpu.cpp
++++ b/native/src/gpu/native/native_gpu.cpp
+@@ -70,6 +70,7 @@
+ #include "gpu/native/hd_textures.h"
+ #include "gpu/native/pipeline_builder.h"
+ #include "gpu/native/memory_budget.h"
++#include "gpu/native/vertex_reuse.h"
+ #include "gpu/native/process_memory.h"
+ #include "gpu/native/scaled_screens.h"
+ #include "gpu/native/screen_readout.h"
+@@ -1095,8 +1096,10 @@ public:
+         if (texture_cache_) {
+             if (!ranged) {
+                 texture_cache_->OnGpuWrite(0, 0xFFFFFFFFu);  // a fill, transfer or copy may have written any texture's memory
++                VcDrop(0, 0xFFFFFFFFull);
+             } else {
+                 for (const auto& [begin, end] : ranges.writes) texture_cache_->OnGpuWrite(begin, end - begin);
++                for (const auto& [begin, end] : ranges.writes) VcDrop(begin, u64{end} - begin);
+             }
+         }
+         ReleaseTouch1x(command);
+@@ -1188,6 +1191,7 @@ public:
+                          addr, value);
+             }
+             texture_cache_->OnGpuWrite(0, 0xFFFFFFFFu);
++            VcDrop(0, 0xFFFFFFFFull);
+         }
+     }
+ 
+@@ -1219,6 +1223,7 @@ public:
+             MaterializeOverlapping(*paddr, end, /*keep_cpu_writes=*/true);
+             WriteBackOverlapping(*paddr, size, /*stale=*/true);
+             texture_cache_->OnFlush(*paddr, size);
++            VcDrop(*paddr, size);
+             if (HasScreens()) {
+                 ForgetScaledScreens(GxWrites{{{*paddr, end}}, false});
+             }
+@@ -1231,6 +1236,7 @@ public:
+             WriteBackAll();
+             MarkAllStale();
+             texture_cache_->OnFlush(0, 0xFFFFFFFFu);
++            VcDrop(0, 0xFFFFFFFFull);
+             if (HasScreens()) {
+                 ForgetScaledScreens(GxWrites{{}, true});
+             }
+@@ -1710,6 +1716,7 @@ public:
+         }
+         LogKeyStats();
+         frame_ = FrameCounters{};
++        vertex_reuse_.ClearCounters();
+         tally_passes_ = rhi::Tally().render_passes.load();
+         tally_transitions_ = rhi::Tally().transitions.load();
+         tally_ring_waits_ = rhi::Tally().ring_waits.load();
+@@ -1797,6 +1804,8 @@ public:
+         add("pull_draws", frame_.pull_draws);
+         add("pull_vertices", frame_.pull_vertices);
+         add("touch_skipped", frame_.touch_skipped);
++        // (S7-06p, 0094) the vertex buffers' reuse: bytes copied for the GPU and bytes saved, and the table's own counters
++        for (const auto& [name, value] : VertexReuseCounterFields(vertex_reuse_.counters(), vertex_reuse_.entries())) add(name, value);
+         add("touch1x_draws", frame_.touch1x_draws);  // (S7-05, 0070) draws of the touch screen's turn into its 1x image
+         add("touch1x_pictures", frame_.touch1x_pictures);  // the touch screen's pictures made from it (1x pictures)
+         add("touch1x_loads", frame_.touch1x_loads);  // times a 1x target was brought up to guest memory (a load)
+@@ -2216,9 +2225,17 @@ private:
+         composer_ = std::move(*composer);
+         rhi::Result<std::unique_ptr<fragment::FragmentUniformRing>> uniforms = fragment::FragmentUniformRing::Create(*backend_, kFragmentUniformRingBytes);
+         rhi::Result<std::unique_ptr<fragment::TableRings>> tables = fragment::TableRings::Create(*backend_);
++        // The vertex buffers' reuse (S7-06p, 0094; vertex_reuse.h): a room after the ring in the same buffer (MH4N_VERTEX_CACHE_MB, 24 by
++        // default, 0 off) unless MH4N_VTX_REUSE=0 (exactly); within the largest storage buffer the device binds, as the pull draws read
++        // both through one binding
++        const char* vtx_reuse_env = std::getenv("MH4N_VTX_REUSE");
++        vcache_bytes_ = VertexReuseRoomBytes(std::getenv("MH4N_VERTEX_CACHE_MB"), VertexReuseSwitchedOff(vtx_reuse_env), kVertexRingBytes,
++                                             backend_->Caps().max_storage_buffer_range);
++        vcache_base_ = kVertexRingBytes;
++        vertex_reuse_.SetCapacity(vcache_bytes_);
+         rhi::Result<std::unique_ptr<rhi::Ring>> vertex_ring =
+             backend_->CreateRing(kVertexRingBytes, rhi::BufferUsage::Vertex | rhi::BufferUsage::Index | rhi::BufferUsage::Storage,
+-                                 "native vertices");
++                                 "native vertices", vcache_bytes_);
+         rhi::Result<std::unique_ptr<rhi::Ring>> vs_ring =
+             backend_->CreateRing(kVsUniformRingBytes, rhi::BufferUsage::Uniform | rhi::BufferUsage::Storage,
+                                  "native vertex-stage uniforms");
+@@ -2233,6 +2250,10 @@ private:
+         tables_ = std::move(*tables);
+         vertex_ring_ = std::move(*vertex_ring);
+         vs_ring_ = std::move(*vs_ring);
++        if (const std::string line = VertexReuseEnvLine(vtx_reuse_env); !line.empty()) {
++            MH4N_LOG(Info, kLog, "{}", line);
++        }
++        MH4N_LOG(Info, kLog, "{}", VertexReuseInfoLine(vcache_bytes_, kVertexRingBytes));
+         staging_ring_ = std::move(*staging);
+         fragment_state_ = std::make_unique<fragment::FragmentState>(profile_, *registry_);
+         // MH4N_SHADERS_BEFORE=1 (a measurement aid): the fragment stages as before gpu5 for the whole run (what
+@@ -2774,6 +2795,7 @@ private:
+         }
+         frame_.writeback_us += NowUs() - start;
+         texture_cache_->OnGpuWrite(t.paddr + offset, bytes);  // a texture drawn into is out of date in the cache
++        VcDrop(t.paddr + offset, bytes);
+         const u64 took_us = static_cast<u64>(
+             std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() - slow_start).count());
+         if (took_us >= 2000 && slow_writebacks_told_ < 40) {  // (which write-backs stall: the first 40)
+@@ -4336,6 +4358,7 @@ private:
+         }
+         if (texture_cache_) {
+             texture_cache_->OnGpuWrite(out, out_end - out);
++            VcDrop(out, u64{out_end} - out);
+         }
+         ++frame_.async_transfers;
+         return true;
+@@ -4512,6 +4535,7 @@ private:
+         }
+         if (texture_cache_) {
+             texture_cache_->OnGpuWrite(s.address, s.bytes);
++            VcDrop(s.address, s.bytes);
+         }
+         frame_.materialize_us += NowUs() - start;
+     }
+@@ -7225,7 +7249,29 @@ private:
+             const bool upload_indices = loaded.index_type != vertex::IndexType::None && !pull_draw;
+             const auto part = [](u64 size) { return (std::max<u64>(size, 16) + 15) & ~u64{15}; };
+             u64 upload = upload_indices ? part(loaded.index_data.size()) : 0;
+-            for (const vertex::VertexBuffer& b : loaded.buffers) {
++            std::array<u64, 16> reused_at;  // (a buffer's copy in the reuse room, VcLookup; ~0 none)
++            reused_at.fill(~u64{0});
++            bool vcache = vcache_bytes_ != 0 && !AbOffFor("vcache");
++            if (vcache) {
++                // (room for every buffer of the draw the room may take, before any is looked up: a reset submits the recording, and the
++                // lookups' offsets are then all of the new one)
++                u64 want = 0;
++                for (const vertex::VertexBuffer& b : loaded.buffers) {
++                    if (VertexReuseEligible(vcache_bytes_, false, b.source != nullptr, b.Bytes())) want += part(b.Bytes());
++                }
++                if (pull_draw && PlCacheable(loaded)) want += part(4 * (u64{pull_list_words_} + pull_table_words_));
++                if (want > vcache_bytes_) {
++                    vcache = false;  // (more than all of its room: this draw copies into the ring, as before)
++                } else if (!vertex_reuse_.Fits(want)) {
++                    VcReset();
++                }
++            }
++            for (size_t i = 0; i < loaded.buffers.size(); ++i) {
++                const vertex::VertexBuffer& b = loaded.buffers[i];
++                if (vcache && i < 16 && VertexReuseEligible(vcache_bytes_, false, b.source != nullptr, b.Bytes())) {
++                    reused_at[i] = VcLookup(b, part(b.Bytes()));
++                    continue;
++                }
+                 upload += part(b.Bytes());
+             }
+             const u64 pull_at = upload;  // (a pull draw's block, after its buffers)
+@@ -7237,7 +7283,13 @@ private:
+                 return drop("the vertex buffers do not fit the ring");
+             }
+             u64 at = 0;
+-            for (const vertex::VertexBuffer& b : loaded.buffers) {
++            for (size_t i = 0; i < loaded.buffers.size(); ++i) {
++                const vertex::VertexBuffer& b = loaded.buffers[i];
++                if (i < 16 && reused_at[i] != ~u64{0}) {
++                    vertex_buffers.push_back(rhi::VertexBufferBinding{vertex_ring_->GetBuffer().get(), reused_at[i]});
++                    continue;
++                }
++                vertex_reuse_.counters().ring_copy_bytes += b.Bytes();
+                 b.CopyTo(upload_alloc->data.data() + at);  // from guest memory
+                 vertex_buffers.push_back(rhi::VertexBufferBinding{vertex_ring_->GetBuffer().get(), upload_alloc->offset + at});
+                 at += part(b.Bytes());
+@@ -7258,8 +7310,15 @@ private:
+                 for (u32 b = 0; b < shader::kPullHeaderWords; ++b) {
+                     words[b] = b < vertex_buffers.size() ? static_cast<u32>(vertex_buffers[b].offset) : 0u;
+                 }
+-                WritePullList(loaded, reinterpret_cast<u8*>(words + shader::kPullHeaderWords));
+-                pull_corners_ = 3 * WritePullTriangles(loaded, words + shader::kPullHeaderWords + pull_list_words_);
++                // (the list and its triangle table in the reuse room when it takes them, PlLookup: the words the draw's block has for them
++                // are then not used)
++                pull_cached_list_word_ = pull_cached_table_word_ = 0;
++                if (vcache && PlCacheable(loaded)) {
++                    pull_corners_ = 3 * PlLookup(loaded, part(4 * (u64{pull_list_words_} + pull_table_words_)));
++                } else {
++                    WritePullList(loaded, reinterpret_cast<u8*>(words + shader::kPullHeaderWords));
++                    pull_corners_ = 3 * WritePullTriangles(loaded, words + shader::kPullHeaderWords + pull_list_words_);
++                }
+                 if (pull_prefill_indices_ && pull_corners_ != 0) {
+                     // Mali's driver finds an indexed draw's range by reading its indices when the draw is recorded: zeros
+                     // and, first, the largest the flip pass can write give it the right one (the vertices are numbered
+@@ -7299,6 +7358,10 @@ private:
+                 pull_job_.list_form = pull_list_form_;
+                 pull_job_.base_vertex = pull_base_vertex_;
+                 pull_job_.table_word = table_word;
++                if (pull_cached_list_word_ != 0) {
++                    pull_job_.list_word = pull_cached_list_word_;  // (PlLookup: the list and the table in the reuse room)
++                    pull_job_.table_word = pull_cached_table_word_;
++                }
+                 desc.first_instance = header_word;
+                 vertex_buffers.clear();
+                 index_buffer = vertex_ring_->GetBuffer().get();
+@@ -8502,6 +8565,69 @@ private:
+         pull_jobs_.clear();
+     }
+ 
++    // ---- the vertex buffers' reuse (S7-06p, 0094; khorne-hub's 1.0.2.5, perf3; the decisions are vertex_reuse.h's) ----
++    // A draw's vertex buffer read from guest memory (VertexBuffer::source), 512 bytes or more, is copied once into the room after the
++    // vertex ring (vcache_base_, vcache_bytes_; the same VkBuffer, so a pull draw reaches it through its one binding) and bound there
++    // by every later draw of the same vertices (the same source, count and strides) until that memory is written: the CPU's flush of it
++    // (FlushRegion: the game flushes what it writes, as the console's GPU needs) or a write of the GPU's there (a fill, transfer, DMA or
++    // write-back: wherever the texture cache is told of one), VcDrop. A sample of the vertices (VertexReuseSpot) is compared at each use
++    // as well. The room is used in order; when it is full the recording is submitted, the GPU waited for and the table emptied (VcReset).
++    // MH4N_VTX_REUSE=0 (or MH4N_VERTEX_CACHE_MB=0): none.
++    u64 VcLookup(const vertex::VertexBuffer& b, u64 room) {
++        const u64 guest = u64{b.source_stride} * b.vertex_count;
++        const VertexReuseTable::Found found =
++            vertex_reuse_.Buffer(VertexReuseKey{b.source, b.vertex_count, b.stride, b.source_stride}, b.source_paddr, guest,
++                                 VertexReuseSpot(b.source, guest), room, b.Bytes());
++        if (!found.hit) {
++            const std::shared_ptr<rhi::Buffer>& buffer = vertex_ring_->GetBuffer();
++            b.CopyTo(buffer->Mapped().data() + vcache_base_ + found.offset);  // from guest memory
++            buffer->Flush(vcache_base_ + found.offset, b.Bytes());               // (a no-op on coherent memory)
++        }
++        return vcache_base_ + found.offset;
++    }
++    // Guest memory [begin, begin + size) was written: the copies of it are no longer used (their room stays taken until the next
++    // VcReset: a submitted draw may still read it)
++    void VcDrop(u32 begin, u64 size) {
++        if (vcache_bytes_ != 0) {
++            vertex_reuse_.Drop(begin, size);
++        }
++    }
++    // A pull draw's list and its triangle table (WritePullList, WritePullTriangles) are the same as long as the list in guest memory is:
++    // kept in the reuse room too, by the list's place, length, index size and topology, and let go the same way. The flip pass reads them
++    // there (its job's list and table words).
++    bool PlCacheable(const vertex::LoadedDraw& d) const {
++        // (a deferred list is read as the guest has it: index_source, whose values LoadInto copied into `list` unchanged)
++        return d.indices_deferred && d.index_source != nullptr && d.index_source_paddr != 0 && pull_list_words_ != 0 &&
++               d.count * (d.index_source_u16 ? 2u : 1u) >= 16;
++    }
++    // The draw's list and table: those kept before, or written now into `room` bytes of the room (the caller made sure they are free).
++    // Sets pull_cached_list_word_ and pull_cached_table_word_; returns the triangles kept.
++    u32 PlLookup(const vertex::LoadedDraw& d, u64 room) {
++        const u32 bytes = d.count * (d.index_source_u16 ? 2u : 1u);
++        const VertexReuseListKey key{d.index_source, d.count, static_cast<u8>(d.index_source_u16 ? 1 : 0), static_cast<u8>(d.topology)};
++        const VertexReuseTable::ListFound found =
++            vertex_reuse_.List(key, d.index_source_paddr, bytes, VertexReuseSpot(d.index_source, bytes), room);
++        u32 kept = found.kept;
++        if (!found.hit) {
++            const std::shared_ptr<rhi::Buffer>& buffer = vertex_ring_->GetBuffer();
++            u8* out = buffer->Mapped().data() + vcache_base_ + found.offset;
++            WritePullList(d, out);
++            kept = WritePullTriangles(d, reinterpret_cast<u32*>(out + 4 * u64{pull_list_words_}));
++            buffer->Flush(vcache_base_ + found.offset, 4 * (u64{pull_list_words_} + pull_table_words_));
++            vertex_reuse_.ListKept(key, kept);
++        }
++        pull_cached_list_word_ = static_cast<u32>((vcache_base_ + found.offset) / 4);
++        pull_cached_table_word_ = pull_cached_list_word_ + pull_list_words_;
++        return kept;
++    }
++    // The room is full: the recording submitted, the GPU waited for (its draws may read any of it), the table emptied.
++    void VcReset() {
++        FlushRecording();
++        if (last_submit_ != 0) backend_->WaitIdle(last_submit_);
++        vertex_reuse_.Reset();
++        EnsureRecording();
++    }
++
+     // A pull draw's bytes in the vertex ring: the header, its index list (words), its triangle table (room for every
+     // triangle), the quaternions (4 words a vertex), the indices (room for every triangle's corners).
+     u64 PullBytes() const {
+@@ -8905,6 +9031,10 @@ private:
+     u32 pull_triangles_ = 0, pull_corners_ = 0, pull_list_words_ = 0, pull_list_form_ = 0, pull_table_words_ = 0;
+     s32 pull_base_vertex_ = 0;
+     bool pull_prefill_indices_ = false;  // the pull draws' indices are filled on the CPU first (Mali; EnsureRenderer)
++    // the vertex buffers' reuse (VcLookup): its room in the vertex ring's buffer, its table
++    u64 vcache_bytes_ = 0, vcache_base_ = 0;
++    VertexReuseTable vertex_reuse_;
++    u32 pull_cached_list_word_ = 0, pull_cached_table_word_ = 0;  // ... this pull draw's list and table words there, or 0
+     s64 pull_low_ = 0, pull_high_ = 0;  // ... the range of its vertices
+     // A pull draw's compute passes (RecordFixupPasses; the words of the vertex ring's and the uniform ring's buffers).
+     struct PullJob {
+--- /dev/null
++++ b/native/src/gpu/native/vertex_reuse.h
+@@ -0,0 +1,240 @@
++// The vertex buffers' reuse (MH4 Genesis S7-06p, 0094), ported from khorne-hub's 4u-native 1.0.2.5 (commit 203e82f8, GPL-3.0-or-later):
++// "the game's 3D models were copied again for the graphics card in every frame, although most of them don't change from one frame to the
++// next". A draw's vertex buffer read from guest memory is copied once into a room after the vertex ring and bound there by every later
++// draw of the same vertices until the game writes that memory. In the upstream's tree the cache lives inside native_gpu.cpp; here the
++// decisions that need no device are in this header so the PC can test them:
++//   - the switch MH4N_VTX_REUSE=0 (exactly "0"; read once at the renderer's start): no room, every buffer copied as before 1.0.2.5;
++//   - the room's size (MH4N_VERTEX_CACHE_MB, upstream's variable: default 24 MB, 0 off, at most 256) within the device's largest storage
++//     buffer, as the pull draws read the ring and the room through one binding;
++//   - which buffers are kept (read from guest memory, 512 bytes or more);
++//   - VertexReuseTable: which earlier copy is bound again, which is let go because the game's write touched its memory (the CPU's flush,
++//     or a fill, transfer, DMA or write-back of the GPU's), the room used in order until it is full (the caller then submits, waits for the
++//     GPU and Reset()s it), and the pull draws' lists and triangle tables kept the same way;
++//   - the counters (bytes copied and bytes saved a frame) and the Info lines.
++// The copies themselves, the guest pointers and the device stay in native_gpu.cpp.
++#pragma once
++
++#include <algorithm>
++#include <cstdint>
++#include <cstdlib>
++#include <cstring>
++#include <string>
++#include <unordered_map>
++#include <utility>
++#include <vector>
++
++#include <fmt/format.h>
++
++#include "mh4n/types.h"
++
++namespace mh4n::gpu::native {
++
++inline constexpr u64 kVertexReuseDefaultMb = 24;  // the room after the ring (upstream's kVertexCacheMb)
++inline constexpr u64 kVertexReuseMinBytes = 512;  // the smallest buffer it keeps (upstream's kVertexCacheMin)
++
++// MH4N_VTX_REUSE=0 (exactly): the previous behaviour, for the console's A/B
++inline bool VertexReuseSwitchedOff(const char* v) {
++    return v != nullptr && v[0] == '0' && v[1] == '\0';
++}
++
++// The room's bytes: `cache_mb_env` is MH4N_VERTEX_CACHE_MB (null: the default; 0: none); `off` is MH4N_VTX_REUSE=0; `ring_bytes` the
++// vertex ring's; `max_storage_range` the device's largest storage buffer range (0: it does not say). Rounded down to whole MB when the
++// range limits it, none when the ring alone fills it.
++inline u64 VertexReuseRoomBytes(const char* cache_mb_env, bool off, u64 ring_bytes, u64 max_storage_range) {
++    if (off) {
++        return 0;
++    }
++    const u64 mb = cache_mb_env != nullptr ? std::strtoull(cache_mb_env, nullptr, 10) : kVertexReuseDefaultMb;
++    u64 bytes = std::min<u64>(mb, 256) << 20;
++    if (max_storage_range != 0 && ring_bytes + bytes > max_storage_range) {
++        bytes = max_storage_range > ring_bytes ? (max_storage_range - ring_bytes) & ~u64{0xFFFFF} : 0;
++    }
++    return bytes;
++}
++
++// A buffer the room may take: there is room, the A/B switch ("vcache") is not off, it is read from guest memory and has `bytes` bytes
++inline bool VertexReuseEligible(u64 room_bytes, bool ab_off, bool from_guest_memory, u64 bytes) {
++    return room_bytes != 0 && !ab_off && from_guest_memory && bytes >= kVertexReuseMinBytes;
++}
++
++// One line when MH4N_VTX_REUSE is set (empty when it is not)
++inline std::string VertexReuseEnvLine(const char* v) {
++    if (v == nullptr) {
++        return {};
++    }
++    if (VertexReuseSwitchedOff(v)) {
++        return "Vertex reuse: MH4N_VTX_REUSE=0 (diagnostic), every draw's vertex buffers are copied again, as before 1.0.2.5";
++    }
++    return fmt::format("Vertex reuse: MH4N_VTX_REUSE={} is not \"0\": ignored (reuse stays on)", v);
++}
++
++inline std::string VertexReuseInfoLine(u64 room_bytes, u64 ring_bytes) {
++    if (room_bytes == 0) {
++        return "Vertex reuse: off";
++    }
++    return fmt::format("Vertex reuse: on, {} MB after the {} MB vertex ring (a buffer is copied once and bound again until the game writes "
++                       "its memory)",
++                       room_bytes >> 20, ring_bytes >> 20);
++}
++
++// A sample of the guest bytes (64 of them: 16 at four places), compared at each use as well as the writes the cache is told of; a buffer
++// of under 64 bytes whole. (As the texture cache's spot check does.)
++inline u64 VertexReuseSpot(const u8* p, u64 n) {
++    u64 h = n * 0x100000001B3ull;
++    if (n < 64) {
++        for (u64 i = 0; i < n; ++i) h = (h ^ p[i]) * 0x100000001B3ull;
++        return h ^ (h >> 29);
++    }
++    const u64 at[4] = {0, (n / 3) & ~u64{7}, (2 * n / 3) & ~u64{7}, n - 16};
++    for (u64 a : at) {
++        u64 x, y;
++        std::memcpy(&x, p + a, 8);
++        std::memcpy(&y, p + a + 8, 8);
++        h = (h ^ x) * 0x100000001B3ull;
++        h = (h ^ y) * 0x100000001B3ull;
++        h ^= h >> 29;
++    }
++    return h;
++}
++
++struct VertexReuseKey {
++    const u8* source = nullptr;
++    u32 vertices = 0, stride = 0, source_stride = 0;
++    bool operator==(const VertexReuseKey&) const = default;
++};
++struct VertexReuseKeyHash {
++    size_t operator()(const VertexReuseKey& k) const {
++        u64 h = reinterpret_cast<std::uintptr_t>(k.source) * 0x9E3779B97F4A7C15ull;
++        h ^= (u64{k.vertices} << 32 | u64{k.stride} << 16 | k.source_stride) * 0xC2B2AE3D27D4EB4Full;
++        return static_cast<size_t>(h ^ (h >> 31));
++    }
++};
++// A pull draw's list of indices in guest memory (its place, length, index size and topology)
++struct VertexReuseListKey {
++    const u8* source = nullptr;
++    u32 count = 0;
++    u8 u16 = 0, topology = 0;
++    bool operator==(const VertexReuseListKey&) const = default;
++};
++struct VertexReuseListKeyHash {
++    size_t operator()(const VertexReuseListKey& k) const {
++        u64 h = reinterpret_cast<std::uintptr_t>(k.source) * 0x9E3779B97F4A7C15ull;
++        h ^= (u64{k.count} << 16 | u64{k.u16} << 8 | k.topology) * 0xC2B2AE3D27D4EB4Full;
++        return static_cast<size_t>(h ^ (h >> 31));
++    }
++};
++
++// What a frame counts (MH4N_GPU_COUNTERS). `ring_copy_bytes`: buffers copied into the ring as before (too small for the room, no room, or
++// the reuse off); `copy_bytes`: buffers copied into the room (a miss); `hit_bytes`: buffers bound where an earlier copy is (nothing copied).
++struct VertexReuseCounters {
++    u64 hits = 0, hit_bytes = 0, misses = 0, copy_bytes = 0, drops = 0, resets = 0;
++    u64 list_hits = 0, list_misses = 0;
++    u64 ring_copy_bytes = 0;
++    u64 copied_bytes() const { return ring_copy_bytes + copy_bytes; }  // every byte the CPU copied for the GPU's vertex buffers
++    u64 saved_bytes() const { return hit_bytes; }                      // the bytes the draws used without copying them
++};
++
++// The counters as name/value pairs (kilobytes rounded down), for the frame's counter lines; `entries` is the table's size
++inline std::vector<std::pair<std::string, u64>> VertexReuseCounterFields(const VertexReuseCounters& c, u64 entries) {
++    return {{"vtx_copied_kb", c.copied_bytes() >> 10}, {"vtx_saved_kb", c.saved_bytes() >> 10},
++            {"vcache_hits", c.hits},                   {"vcache_hit_kb", c.hit_bytes >> 10},
++            {"vcache_misses", c.misses},               {"vcache_copy_kb", c.copy_bytes >> 10},
++            {"vcache_drops", c.drops},                 {"vcache_resets", c.resets},
++            {"vcache_entries", entries},               {"plcache_hits", c.list_hits},
++            {"plcache_misses", c.list_misses}};
++}
++
++// The copies in the room (offsets from its start). The room is used in order and never reused until Reset(): a submitted draw may
++// still read a copy that was let go.
++class VertexReuseTable {
++public:
++    struct Found {
++        bool hit = false;   // the copy is there already: nothing to copy
++        u64 offset = 0;     // where it is (hit) or where to copy it now (miss: `room` bytes were taken)
++    };
++    struct ListFound {
++        bool hit = false;
++        u64 offset = 0;
++        u32 kept = 0;       // the triangles the table names (set by ListKept when the list was made)
++    };
++
++    void SetCapacity(u64 bytes) { capacity_ = bytes; }
++    u64 capacity() const { return capacity_; }
++    u64 next() const { return next_; }
++    bool Fits(u64 bytes) const { return capacity_ != 0 && next_ + bytes <= capacity_; }
++
++    // The buffer's copy: the one made before when its spot is the same, or new `room` bytes (the caller made sure `Fits`) where the
++    // caller copies its `bytes` bytes now. `paddr` and `guest_bytes` are the guest memory it copies (writes there let it go).
++    Found Buffer(const VertexReuseKey& key, u32 paddr, u64 guest_bytes, u64 spot, u64 room, u64 bytes) {
++        Entry& e = buffers_[key];
++        if (e.valid && e.spot == spot) {
++            ++c_.hits;
++            c_.hit_bytes += bytes;
++            return {true, e.offset};
++        }
++        ++c_.misses;
++        c_.copy_bytes += bytes;
++        const u64 at = next_;
++        next_ += room;
++        e = Entry{paddr, static_cast<u32>(std::min<u64>(guest_bytes, 0xFFFFFFFFu)), at, spot, 0, true};
++        return {false, at};
++    }
++
++    // A pull draw's list and table: kept the same way (the caller writes them into `room` bytes on a miss, then says ListKept)
++    ListFound List(const VertexReuseListKey& key, u32 paddr, u32 bytes, u64 spot, u64 room) {
++        Entry& e = lists_[key];
++        if (e.valid && e.spot == spot) {
++            ++c_.list_hits;
++            return {true, e.offset, e.kept};
++        }
++        ++c_.list_misses;
++        const u64 at = next_;
++        next_ += room;
++        e = Entry{paddr, bytes, at, spot, 0, true};
++        return {false, at, 0};
++    }
++    void ListKept(const VertexReuseListKey& key, u32 kept) { lists_[key].kept = kept; }
++
++    // Guest memory [begin, begin + size) was written: the copies of it are not used again (their room stays taken until Reset)
++    void Drop(u32 begin, u64 size) {
++        const u64 end = u64{begin} + size;
++        const auto drop = [&](auto& map) {
++            for (auto& [key, e] : map) {
++                if (e.valid && u64{e.paddr} < end && begin < u64{e.paddr} + e.bytes) {
++                    e.valid = false;
++                    ++c_.drops;
++                }
++            }
++        };
++        drop(buffers_);
++        drop(lists_);
++    }
++
++    // The room is full and the GPU done with it: everything is let go
++    void Reset() {
++        buffers_.clear();
++        lists_.clear();
++        next_ = 0;
++        ++c_.resets;
++    }
++
++    size_t entries() const { return buffers_.size() + lists_.size(); }
++    VertexReuseCounters& counters() { return c_; }
++    const VertexReuseCounters& counters() const { return c_; }
++    void ClearCounters() { c_ = VertexReuseCounters{}; }
++
++private:
++    struct Entry {
++        u32 paddr = 0, bytes = 0;  // the guest memory it copies (physical)
++        u64 offset = 0;            // its copy, from the room's start
++        u64 spot = 0;              // VertexReuseSpot of the guest memory when it was copied
++        u32 kept = 0;              // (a list) the triangles its table names
++        bool valid = false;
++    };
++    u64 capacity_ = 0, next_ = 0;
++    std::unordered_map<VertexReuseKey, Entry, VertexReuseKeyHash> buffers_;
++    std::unordered_map<VertexReuseListKey, Entry, VertexReuseListKeyHash> lists_;
++    VertexReuseCounters c_;
++};
++
++}  // namespace mh4n::gpu::native
+--- a/native/src/gpu/vertex/vertex_loader.cpp
++++ b/native/src/gpu/vertex/vertex_loader.cpp
+@@ -222,8 +222,10 @@ void VertexLoader::LoadInto(gpu::Host& host, const pica::DrawCall& draw, LoadedD
+     out.list = {};
+     out.list_low = out.list_high = 0;
+     out.index_source = nullptr;
++    out.index_source_paddr = 0;
+     out.index_source_u16 = false;
+     const u8* index_source = nullptr;
++    u32 index_source_paddr = 0;
+     const auto next_buffer = [&]() -> VertexBuffer& {
+         if (buffers_used == out.buffers.size()) {
+             out.buffers.emplace_back();
+@@ -361,6 +363,7 @@ void VertexLoader::LoadInto(gpu::Host& host, const pica::DrawCall& draw, LoadedD
+                 out.status = LoadStatus::Unmapped;
+             } else {
+                 index_source = p;
++                index_source_paddr = draw.vertex_base_address + draw.index_offset;
+                 indices.resize(draw.num_vertices);
+                 u32 lo = 0xFFFFFFFFu;
+                 u32 hi = 0;
+@@ -453,6 +456,7 @@ void VertexLoader::LoadInto(gpu::Host& host, const pica::DrawCall& draw, LoadedD
+         if (!copy_vertices) {
+             buffer.data.clear();
+             buffer.source = src;
++            buffer.source_paddr = static_cast<u32>(start);
+             buffer.source_stride = loader.byte_count;
+             continue;
+         }
+@@ -570,6 +574,7 @@ void VertexLoader::LoadInto(gpu::Host& host, const pica::DrawCall& draw, LoadedD
+         out.list_high = vertex_min + vertex_num - 1;
+         out.count = static_cast<u32>(list.size());
+         out.index_source = index_source;
++        out.index_source_paddr = index_source_paddr;
+         out.index_source_u16 = source_u16;
+         deferred_source_u16_ = source_u16;
+         deferred_native_u8_ = native_u8;
+--- a/native/src/gpu/vertex/vertex_loader.h
++++ b/native/src/gpu/vertex/vertex_loader.h
+@@ -164,6 +164,7 @@ struct VertexBuffer {
+     // memory (`source_stride` bytes each, packed); CopyTo writes what `data` would hold (Bytes() bytes).
+     const u8* source = nullptr;
+     u32 source_stride = 0;
++    u32 source_paddr = 0;  // (with `source`) its physical address: native_gpu.cpp's vertex reuse, told of writes by range
+ 
+     size_t Bytes() const {
+         return source != nullptr ? static_cast<size_t>(stride) * vertex_count + kVertexTailPadding : data.size();
+@@ -205,6 +206,7 @@ struct LoadedDraw {
+     u32 list_low = 0, list_high = 0;
+     // ... and the list in guest memory, as the PICA reads it (8 or 16-bit), valid while the guest memory is
+     const u8* index_source = nullptr;
++    u32 index_source_paddr = 0;  // (with index_source) its physical address: native_gpu.cpp's pull list reuse
+     bool index_source_u16 = false;
+     // (S7-05, 0074) The deferred list's table of the triangles with three different vertices (the pull draw's: what
+     // WritePullTrianglesOf makes from `list` and `topology`), made in the pass that read the list, valid as `list` is: the triangles'
+--- a/native/tests/env_option_test.cpp
++++ b/native/tests/env_option_test.cpp
+@@ -6,6 +6,7 @@
+ 
+ #include "gpu/native/edge_aa.h"
+ #include "gpu/native/game_mips.h"
++#include "gpu/native/vertex_reuse.h"
+ #include "mh4n/env_option.h"
+ 
+ using mh4n::EnvAssignment;
+@@ -125,3 +126,15 @@ TEST_CASE("env_option: MH4N_AA=0 and MH4N_AA_QUALITY reach the renderer as the e
+     CHECK(quality.name == "MH4N_AA_QUALITY");
+     CHECK(mh4n::gpu::native::EdgeAaQualityOf(quality.value.c_str()) == 3);
+ }
++
++TEST_CASE("env_option: MH4N_VTX_REUSE=0 reaches the renderer as the vertex reuse's switch (S7-06p, 0094)") {
++    const EnvAssignment off = ParseEnvAssignment("MH4N_VTX_REUSE=0");
++    REQUIRE(off.ok);
++    CHECK(off.name == "MH4N_VTX_REUSE");
++    CHECK(mh4n::gpu::native::VertexReuseSwitchedOff(off.value.c_str()));
++    for (const char* other : {"MH4N_VTX_REUSE=1", "MH4N_VTX_REUSE=", "MH4N_VTX_REUSE=00", "MH4N_VTX_REUSE=off"}) {
++        const EnvAssignment a = ParseEnvAssignment(other);
++        REQUIRE(a.ok);
++        CHECK_FALSE(mh4n::gpu::native::VertexReuseSwitchedOff(a.value.c_str()));
++    }
++}
+--- /dev/null
++++ b/native/tests/gpu_vertex_reuse_test.cpp
+@@ -0,0 +1,320 @@
++// The vertex buffers' reuse (MH4 Genesis S7-06p, 0094; from khorne-hub's 4u-native 1.0.2.5, commit 203e82f8). The pure decisions of
++// gpu/native/vertex_reuse.h: the switch MH4N_VTX_REUSE=0, the room, which buffers are kept, the table that says whether a buffer's
++// earlier copy can be bound again or the game's write to its memory let it go, the counters and the Info lines.
++//
++// The expected values are worked out by hand in the comments; none is computed with the code under test.
++#include <doctest/doctest.h>
++
++#include <array>
++#include <cstring>
++#include <string>
++#include <vector>
++
++#include "gpu/native/vertex_reuse.h"
++
++using namespace mh4n::gpu::native;
++using mh4n::u32;
++using mh4n::u64;
++using mh4n::u8;
++
++namespace {
++const u8* Fake(std::uintptr_t n) { return reinterpret_cast<const u8*>(n); }
++VertexReuseKey KeyOf(std::uintptr_t source, u32 vertices = 100, u32 stride = 16, u32 source_stride = 12) {
++    return VertexReuseKey{Fake(source), vertices, stride, source_stride};
++}
++u64 Field(const std::vector<std::pair<std::string, u64>>& fields, const std::string& name) {
++    for (const auto& [n, v] : fields) {
++        if (n == name) return v;
++    }
++    return ~u64{0};
++}
++}  // namespace
++
++// ---- the switch, the room, which buffers ----------------------------------------------------------------------------
++
++TEST_CASE("vertex_reuse/the_switch_is_exactly_0") {
++    CHECK(VertexReuseSwitchedOff("0"));
++    CHECK_FALSE(VertexReuseSwitchedOff(nullptr));
++    CHECK_FALSE(VertexReuseSwitchedOff(""));
++    CHECK_FALSE(VertexReuseSwitchedOff("1"));
++    CHECK_FALSE(VertexReuseSwitchedOff("00"));
++    CHECK_FALSE(VertexReuseSwitchedOff("off"));
++    CHECK_FALSE(VertexReuseSwitchedOff("0 "));
++}
++
++TEST_CASE("vertex_reuse/the_room_is_24_MB_unless_the_cache_variable_or_the_switch_or_the_device_say_otherwise") {
++    constexpr u64 ring = 16ull << 20;
++    constexpr u64 big = 1ull << 32;
++    CHECK(kVertexReuseDefaultMb == 24);
++    CHECK(kVertexReuseMinBytes == 512);
++    CHECK(VertexReuseRoomBytes(nullptr, false, ring, big) == (24ull << 20));
++    CHECK(VertexReuseRoomBytes("8", false, ring, big) == (8ull << 20));
++    CHECK(VertexReuseRoomBytes("0", false, ring, big) == 0);        // MH4N_VERTEX_CACHE_MB=0: off, as upstream
++    CHECK(VertexReuseRoomBytes("1000", false, ring, big) == (256ull << 20));  // at most 256 MB
++    CHECK(VertexReuseRoomBytes(nullptr, true, ring, big) == 0);     // MH4N_VTX_REUSE=0: no room at all
++    CHECK(VertexReuseRoomBytes("8", true, ring, big) == 0);
++    // a device whose largest storage buffer is 32 MB: the ring's 16 and what is left, rounded down to whole MB (16 MB)
++    CHECK(VertexReuseRoomBytes(nullptr, false, ring, 32ull << 20) == (16ull << 20));
++    // 30.5 MB: 14.5 MB left, rounded down to 14 MB
++    CHECK(VertexReuseRoomBytes(nullptr, false, ring, (30ull << 20) + (512ull << 10)) == (14ull << 20));
++    // no more than the ring itself: none
++    CHECK(VertexReuseRoomBytes(nullptr, false, ring, ring) == 0);
++    CHECK(VertexReuseRoomBytes(nullptr, false, ring, ring - 1) == 0);
++    // a device that does not say (0): no limit
++    CHECK(VertexReuseRoomBytes(nullptr, false, ring, 0) == (24ull << 20));
++}
++
++TEST_CASE("vertex_reuse/only_a_buffer_of_guest_memory_of_512_bytes_or_more_with_room_and_no_ab_off_is_kept") {
++    CHECK(VertexReuseEligible(24ull << 20, false, true, 512));
++    CHECK(VertexReuseEligible(24ull << 20, false, true, 100000));
++    CHECK_FALSE(VertexReuseEligible(24ull << 20, false, true, 511));
++    CHECK_FALSE(VertexReuseEligible(0, false, true, 4096));            // no room (off)
++    CHECK_FALSE(VertexReuseEligible(24ull << 20, true, true, 4096));   // the A/B switch
++    CHECK_FALSE(VertexReuseEligible(24ull << 20, false, false, 4096)); // not read from guest memory (it has its own data)
++}
++
++// ---- the lines -------------------------------------------------------------------------------------------------------
++
++TEST_CASE("vertex_reuse/the_env_line_only_when_the_variable_is_set") {
++    CHECK(VertexReuseEnvLine(nullptr).empty());
++    const std::string off = VertexReuseEnvLine("0");
++    CHECK(off.find("MH4N_VTX_REUSE=0") != std::string::npos);
++    CHECK(off.find("copied again") != std::string::npos);
++    const std::string other = VertexReuseEnvLine("1");
++    CHECK(other.find("MH4N_VTX_REUSE=1") != std::string::npos);
++    CHECK(other.find("ignored") != std::string::npos);
++}
++
++TEST_CASE("vertex_reuse/the_info_line_says_on_with_the_sizes_or_off") {
++    CHECK(VertexReuseInfoLine(24ull << 20, 16ull << 20) ==
++          "Vertex reuse: on, 24 MB after the 16 MB vertex ring (a buffer is copied once and bound again until the game writes its memory)");
++    CHECK(VertexReuseInfoLine(0, 16ull << 20) == "Vertex reuse: off");
++}
++
++// ---- the spot check --------------------------------------------------------------------------------------------------
++
++TEST_CASE("vertex_reuse/the_spot_follows_the_bytes_it_samples_and_a_short_buffer_whole") {
++    std::array<u8, 1024> a{};
++    for (size_t i = 0; i < a.size(); ++i) a[i] = static_cast<u8>(i * 7 + 3);
++    const u64 base = VertexReuseSpot(a.data(), a.size());
++    CHECK(VertexReuseSpot(a.data(), a.size()) == base);  // the same bytes, the same spot
++    // samples (n = 1024): 16 bytes at 0, at (1024/3)&~7 = 336, at (2048/3)&~7 = 680, at 1024-16 = 1008
++    for (size_t at : {size_t{0}, size_t{7}, size_t{336}, size_t{343}, size_t{680}, size_t{695}, size_t{1008}, size_t{1023}}) {
++        std::array<u8, 1024> b = a;
++        b[at] ^= 0x55;
++        CHECK_MESSAGE(VertexReuseSpot(b.data(), b.size()) != base, "byte ", at);
++    }
++    // a byte nowhere near the samples is not seen (the cache's limit: the CPU's flush is what lets the copy go)
++    std::array<u8, 1024> c = a;
++    c[100] ^= 0x55;
++    CHECK(VertexReuseSpot(c.data(), c.size()) == base);
++    // under 64 bytes: all of them
++    std::array<u8, 40> s{};
++    const u64 short_base = VertexReuseSpot(s.data(), s.size());
++    for (size_t at = 0; at < s.size(); ++at) {
++        std::array<u8, 40> t = s;
++        t[at] = 1;
++        CHECK_MESSAGE(VertexReuseSpot(t.data(), t.size()) != short_base, "short byte ", at);
++    }
++    // the length counts
++    CHECK(VertexReuseSpot(a.data(), 1000) != VertexReuseSpot(a.data(), 1024));
++}
++
++// ---- the table -------------------------------------------------------------------------------------------------------
++
++TEST_CASE("vertex_reuse/a_buffer_is_copied_once_and_bound_again_while_nothing_writes_its_memory") {
++    VertexReuseTable t;
++    t.SetCapacity(1 << 20);
++    CHECK(t.capacity() == (1u << 20));
++    // 100 vertices x 16 bytes + 4 padding = 1604 bytes; room 1616 (to 16)
++    const VertexReuseTable::Found first = t.Buffer(KeyOf(0x1000), 0x08001000, 1200, 0xAAAA, 1616, 1604);
++    CHECK_FALSE(first.hit);
++    CHECK(first.offset == 0);
++    CHECK(t.next() == 1616);
++    const VertexReuseTable::Found again = t.Buffer(KeyOf(0x1000), 0x08001000, 1200, 0xAAAA, 1616, 1604);
++    CHECK(again.hit);
++    CHECK(again.offset == 0);
++    CHECK(t.next() == 1616);  // no new room
++    const VertexReuseCounters& c = t.counters();
++    CHECK(c.misses == 1);
++    CHECK(c.copy_bytes == 1604);
++    CHECK(c.hits == 1);
++    CHECK(c.hit_bytes == 1604);
++    CHECK(c.copied_bytes() == 1604);  // (the ring's copies none)
++    CHECK(c.saved_bytes() == 1604);
++    CHECK(t.entries() == 1);
++}
++
++TEST_CASE("vertex_reuse/another_key_or_another_spot_is_another_copy") {
++    VertexReuseTable t;
++    t.SetCapacity(1 << 20);
++    CHECK_FALSE(t.Buffer(KeyOf(0x1000), 0x08001000, 1200, 1, 1616, 1604).hit);  // offset 0
++    CHECK_FALSE(t.Buffer(KeyOf(0x2000), 0x08002000, 1200, 1, 1616, 1604).hit);  // another source: offset 1616
++    CHECK_FALSE(t.Buffer(KeyOf(0x1000, 101), 0x08001000, 1212, 1, 1632, 1620).hit);  // another count: offset 3232
++    CHECK_FALSE(t.Buffer(KeyOf(0x1000, 100, 20), 0x08001000, 1200, 1, 2016, 2004).hit);  // another stride
++    CHECK_FALSE(t.Buffer(KeyOf(0x1000, 100, 16, 8), 0x08001000, 800, 1, 1616, 1604).hit);  // another source stride
++    CHECK(t.entries() == 5);
++    CHECK(t.next() == 1616 + 1616 + 1632 + 2016 + 1616);
++    // the same source, the game changed some of it without a flush the cache saw: the spot differs, a new copy after the others
++    const u64 before = t.next();
++    const VertexReuseTable::Found changed = t.Buffer(KeyOf(0x2000), 0x08002000, 1200, 2, 1616, 1604);
++    CHECK_FALSE(changed.hit);
++    CHECK(changed.offset == before);
++    // ... and that copy is the one now bound
++    const VertexReuseTable::Found now = t.Buffer(KeyOf(0x2000), 0x08002000, 1200, 2, 1616, 1604);
++    CHECK(now.hit);
++    CHECK(now.offset == before);
++}
++
++TEST_CASE("vertex_reuse/a_write_by_the_game_to_the_cached_range_lets_the_copy_go") {
++    VertexReuseTable t;
++    t.SetCapacity(1 << 20);
++    // guest memory [0x08001000, 0x08001000 + 1200)
++    const VertexReuseTable::Found first = t.Buffer(KeyOf(0x1000), 0x08001000, 1200, 7, 1616, 1604);
++    REQUIRE_FALSE(first.hit);
++    // writes that do not touch it: one that ends where it begins, one that begins where it ends
++    t.Drop(0x08000000, 0x1000);
++    t.Drop(0x08001000 + 1200, 64);
++    CHECK(t.counters().drops == 0);
++    CHECK(t.Buffer(KeyOf(0x1000), 0x08001000, 1200, 7, 1616, 1604).hit);
++    // a write of one byte inside it: the copy is let go and the next use copies again, in new room
++    t.Drop(0x08001000 + 600, 1);
++    CHECK(t.counters().drops == 1);
++    const VertexReuseTable::Found after = t.Buffer(KeyOf(0x1000), 0x08001000, 1200, 7, 1616, 1604);
++    CHECK_FALSE(after.hit);
++    CHECK(after.offset == 1616);  // (the old copy's room stays taken: a submitted draw may read it)
++    CHECK(t.Buffer(KeyOf(0x1000), 0x08001000, 1200, 7, 1616, 1604).hit);  // ... and is reused again until the next write
++    // a write that overlaps only its first byte, and one only its last
++    t.Drop(0x08000F00, 0x101);
++    CHECK_FALSE(t.Buffer(KeyOf(0x1000), 0x08001000, 1200, 7, 1616, 1604).hit);
++    t.Drop(0x08001000 + 1199, 100);
++    CHECK_FALSE(t.Buffer(KeyOf(0x1000), 0x08001000, 1200, 7, 1616, 1604).hit);
++    // a write of everything (a fill, a transfer of any range: the cache is told 0 and 0xFFFFFFFF)
++    CHECK(t.Buffer(KeyOf(0x1000), 0x08001000, 1200, 7, 1616, 1604).hit);
++    t.Drop(0, 0xFFFFFFFFull);
++    CHECK_FALSE(t.Buffer(KeyOf(0x1000), 0x08001000, 1200, 7, 1616, 1604).hit);
++}
++
++TEST_CASE("vertex_reuse/a_write_lets_go_only_the_copies_it_overlaps") {
++    VertexReuseTable t;
++    t.SetCapacity(1 << 20);
++    t.Buffer(KeyOf(0x1000), 0x08001000, 1200, 1, 1616, 1604);
++    t.Buffer(KeyOf(0x9000), 0x08009000, 1200, 1, 1616, 1604);
++    t.Drop(0x08009100, 16);  // inside the second only
++    CHECK(t.counters().drops == 1);
++    CHECK(t.Buffer(KeyOf(0x1000), 0x08001000, 1200, 1, 1616, 1604).hit);
++    CHECK_FALSE(t.Buffer(KeyOf(0x9000), 0x08009000, 1200, 1, 1616, 1604).hit);
++    // one write over both
++    t.Buffer(KeyOf(0x9000), 0x08009000, 1200, 1, 1616, 1604);
++    t.Drop(0x08000000, 0x20000);
++    CHECK_FALSE(t.Buffer(KeyOf(0x1000), 0x08001000, 1200, 1, 1616, 1604).hit);
++    CHECK_FALSE(t.Buffer(KeyOf(0x9000), 0x08009000, 1200, 1, 1616, 1604).hit);
++}
++
++TEST_CASE("vertex_reuse/a_write_far_up_the_address_space_does_not_wrap") {
++    VertexReuseTable t;
++    t.SetCapacity(1 << 20);
++    t.Buffer(KeyOf(0x1000), 0x08001000, 1200, 1, 1616, 1604);
++    t.Drop(0xFFFFFFF0u, 0x100);  // (begin + size past 2^32)
++    CHECK(t.counters().drops == 0);
++    CHECK(t.Buffer(KeyOf(0x1000), 0x08001000, 1200, 1, 1616, 1604).hit);
++}
++
++TEST_CASE("vertex_reuse/when_the_room_is_full_a_reset_empties_the_table") {
++    VertexReuseTable t;
++    t.SetCapacity(4000);
++    CHECK(t.Fits(4000));
++    CHECK_FALSE(t.Fits(4001));
++    t.Buffer(KeyOf(0x1000), 0x08001000, 1200, 1, 1616, 1604);  // next 1616
++    t.Buffer(KeyOf(0x2000), 0x08002000, 1200, 1, 1616, 1604);  // next 3232
++    CHECK(t.Fits(768));
++    CHECK_FALSE(t.Fits(769));
++    t.Reset();
++    CHECK(t.next() == 0);
++    CHECK(t.entries() == 0);
++    CHECK(t.counters().resets == 1);
++    const VertexReuseTable::Found a = t.Buffer(KeyOf(0x1000), 0x08001000, 1200, 1, 1616, 1604);
++    CHECK_FALSE(a.hit);
++    CHECK(a.offset == 0);
++    CHECK(t.Fits(4000 - 1616));
++}
++
++TEST_CASE("vertex_reuse/a_pull_draws_list_and_table_are_kept_and_let_go_the_same_way") {
++    VertexReuseTable t;
++    t.SetCapacity(1 << 20);
++    const VertexReuseListKey key{Fake(0x4000), 300, 1, 3};
++    const VertexReuseTable::ListFound first = t.List(key, 0x08004000, 600, 9, 2400);
++    CHECK_FALSE(first.hit);
++    CHECK(first.offset == 0);
++    CHECK(t.next() == 2400);
++    t.ListKept(key, 98);
++    const VertexReuseTable::ListFound again = t.List(key, 0x08004000, 600, 9, 2400);
++    CHECK(again.hit);
++    CHECK(again.offset == 0);
++    CHECK(again.kept == 98);
++    CHECK(t.counters().list_misses == 1);
++    CHECK(t.counters().list_hits == 1);
++    // another topology is another list
++    CHECK_FALSE(t.List(VertexReuseListKey{Fake(0x4000), 300, 1, 4}, 0x08004000, 600, 9, 2400).hit);
++    // the game writes inside the list's 600 bytes
++    t.Drop(0x08004000 + 599, 4);
++    CHECK_FALSE(t.List(key, 0x08004000, 600, 9, 2400).hit);
++    // a list's drop is counted with the buffers' (vcache_drops): both lists overlapped, so 2 more
++    CHECK(t.counters().drops == 2);
++    // ... and a different spot is a miss too
++    t.ListKept(key, 50);
++    CHECK(t.List(key, 0x08004000, 600, 9, 2400).hit);
++    CHECK_FALSE(t.List(key, 0x08004000, 600, 10, 2400).hit);
++}
++
++TEST_CASE("vertex_reuse/a_reset_empties_the_lists_too") {
++    VertexReuseTable t;
++    t.SetCapacity(1 << 20);
++    const VertexReuseListKey key{Fake(0x4000), 300, 1, 3};
++    t.List(key, 0x08004000, 600, 9, 2400);
++    t.Reset();
++    CHECK_FALSE(t.List(key, 0x08004000, 600, 9, 2400).hit);
++    CHECK(t.entries() == 1);
++}
++
++// ---- the counters ----------------------------------------------------------------------------------------------------
++
++TEST_CASE("vertex_reuse/the_counters_say_the_bytes_copied_and_the_bytes_saved") {
++    VertexReuseTable t;
++    t.SetCapacity(1 << 20);
++    t.Buffer(KeyOf(0x1000), 0x08001000, 1200, 1, 1616, 1604);  // a miss: 1604 copied
++    t.Buffer(KeyOf(0x1000), 0x08001000, 1200, 1, 1616, 1604);  // hit: 1604 saved
++    t.Buffer(KeyOf(0x1000), 0x08001000, 1200, 1, 1616, 1604);  // hit: 1604 saved
++    t.counters().ring_copy_bytes += 4096;                      // buffers copied into the ring as before (too small, or no reuse)
++    CHECK(t.counters().copied_bytes() == 1604 + 4096);
++    CHECK(t.counters().saved_bytes() == 2 * 1604);
++    const auto fields = VertexReuseCounterFields(t.counters(), t.entries());
++    // 5700 bytes copied -> 5 KB; 3208 saved -> 3 KB (kilobytes, rounded down)
++    CHECK(Field(fields, "vtx_copied_kb") == 5);
++    CHECK(Field(fields, "vtx_saved_kb") == 3);
++    CHECK(Field(fields, "vcache_hits") == 2);
++    CHECK(Field(fields, "vcache_hit_kb") == 3);
++    CHECK(Field(fields, "vcache_misses") == 1);
++    CHECK(Field(fields, "vcache_copy_kb") == 1);
++    CHECK(Field(fields, "vcache_drops") == 0);
++    CHECK(Field(fields, "vcache_resets") == 0);
++    CHECK(Field(fields, "vcache_entries") == 1);
++    CHECK(Field(fields, "plcache_hits") == 0);
++    CHECK(Field(fields, "plcache_misses") == 0);
++    t.ClearCounters();
++    CHECK(t.counters().copied_bytes() == 0);
++    CHECK(t.counters().saved_bytes() == 0);
++    CHECK(t.entries() == 1);  // (the copies stay: only the counters go)
++    CHECK(t.Buffer(KeyOf(0x1000), 0x08001000, 1200, 1, 1616, 1604).hit);
++}
++
++TEST_CASE("vertex_reuse/with_the_switch_off_every_byte_is_copied_and_none_saved") {
++    VertexReuseTable t;  // (no room: the draw path never asks it)
++    CHECK(t.capacity() == 0);
++    CHECK_FALSE(t.Fits(1));
++    t.counters().ring_copy_bytes += 100000;
++    CHECK(t.counters().copied_bytes() == 100000);
++    CHECK(t.counters().saved_bytes() == 0);
++    CHECK(Field(VertexReuseCounterFields(t.counters(), 0), "vtx_saved_kb") == 0);
++    CHECK(Field(VertexReuseCounterFields(t.counters(), 0), "vtx_copied_kb") == 97);  // 100000 / 1024 = 97.6
++}
