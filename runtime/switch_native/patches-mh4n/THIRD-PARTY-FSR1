@@ -1,0 +1,48 @@
+Third-party notice: AMD FidelityFX Super Resolution 1.0 (FSR 1)
+
+Used by patch 0095 (fsr1-upscaling-of-the-top-screen): the two passes of FSR 1, EASU (an edge-adaptive upscaler) and RCAS (a robust
+contrast-adaptive sharpener), as GLSL 450 shaders in native/src/present/fsr1.h (the compositor, native/src/present/compositor.cpp, runs
+them for the top screen when it is shown larger than its picture).
+
+Origin
+  AMD FidelityFX Super Resolution 1.0, ffx_fsr1.h
+  https://github.com/GPUOpen-Effects/FidelityFX-FSR
+  Copyright (c) 2021 Advanced Micro Devices, Inc. All rights reserved.
+  Licence: MIT (the text below).
+
+How it came here
+  Through the port that khorne-hub's 4u-native has in its own app (app_native/fsr1.cpp, GLSL ES 3.00, the same two passes with the
+  32-bit paths, which keeps the same notice in android/app/src/main/assets/licenses/FSR1.txt and in its THIRD_PARTY_NOTICES). The shaders
+  here are that port's two passes written for Vulkan (GLSL 450): the taps are read by texelFetch inside the picture's region and the
+  constants of a pass (FsrEasuCon, FsrRcasCon) come from the vertices, because the compositor has no uniform buffers. The numbers are AMD's.
+
+Where the notice is kept
+  - in the text of each shader (the strings kEasuFragmentGlsl and kRcasFragmentGlsl of native/src/present/fsr1.h), so that it is in every
+    binary that has them;
+  - in this file, which goes with every package or source that is handed over, next to ADDITIONAL-TERMS;
+  - in the header of patch 0095 and in the README of this folder.
+
+The rest of the tree keeps its own licence: this notice is about the two shaders only. Our code is GPL-3.0-or-later with the additional
+terms of section 7 of the files of khorne-hub that it changes (ADDITIONAL-TERMS); MIT is compatible with it.
+
+----------------------------------------------------------------------------------------------------------------------------------
+
+Copyright (c) 2021 Advanced Micro Devices, Inc. All rights reserved.
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in
+all copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT.  IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN
+THE SOFTWARE.

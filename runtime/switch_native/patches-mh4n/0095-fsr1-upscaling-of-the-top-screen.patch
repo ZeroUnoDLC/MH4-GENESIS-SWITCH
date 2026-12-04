@@ -1,0 +1,1305 @@
+S7-06q / 0095 (new in this folder; applies after 0094): FSR 1 (AMD FidelityFX Super Resolution 1.0: EASU, then RCAS) for the top screen, in the presenter's composition, where the picture is shown clearly larger than it is (an internal scale of 2x on the 1280x720 swapchain); at 3x nothing changes. And the touch screen's 1x picture starts at the internal scale of 2 on Horizon (only for layouts that show it). The game's pipelines, their keys and their stored shaders do not change, and neither does anything the guest sees.
+What. (1) present/fsr1.h (new, pure, all with tests): `SwitchedOff` (MH4N_FSR=0, exactly), `ParseSharpness` (MH4N_FSR_SHARPNESS, a number from 0 to 1; outside it the nearest end, not a number the default; `kDefaultSharpness` 0.8 is upstream's), `Applies` (the picture and the size it is shown at: not smaller in either direction and at least 1.1 times larger in one, at most 4096), `EasuCon` and `RcasCon` (AMD's FsrEasuCon first constant and FsrRcasCon = exp2(-(2 - 2 x sharpness)), computed on the CPU), the Info lines, and the two passes' GLSL 450 text (`kVertexGlsl`, `kEasuFragmentGlsl`, `kRcasFragmentGlsl`), each shader with AMD's copyright and the MIT notice in its text. (2) present/compositor.{h,cpp}: `ComposeOptions::fsr` (off by default: every existing caller is as before); when it is on and the top screen is an upright picture whose layout rectangle is clearly larger than the picture (`fsr1::Applies`), Compose draws EASU into an image of the size it is shown at, RCAS into another, and the screen's own draw then shows that image 1:1 (same filter option, same opacity, same place). The two pipelines are made once, on the first picture that needs them, straight to the backend (`CreateGraphicsPipeline`, like the compositor's own and the 0093 edge pass): not game pipelines, so no key and no stored SPIR-V of the game's changes. The images are made again when the size changes and are kept alive until the frame's submission has passed. The bottom screen is never upscaled with it. A failure to compile or build them leaves the plain scaling. (3) horizon_display.cpp: the switch and the sharpness are read once with the other options and given to the presenter's layout source; the Info lines. (4) include/mh4n/fsr_stats.h (new): two atomics, `passes` and `px`, that the compositor (the presenter's thread) counts and the renderer reads; native_gpu.cpp adds `fsr_passes` and `fsr_px` to the frame counters (MH4N_GPU_COUNTERS), as 0093 did with `aa_passes` and `aa_px`, and takes them to zero with the others. (5) bottom_1x.h and native_gpu.cpp: `DefaultFromScale(horizon)` is 2 on Horizon and 3 elsewhere, `ParseFrom` takes that as its fallback, so a 2x run on the console also draws the touch screen's turn at 1x where the layout shows the touch screen (with `--layout single` it is hidden and its draws are left out at every scale, as before) (`--gpu-bottom-1x-from N` still changes it, and so does an explicit `--gpu-bottom-1x on|off`); the PC builds are as before (3, and off by default).
+The passes. EASU (AMD's ffx_fsr1.h, its 32-bit path): each output pixel maps to a position of the picture (the constants), takes the luma of the 12 taps around it (b c / e f g h / i j k l / n o), finds the direction and the length of the edge from them (bilinearly weighted over the four texels around the position), and sums the taps with a Lanczos-like kernel (two lobes, a clip) stretched along the edge, clamped to the range of the four nearest taps. RCAS (the same file's): the pixel with its four neighbours, a negative lobe sized so that no channel clips (the limit 0.25 - 1/16), scaled by 2^-(2 - 2 x sharpness), so 0.8 is 0.4 stops. The reciprocals are AMD's approximations (integer tricks on the float bits). The taps are read with texelFetch inside the picture's region (never beyond it: the compositor's other screens and the margin of the image are not read) and the constants ride on the quad's vertices (the compositor has no uniform buffers): that is all that differs from khorne-hub's port of the same two passes in his own app (app_native/fsr1.cpp, GLSL ES 3.00), which this was taken from.
+Why this way. E153 (console, 460.8 MHz): the renderer's GPU cost follows the pixels (village 20 ms a frame at `--scale 3`, 10 ms at 2; field 31 ms and 14 ms, and in the field the frame rate goes from about 25 to about 33 fps). The director found 2x blurrier, because the picture is only scaled up to the screen, and chose FSR 1 at an internal 2x as the target, with the resolution still his to tune. The pass sits after the edge anti-aliasing of 0093 (which works on the internal picture: FXAA, then FSR is the right order, and at 2x the AA has fewer than half the pixels) and before the screen is shown, in the one place that scales the top screen to the swapchain, which covers `--layout single` (the whole 1280x720), the large layout and every other, zero-copy or not. Only a picture shown larger than it is takes it: at 3x it is shown about 1:1 (1200x720 or 1272x720 into 1280x720), and EASU is a reconstruction filter, not an identity at 1:1, so the rule leaves that picture exactly as it was. khorne-hub's own app does the same (only when it is shown larger than its picture). The touch-screen change matters only for layouts that SHOW the touch screen (dual screen, the large layout with the bottom visible), where its 2x pixels are never seen at 0.67x; with `--layout single` the hidden touch screen's draws are already left out at every scale (E153's console logs: `touch_skipped` 4,700 to 5,500 a counters line at 3x and at 2x; `TurnAfterTopTransfer`: hidden wins), so it changes nothing there. (`Decide` checks the scale before `shown.visible`, so at 2x with `--layout single` the start-up line will now read "off (the default: the bottom screen is not shown by this layout; its draws are left out already)" instead of "... below --gpu-bottom-1x-from 3"; this follows from Decide's order and its unit cases: on the PC `Decide` answers "off (the default outside Horizon)" first, so no PC run prints it.)
+How to turn off. `MH4N_FSR=0` (exactly "0", the entry's `--env`): the picture scaled as before, pixel for pixel (see Verified). `MH4N_FSR_SHARPNESS=<0..1>`: RCAS's sharpness (default 0.8, upstream's). Info lines, from the display at start-up: "FSR 1: on (AMD FidelityFX Super Resolution 1.0: EASU then RCAS, sharpness 0.80), for the top screen where it is shown larger than its picture" (or "FSR 1: off"), one line for each variable that is set ("FSR 1: MH4N_FSR=0 (diagnostic), ..."), and, when the first picture and each change of sizes (at most 12) are seen, "FSR 1: on, the top screen 800x480 shown at 1200x720, sharpness 0.80" or "FSR 1: not used, the top screen 1200x720 is shown at 1200x720 (not clearly larger than its picture)". The touch screen: `--gpu-bottom-1x off`, or `--gpu-bottom-1x-from 3`. Cost: the counters `fsr_passes` (2 for each composed picture) and `fsr_px` (1,728,000 for a 1200x720 picture) say what ran; the GPU time they cost is the frame's GPU time with MH4N_FSR=0 against without (MH4N_GPU_COUNTERS=N logs it): there is no timestamp of the pass of its own.
+Verified (PC, doctest, clang 19 + libc++, lavapipe): written first against stubs and seen failing: present_fsr_test 12 cases (10 failed, 99 assertions of 8990, the device cases included: the stubs applied nothing and gave empty shaders), bottom_1x_test 2 new cases (13 assertions failed of 292) and env_option_test 1 new case (2 assertions); with the change present_fsr_test 12/12 (8990 assertions: the switch, the sharpness, when the pass applies, AMD's constants worked out by hand, the Info lines, AMD's notice and the two passes in the shaders' text, and on the device a diagonal edge scaled up 1.5 times that comes out with fewer in-between pixels than the bilinear scaling, flat areas within one level of what they were, alpha 255, a grey that stays grey, a sharpness of 1 not softer than 0, a ratio under 1.1 or the same size or smaller or the switch off or the options' default equal to the plain scaling byte for byte, the bottom screen's rows equal to the plain ones with the top screen's different, and a picture in a region of a bigger image giving what the same picture alone gives, with none of the surrounding magenta), bottom_1x_test 16/16 and env_option_test 11/11. The rest of the PC suite fails only where it already failed, identical to a tree without this patch: gpu_sampling_test 6 cases/32 assertions, gpu_tev_test 9/83, gpu_compose_test 2/4, gpu_gx_test 2/2, gpu_pipeline_test 1/2, gpu_queue_test 1/2, input_live_test 2/2, platform_test 1 (rooms_test is flaky, common_test is a death test run bare, vkprobe_test does not compile). G1 does not move (svc 083bb72d, ipc 221f8e01, state 3263684a). At 3x the game's picture never takes the pass: the village with the camera turning (E147's input, frames 2300 to 2351, archive, `--layout single`) with this patch and FSR on by default gave 52 shots identical byte for byte to S7-06p's run of 0094 (0 of 44.9 million pixels differ), and its log says "FSR 1: not used, the top screen 1200x720 is shown at 1200x720". It is not entirely idle at 3x: in one of two 3x runs the log also has "FSR 1: on, the top screen 1200x540 shown at 1200x720", printed during start-up before the renderer's device is made, so before game frame 0 (a boot picture of 1200x540 shown stretched takes the pass); a second 3x run with a counters line every VBlank had no such line and `fsr_passes` 0 in every line; the number of VBlanks of the first run was not counted (the line is printed at a change of sizes only). The rule is not changed: that picture is not the game's. At 2x the same scene, as shown (the top screen at 1200x720 on the swapchain, 1.5 times; the `--shots` hold the internal 800x480 picture, so the shown picture was made by composing those shots with the compositor itself, once per way, on the same 52 internal pictures), against the native 3x as the reference: sharpness (mean |dx|+|dy| of luma, whole / the ground window x571 y476 200x120) native 3x 17.97 / 31.10; FSR 1 (0.8) 15.13 / 23.71; nearest 13.86 / 21.61 (the console's default `--filter`, what the 2x path shows today and what the director saw at 2x: the comparison that matters); bilinear 11.80 / 18.18 (FSR 1 at 0.5: 14.22 / 22.29; at 0.3: 13.94 / 21.84); mean absolute luma error against 3x (whole / ground) FSR 7.50 / 13.99, bilinear 7.62 / 14.34, nearest 8.45 / 15.32; PSNR against 3x (RGB, whole / ground) FSR 23.96 / 20.36, bilinear 24.13 / 20.49, nearest 22.76 / 19.45; flicker energy of the error (E148's second time difference, whole / ground) FSR 985 / 2342, bilinear 881 / 2120, nearest 1052 / 2505 (3x against itself 0); the sharper pictures flicker more, and FSR is between bilinear and nearest there. FSR 1 beats nearest on all four measures (sharpness 15.13 / 23.71 against 13.86 / 21.61, mean error 7.50 / 13.99 against 8.45 / 15.32, PSNR 23.96 / 20.36 against 22.76 / 19.45, flicker 985 against 1052). Against bilinear, the second comparison: FSR 1 gives back about 3.3 of the 6.2 points of gradient that bilinear loses at 2x (on the ground 5.5 of 12.9), a hair less error than bilinear, and a little more shimmer; it is not 3x. The 2x run's own pictures are not the same from run to run (two runs with MH4N_FSR=0 differ in 13 of 52 shots, as FSR on against off does: 25; the cause was not looked into and it is not the pass, which never touches the internal picture): every comparison between the ways above is on the same 52 pictures. Validation layer, a 2x run with FSR on: 0 VUIDs, no synchronisation hazards (46 warnings of the same kinds as 0094's run: BestPractices and ShaderOutputNotConsumed, 7 of them in both). Pipeline keys: 314 known at 3x and at 2x with and without FSR (equal as sets once the first four bytes of each record, which differ run to run, are left out; 0 new); the 95 stored SPIR-V entries and the 114 vertex entries are the same, entry for entry, in all of them. Counters at 2x: `fsr_passes` 20 to 32 and `fsr_px` 17.3 to 27.6 million in each 30 VBlanks of the village. The NRO compiles with 0 warnings.
+NOT verified: the console (the picture, the cost of the two passes, the GPU and frame time at 2x with FSR on against `MH4N_FSR=0`, which this patch makes measurable and nothing here measures: lavapipe's times mean nothing for the Tegra X1; the touch screen's 1x from 2x in a layout that shows it, which nothing measured on the console); how the passes behave on the console's driver (NVK on NXVK: `texelFetch` through a combined image and sampler, integer reciprocals on float bits); the large layout (the top screen at 1068x640: the rule applies and the unit cases cover the sizes, but no run drew it); `--filter` other than nearest (the picture FSR makes is shown 1:1, so the filter does not reach it); a wide top screen (800 wide: the rule allows it, nothing drew it); the Android and shared-image paths (the passes are in the compositor, which they do not use); the text of the HUD at 2x (the village had none on the top screen); whether the director finds FSR at 2x as good as 3x (it measures between bilinear and 3x, and the sharpness is his to tune with MH4N_FSR_SHARPNESS); a fractional internal scale (not implemented: see the report of S7-06q).
+Section 7: horizon_display.cpp, compositor.h, compositor.cpp, native_gpu.cpp, bottom_1x.h and the tests env_option_test.cpp and bottom_1x_test.cpp are 4u-native's (khorne-hub): this patch changes them, as its Section 7 line says; fsr1.h, fsr_stats.h and present_fsr_test.cpp are new files of this folder. FSR 1 itself is AMD's (Copyright (c) 2021 Advanced Micro Devices, Inc., MIT: github.com/GPUOpen-Effects/FidelityFX-FSR, ffx_fsr1.h), through the port in khorne-hub's own app; its notice is kept in the text of each shader, in THIRD-PARTY-FSR1 of this folder (which goes with every package or source) and in README.md. The tree built from this folder is a MODIFIED version of khorne-hub's material, under GPL-3.0-or-later with the additional terms of section 7 (ADDITIONAL-TERMS in this folder): it is not the official version and it is not made or endorsed by khorne-hub; MIT is compatible with it. Checklist: README.md.
+--- /dev/null
++++ b/native/src/present/fsr1.h
+@@ -0,0 +1,319 @@
++// FSR 1 for the emulated top screen (MH4 Genesis S7-06q, 0095): AMD FidelityFX Super Resolution 1.0, its two passes.
++//
++// The renderer draws the top screen's picture at the internal resolution (`--scale 2`: 800x480) and the compositor shows it at the size the
++// layout gives it (1200x720 with `--layout single`, 1068x640 with the large layout). Scaled plainly (the display's `--filter`: nearest by default, or bilinear) it looks blurry
++// (the director's words at 2x, E153); the GPU's cost follows the pixels (E153: village 20 ms at 3x, 10 ms at 2x), so the target is a 2x picture
++// made larger by a better filter than the plain one (nearest by default on the console, `--filter`): EASU (an edge-adaptive 12-tap upscaler: the direction and the length of the edge are
++// found from the 12 taps' luma, and the taps are weighted by a Lanczos-like kernel stretched along the edge) scales the picture up to the
++// size it is shown at, and RCAS (a 5-tap contrast-adaptive sharpening) sharpens the result. Where the picture is not shown clearly larger than
++// it is (3x into 1200x720 or 1272x720), nothing runs and the picture is what it was.
++//
++// The shaders are AMD FidelityFX Super Resolution 1.0's ffx_fsr1.h (github.com/GPUOpen-Effects/FidelityFX-FSR, Copyright (c) 2021 Advanced
++// Micro Devices, Inc., MIT: runtime/switch_native/patches-mh4n/THIRD-PARTY-FSR1), through the port that khorne-hub's 4u-native 1.0.2.x has for its
++// own app (app_native/fsr1.cpp, GLSL ES 3.00, the same two passes with the 32-bit paths and the approximate reciprocals), here in GLSL 450
++// for Vulkan, with the taps read by texelFetch from the picture's region and the constants of a pass taken from the vertices (the
++// compositor has no uniform buffers: the constants ride on the quad as flat attributes). AMD's notice is kept in the text of each shader.
++//
++// Pure decisions only, here, so the PC can test them (tests/present_fsr_test.cpp):
++//   - the switch MH4N_FSR=0 (exactly "0"; read once when the presenter starts): the picture scaled as before, pixel for pixel;
++//   - MH4N_FSR_SHARPNESS=<0..1>: RCAS's sharpness, upstream's default (0.8);
++//   - when the pass applies (the top screen, shown clearly larger than its picture);
++//   - the constants of the passes that FsrEasuCon and FsrRcasCon compute on the CPU;
++//   - the Info lines, and the shaders' text.
++#pragma once
++
++#include <array>
++#include <cmath>
++#include <cstdlib>
++#include <string>
++
++#include <fmt/format.h>
++
++#include "mh4n/types.h"
++
++namespace mh4n::present::fsr1 {
++
++// Upstream's default: khorne-hub app_native/fsr1.cpp, State::sharpness. RCAS's sharpness in stops is 2 - 2 x sharpness (0: two stops, the
++// softest; 1: no reduction, the sharpest): 0.8 is 0.4 stops.
++inline constexpr float kDefaultSharpness = 0.8f;
++// The pass is made for a picture shown at this size at most (a bigger one is drawn as before): the presenter's targets are 1280x720
++inline constexpr u32 kMaxSide = 4096;
++// A picture shown less than 1.1 times larger than it is (in both directions) is about 1:1 (3x into 1272x720 is 1.06): nothing to upscale
++inline constexpr u32 kMinShownPercent = 110;
++
++inline bool SwitchedOff(const char* v) {
++    return v != nullptr && v[0] == '0' && v[1] == '\0';
++}
++
++struct Sharpness {
++    float value = kDefaultSharpness;
++    bool given = false;         // the variable has a value
++    bool not_a_number = false;  // it is not a number: the default is used
++    bool clamped = false;       // it is a number outside 0 to 1: the nearest end is used
++};
++
++// "0".."1" (a decimal number, not preceded by a blank, nothing after it): that; a number outside: the nearest end; else the default
++inline Sharpness ParseSharpness(const char* v) {
++    Sharpness s;
++    if (v == nullptr || *v == '\0') {
++        return s;
++    }
++    s.given = true;
++    const char first = v[0];
++    if (!((first >= '0' && first <= '9') || first == '.' || first == '-')) {
++        s.not_a_number = true;
++        return s;
++    }
++    char* end = nullptr;
++    const double d = std::strtod(v, &end);
++    if (end == v || *end != '\0' || !std::isfinite(d)) {
++        s.not_a_number = true;
++        return s;
++    }
++    if (d < 0.0 || d > 1.0) {
++        s.clamped = true;
++    }
++    s.value = static_cast<float>(d < 0.0 ? 0.0 : (d > 1.0 ? 1.0 : d));
++    return s;
++}
++
++struct Case {
++    bool on = true;          // the switch
++    u32 src_width = 0;       // the picture (its region), in pixels
++    u32 src_height = 0;
++    u32 dst_width = 0;       // the size it is shown at (the layout's rectangle), in pixels
++    u32 dst_height = 0;
++};
++
++// The picture shown clearly larger than it is: in neither direction smaller, and at least 1.1 times larger in one
++inline bool Applies(const Case& c) {
++    if (!c.on || c.src_width == 0 || c.src_height == 0 || c.dst_width == 0 || c.dst_height == 0) {
++        return false;
++    }
++    if (c.dst_width > kMaxSide || c.dst_height > kMaxSide || c.dst_width < c.src_width || c.dst_height < c.src_height) {
++        return false;
++    }
++    return u64{c.dst_width} * 100 >= u64{c.src_width} * kMinShownPercent || u64{c.dst_height} * 100 >= u64{c.src_height} * kMinShownPercent;
++}
++
++// AMD's FsrEasuCon (ffx_fsr1.h), the first constant: { in_x / out_x, in_y / out_y, 0.5 * in_x / out_x - 0.5, 0.5 * in_y / out_y - 0.5 }.
++// The pass maps its pixel (x, y) to the picture's position floor((x, y)) * con.xy + con.zw, in the picture's texels (the integer part is the
++// texel of the first tap, the rest the position inside it). AMD's other constants (the reciprocals of the sizes) serve a sampler's coordinates:
++// the taps here are fetched by texel.
++inline std::array<float, 4> EasuCon(u32 src_width, u32 src_height, u32 dst_width, u32 dst_height) {
++    const double rx = static_cast<double>(src_width) / static_cast<double>(dst_width);
++    const double ry = static_cast<double>(src_height) / static_cast<double>(dst_height);
++    return {static_cast<float>(rx), static_cast<float>(ry), static_cast<float>(0.5 * rx - 0.5), static_cast<float>(0.5 * ry - 0.5)};
++}
++
++// AMD's FsrRcasCon: exp2(-stops). Upstream's stops are 2 - 2 x sharpness.
++inline float RcasCon(float sharpness) {
++    return static_cast<float>(std::exp2(-(2.0 - 2.0 * static_cast<double>(sharpness))));
++}
++
++// The Info line for the variables' values (null or empty: nothing is said for that one)
++inline std::string EnvLine(const char* fsr, const char* sharpness) {
++    if (fsr != nullptr && *fsr != '\0') {
++        if (SwitchedOff(fsr)) {
++            return "FSR 1: MH4N_FSR=0 (diagnostic), the top screen is scaled as before (the --filter: nearest by default)";
++        }
++        return fmt::format("FSR 1: MH4N_FSR={} is not 0: FSR 1 stays on (only 0 turns it off)", fsr);
++    }
++    if (sharpness != nullptr && *sharpness != '\0') {
++        const Sharpness s = ParseSharpness(sharpness);
++        if (s.not_a_number) {
++            return fmt::format("FSR 1: MH4N_FSR_SHARPNESS={} is not a number from 0 to 1: sharpness {:.2f}", sharpness, s.value);
++        }
++        if (s.clamped) {
++            return fmt::format("FSR 1: MH4N_FSR_SHARPNESS={} is {} {}: sharpness {:.2f}", sharpness, s.value > 0.5f ? "above" : "below",
++                               s.value > 0.5f ? 1 : 0, s.value);
++        }
++        return fmt::format("FSR 1: MH4N_FSR_SHARPNESS={}", sharpness);
++    }
++    return {};
++}
++
++// The start-up line, from the presenter
++inline std::string StartLine(bool on, float sharpness) {
++    if (!on) {
++        return "FSR 1: off";
++    }
++    return fmt::format(
++        "FSR 1: on (AMD FidelityFX Super Resolution 1.0: EASU then RCAS, sharpness {:.2f}), for the top screen where it is shown larger than its picture",
++        sharpness);
++}
++
++// The line when a picture's size and the size it is shown at are first seen (and each time they change): the pass runs
++inline std::string ShownLine(u32 src_width, u32 src_height, u32 dst_width, u32 dst_height, float sharpness) {
++    return fmt::format("FSR 1: on, the top screen {}x{} shown at {}x{}, sharpness {:.2f}", src_width, src_height, dst_width, dst_height, sharpness);
++}
++
++// ... and when it does not (3x about 1:1, or shown smaller)
++inline std::string NotShownLine(u32 src_width, u32 src_height, u32 dst_width, u32 dst_height) {
++    return fmt::format("FSR 1: not used, the top screen {}x{} is shown at {}x{} (not clearly larger than its picture)", src_width, src_height,
++                       dst_width, dst_height);
++}
++
++// The vertex stage of both passes: a quad over the whole target; the constants and the picture's texel bounds are the same at its four
++// corners (flat). con: the pass's constants (EASU: EasuCon; RCAS: x = RcasCon). area: the picture's first and last texel, x0 y0 x1 y1.
++inline constexpr const char* kVertexGlsl = R"(#version 450
++layout(location = 0) in vec2 in_pos;
++layout(location = 1) in vec4 in_con;
++layout(location = 2) in vec4 in_area;
++layout(location = 0) flat out vec4 v_con;
++layout(location = 1) flat out vec4 v_area;
++void main() {
++    gl_Position = vec4(in_pos, 0.0, 1.0);
++    v_con = in_con;
++    v_area = in_area;
++}
++)";
++
++// AMD's notice, kept in both shaders (the text of FSR1.txt of upstream's licences and of the licence file of this folder)
++#define MH4N_FSR1_NOTICE \
++    "// AMD FidelityFX Super Resolution 1.0 (FSR 1), ffx_fsr1.h: github.com/GPUOpen-Effects/FidelityFX-FSR\n" \
++    "// Copyright (c) 2021 Advanced Micro Devices, Inc. All rights reserved. MIT licence:\n" \
++    "// Permission is hereby granted, free of charge, to any person obtaining a copy\n" \
++    "// of this software and associated documentation files (the \"Software\"), to deal\n" \
++    "// in the Software without restriction, including without limitation the rights\n" \
++    "// to use, copy, modify, merge, publish, distribute, sublicense, and/or sell\n" \
++    "// copies of the Software, and to permit persons to whom the Software is\n" \
++    "// furnished to do so, subject to the following conditions:\n" \
++    "// The above copyright notice and this permission notice shall be included in\n" \
++    "// all copies or substantial portions of the Software.\n" \
++    "// THE SOFTWARE IS PROVIDED \"AS IS\", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR\n" \
++    "// IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,\n" \
++    "// FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT.  IN NO EVENT SHALL THE\n" \
++    "// AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER\n" \
++    "// LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,\n" \
++    "// OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN\n" \
++    "// THE SOFTWARE.\n" \
++    "// Changes here: GLSL 450 for Vulkan; the taps read by texelFetch inside the picture's region; the constants from the vertices.\n"
++
++// EASU. Set 0: binding 0 the picture, binding 1 a sampler (only for texelFetch). One pixel of the output (the image the pass draws into is
++// the size the picture is shown at) is the 12 taps' filter at the position its constants give.
++inline constexpr const char* kEasuFragmentGlsl = "#version 450\n" MH4N_FSR1_NOTICE R"(
++layout(set = 0, binding = 0) uniform texture2D src;
++layout(set = 0, binding = 1) uniform sampler smp;
++layout(location = 0) flat in vec4 v_con;
++layout(location = 1) flat in vec4 v_area;
++layout(location = 0) out vec4 o;
++float rcp_lo(float a) { return uintBitsToFloat(0x7ef07ebbu - floatBitsToUint(a)); }
++float rsq_lo(float a) { return uintBitsToFloat(0x5f347d74u - (floatBitsToUint(a) >> 1u)); }
++ivec2 g_lo, g_hi;
++vec3 at(ivec2 p) { return texelFetch(sampler2D(src, smp), clamp(g_lo + p, g_lo, g_hi), 0).rgb; }
++float luma(vec3 c) { return c.b * 0.5 + (c.r * 0.5 + c.g); }
++void tap(inout vec3 ac, inout float aw, vec2 off, vec2 dir, vec2 len, float lob, float clp, vec3 c) {
++    vec2 v = vec2(off.x * dir.x + off.y * dir.y, off.x * -dir.y + off.y * dir.x) * len;
++    float d2 = min(v.x * v.x + v.y * v.y, clp);
++    float wb = 2.0 / 5.0 * d2 - 1.0, wa = lob * d2 - 1.0;
++    wb *= wb;
++    wa *= wa;
++    wb = 25.0 / 16.0 * wb - (25.0 / 16.0 - 1.0);
++    float w = wb * wa;
++    ac += c * w;
++    aw += w;
++}
++void dirlen(inout vec2 dir, inout float len, float w, float la, float lb, float lc, float ld, float le) {
++    float dc = ld - lc, cb = lc - lb;
++    float lenx = rcp_lo(max(abs(dc), abs(cb)));
++    float dirx = ld - lb;
++    dir.x += dirx * w;
++    lenx = clamp(abs(dirx) * lenx, 0.0, 1.0);
++    lenx *= lenx;
++    len += lenx * w;
++    float ec = le - lc, ca = lc - la;
++    float leny = rcp_lo(max(abs(ec), abs(ca)));
++    float diry = le - la;
++    dir.y += diry * w;
++    leny = clamp(abs(diry) * leny, 0.0, 1.0);
++    leny *= leny;
++    len += leny * w;
++}
++void main() {
++    g_lo = ivec2(v_area.xy);
++    g_hi = ivec2(v_area.zw);
++    vec2 pp = floor(gl_FragCoord.xy) * v_con.xy + v_con.zw;
++    vec2 fp = floor(pp);
++    pp -= fp;
++    ivec2 f0 = ivec2(fp);
++    //    b c
++    //  e f g h
++    //  i j k l
++    //    n o
++    vec3 b = at(f0 + ivec2(0, -1)), c = at(f0 + ivec2(1, -1));
++    vec3 e = at(f0 + ivec2(-1, 0)), f = at(f0), g = at(f0 + ivec2(1, 0)), h = at(f0 + ivec2(2, 0));
++    vec3 i = at(f0 + ivec2(-1, 1)), j = at(f0 + ivec2(0, 1)), k = at(f0 + ivec2(1, 1)), l = at(f0 + ivec2(2, 1));
++    vec3 n = at(f0 + ivec2(0, 2)), q = at(f0 + ivec2(1, 2));
++    float bL = luma(b), cL = luma(c), eL = luma(e), fL = luma(f), gL = luma(g), hL = luma(h);
++    float iL = luma(i), jL = luma(j), kL = luma(k), lL = luma(l), nL = luma(n), oL = luma(q);
++    vec2 dir = vec2(0.0);
++    float len = 0.0;
++    dirlen(dir, len, (1.0 - pp.x) * (1.0 - pp.y), bL, eL, fL, gL, jL);
++    dirlen(dir, len, pp.x * (1.0 - pp.y), cL, fL, gL, hL, kL);
++    dirlen(dir, len, (1.0 - pp.x) * pp.y, fL, iL, jL, kL, nL);
++    dirlen(dir, len, pp.x * pp.y, gL, jL, kL, lL, oL);
++    vec2 dir2 = dir * dir;
++    float dirr = dir2.x + dir2.y;
++    bool zro = dirr < 1.0 / 32768.0;
++    dirr = rsq_lo(dirr);
++    dirr = zro ? 1.0 : dirr;
++    dir.x = zro ? 1.0 : dir.x;
++    dir *= vec2(dirr);
++    len = len * 0.5;
++    len *= len;
++    float stretch = (dir.x * dir.x + dir.y * dir.y) * rcp_lo(max(abs(dir.x), abs(dir.y)));
++    vec2 len2 = vec2(1.0 + (stretch - 1.0) * len, 1.0 - 0.5 * len);
++    float lob = 0.5 + ((1.0 / 4.0 - 0.04) - 0.5) * len;
++    float clp = rcp_lo(lob);
++    vec3 min4 = min(min(f, g), min(j, k));
++    vec3 max4 = max(max(f, g), max(j, k));
++    vec3 ac = vec3(0.0);
++    float aw = 0.0;
++    tap(ac, aw, vec2(0.0, -1.0) - pp, dir, len2, lob, clp, b);
++    tap(ac, aw, vec2(1.0, -1.0) - pp, dir, len2, lob, clp, c);
++    tap(ac, aw, vec2(-1.0, 1.0) - pp, dir, len2, lob, clp, i);
++    tap(ac, aw, vec2(0.0, 1.0) - pp, dir, len2, lob, clp, j);
++    tap(ac, aw, vec2(0.0, 0.0) - pp, dir, len2, lob, clp, f);
++    tap(ac, aw, vec2(-1.0, 0.0) - pp, dir, len2, lob, clp, e);
++    tap(ac, aw, vec2(1.0, 1.0) - pp, dir, len2, lob, clp, k);
++    tap(ac, aw, vec2(2.0, 1.0) - pp, dir, len2, lob, clp, l);
++    tap(ac, aw, vec2(2.0, 0.0) - pp, dir, len2, lob, clp, h);
++    tap(ac, aw, vec2(1.0, 0.0) - pp, dir, len2, lob, clp, g);
++    tap(ac, aw, vec2(1.0, 2.0) - pp, dir, len2, lob, clp, q);
++    tap(ac, aw, vec2(0.0, 2.0) - pp, dir, len2, lob, clp, n);
++    o = vec4(min(max4, max(min4, ac * (1.0 / aw))), 1.0);
++}
++)";
++
++// RCAS. Set 0 as EASU's; v_con.x is RcasCon(sharpness); v_area the whole image's first and last texel.
++inline constexpr const char* kRcasFragmentGlsl = "#version 450\n" MH4N_FSR1_NOTICE R"(
++layout(set = 0, binding = 0) uniform texture2D src;
++layout(set = 0, binding = 1) uniform sampler smp;
++layout(location = 0) flat in vec4 v_con;
++layout(location = 1) flat in vec4 v_area;
++layout(location = 0) out vec4 o;
++#define FSR_RCAS_LIMIT (0.25 - (1.0 / 16.0))
++float rcp_med(float a) { float b = uintBitsToFloat(0x7ef19fffu - floatBitsToUint(a)); return b * (-b * a + 2.0); }
++vec3 at(ivec2 p, ivec2 hi) { return texelFetch(sampler2D(src, smp), clamp(p, ivec2(0), hi), 0).rgb; }
++void main() {
++    ivec2 sp = ivec2(gl_FragCoord.xy), hi = ivec2(v_area.zw);
++    vec3 b = at(sp + ivec2(0, -1), hi);
++    vec3 d = at(sp + ivec2(-1, 0), hi);
++    vec3 e = at(sp, hi);
++    vec3 f = at(sp + ivec2(1, 0), hi);
++    vec3 h = at(sp + ivec2(0, 1), hi);
++    vec3 mn4 = min(min(min(b, d), f), h);
++    vec3 mx4 = max(max(max(b, d), f), h);
++    vec3 hitmin = min(mn4, e) / max(4.0 * mx4, vec3(1e-6));
++    vec3 hitmax = (1.0 - max(mx4, e)) / min(4.0 * mn4 - 4.0, vec3(-1e-6));
++    vec3 lobe3 = max(-hitmin, hitmax);
++    float lobe = max(-FSR_RCAS_LIMIT, min(max(max(lobe3.r, lobe3.g), lobe3.b), 0.0)) * v_con.x;
++    float rcpl = rcp_med(4.0 * lobe + 1.0);
++    o = vec4((lobe * b + lobe * d + lobe * h + lobe * f + e) * rcpl, 1.0);
++}
++)";
++
++#undef MH4N_FSR1_NOTICE
++
++}  // namespace mh4n::present::fsr1
+--- /dev/null
++++ b/native/include/mh4n/fsr_stats.h
+@@ -0,0 +1,24 @@
++// FSR 1's counters (MH4 Genesis S7-06q, 0095): what the compositor's two passes did, for the renderer's frame counters
++// (MH4N_GPU_COUNTERS: `fsr_passes`, `fsr_px`). The compositor runs on the presenter's thread and the counters are read on the renderer's, so
++// they are atomics in a header both include, as the pacing trace's are; the renderer reads them with each VBlank's counters and takes
++// them to zero with them (native_gpu.cpp, TakeFrameCounters), like its own `aa_passes` and `aa_px`.
++#pragma once
++
++#include <atomic>
++
++#include "mh4n/types.h"
++
++namespace mh4n::present {
++
++struct FsrStats {
++    std::atomic<u64> passes{0};  // full-screen passes of FSR 1 (an upscaled picture is two: EASU, then RCAS)
++    std::atomic<u64> px{0};      // the pixels they wrote (two passes over a 1200x720 picture: 1,728,000)
++};
++
++// One for the process (never destroyed: a thread may still count while the process ends)
++inline FsrStats& GlobalFsrStats() {
++    static FsrStats* stats = new FsrStats;
++    return *stats;
++}
++
++}  // namespace mh4n::present
+--- a/native/src/present/compositor.h
++++ b/native/src/present/compositor.h
+@@ -31,13 +31,24 @@
+ 
+ #include "gpu/backend/rhi.h"
+ #include "mh4n/present.h"
++#include "present/fsr1.h"
+ #include "screen_layout/screen_layout.h"
+ 
+ namespace mh4n::present {
+ 
++// (MH4 Genesis S7-06q, 0095) FSR 1 for the top screen (fsr1.h): EASU scales its picture up to the size it is shown at and RCAS sharpens
++// the result, in two passes before the screens are drawn; only a picture that is upright and shown clearly larger than it is (fsr1::Applies)
++// takes them, never the bottom screen. Off by default here: the caller (horizon_display) says.
++struct FsrOptions {
++    bool on = false;
++    float sharpness = fsr1::kDefaultSharpness;  // 0..1: RCAS's stops are 2 - 2 x sharpness
++};
++
+ struct ComposeOptions {
+     // The app's `linear_filter`: bilinear sampling of the screens, else nearest.
+     bool linear_filter = false;
++    // FSR 1 for the top screen (S7-06q, 0095)
++    FsrOptions fsr;
+     // Called last, with the recorder and the target's size, while the target's pass is open (N2b-11).
+     UiLayer* ui = nullptr;
+ };
+--- a/native/src/present/compositor.cpp
++++ b/native/src/present/compositor.cpp
+@@ -6,6 +6,7 @@
+ #include <cstring>
+ 
+ #include "gpu/backend/targets/upload.h"
++#include "mh4n/fsr_stats.h"
+ #include "mh4n/log.h"
+ #include "mh4n/pacing_trace.h"
+ #include "present/shader_compile.h"
+@@ -61,6 +62,15 @@
+ )";
+ 
+ const rhi::BindingSetDesc kSetDesc{{{0, rhi::BindingType::SampledImage}, {1, rhi::BindingType::Sampler}}};
++
++// (S7-06q, 0095) One quad of an FSR 1 pass: `pos` in the target's NDC, `con` the pass's constants (fsr1.h: EasuCon, or RcasCon in x), `area` the
++// first and last texel of the picture it reads (x0 y0 x1 y1), the same at the four corners.
++struct FsrVertex {
++    float pos[2];
++    float con[4];
++    float area[4];
++};
++static_assert(sizeof(FsrVertex) == 40);
+ 
+ constexpr u64 kVertexRingSize = 256 * 1024;
+ constexpr std::size_t kMaxIdleTextures = 8;
+@@ -90,6 +100,98 @@
+     rhi::TimelineValue last_value = 0;
+     bool warned_invalid_top = false;
+     bool warned_invalid_bottom = false;
++
++    // FSR 1 (S7-06q, 0095): the two passes' pipelines (made when the first picture needs them: a failure leaves the plain scaling) and the
++    // two images they draw into, the size the top screen is shown at (made again when that changes)
++    std::shared_ptr<rhi::Pipeline> fsr_easu, fsr_rcas;
++    bool fsr_tried = false;
++    std::shared_ptr<rhi::Image> fsr_mid, fsr_out;
++    u32 fsr_width = 0, fsr_height = 0;
++    // the last sizes the Info line said (a line at the first picture and at each change of the sizes, at most 12 in all)
++    u32 fsr_said[4] = {};
++    int fsr_said_applies = -1;
++    u32 fsr_lines = 0;
++
++    void NoteFsr(const fsr1::Case& c, bool applies, float sharpness) {
++        if (fsr_lines >= 12 || (fsr_said_applies == (applies ? 1 : 0) && fsr_said[0] == c.src_width && fsr_said[1] == c.src_height &&
++                                fsr_said[2] == c.dst_width && fsr_said[3] == c.dst_height)) {
++            return;
++        }
++        ++fsr_lines;
++        fsr_said_applies = applies ? 1 : 0;
++        fsr_said[0] = c.src_width, fsr_said[1] = c.src_height, fsr_said[2] = c.dst_width, fsr_said[3] = c.dst_height;
++        MH4N_LOG(Info, kLog, "{}", applies ? fsr1::ShownLine(c.src_width, c.src_height, c.dst_width, c.dst_height, sharpness)
++                                           : fsr1::NotShownLine(c.src_width, c.src_height, c.dst_width, c.dst_height));
++    }
++
++    bool EnsureFsrPipelines() {
++        if (fsr_tried) {
++            return fsr_easu != nullptr && fsr_rcas != nullptr;
++        }
++        fsr_tried = true;
++        std::vector<u32> vs, easu_fs, rcas_fs;
++        std::string error;
++        if (!backend->QueryFormat(rhi::Format::Rgba8Unorm).attachment ||
++            !CompileGlsl(GlslStage::Vertex, fsr1::kVertexGlsl, vs, error) ||
++            !CompileGlsl(GlslStage::Fragment, fsr1::kEasuFragmentGlsl, easu_fs, error) ||
++            !CompileGlsl(GlslStage::Fragment, fsr1::kRcasFragmentGlsl, rcas_fs, error)) {
++            MH4N_LOG(Warning, kLog, "FSR 1's shaders cannot be made, the top screen is scaled as before: {}", error);
++            return false;
++        }
++        for (const bool easu : {true, false}) {
++            rhi::GraphicsPipelineDesc desc;
++            desc.vertex.spirv = vs;
++            desc.fragment.spirv = easu ? easu_fs : rcas_fs;
++            desc.vertex_layout.bindings = {{0, sizeof(FsrVertex), false}};
++            desc.vertex_layout.attributes = {
++                {0, 0, rhi::Format::Rg32Float, offsetof(FsrVertex, pos)},
++                {1, 0, rhi::Format::Rgba32Float, offsetof(FsrVertex, con)},
++                {2, 0, rhi::Format::Rgba32Float, offsetof(FsrVertex, area)},
++            };
++            desc.topology = rhi::Topology::TriangleStrip;
++            desc.color_format = rhi::Format::Rgba8Unorm;
++            desc.sets = {kSetDesc};
++            desc.name = easu ? "FSR 1 EASU" : "FSR 1 RCAS";
++            rhi::Result<std::shared_ptr<rhi::Pipeline>> pipeline = backend->CreateGraphicsPipeline(desc);
++            if (!pipeline.ok()) {
++                MH4N_LOG(Warning, kLog, "FSR 1's pipeline cannot be made, the top screen is scaled as before: {}", pipeline.error());
++                fsr_easu.reset();
++                fsr_rcas.reset();
++                return false;
++            }
++            (easu ? fsr_easu : fsr_rcas) = *pipeline;
++        }
++        return true;
++    }
++
++    // The two images of w x h; the ones they replace are kept alive until this frame's submission has passed (`keep`)
++    bool EnsureFsrImages(u32 w, u32 h, std::vector<std::shared_ptr<const void>>& keep) {
++        if (fsr_mid != nullptr && fsr_out != nullptr && fsr_width == w && fsr_height == h) {
++            return true;
++        }
++        if (fsr_mid != nullptr) keep.push_back(std::move(fsr_mid));
++        if (fsr_out != nullptr) keep.push_back(std::move(fsr_out));
++        fsr_mid.reset();
++        fsr_out.reset();
++        for (const bool mid : {true, false}) {
++            rhi::ImageDesc desc;
++            desc.format = rhi::Format::Rgba8Unorm;
++            desc.width = w;
++            desc.height = h;
++            desc.name = mid ? "FSR 1 EASU output" : "FSR 1 RCAS output";
++            rhi::Result<std::shared_ptr<rhi::Image>> image = backend->CreateImage(desc);
++            if (!image.ok()) {
++                MH4N_LOG(Warning, kLog, "FSR 1's {}x{} image cannot be made, the top screen is scaled as before: {}", w, h, image.error());
++                fsr_mid.reset();
++                fsr_out.reset();
++                return false;
++            }
++            (mid ? fsr_mid : fsr_out) = *image;
++        }
++        fsr_width = w;
++        fsr_height = h;
++        return true;
++    }
+ 
+     // The pipeline for a target of `format`, made on first use; null when the format cannot be drawn to.
+     rhi::Pipeline* PipelineFor(rhi::Format format) {
+@@ -368,6 +470,80 @@
+     const Source top = prepare(frame.top, s.warned_invalid_top, "top");
+     const Source bottom = prepare(frame.bottom, s.warned_invalid_bottom, "bottom");
+ 
++    // ---- (S7-06q, 0095) FSR 1 for the top screen: EASU into an image of the size it is shown at, RCAS into another, which the screen's draw
++    // below then shows 1:1; only an upright picture shown clearly larger than it is, never the bottom screen ----
++    Source top_shown = top;
++    if (options.fsr.on && layout.top_shown && top.ok && !top.src.rotated && top.src.image != nullptr) {
++        fsr1::Case fsr_case;
++        fsr_case.src_width = static_cast<u32>(top.src.width);
++        fsr_case.src_height = static_cast<u32>(top.src.height);
++        fsr_case.dst_width = layout.top.right > layout.top.left ? layout.top.right - layout.top.left : 0;
++        fsr_case.dst_height = layout.top.bottom > layout.top.top ? layout.top.bottom - layout.top.top : 0;
++        const bool applies = fsr1::Applies(fsr_case);
++        s.NoteFsr(fsr_case, applies, options.fsr.sharpness);
++        if (applies && s.EnsureFsrPipelines() && s.EnsureFsrImages(fsr_case.dst_width, fsr_case.dst_height, *result.frame_images_)) {
++            const u32 dw = fsr_case.dst_width, dh = fsr_case.dst_height;
++            const auto fsr_pass = [&](rhi::Pipeline& fsr_pipeline, const rhi::Image& input, rhi::Image& output, const float con[4],
++                                      const float area[4]) {
++                FsrVertex v[4];
++                for (int i = 0; i < 4; ++i) {
++                    v[i].pos[0] = (i & 1) != 0 ? 1.0f : -1.0f;
++                    v[i].pos[1] = (i >> 1) != 0 ? 1.0f : -1.0f;
++                    std::memcpy(v[i].con, con, sizeof(v[i].con));
++                    std::memcpy(v[i].area, area, sizeof(v[i].area));
++                }
++                rhi::Result<rhi::RingAllocation> allocation = s.vertices->Map(sizeof(v), 16);
++                if (!allocation.ok() || !(std::memcpy(allocation->data.data(), v, sizeof(v)), s.vertices->Commit(sizeof(v)).ok())) {
++                    MH4N_LOG(Error, kLog, "FSR 1: the vertex ring cannot take a pass");
++                    return false;
++                }
++                rhi::Result<rhi::BindingSet*> set = s.arena->Acquire(kSetDesc);
++                if (!set.ok() || !(*set)->SetSampledImage(0, input, rhi::ImageView::Sampled).ok() || !(*set)->SetSampler(1, *s.nearest).ok()) {
++                    MH4N_LOG(Error, kLog, "FSR 1: binding a pass's picture failed");
++                    return false;
++                }
++                rhi::TargetPassDesc fsr_desc;
++                fsr_desc.color = &output;
++                fsr_desc.color_load = rhi::LoadOp::DontCare;  // (the quad writes every pixel)
++                fsr_desc.area = rhi::Rect{0, 0, dw, dh};
++                recorder.BeginTargetPass(fsr_desc);
++                recorder.SetPipeline(fsr_pipeline);
++                recorder.Bind(**set, 0);
++                const rhi::VertexBufferBinding binding{s.vertices->GetBuffer().get(), allocation->offset};
++                recorder.SetVertexBuffers(0, std::span<const rhi::VertexBufferBinding>(&binding, 1));
++                rhi::Viewport viewport;
++                viewport.width = static_cast<float>(dw);
++                viewport.height = static_cast<float>(dh);
++                recorder.SetViewport(viewport);
++                recorder.SetScissor(rhi::Rect{0, 0, dw, dh});
++                recorder.Draw(4);
++                recorder.EndPass();
++                return true;
++            };
++            const std::array<float, 4> easu_con = fsr1::EasuCon(fsr_case.src_width, fsr_case.src_height, dw, dh);
++            const float easu_area[4] = {static_cast<float>(top.src.x), static_cast<float>(top.src.y),
++                                        static_cast<float>(top.src.x + top.src.width - 1), static_cast<float>(top.src.y + top.src.height - 1)};
++            const float rcas_con[4] = {fsr1::RcasCon(options.fsr.sharpness), 0.0f, 0.0f, 0.0f};
++            const float rcas_area[4] = {0.0f, 0.0f, static_cast<float>(dw - 1), static_cast<float>(dh - 1)};
++            if (fsr_pass(*s.fsr_easu, *top.src.image, *s.fsr_mid, easu_con.data(), easu_area) &&
++                fsr_pass(*s.fsr_rcas, *s.fsr_mid, *s.fsr_out, rcas_con, rcas_area)) {
++                top_shown.src.image = s.fsr_out.get();
++                top_shown.src.x = 0;
++                top_shown.src.y = 0;
++                top_shown.src.width = dw;
++                top_shown.src.height = dh;
++                top_shown.src.rotated = false;
++                top_shown.src.scaled_width = dw;
++                top_shown.src.scaled_height = dh;
++                result.frame_images_->push_back(s.fsr_mid);
++                result.frame_images_->push_back(s.fsr_out);
++                FsrStats& stats = GlobalFsrStats();
++                stats.passes.fetch_add(2, std::memory_order_relaxed);
++                stats.px.fetch_add(2 * u64{dw} * dh, std::memory_order_relaxed);
++            }
++        }
++    }
++
+     // ---- the pass: clear to black, then the draws ----
+     const u32 target_w = target.Width();
+     const u32 target_h = target.Height();
+@@ -440,7 +616,7 @@
+     };
+ 
+     if (layout.top_shown) {
+-        draw(top, layout.top, screen_layout::RectF{0.0f, 0.0f, 1.0f, 1.0f}, std::clamp(layout.top_opacity, 0.0f, 1.0f));
++        draw(top_shown, layout.top, screen_layout::RectF{0.0f, 0.0f, 1.0f, 1.0f}, std::clamp(layout.top_opacity, 0.0f, 1.0f));
+     }
+     if (layout.bottom_shown) {
+         // The further views are drawn at the bottom screen's opacity (platform.h: ScreenOverlay::View).
+--- a/native/src/horizon_display/horizon_display.cpp
++++ b/native/src/horizon_display/horizon_display.cpp
+@@ -39,6 +39,7 @@
+ #include <atomic>
+ #include <chrono>
+ #include <cstdio>
++#include <cstdlib>
+ #include <memory>
+ #include <optional>
+ #include <string>
+@@ -92,6 +93,9 @@
+     std::string present_log;
+     std::string dump_dir;  // (not Horizon) the offscreen target's PPM files
+     u32 dump_every = 60;
++    // (S7-06q, 0095) FSR 1 for the top screen where it is shown larger than its picture: on unless MH4N_FSR=0 (exactly), sharpness from
++    // MH4N_FSR_SHARPNESS (0..1, upstream's 0.8 by default); read once, with the other options (fsr1.h)
++    present::FsrOptions fsr;
+ };
+ 
+ struct Shared {
+@@ -335,6 +339,8 @@
+     config->vsync = vsync == "on";
+     config->present_log = options.GetString("--present-log", "");
+     config->dump_dir = options.GetString("--display-dump", "");
++    config->fsr.on = !present::fsr1::SwitchedOff(std::getenv("MH4N_FSR"));
++    config->fsr.sharpness = present::fsr1::ParseSharpness(std::getenv("MH4N_FSR_SHARPNESS")).value;
+     try {
+         config->dump_every = static_cast<u32>(std::max<u64>(1, options.GetUInt("--display-dump-every", 60)));
+     } catch (const OptionError& e) {
+@@ -433,6 +439,7 @@
+             request.inputs.top_width = width;
+         }
+         request.options.linear_filter = config.linear;
++        request.options.fsr = config.fsr;
+         // (S7-06, 0080) the layout this composition will have, for the touch screen's map (horizon_devices/layout_touch.h): the same function
+         // with the same inputs in the presenter's window (1280x720 on the console and on the PC's offscreen target)
+         screen_layout::Inputs composed = request.inputs;
+@@ -463,6 +470,11 @@
+         return Fail(rt, "the presenter could not be made: " + made.error());
+     }
+     s.presenter = std::move(*made);
++    // (S7-06q, 0095) FSR 1: a line for each variable that is set, and the start-up line (the sizes come with the first picture, from the compositor)
++    if (const std::string line = present::fsr1::EnvLine(std::getenv("MH4N_FSR"), std::getenv("MH4N_FSR_SHARPNESS")); !line.empty()) {
++        MH4N_LOG(Info, kLog, "{}", line);
++    }
++    MH4N_LOG(Info, kLog, "{}", present::fsr1::StartLine(config.fsr.on, config.fsr.sharpness));
+ #if !defined(__SWITCH__)
+     if (!config.dump_dir.empty()) {
+         const rhi::Result<void> dumping = s.presenter->DumpTo(config.dump_dir, config.dump_every);
+--- a/native/src/gpu/native/native_gpu.cpp
++++ b/native/src/gpu/native/native_gpu.cpp
+@@ -84,6 +84,7 @@
+ #include "gpu/texture/texture_regs.h"
+ #include "gpu/vertex/vertex_loader.h"
+ #include "mh4n/bottom_1x.h"
++#include "mh4n/fsr_stats.h"
+ #include "mh4n/log.h"
+ #include "mh4n/map_front.h"
+ #include "mh4n/registry.h"
+@@ -1716,6 +1717,8 @@
+         }
+         LogKeyStats();
+         frame_ = FrameCounters{};
++        present::GlobalFsrStats().passes.store(0, std::memory_order_relaxed);
++        present::GlobalFsrStats().px.store(0, std::memory_order_relaxed);
+         vertex_reuse_.ClearCounters();
+         tally_passes_ = rhi::Tally().render_passes.load();
+         tally_transitions_ = rhi::Tally().transitions.load();
+@@ -1812,6 +1815,10 @@
+         add("touch1x_self_sampled", frame_.touch1x_self_sampled);  // draws of the turn that sample their own 1x target (ping-pong or copy)
+         add("aa_passes", frame_.aa_passes);  // (S7-06o, 0093) edge anti-aliasing passes over the top screen's picture
+         add("aa_px", frame_.aa_px);          // the pixels they covered (its GPU cost is the frame's GPU time with MH4N_AA=0 against without)
++        // (S7-06q, 0095) FSR 1's passes (the compositor's, fsr1.h: EASU and RCAS count one each) and the pixels they wrote, since the last take;
++        // their GPU cost is the frame's GPU time with MH4N_FSR=0 against without
++        add("fsr_passes", present::GlobalFsrStats().passes.load(std::memory_order_relaxed));
++        add("fsr_px", present::GlobalFsrStats().px.load(std::memory_order_relaxed));
+         add("target_pictures", frame_.target_pictures);
+         add("target_write_handovers", frame_.target_write_handovers);
+         add("target_vblank_handovers", frame_.target_vblank_handovers);
+@@ -9242,7 +9249,7 @@
+             "has reached --gpu-bottom-1x-from; an explicit on or off always wins); on, the touch screen's picture is a 1x picture that the presenter scales into the place of the "
+             "3x one. Applies from the internal scale of --gpu-bottom-1x-from (S7-05, 0070, 0071)");
+ MH4N_OPTION("runner", "--gpu-bottom-1x-from", "N",
+-            "--gpu native-display: the internal scale (2 to 10, default 3) from which --gpu-bottom-1x applies");
++            "--gpu native-display: the internal scale (2 to 10, default 2 on Horizon and 3 elsewhere: S7-06q, 0095) from which --gpu-bottom-1x applies");
+ MH4N_OPTION("runner", "--lighting-fixup", "gs|vs|off|auto",
+             "--gpu native: the quaternion fix-up of lit draws in a geometry stage (gs), in the vertex stage (vs), or none (off); "
+             "auto (the default): vs on every GPU (MH4N_LIGHTING_FIXUP overrides it)");
+@@ -9317,20 +9324,22 @@
+         if (parsed.problem) {
+             MH4N_LOG(Error, kLog, "{}", parsed.message);
+         }
+-        const std::string from = options.GetString("--gpu-bottom-1x-from", "");
+-        bool problem = false;
+-        native.bottom_1x_from = bottom1x::ParseFrom(options.Has("--gpu-bottom-1x-from") ? from.c_str() : nullptr, &problem);
+-        if (problem) {
+-            MH4N_LOG(Error, kLog, "--gpu-bottom-1x-from {}: {} to {}; {} is used", from, bottom1x::kMinFromScale,
+-                     bottom1x::kMaxFromScale, bottom1x::kDefaultFromScale);
+-        }
+-        // Given on the command line, it wins. Not given: on Horizon when the display shows the bottom screen at 1x or less (the display
+-        // left how it shows it in ShownHint() before this GPU was made), else off (bottom_1x.h, Decide).
+ #if defined(__SWITCH__)
+         constexpr bool kHorizon = true;
+ #else
+         constexpr bool kHorizon = false;
+ #endif
++        // (S7-06q, 0095) the scale it starts at when the option does not say: 2 on Horizon (FSR 1 is the target at 2x), 3 elsewhere
++        const unsigned default_from = bottom1x::DefaultFromScale(kHorizon);
++        const std::string from = options.GetString("--gpu-bottom-1x-from", "");
++        bool problem = false;
++        native.bottom_1x_from = bottom1x::ParseFrom(options.Has("--gpu-bottom-1x-from") ? from.c_str() : nullptr, &problem, default_from);
++        if (problem) {
++            MH4N_LOG(Error, kLog, "--gpu-bottom-1x-from {}: {} to {}; {} is used", from, bottom1x::kMinFromScale,
++                     bottom1x::kMaxFromScale, default_from);
++        }
++        // Given on the command line, it wins. Not given: on Horizon when the display shows the bottom screen at 1x or less (the display
++        // left how it shows it in ShownHint() before this GPU was made), else off (bottom_1x.h, Decide).
+         const bottom1x::Decision decision = bottom1x::Decide(bottom_given, parsed.on, kHorizon, bottom1x::ShownHint(),
+                                                              std::clamp<u32>(native.scale, 1, kMaxScale), native.bottom_1x_from);
+         native.bottom_1x = decision.on;
+--- a/native/include/mh4n/bottom_1x.h
++++ b/native/include/mh4n/bottom_1x.h
+@@ -9,7 +9,7 @@
+ // rectangle the 3x one would have had.
+ //
+ // What is decided here is pure, so that the PC can test it (tests/bottom_1x_test.cpp):
+-//   - the option's two values (`--gpu-bottom-1x on|off`, off unless given or (0071) the default below; `--gpu-bottom-1x-from N`, 2 to 10, default 3);
++//   - the option's two values (`--gpu-bottom-1x on|off`, off unless given or (0071) the default below; `--gpu-bottom-1x-from N`, 2 to 10, default 3, and 2 on Horizon (0095));
+ //   - whether the mode applies at the renderer's scale;
+ //   - which turn it is after a top screen's transfer (the same rule that already leaves the hidden touch screen's draws out);
+ //   - the scale and the size of a screen's picture.
+@@ -22,6 +22,8 @@
+ namespace mh4n::bottom1x {
+ 
+ constexpr unsigned kDefaultFromScale = 3;
++// (S7-06q, 0095) On Horizon the default starts at 2x: FSR 1 is the target at 2x, and the touch screen's 2x pixels are not seen there either
++constexpr unsigned kDefaultFromScaleHorizon = 2;
+ constexpr unsigned kMinFromScale = 2;
+ constexpr unsigned kMaxFromScale = 10;  // the renderer's kMaxScale
+ 
+@@ -53,24 +55,29 @@
+     return out;
+ }
+ 
+-// `text` is the value of --gpu-bottom-1x-from: nullptr or empty is the default; a decimal integer in 2..10 is taken; anything else is the
+-// default, and `problem` is set.
+-inline unsigned ParseFrom(const char* text, bool* problem) {
++// The scale --gpu-bottom-1x starts at when the option does not say: 3, and (S7-06q, 0095) 2 on Horizon.
++inline unsigned DefaultFromScale(bool horizon) {
++    return horizon ? kDefaultFromScaleHorizon : kDefaultFromScale;
++}
++
++// `text` is the value of --gpu-bottom-1x-from: nullptr or empty is `fallback` (the platform's default, DefaultFromScale); a decimal
++// integer in 2..10 is taken; anything else is `fallback`, and `problem` is set.
++inline unsigned ParseFrom(const char* text, bool* problem, unsigned fallback = kDefaultFromScale) {
+     *problem = false;
+     if (text == nullptr || *text == '\0') {
+-        return kDefaultFromScale;
++        return fallback;
+     }
+     unsigned n = 0;
+     for (const char* p = text; *p != '\0'; ++p) {
+         if (*p < '0' || *p > '9' || n > 1000) {
+             *problem = true;
+-            return kDefaultFromScale;
++            return fallback;
+         }
+         n = n * 10 + static_cast<unsigned>(*p - '0');
+     }
+     if (n < kMinFromScale || n > kMaxFromScale) {
+         *problem = true;
+-        return kDefaultFromScale;
++        return fallback;
+     }
+     return n;
+ }
+--- /dev/null
++++ b/native/tests/present_fsr_test.cpp
+@@ -0,0 +1,438 @@
++// FSR 1 for the emulated top screen (MH4 Genesis S7-06q, 0095). The pure decisions of present/fsr1.h (the switch, the sharpness, when
++// the pass applies, the constants of the EASU and RCAS passes, the Info lines, the shaders' text) and the passes themselves inside
++// the compositor on whatever Vulkan device the machine has (lavapipe in the cloud): a diagonal edge scaled up 1.5 times, where the
++// output is sharper than the plain bilinear scaling and the flat areas stay what they were; the switch off, a ratio under 1.1 and
++// the bottom screen leave the picture as it was; the counters count the passes.
++//
++// The expected values are worked out by hand in the comments (AMD's FsrEasuCon and FsrRcasCon from ffx_fsr1.h); none is computed
++// with the code under test. Synthetic pictures only.
++#include <doctest/doctest.h>
++
++#include <algorithm>
++#include <array>
++#include <cmath>
++#include <cstdlib>
++#include <memory>
++#include <string>
++#include <vector>
++
++#include "mh4n/fsr_stats.h"
++#include "present/fsr1.h"
++
++using namespace mh4n::present::fsr1;
++using mh4n::u32;
++using mh4n::u64;
++using mh4n::u8;
++
++// ---- the pure decisions ----------------------------------------------------------------------------------------------
++
++TEST_CASE("fsr1/the_switch_is_exactly_0") {
++    CHECK(SwitchedOff("0"));
++    CHECK_FALSE(SwitchedOff(nullptr));
++    CHECK_FALSE(SwitchedOff(""));
++    CHECK_FALSE(SwitchedOff("1"));
++    CHECK_FALSE(SwitchedOff("00"));
++    CHECK_FALSE(SwitchedOff("off"));
++    CHECK_FALSE(SwitchedOff("0 "));
++}
++
++TEST_CASE("fsr1/the_sharpness_is_a_number_from_0_to_1_and_upstreams_0_8_otherwise") {
++    CHECK(kDefaultSharpness == doctest::Approx(0.8f));  // upstream's (khorne-hub app_native/fsr1.cpp: State::sharpness)
++    for (const char* none : {static_cast<const char*>(nullptr), ""}) {
++        const Sharpness s = ParseSharpness(none);
++        CHECK(s.value == doctest::Approx(0.8f));
++        CHECK_FALSE(s.given);
++        CHECK_FALSE(s.not_a_number);
++        CHECK_FALSE(s.clamped);
++    }
++    struct Good {
++        const char* text;
++        float value;
++    };
++    for (const Good& g : {Good{"0", 0.0f}, Good{"1", 1.0f}, Good{"0.5", 0.5f}, Good{"0.25", 0.25f}, Good{".5", 0.5f}, Good{"1.0", 1.0f}, Good{"0.8", 0.8f}}) {
++        CAPTURE(g.text);
++        const Sharpness s = ParseSharpness(g.text);
++        CHECK(s.value == doctest::Approx(g.value));
++        CHECK(s.given);
++        CHECK_FALSE(s.not_a_number);
++        CHECK_FALSE(s.clamped);
++    }
++    // outside 0 to 1: the nearest end, and it says so
++    for (const Good& g : {Good{"1.5", 1.0f}, Good{"2", 1.0f}, Good{"-0.2", 0.0f}, Good{"-3", 0.0f}}) {
++        CAPTURE(g.text);
++        const Sharpness s = ParseSharpness(g.text);
++        CHECK(s.value == doctest::Approx(g.value));
++        CHECK(s.given);
++        CHECK(s.clamped);
++        CHECK_FALSE(s.not_a_number);
++    }
++    // not a number: the default, and it says so
++    for (const char* bad : {"abc", "0.5x", " 0.5", "0,5", "nan", "inf", "-", ".", "1e"}) {
++        CAPTURE(bad);
++        const Sharpness s = ParseSharpness(bad);
++        CHECK(s.value == doctest::Approx(0.8f));
++        CHECK(s.given);
++        CHECK(s.not_a_number);
++    }
++}
++
++TEST_CASE("fsr1/the_pass_applies_only_when_the_picture_is_shown_clearly_larger_than_it_is") {
++    Case c;
++    c.src_width = 800, c.src_height = 480, c.dst_width = 1200, c.dst_height = 720;
++    CHECK(Applies(c));  // 2x shown on the swapchain with --layout single: 1.5 times
++    c.dst_width = 1068, c.dst_height = 640;
++    CHECK(Applies(c));  // 2x with the large layout's top screen (2.67 x 400, 2.67 x 240): 1.335 times
++    c.src_width = 400, c.src_height = 240, c.dst_width = 1280, c.dst_height = 720;
++    CHECK(Applies(c));  // 1x
++    // 3x: about the size it is shown at (1200x720 into 1200x720, or the 1272x720 of a wide top): nothing changes
++    c.src_width = 1200, c.src_height = 720, c.dst_width = 1200, c.dst_height = 720;
++    CHECK_FALSE(Applies(c));
++    c.dst_width = 1272;
++    CHECK_FALSE(Applies(c));  // 1.06 times wide, 1 high: under 1.1
++    c.dst_width = 1068, c.dst_height = 640;
++    CHECK_FALSE(Applies(c));  // 3x with the large layout: scaled down
++    // the edge of the rule: 1.1 times in either direction (110 percent: dst * 100 >= src * 110)
++    c.src_width = 800, c.src_height = 480;
++    c.dst_width = 880, c.dst_height = 528;
++    CHECK(Applies(c));
++    c.dst_width = 879, c.dst_height = 527;
++    CHECK_FALSE(Applies(c));
++    c.dst_width = 880, c.dst_height = 480;
++    CHECK(Applies(c));  // one direction larger by 1.1, the other equal: still an upscale
++    c.dst_width = 880, c.dst_height = 479;
++    CHECK_FALSE(Applies(c));  // one direction would have to be scaled down
++    // no size, no switch, no giant target
++    c.dst_width = 1200, c.dst_height = 720;
++    c.on = false;
++    CHECK_FALSE(Applies(c));
++    c.on = true;
++    c.src_width = 0;
++    CHECK_FALSE(Applies(c));
++    c.src_width = 800, c.dst_height = 0;
++    CHECK_FALSE(Applies(c));
++    c.dst_height = 720;
++    c.dst_width = kMaxSide + 1;
++    CHECK_FALSE(Applies(c));
++    CHECK(kMaxSide == 4096);
++}
++
++TEST_CASE("fsr1/the_easu_constants_are_AMDs_FsrEasuCon_of_the_picture_and_the_size_it_is_shown_at") {
++    // FsrEasuCon: con0 = { in_x / out_x, in_y / out_y, 0.5 * in_x / out_x - 0.5, 0.5 * in_y / out_y - 0.5 } (ffx_fsr1.h)
++    // 800x480 to 1200x720: 800 / 1200 = 2/3 both ways; 0.5 * 2/3 - 0.5 = 1/3 - 1/2 = -1/6
++    std::array<float, 4> c = EasuCon(800, 480, 1200, 720);
++    CHECK(c[0] == doctest::Approx(0.666667f));
++    CHECK(c[1] == doctest::Approx(0.666667f));
++    CHECK(c[2] == doctest::Approx(-0.166667f));
++    CHECK(c[3] == doctest::Approx(-0.166667f));
++    // 400x240 to 1280x720: 400 / 1280 = 0.3125, 240 / 720 = 1/3; 0.15625 - 0.5 = -0.34375, 1/6 - 1/2 = -1/3
++    c = EasuCon(400, 240, 1280, 720);
++    CHECK(c[0] == doctest::Approx(0.3125f));
++    CHECK(c[1] == doctest::Approx(0.333333f));
++    CHECK(c[2] == doctest::Approx(-0.34375f));
++    CHECK(c[3] == doctest::Approx(-0.333333f));
++    // the same size: 1, 1, 0, 0
++    c = EasuCon(640, 360, 640, 360);
++    CHECK(c[0] == doctest::Approx(1.0f));
++    CHECK(c[1] == doctest::Approx(1.0f));
++    CHECK(c[2] == doctest::Approx(0.0f).epsilon(1e-6));
++    CHECK(c[3] == doctest::Approx(0.0f).epsilon(1e-6));
++}
++
++TEST_CASE("fsr1/the_rcas_constant_is_exp2_of_minus_the_stops_and_the_stops_are_2_less_2_times_the_sharpness") {
++    // upstream: RCAS's stops = 2 - 2 x sharpness, FsrRcasCon = exp2(-stops)
++    CHECK(RcasCon(1.0f) == doctest::Approx(1.0f));        // 0 stops
++    CHECK(RcasCon(0.0f) == doctest::Approx(0.25f));       // 2 stops: 2^-2
++    CHECK(RcasCon(0.5f) == doctest::Approx(0.5f));        // 1 stop: 2^-1
++    CHECK(RcasCon(0.75f) == doctest::Approx(0.707107f));  // 0.5 stops: 2^-0.5
++    CHECK(RcasCon(0.8f) == doctest::Approx(0.757858f));   // 0.4 stops: 2^-0.4 = e^(-0.4 ln 2) = e^-0.277259
++}
++
++TEST_CASE("fsr1/the_info_lines") {
++    CHECK(EnvLine(nullptr, nullptr).empty());
++    CHECK(EnvLine("", "").empty());
++    CHECK(EnvLine("0", nullptr) == "FSR 1: MH4N_FSR=0 (diagnostic), the top screen is scaled as before (the --filter: nearest by default)");
++    CHECK(EnvLine("1", nullptr) == "FSR 1: MH4N_FSR=1 is not 0: FSR 1 stays on (only 0 turns it off)");
++    CHECK(EnvLine(nullptr, "0.5") == "FSR 1: MH4N_FSR_SHARPNESS=0.5");
++    CHECK(EnvLine(nullptr, "1.5") == "FSR 1: MH4N_FSR_SHARPNESS=1.5 is above 1: sharpness 1.00");
++    CHECK(EnvLine(nullptr, "-1") == "FSR 1: MH4N_FSR_SHARPNESS=-1 is below 0: sharpness 0.00");
++    CHECK(EnvLine(nullptr, "x") == "FSR 1: MH4N_FSR_SHARPNESS=x is not a number from 0 to 1: sharpness 0.80");
++    CHECK(EnvLine("0", "0.3") == "FSR 1: MH4N_FSR=0 (diagnostic), the top screen is scaled as before (the --filter: nearest by default)");  // (off: no word on the sharpness)
++    CHECK(StartLine(true, 0.8f) ==
++          "FSR 1: on (AMD FidelityFX Super Resolution 1.0: EASU then RCAS, sharpness 0.80), for the top screen where it is shown larger than its picture");
++    CHECK(StartLine(false, 0.8f) == "FSR 1: off");
++    CHECK(ShownLine(800, 480, 1200, 720, 0.8f) == "FSR 1: on, the top screen 800x480 shown at 1200x720, sharpness 0.80");
++    CHECK(ShownLine(400, 240, 1280, 720, 0.25f) == "FSR 1: on, the top screen 400x240 shown at 1280x720, sharpness 0.25");
++    CHECK(NotShownLine(1200, 720, 1200, 720) == "FSR 1: not used, the top screen 1200x720 is shown at 1200x720 (not clearly larger than its picture)");
++}
++
++TEST_CASE("fsr1/the_shaders_carry_AMDs_notice_and_the_two_passes") {
++    const std::string easu = kEasuFragmentGlsl, rcas = kRcasFragmentGlsl, vs = kVertexGlsl;
++    for (const std::string* text : {&easu, &rcas}) {
++        CHECK(text->find("Copyright (c) 2021 Advanced Micro Devices, Inc.") != std::string::npos);
++        CHECK(text->find("MIT") != std::string::npos);
++        CHECK(text->find("Permission is hereby granted, free of charge") != std::string::npos);
++        CHECK(text->find("THE SOFTWARE IS PROVIDED \"AS IS\"") != std::string::npos);
++        CHECK(text->rfind("#version 450", 0) == 0);
++        CHECK(text->find("void main()") != std::string::npos);
++    }
++    CHECK(easu.find("rsq_lo") != std::string::npos);   // EASU's approximate reciprocal square root
++    CHECK(easu.find("FSR_RCAS") == std::string::npos);
++    CHECK(rcas.find("FSR_RCAS_LIMIT") != std::string::npos);  // RCAS's lobe limit (0.25 - 1/16)
++    CHECK(easu != rcas);
++    CHECK(vs.rfind("#version 450", 0) == 0);
++    CHECK(vs.find("gl_Position") != std::string::npos);
++}
++
++// ---- the passes in the compositor ----------------------------------------------------------------------------------------
++
++#if !__has_include("platform.h")
++TEST_CASE("present_fsr_test's device cases need the port's platform.h (the repository around native/)" * doctest::skip()) {}
++#else
++
++#include "gpu/backend/targets/upload.h"
++#include "present/compositor.h"
++#include "screen_layout/screen_layout.h"
++#include "support/vulkan_device.h"
++
++namespace {
++
++namespace rhi = ::mh4n::gpu::rhi;
++namespace pr = ::mh4n::present;
++namespace sl = ::mh4n::screen_layout;
++
++constexpr u32 kSrc = 24;  // the picture: 24x24 shown at 36x36 (1.5 times, like 800x480 into 1200x720)
++constexpr u32 kDst = 36;
++constexpr u8 kDark = 40, kLight = 220;
++
++// A diagonal edge: light where x >= y, dark above the diagonal (x < y); alpha 255
++std::shared_ptr<std::vector<u8>> DiagonalPicture(u32 side) {
++    auto pixels = std::make_shared<std::vector<u8>>(static_cast<size_t>(side) * side * 4);
++    for (u32 y = 0; y < side; ++y) {
++        for (u32 x = 0; x < side; ++x) {
++            const u8 v = x >= y ? kLight : kDark;
++            u8* at = &(*pixels)[(static_cast<size_t>(y) * side + x) * 4];
++            at[0] = at[1] = at[2] = v;
++            at[3] = 255;
++        }
++    }
++    return pixels;
++}
++
++struct Env {
++    std::shared_ptr<rhi::Backend> backend;
++    std::unique_ptr<pr::Compositor> compositor;
++    ~Env() {
++        if (backend) backend->WaitIdle();
++    }
++};
++
++std::unique_ptr<Env> MakeEnv() {
++    auto env = std::make_unique<Env>();
++    env->backend = mh4n::test::RequireBackend();
++    if (!env->backend) return nullptr;
++    rhi::Result<std::unique_ptr<pr::Compositor>> compositor = pr::Compositor::Create(env->backend);
++    REQUIRE_MESSAGE(compositor.ok(), compositor.error());
++    env->compositor = std::move(*compositor);
++    return env;
++}
++
++std::vector<u8> Compose(Env& env, u32 w, u32 h, const pr::DisplayFrame& frame, const sl::Layout& layout, const pr::ComposeOptions& options) {
++    rhi::ImageDesc desc;
++    desc.format = rhi::Format::Rgba8Unorm;
++    desc.width = w;
++    desc.height = h;
++    desc.name = "fsr test target";
++    rhi::Result<std::shared_ptr<rhi::Image>> target = env.backend->CreateImage(desc);
++    REQUIRE_MESSAGE(target.ok(), target.error());
++    rhi::Recorder rec = env.backend->BeginRecording();
++    pr::ComposeResult result = env.compositor->Compose(rec, **target, frame, layout, options);
++    REQUIRE(result.drawn);
++    const rhi::TimelineValue value = env.compositor->Submit(std::move(rec), std::move(result));
++    env.backend->WaitIdle(value);
++    rhi::Result<std::vector<u8>> read = env.backend->ReadImage(**target, 0, 0, w, h);
++    REQUIRE_MESSAGE(read.ok(), read.error());
++    return *read;
++}
++
++pr::DisplayFrame CpuFrame(u32 side) {
++    pr::DisplayFrame frame;
++    pr::ScreenImage top;
++    top.width = side;
++    top.height = side;
++    top.pixels = DiagonalPicture(side);
++    frame.top = top;
++    return frame;
++}
++
++sl::Layout TopOnly(u32 w, u32 h) {
++    sl::Layout layout;
++    layout.width = w;
++    layout.height = h;
++    layout.top_shown = true;
++    layout.top = sl::Rect{0, 0, w, h};
++    return layout;
++}
++
++u8 Red(const std::vector<u8>& px, u32 w, u32 x, u32 y) {
++    return px[(static_cast<size_t>(y) * w + x) * 4];
++}
++
++pr::ComposeOptions Linear(bool fsr, float sharpness = 0.8f) {
++    pr::ComposeOptions options;
++    options.linear_filter = true;
++    options.fsr.on = fsr;
++    options.fsr.sharpness = sharpness;
++    return options;
++}
++
++// How many pixels of the output have a value between the two flat ones (the edge's width): a sharper edge has fewer
++u32 InBetween(const std::vector<u8>& px, u32 w, u32 h) {
++    u32 n = 0;
++    for (u32 y = 0; y < h; ++y)
++        for (u32 x = 0; x < w; ++x) {
++            const u8 v = Red(px, w, x, y);
++            n += v > kDark + 12 && v < kLight - 12;
++        }
++    return n;
++}
++
++}  // namespace
++
++TEST_CASE("fsr1/off_a_ratio_under_1_1_and_the_options_default_leave_the_picture_as_the_plain_scaling_draws_it") {
++    std::unique_ptr<Env> env = MakeEnv();
++    if (!env) return;
++    const pr::DisplayFrame frame = CpuFrame(kSrc);
++    const std::vector<u8> plain = Compose(*env, kDst, kDst, frame, TopOnly(kDst, kDst), Linear(false));
++    // the options' default is off (every existing caller): the same bytes
++    pr::ComposeOptions defaults;
++    defaults.linear_filter = true;
++    CHECK_FALSE(defaults.fsr.on);
++    CHECK(Compose(*env, kDst, kDst, frame, TopOnly(kDst, kDst), defaults) == plain);
++    // on, but the picture is shown 1.04 times larger: not clearly larger, nothing different
++    const std::vector<u8> small_plain = Compose(*env, 25, 25, frame, TopOnly(25, 25), Linear(false));
++    const std::vector<u8> small_fsr = Compose(*env, 25, 25, frame, TopOnly(25, 25), Linear(true));
++    CHECK(small_fsr == small_plain);
++    // shown at its own size: the same
++    CHECK(Compose(*env, kSrc, kSrc, frame, TopOnly(kSrc, kSrc), Linear(true)) == Compose(*env, kSrc, kSrc, frame, TopOnly(kSrc, kSrc), Linear(false)));
++    // shown smaller: the same
++    CHECK(Compose(*env, 16, 16, frame, TopOnly(16, 16), Linear(true)) == Compose(*env, 16, 16, frame, TopOnly(16, 16), Linear(false)));
++}
++
++TEST_CASE("fsr1/a_diagonal_edge_scaled_up_1_5_times_is_sharper_than_bilinear_and_the_flat_areas_stay_flat") {
++    std::unique_ptr<Env> env = MakeEnv();
++    if (!env) return;
++    const pr::DisplayFrame frame = CpuFrame(kSrc);
++    const std::vector<u8> plain = Compose(*env, kDst, kDst, frame, TopOnly(kDst, kDst), Linear(false));
++    const std::vector<u8> fsr = Compose(*env, kDst, kDst, frame, TopOnly(kDst, kDst), Linear(true));
++    REQUIRE(fsr.size() == plain.size());
++    // the source's flat areas: 4 or more output pixels from the diagonal (x == y in the output, 1.5 times the source's): the colour is
++    // what it was, +-1 (EASU's weights sum to 1 and RCAS of a flat area is the area; the reciprocals are approximate)
++    u32 flat = 0, changed = 0;
++    for (u32 y = 0; y < kDst; ++y) {
++        for (u32 x = 0; x < kDst; ++x) {
++            const int d = static_cast<int>(x) - static_cast<int>(y);
++            CHECK(fsr[(static_cast<size_t>(y) * kDst + x) * 4 + 3] == 255);  // alpha 1
++            if (std::abs(d) >= 5) {
++                ++flat;
++                const int want = d > 0 ? kLight : kDark;
++                CHECK_MESSAGE(std::abs(Red(fsr, kDst, x, y) - want) <= 1, "x " << x << " y " << y << " got " << int(Red(fsr, kDst, x, y)));
++            }
++            const size_t i = (static_cast<size_t>(y) * kDst + x) * 4;
++            changed += fsr[i] != plain[i];
++        }
++    }
++    CHECK(flat > 600);
++    CHECK(changed >= 20);  // the edge is not the bilinear one
++    // the edge's width: fewer pixels between the two colours than bilinear leaves. EASU keeps its output inside its 4 nearest taps' range, but
++    // RCAS is a sharpening: next to an edge it overshoots (on the PC lavapipe: 27 and 232 for the 40 and 220 of this picture, 7 percent of the
++    // step each way at sharpness 0.8); more than 10 percent of the step (18 levels) would be a ring, and the test does not accept it
++    const u32 plain_width = InBetween(plain, kDst, kDst), fsr_width = InBetween(fsr, kDst, kDst);
++    CHECK_MESSAGE(fsr_width < plain_width, "fsr " << fsr_width << " plain " << plain_width);
++    for (u32 i = 0; i < kDst * kDst; ++i) {
++        CHECK(fsr[i * 4] >= kDark - 18);
++        CHECK(fsr[i * 4] <= kLight + 18);
++    }
++    // the three channels move together (a grey picture stays grey)
++    for (u32 i = 0; i < kDst * kDst; ++i) CHECK(fsr[i * 4] == fsr[i * 4 + 1]);
++}
++
++TEST_CASE("fsr1/a_sharpness_of_0_makes_a_softer_edge_than_1") {
++    std::unique_ptr<Env> env = MakeEnv();
++    if (!env) return;
++    const pr::DisplayFrame frame = CpuFrame(kSrc);
++    const std::vector<u8> soft = Compose(*env, kDst, kDst, frame, TopOnly(kDst, kDst), Linear(true, 0.0f));
++    const std::vector<u8> hard = Compose(*env, kDst, kDst, frame, TopOnly(kDst, kDst), Linear(true, 1.0f));
++    CHECK(soft != hard);
++    CHECK(InBetween(hard, kDst, kDst) <= InBetween(soft, kDst, kDst));
++}
++
++TEST_CASE("fsr1/the_bottom_screen_is_not_upscaled_with_it_and_the_counters_count_the_top_screens_passes") {
++    std::unique_ptr<Env> env = MakeEnv();
++    if (!env) return;
++    pr::DisplayFrame frame = CpuFrame(kSrc);
++    frame.bottom = frame.top;  // the same picture on the touch screen
++    sl::Layout layout;
++    layout.width = kDst;
++    layout.height = 2 * kDst;
++    layout.top_shown = layout.bottom_shown = true;
++    layout.top = sl::Rect{0, 0, kDst, kDst};
++    layout.bottom = sl::Rect{0, kDst, kDst, 2 * kDst};
++    layout.bottom_crop = sl::RectF{0.0f, 0.0f, 1.0f, 1.0f};
++    pr::FsrStats& stats = pr::GlobalFsrStats();
++    const u64 passes0 = stats.passes.load(), px0 = stats.px.load();
++    const std::vector<u8> plain = Compose(*env, kDst, 2 * kDst, frame, layout, Linear(false));
++    CHECK(stats.passes.load() == passes0);  // off: no pass
++    const std::vector<u8> fsr = Compose(*env, kDst, 2 * kDst, frame, layout, Linear(true));
++    CHECK(stats.passes.load() == passes0 + 2);  // EASU and RCAS
++    CHECK(stats.px.load() == px0 + 2u * kDst * kDst);
++    // the bottom screen's rows (kDst..2 kDst-1) are the same as without; the top screen's are not
++    bool top_differs = false;
++    for (u32 y = 0; y < 2 * kDst; ++y)
++        for (u32 x = 0; x < kDst; ++x) {
++            const size_t i = (static_cast<size_t>(y) * kDst + x) * 4;
++            if (y >= kDst) {
++                CHECK(fsr[i] == plain[i]);
++            } else {
++                top_differs |= fsr[i] != plain[i];
++            }
++        }
++    CHECK(top_differs);
++}
++
++TEST_CASE("fsr1/a_picture_in_a_region_of_a_bigger_image_gives_what_the_same_picture_alone_gives") {
++    std::unique_ptr<Env> env = MakeEnv();
++    if (!env) return;
++    // the picture at (8, 8) of a 40x40 image whose rest is magenta: EASU's taps clamp to the region and never read the rest
++    constexpr u32 kSide = 40, kAt = 8;
++    rhi::ImageDesc desc;
++    desc.format = rhi::Format::Rgba8Unorm;
++    desc.width = kSide;
++    desc.height = kSide;
++    desc.name = "fsr test big image";
++    rhi::Result<std::shared_ptr<rhi::Image>> image = env->backend->CreateImage(desc);
++    REQUIRE_MESSAGE(image.ok(), image.error());
++    std::vector<u8> bytes(static_cast<size_t>(kSide) * kSide * 4);
++    for (size_t i = 0; i < bytes.size(); i += 4) bytes[i] = 255, bytes[i + 1] = 0, bytes[i + 2] = 255, bytes[i + 3] = 255;
++    const std::shared_ptr<std::vector<u8>> picture = DiagonalPicture(kSrc);
++    for (u32 y = 0; y < kSrc; ++y)
++        for (u32 x = 0; x < kSrc; ++x)
++            std::copy_n(&(*picture)[(static_cast<size_t>(y) * kSrc + x) * 4], 4, &bytes[(static_cast<size_t>(y + kAt) * kSide + x + kAt) * 4]);
++    rhi::Recorder rec = env->backend->BeginRecording();
++    rhi::BufferImageRegion copy;
++    copy.image_rect = rhi::Rect{0, 0, kSide, kSide};
++    REQUIRE(rhi::UploadToImage(*env->backend, rec, **image, copy, std::span<const u8>(bytes.data(), bytes.size())).ok());
++    env->backend->WaitIdle(env->backend->Submit(std::move(rec)));
++    pr::DisplayFrame frame;
++    pr::ScreenImage top;
++    top.image = *image;
++    top.region = pr::ImageRegion{kAt, kAt, kSrc, kSrc};
++    top.width = kSrc;
++    top.height = kSrc;
++    frame.top = top;
++    const std::vector<u8> in_region = Compose(*env, kDst, kDst, frame, TopOnly(kDst, kDst), Linear(true));
++    const std::vector<u8> alone = Compose(*env, kDst, kDst, CpuFrame(kSrc), TopOnly(kDst, kDst), Linear(true));
++    CHECK(in_region == alone);
++    for (u32 i = 0; i < kDst * kDst; ++i) CHECK(in_region[i * 4 + 1] == in_region[i * 4]);  // no magenta (its green is 0, its red 255)
++}
++
++#endif
+--- a/native/tests/bottom_1x_test.cpp
++++ b/native/tests/bottom_1x_test.cpp
+@@ -212,3 +212,56 @@
+ TEST_CASE("bottom_1x default: the hint is empty until the display says something") {
+     CHECK_FALSE(ShownHint().known);
+ }
++
++// ---- (S7-06q, 0095) the scale it starts at is 2 on Horizon -------------------------------------------------------------------
++// E153 (console): the GPU's time follows the pixels, and the director's target is FSR 1 from a 2x picture; the touch screen is shown at 0.67x
++// there, so at 2x its 2x pixels are not seen either. On Horizon the default of --gpu-bottom-1x-from is 2 (elsewhere 3, as before; the option
++// still changes it).
++
++TEST_CASE("bottom_1x from: the default is 2 on Horizon and 3 elsewhere, and the option still takes 2 to 10") {
++    CHECK(kDefaultFromScaleHorizon == 2);
++    CHECK(DefaultFromScale(true) == 2);
++    CHECK(DefaultFromScale(false) == 3);
++    CHECK(DefaultFromScale(false) == kDefaultFromScale);
++    bool problem = true;
++    // the Horizon default stands in for a missing or empty option
++    CHECK(ParseFrom(nullptr, &problem, DefaultFromScale(true)) == 2);
++    CHECK_FALSE(problem);
++    CHECK(ParseFrom("", &problem, DefaultFromScale(true)) == 2);
++    CHECK_FALSE(problem);
++    // an explicit value wins, whatever the default is
++    for (unsigned n = 2; n <= 10; ++n) {
++        const std::string text = std::to_string(n);
++        CAPTURE(text);
++        CHECK(ParseFrom(text.c_str(), &problem, DefaultFromScale(true)) == n);
++        CHECK_FALSE(problem);
++    }
++    // a value out of range or not a number: the default of the platform, with the problem flag
++    for (const char* bad : {"0", "1", "11", "-3", "x", "2.5"}) {
++        CAPTURE(bad);
++        CHECK(ParseFrom(bad, &problem, DefaultFromScale(true)) == 2);
++        CHECK(problem);
++        CHECK(ParseFrom(bad, &problem, DefaultFromScale(false)) == 3);
++        CHECK(problem);
++    }
++    // with no third argument it is the old default (3)
++    CHECK(ParseFrom(nullptr, &problem) == 3);
++}
++
++TEST_CASE("bottom_1x from: on Horizon at 2x with the bottom screen shown at 0.67x the default is now on; at 1x it is off; off Horizon it stays off") {
++    const Shown small = ShownAt(0.665625, 0.666667);
++    const unsigned from = DefaultFromScale(true);
++    const Decision at2 = Decide(false, false, true, small, 2, from);
++    CHECK(at2.on);
++    CHECK(at2.text.rfind("on (the default on Horizon", 0) == 0);
++    CHECK(Decide(false, false, true, small, 3, from).on);
++    CHECK_FALSE(Decide(false, false, true, small, 1, from).on);
++    // shown above 1x: off, at 2x too
++    CHECK_FALSE(Decide(false, false, true, ShownAt(1.5, 1.5), 2, from).on);
++    // an explicit off wins; the PC builds are off whatever the scale
++    CHECK_FALSE(Decide(true, false, true, small, 2, from).on);
++    CHECK_FALSE(Decide(false, false, false, small, 2, DefaultFromScale(false)).on);
++    // and the renderer's rule: it applies at 2x once on and from is 2, not with from 3
++    CHECK(Applies(true, 2, from));
++    CHECK_FALSE(Applies(true, 2, 3));
++}
+--- a/native/tests/env_option_test.cpp
++++ b/native/tests/env_option_test.cpp
+@@ -8,6 +8,7 @@
+ #include "gpu/native/game_mips.h"
+ #include "gpu/native/vertex_reuse.h"
+ #include "mh4n/env_option.h"
++#include "present/fsr1.h"
+ 
+ using mh4n::EnvAssignment;
+ using mh4n::ParseEnvAssignment;
+@@ -138,3 +139,19 @@
+         CHECK_FALSE(mh4n::gpu::native::VertexReuseSwitchedOff(a.value.c_str()));
+     }
+ }
++
++TEST_CASE("env_option: MH4N_FSR=0 and MH4N_FSR_SHARPNESS reach the presenter as FSR 1's switch and sharpness (S7-06q, 0095)") {
++    const EnvAssignment off = ParseEnvAssignment("MH4N_FSR=0");
++    REQUIRE(off.ok);
++    CHECK(off.name == "MH4N_FSR");
++    CHECK(mh4n::present::fsr1::SwitchedOff(off.value.c_str()));
++    for (const char* other : {"MH4N_FSR=1", "MH4N_FSR=", "MH4N_FSR=00", "MH4N_FSR=off"}) {
++        const EnvAssignment a = ParseEnvAssignment(other);
++        REQUIRE(a.ok);
++        CHECK_FALSE(mh4n::present::fsr1::SwitchedOff(a.value.c_str()));
++    }
++    const EnvAssignment sharp = ParseEnvAssignment("MH4N_FSR_SHARPNESS=0.5");
++    REQUIRE(sharp.ok);
++    CHECK(sharp.name == "MH4N_FSR_SHARPNESS");
++    CHECK(mh4n::present::fsr1::ParseSharpness(sharp.value.c_str()).value == doctest::Approx(0.5f));
++}
