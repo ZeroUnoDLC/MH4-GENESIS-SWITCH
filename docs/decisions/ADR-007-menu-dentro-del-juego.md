@@ -1,6 +1,6 @@
 # ADR 007 · Un menú dentro del juego para elegir la imagen, abierto con L3
 
-**Estado:** aceptada por el director el 2026-12-04 (la opción C, con el diseño recomendado y sin 1×). Se implementa después de que FSR pase al *renderer* (el `0096` nuevo). La condición de revisión está al final.
+**Estado:** aceptada por el director el 2026-12-04 (la opción C, con el diseño recomendado y sin 1×). El paso A está en `0097` ([E159](../EXPERIMENTOS.md)); el mismo día el director cerró sus tres preguntas abiertas (la carpeta de la partida, cuándo vale el archivo y el texto del aviso), que se ven abajo. La condición de revisión está al final.
 
 **Contexto.**
 - Hoy la resolución, FSR y el suavizado se eligen con la línea de `nxlink` (`--scale N`, `MH4N_FSR=0`, `MH4N_AA=0`) y quedan fijos hasta cerrar el juego.
@@ -37,8 +37,8 @@
   - las acciones: «Guardar y reiniciar», «Guardar» y «Cancelar». El menú muestra lo que cambia («Actual: 2× → Nueva: 3×»).
 - **El dibujo:** una tipografía mínima propia, de mapa de bits y de dominio público, con la tabla latina para los acentos y la ñ. Se dibuja con el sistema propio del proyecto (`rhi`) en el `UiLayer` del compositor. Dear ImGui queda descartado: son ~43 mil líneas ajenas y habría que tocar la cabecera congelada del *backend* para su *render pass*.
 - **El juego:** en pausa mientras el menú está abierto (`GameClock::Pause`). Con el menú abierto, el juego no recibe botones, palancas ni toques, y al cerrarlo no se cuela ningún botón todavía apretado.
-- **El archivo:** `switch/mh4g/native/settings.ini`, en formato `clave=valor`. Se lee al arrancar. Lo que se pase por la línea de comandos le gana. Sin argumentos, el archivo y los valores por defecto arman la configuración, y el NRO arranca sin `nxlink`.
-- **Aplicar:** «Guardar y reiniciar» escribe el archivo, termina el juego y se relanza con `envSetNextLoad`, sin las opciones de una sola vez como `--fresh-user`. Si la consola no permite relanzarse, el menú avisa «abrí el juego de nuevo». En las sesiones de medición no se usa: el programa relanzado pierde el registro de `nxlink`.
+- **El archivo:** `switch/mh4g/native/settings.ini`, en formato `clave=valor`. **Sólo se lee cuando el NRO arranca sin argumentos**: entonces el archivo y los valores por defecto arman la configuración, y el NRO arranca sin `nxlink`, con la partida en `user-play`, copiada de `playbase` la primera vez. Con los argumentos de `nxlink` el archivo no se lee: manda sólo la línea, así una medición nunca depende de lo que haya en la SD. Una línea del registro dice de dónde salió la configuración. *(Ajuste del director del 4 de diciembre: antes la línea sólo le ganaba al archivo.)*
+- **Aplicar:** «Guardar y reiniciar» escribe el archivo, termina el juego y se relanza con `envSetNextLoad`, sin las opciones de una sola vez como `--fresh-user`. Si el juego arrancó sin argumentos, se relanza sin argumentos; si arrancó con argumentos, se relanza con los mismos y con las opciones nuevas (`--scale` y las variables de FSR y del suavizado) escritas en ellos. «Guardar» solo, en una corrida con argumentos, avisa que el archivo se usa al abrir el juego desde el menú HOME. Si la consola no permite relanzarse, el menú avisa «Vuelve a abrir el juego para aplicar» (en una corrida con argumentos, el aviso del menú HOME, que es el cierto ahí): los textos del menú van en español neutro, porque los leen jugadores de cualquier país. En las sesiones de medición no se usa: el programa relanzado pierde el registro de `nxlink`.
 - **El paso B** (en el momento) viene después, con su propio estudio y su propia sesión de consola.
 
 **Condición de revisión.** Volver a decidir si pasa cualquiera de estas tres cosas:
