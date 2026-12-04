@@ -1,6 +1,13 @@
 # S7-06, sesión de consola 14: FSR dentro del *renderer* (`0096`) y el menú (`0097`)
 
-Estado: **guía**, del 4 de diciembre. El director pidió juntar la prueba del menú con la de FSR: el mismo NRO lleva los dos.
+Estado: **hecha** (4 de diciembre; [E161](../EXPERIMENTOS.md)).
+- **T1–T3:** con FSR dentro del *renderer* casi todos los cuadros nuevos llegan a la pantalla. Pero FSR cuesta ~6 ms de GPU por cuadro, y en el campo la pantalla queda en ~40 imágenes por segundo, contra 60 sin FSR. 3× se ve mejor, pero se traba. El director eligió **2× sin FSR, con el suavizado,** por defecto.
+- **M1:** el menú abrió, pausó y guardó, pero el juego se cerró con un error tras «Guardar y reiniciar».
+- **M2:** el arranque sin argumentos terminó solo a los 10 s de tiempo de juego, y se cerró con el mismo error.
+- **La causa del error:** un bug anterior al menú. Cuando el NRO termina por su cuenta, deja dos hilos vivos.
+- **Lo que no se probó**, a repetir en la sesión 15: B con un botón todavía apretado, HOME con el menú abierto, el sonido y la lectura del menú.
+
+Guía del 4 de diciembre. El director pidió juntar la prueba del menú con la de FSR: el mismo NRO lleva los dos.
 
 La sesión tiene cuatro preguntas:
 

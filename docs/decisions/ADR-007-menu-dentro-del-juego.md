@@ -31,7 +31,7 @@
 - **El menú** se abre y se cierra con **L3**; también se cierra con **B**.
 - **Las opciones:**
   - la resolución, **2× o 3×** (2× por defecto; **1× no se ofrece**);
-  - FSR, sí o no;
+  - FSR, sí o no. **Por defecto, no:** el director lo decidió el 4 de diciembre con la [sesión 14](../testing/s7-06-consola-14.md) ([E161](../EXPERIMENTOS.md)). FSR cuesta ~6 ms de GPU por cuadro, y 2× sin FSR se sintió casi como el más fluido. FSR sigue en el menú, y aligerarlo es una tarea aparte. La línea por defecto escribe siempre las cuatro opciones de forma explícita, así no depende de los valores por defecto del *renderer*, que en las corridas de `nxlink` siguen iguales;
   - la nitidez de FSR, de 0,0 a 1,0;
   - el suavizado de bordes, sí o no;
   - las acciones: «Guardar y reiniciar», «Guardar» y «Cancelar». El menú muestra lo que cambia («Actual: 2× → Nueva: 3×»).
