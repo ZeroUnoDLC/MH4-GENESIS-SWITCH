@@ -36,3 +36,9 @@ El NRO se lanza desde el PC con [nxlink](docs/testing/lanzamiento-remoto.md). Lo
 | Inspeccionar hechos por revisión | [MH4UltimateDC](docs/research/mh4ultimatedc.md), [Dekopon/Azahar](docs/research/dekopon-azahar.md) y [native en Horizon](docs/research/native-en-horizon.md) |
 
 `tools/` reúne el build del híbrido (`g06_hybrid.sh`), los generadores de los parches de `runtime/dekopon/patches` y las utilidades de análisis de los logs (`zone_report.py`, `wait_report.py`, `frame_times.py`). Siguen pendientes la ruta jugable completa con guardado recargable, el rendimiento medido por percentiles, la estabilidad en sesiones largas y la independencia de Azahar.
+
+## Licencia
+
+El código de este repositorio se distribuye bajo la GNU General Public License, versión 3 o cualquier versión posterior (GPL-3.0-or-later). El texto completo está en [LICENSE](LICENSE). Los parches de `runtime/` modifican proyectos de terceros, como MH4UltimateDC, Dekopon y NXVK, y respetan sus licencias y avisos. El detalle está en la sección 18 del [plan](docs/PLAN.md).
+
+El repositorio no incluye código, datos ni recursos del juego. Cada usuario aporta su propia copia. Es un proyecto no oficial, sin relación con Nintendo ni con Capcom.
