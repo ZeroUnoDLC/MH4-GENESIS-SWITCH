@@ -17,7 +17,7 @@ Ajustada a un costo fijo más uno por píxel, a 1× costaría ~1,1 ms. El ahorro
 
 ## Por qué S4-01 no aplicó
 
-S4-01 (`2c93a84`, E54) daba escala 1 en `RasterizerCache::GetFramebufferSurfaces` a los destinos de 240×320. El juego dibuja la pantalla de abajo en el mismo destino de 240×400 que la de arriba: primero arriba, después abajo en las filas 80–400. El tamaño del destino nunca fue 240×320, así que el interruptor no aplicó nunca. **Lo que distingue a la pantalla de abajo es el viewport, de 240×320**, y el de sus pasadas con borde, de 248×328. Así aparecen en las ráfagas de E62.
+S4-01 (`8619cb7`, E54) daba escala 1 en `RasterizerCache::GetFramebufferSurfaces` a los destinos de 240×320. El juego dibuja la pantalla de abajo en el mismo destino de 240×400 que la de arriba: primero arriba, después abajo en las filas 80–400. El tamaño del destino nunca fue 240×320, así que el interruptor no aplicó nunca. **Lo que distingue a la pantalla de abajo es el viewport, de 240×320**, y el de sus pasadas con borde, de 248×328. Así aparecen en las ráfagas de E62.
 
 ## Cómo se comporta la caché (lectura de `rasterizer_cache.h`)
 

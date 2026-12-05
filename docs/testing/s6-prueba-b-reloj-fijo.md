@@ -101,7 +101,7 @@ python3 tools/s407_gpu.py --fps azahar-b-aldea-3x=<App> --fps azahar-b-aldea-6x=
 - **Sobrecosto O** = GPU por cuadro − la suma de la GPU de todas las pasadas de render (`mh4g-gpu` menos `mh4g-gpu-rt`). Son las copias, las transferencias, las limpiezas y los huecos. Es lo máximo que un nativo puede quitar dibujando lo mismo. Incluye trabajo que un nativo también hace, como pasar la imagen a la pantalla, así que es una cota por arriba.
 - **Diferencia de *shaders* Δ** = GPU por cuadro con los *shaders* «como `native`» menos con los nuestros. Es lo que habría que portar a su generador para llegar a la par.
 
-**El NRO.** El del perfilador S5-02d (`8ad75a71…`, `artifacts/S5-02d-20261128/`, commit `02aecb6`), con los valores por defecto de hoy. Es su primer uso en la consola. Los dos estados del A/B ya existen en `--ab-states`:
+**El NRO.** El del perfilador S5-02d (`8ad75a71…`, `artifacts/S5-02d-20261128/`, commit `e41b3fd`), con los valores por defecto de hoy. Es su primer uso en la consola. Los dos estados del A/B ya existen en `--ab-states`:
 
 | Estado | `--ab-states` | Qué es |
 |---|---|---|
