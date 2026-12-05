@@ -22,7 +22,8 @@
 # whose sequence is a multiple of DUMP_KEEP are kept: with DUMP_EVERY=1, two runs dump the same frames), STATS_FROM (the
 # game frame from which the closing line takes its medians) and MH4N_SCREEN_WAIT (=1: the display waits for the GPU's
 # picture of each screen instead of showing the last one again, so that the pictures do not depend on the GPU's timing),
-# MH4N_PICA_NATIVE (off: the PICA interpreter only; check: the compiled programs and the interpreter, compared; default on) and
+# MH4N_PICA_NATIVE (off: the PICA interpreter only; simple: only the programs of before 0101 (no loops, jumps or calls, only shaders with a
+# geometry shader); check: the compiled programs and the interpreter, compared; default on) and
 # MH4N_GPU_COUNTERS (=N: every N top-screen VBlanks, 4u-native's renderer logs its frame counters, and it times its parts
 # only then: display_mem.cpp) for run and png;
 # MH4N_PACING_TRACE (=<file name>, e.g. trace.bin: the runner writes 4u-native's pacing trace into the run's folder, and the
@@ -57,6 +58,7 @@ if [ -z "${INSIDE:-}" ]; then
         -e MH4N_PACING_TRACE_MB="${MH4N_PACING_TRACE_MB:-}" -e MH4N_DRAWS_PER_SUBMIT="${MH4N_DRAWS_PER_SUBMIT:-}" \
         -e MH4N_SUBMIT_AT_PASS="${MH4N_SUBMIT_AT_PASS:-}" -e MH4N_TEX_LOOKUP_MAP="${MH4N_TEX_LOOKUP_MAP:-}" \
         -e MH4N_GX_FAST="${MH4N_GX_FAST:-}" -e MH4N_INDEX_ONE_PASS="${MH4N_INDEX_ONE_PASS:-}" \
+        -e MH4N_CPU_BREAKDOWN="${MH4N_CPU_BREAKDOWN:-}" -e MH4N_VS_MEMO="${MH4N_VS_MEMO:-}" \
         -e MH4U_SINGLE_SCREEN="${MH4U_SINGLE_SCREEN:-}" -e MH4N_ONESCREEN_TRACE="${MH4N_ONESCREEN_TRACE:-}" \
         -e MH4N_ONESCREEN_NO_CUT="${MH4N_ONESCREEN_NO_CUT:-}" -e MH4U_WIDESCREEN="${MH4U_WIDESCREEN:-}" \
         -e MH4U_WIDE_RENDER="${MH4U_WIDE_RENDER:-}" -e MH4U_HUD_EDGES="${MH4U_HUD_EDGES:-}" \
@@ -113,6 +115,10 @@ stage_run() {
     [ -n "${MH4N_TEX_LOOKUP_MAP:-}" ] || unset MH4N_TEX_LOOKUP_MAP
     [ -n "${MH4N_GX_FAST:-}" ] || unset MH4N_GX_FAST
     [ -n "${MH4N_INDEX_ONE_PASS:-}" ] || unset MH4N_INDEX_ONE_PASS
+    # S7-07 (0100, 0102): MH4N_CPU_BREAKDOWN=<VBlanks> (the renderer thread's time, three log lines a window) and MH4N_VS_MEMO (0: the vertex shader
+    # config and the pipeline key built at every draw as before; check: both ways, compared); not asked for: not set inside (the defaults stand)
+    [ -n "${MH4N_CPU_BREAKDOWN:-}" ] || unset MH4N_CPU_BREAKDOWN
+    [ -n "${MH4N_VS_MEMO:-}" ] || unset MH4N_VS_MEMO
     # S7-06a: the port's one-screen mode (4u-native's single_screen; MH4U_SINGLE_SCREEN=1|on|off) and its two debug switches
     # (MH4N_ONESCREEN_TRACE=1, MH4N_ONESCREEN_NO_CUT=1); not asked for: not set inside, so the port's own default (off) stands
     [ -n "${MH4U_SINGLE_SCREEN:-}" ] || unset MH4U_SINGLE_SCREEN

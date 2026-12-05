@@ -1,0 +1,1162 @@
+S7-07 / 0101 (new in this folder; applies after 0100): tools/pica_native.py compiles the game's PICA programs that have loops, jumps, breaks, calls that cannot be followed by C's own structure, and an END in the middle, and the entry points of the shader binaries that have no geometry shader, with exactly the interpreter's semantics; the library's table goes from 45 entry points to 155 of 156. Verified bit for bit against the interpreter on random inputs (a differential test), with an off switch: MH4N_PICA_NATIVE=simple.
+What. Before: the generator wrote a C function for each entry point of the shader binaries that have a geometry shader and that "a structured function can follow": 92 entry points, 45 compiled and 47 left to the interpreter (loops, jumps, break, scopes that end together). Now (tools/pica_native.py): (1) class Machine, for an entry point the structured generator refuses: the function keeps the interpreter's program counter, its three stacks (if: 8, call: 4, loop: 4 elements, circular: a push onto a full one overwrites the oldest), aL, the instruction budget (4 194 304: the function returns the error code, as an EMIT it refuses does) and the order of the pops after each instruction (call, then if, then loop, the four-scopes bug: the fourth call pop of one instruction does not update the counter; the pops after an END too, which can restore aL) as Interpret does word by word; only the decoding of each instruction word is done when the function is made: a `switch (pc)` with the words of the program that can be reached, each as the structured generator writes it (same arithmetic, same float operations in the same order), JMPC, JMPU (the sense is the low bit of the num field), CALL, CALLC, CALLU, IFC, IFU, LOOP (aL and the stack as do_loop), BREAK and BREAKC, END, EMIT, SETEMIT, NOP. The words that can be reached are found by a fixpoint over the successors of each word (the next one, the targets of jumps, calls, ifs and loops, the return of a call, the end of an if scope and of a loop, any loop end for a break). A program whose reach leaves the binary is refused (the words after it are not the binary's), except that the way out of a subroutine placed at the end of the binary is the return of the call (allowed when every such word ends a call's scope and the calls nest less than four deep, which the four-scopes bug needs); DST, LIT and the opcodes that do not exist are refused as before. (2) The entry points of the binaries with no geometry shader (63 in the game's package) are in the table too (flag PICA_NATIVE_VS_ONLY): the CPU vertex path runs a vertex shader for draws of every binary, not only those with a geometry shader (0100's line on the PC: at 2x, in the village window of G2, the vertex programs that ran most steps were in binaries with no geometry shader, 'interpreted:no-table-entry'). (3) tools/recomp/runtime/pica_native.h: PICA_NATIVE_VERSION 2, PicaNativeEntry has `flags` (PICA_NATIVE_FLOW: made with a program counter; PICA_NATIVE_VS_ONLY); a library of version 1 is not used (the runtime says so and interprets). (4) src/gpu/native/native_gpu.cpp: the log line says how many of the programs have loops, jumps or calls and how many are of binaries with no geometry shader; MH4N_PICA_NATIVE=simple leaves those out (the 0066 set: 45), off and check as before. The other generator users are unchanged (generate() keeps its result; build_game.py and the scripts that call the generator get the larger table).
+Result on the game's package (tools/pica_native.py --romfs): 155 entry points as C, 57 with control flow, 63 of binaries with no geometry shader, 1 left to the interpreter (a program that runs past its binary after word N); before, 45 and 47 left.
+Why. E165: in the field the PICA interpreter runs 54 000 to 79 000 steps a frame, and the CPU vertex path costs 3.6 to 5.2 ms a frame at 1785 MHz. The compiled functions run the same operations without decoding and without the stacks where there are no scopes.
+How to turn off. MH4N_PICA_NATIVE=simple (the 0066 table: 45 entries; the log line says so), =off (the interpreter), =check (both, compared run by run; counted as pica_native_checked and pica_native_differences in MH4N_GPU_COUNTERS' sums).
+Verified (PC). Tests written first and seen failing: tests/pica_native_diff_test.cpp (new; its synthetic programs are made when it is built by tools/pica_native_synth.py: 57 hand-made programs for each construct and the ways they combine (loops, nested up to 5 deep, aL addressing, BREAK and BREAKC, JMPC and JMPU forward and back and for ever (the budget), CALL, CALLC, CALLU, nested, ending together up to five at a time, calls in loops and loops in calls, IFC and IFU, an END in the middle, in an if and in a loop, EMIT and SETEMIT, an entry point that is not 0, two entry points, vertex shaders only) and 160 random ones from a seed; InterpreterEngine::Run with check_native, which runs Interpret for real and the function on a copy of the unit and compares the registers, the condition codes, the address registers and aL, the output bank, the emitter and every vertex emitted, NaN for NaN): against the generator of before (--structured-only) 2 of 4 cases failed (45 assertions: 3 constructs not compiled); with this patch 4 of 4: 159 entry points, 6603 runs (190 stopped with an error the same way in both), 0 differences (6831 assertions). The test sees what it should: two deliberate mutations of the generator (the aL restore, the circular stack's overwrite) gave 1391 and 96 differences. The game's programs (the test's case that takes MH4N_PICA_DIFF_LIB, the library made with tools/pica_native.py --words from the RomFS in the volume; private, the test prints counts only): 155 entry points, 310 000 runs (114 000 of the 57 with control flow), 0 differences. G2 (the 3x village window of E164, 2352 frames, --render-thread on, the display waiting for each picture) with MH4N_PICA_NATIVE=check: 787 884 runs of compiled programs compared with the interpreter, 0 differences (pica_native_differences is not in the sums: it is 0); interpreter steps a game frame (0100's line, over 2328 to 2330 game frames): 9057 with MH4N_PICA_NATIVE=simple (the table of 0066: 21 102 437 steps in the run, 17.5 million of them in programs of binaries with no geometry shader, 2.5 million in programs with loops, 1.0 million with jumps) and 0 with the whole table: the 11 programs of the window all run compiled. The code library of the NRO (devkitA64 GCC 15.2, -O1): pica_native.o is 953 KB of libcode.a.
+NOT verified: the console (the compiled code of the 57 is a switch with the interpreter's stacks: its speed against the interpreter is for the console); the field programs that G2 does not run (only the differential test runs them, on random inputs).
+Section 7: src/gpu/native/native_gpu.cpp is 4u-native's (khorne-hub; derived from Azahar in places): this patch changes it. tools/pica_native.py, tools/recomp/runtime/pica_native.h (4u-native's: the generator and its runtime interface) change; tools/pica_native_synth.py and tests/pica_native_diff_test.cpp are new and ours; tests/CMakeLists.txt gets the build of the synthetic programs. The tree built from this folder is a MODIFIED version of khorne-hub's material, under GPL-3.0-or-later with the additional terms of section 7 (ADDITIONAL-TERMS in this folder): it is not the official version and it is not made or endorsed by khorne-hub. Checklist: README.md.
+--- a/native/src/gpu/native/native_gpu.cpp
++++ b/native/src/gpu/native/native_gpu.cpp
+@@ -2546,7 +2546,8 @@ private:
+ 
+         renderer_failed_ = false;
+         // The PICA programs the code library carries compiled (tools/pica_native.py): the CPU path runs them instead of
+-        // interpreting. MH4N_PICA_NATIVE=off: the interpreter only; =check: both, compared run by run (counted).
++        // interpreting. MH4N_PICA_NATIVE=off: the interpreter only; =check: both, compared run by run (counted); (S7-07, 0101) =simple: only
++        // the programs that the library carried before 0101 (the shaders that have a geometry shader, and no program counter), the rest interpreted.
+         const char* native_mode = std::getenv("MH4N_PICA_NATIVE");
+         const std::string pica_native = native_mode != nullptr ? native_mode : "on";
+         if (pica_native != "off") {
+@@ -2555,8 +2556,19 @@ private:
+                 const PicaNativeEntry* entries = table(&count, &version);
+                 if (version == PICA_NATIVE_VERSION && entries != nullptr) {
+                     native_check_ = pica_native == "check";
+-                    runner_.SetNativePrograms(entries, count, native_check_);
+-                    MH4N_LOG(Info, kLog, "the code library has {} PICA programs compiled{}", count,
++                    const bool simple = pica_native == "simple";
++                    std::vector<PicaNativeEntry> kept;
++                    unsigned flow = 0, vs_only = 0;
++                    for (unsigned i = 0; i < count; ++i) {
++                        flow += (entries[i].flags & PICA_NATIVE_FLOW) != 0;
++                        vs_only += (entries[i].flags & PICA_NATIVE_VS_ONLY) != 0;
++                        if (!simple || entries[i].flags == 0) {
++                            kept.push_back(entries[i]);
++                        }
++                    }
++                    runner_.SetNativePrograms(kept.data(), static_cast<u32>(kept.size()), native_check_);
++                    MH4N_LOG(Info, kLog, "the code library has {} PICA programs compiled ({} with loops, jumps or calls, {} of shaders with no geometry shader){}{}",
++                             count, flow, vs_only, simple ? ": MH4N_PICA_NATIVE=simple leaves those to the interpreter" : "",
+                              native_check_ ? " (each run checked against the interpreter)" : "");
+                 } else {
+                     MH4N_LOG(Warning, kLog, "the code library's compiled PICA programs are version {}, not {}: interpreted",
+--- a/native/tests/CMakeLists.txt
++++ b/native/tests/CMakeLists.txt
+@@ -34,3 +34,28 @@ foreach (source IN LISTS test_sources)
+     add_test(NAME ${test_name} COMMAND ${test_name})
+     set_tests_properties(${test_name} PROPERTIES TIMEOUT ${mh4n_test_timeout})
+ endforeach()
++
++# (MH4 Genesis S7-07, 0101) The differential test of the generated PICA programs (pica_native_diff_test.cpp): the generator makes, when this is built,
++# the C of a set of synthetic programs (tools/pica_native_synth.py: hand-made ones for each control-flow construct and random ones from a fixed seed; no
++# game data), and the test runs each function and the interpreter on the same random inputs. Needs Python 3 (without it the test has only the
++# game's case, which MH4N_PICA_DIFF_LIB turns on). MH4N_PICA_SYNTH_ARGS passes options to the generator's script (--structured-only: its first
++# version, which leaves the programs with control flow out: the test must fail then).
++if (TARGET pica_native_diff_test)
++    find_package(Python3 COMPONENTS Interpreter)
++    if (Python3_FOUND)
++        set(MH4N_PICA_SYNTH_ARGS "" CACHE STRING "options of tools/pica_native_synth.py for pica_native_diff_test")
++        set(pica_tools "${MH4N_ROOT}/../tools")
++        set(pica_synth_c "${CMAKE_CURRENT_BINARY_DIR}/pica_synth.c")
++        separate_arguments(pica_synth_args NATIVE_COMMAND "${MH4N_PICA_SYNTH_ARGS}")
++        add_custom_command(OUTPUT "${pica_synth_c}"
++            COMMAND "${Python3_EXECUTABLE}" -B "${pica_tools}/pica_native_synth.py" -o "${pica_synth_c}" ${pica_synth_args}
++            DEPENDS "${pica_tools}/pica_native_synth.py" "${pica_tools}/pica_native.py" "${pica_tools}/recomp/runtime/pica_native.h"
++            VERBATIM)
++        add_library(pica_native_synth STATIC "${pica_synth_c}")
++        set_source_files_properties("${pica_synth_c}" PROPERTIES LANGUAGE C)
++        target_include_directories(pica_native_synth PRIVATE "${pica_tools}/recomp/runtime")
++        target_compile_options(pica_native_synth PRIVATE -w)
++        target_link_libraries(pica_native_diff_test PRIVATE pica_native_synth)
++        target_compile_definitions(pica_native_diff_test PRIVATE MH4N_HAVE_PICA_SYNTH=1)
++    endif()
++endif()
+--- a/native/tests/gpu_cpuvertex_test.cpp
++++ b/native/tests/gpu_cpuvertex_test.cpp
+@@ -2668,7 +2668,7 @@ TEST_CASE("compiled programs: found by their words and descriptors, run instead
+     unit.swizzle_data[0] = kIdentity;
+     unit.program_serial = 11;
+     unit.swizzle_serial = 12;
+-    const PicaNativeEntry entry{0, 2, 1, 0, pica_native_hash(unit.program_code.data(), 2),
++    const PicaNativeEntry entry{0, 2, 1, 0, 0, pica_native_hash(unit.program_code.data(), 2),  // (S7-07, 0101: the entry has `flags`)
+                                 pica_native_hash(unit.swizzle_data.data(), 1), CompiledMov};
+     NativePrograms programs;
+     CHECK(programs.Find(unit, 0, false) == nullptr);  // no table yet
+--- /dev/null
++++ b/native/tests/pica_native_diff_test.cpp
+@@ -0,0 +1,306 @@
++// The generated PICA programs against the interpreter, bit for bit (MH4 Genesis S7-07, 0101): every function that tools/pica_native.py makes, for
++// programs with loops, jumps, calls, ifs, breaks and an END in the middle too, run on random inputs and uniforms and compared with the word-by-word
++// interpreter (InterpreterEngine::Run with check_native: Interpret for real, the function on a copy of the unit; registers, condition codes, the
++// address registers including aL, the output bank, the emitter and every vertex emitted must be the same, NaN for NaN).
++//
++// Two sets of programs:
++//  - the synthetic set (tools/pica_native_synth.py, made when this test is built: hand-made programs for each construct and 160 random ones from a
++//    fixed seed; no data of the game). It always runs.
++//  - the game's: MH4N_PICA_DIFF_LIB=<a shared library made from the game's own shader package with tools/pica_native.py --words>, which only the
++//    player has (the library is private: the test prints counts only). Without the variable the case says so and passes nothing else.
++#include <doctest/doctest.h>
++
++#include <array>
++#include <cmath>
++#include <cstdlib>
++#include <cstring>
++#include <limits>
++#include <random>
++#include <string>
++#include <vector>
++
++#if defined(__linux__)
++#include <dlfcn.h>
++#endif
++
++#include "gpu/cpuvertex/shader_interpreter.h"
++#include "mh4n/types.h"
++#include "pica_native.h"
++
++using namespace mh4n;
++using namespace mh4n::gpu::cpuvertex;
++
++extern "C" {
++// (the generated file's, with --words)
++struct PicaNativeWords {
++    unsigned entry_point, geometry, flags, code_words, desc_count;
++    const unsigned* code;
++    const unsigned* desc;
++};
++}
++
++#if defined(MH4N_HAVE_PICA_SYNTH)
++extern "C" {
++const PicaNativeEntry* pica_native_table(unsigned* count, unsigned* version);
++const PicaNativeWords* pica_native_words(unsigned* count);
++const char* const* pica_synth_labels(void);
++unsigned pica_synth_left(void);
++}
++#endif
++
++namespace {
++
++class NullSink final : public VertexSink {
++public:
++    void SubmitVertex(const AttributeBuffer&) override {}
++    void SetWinding() override {}
++};
++
++float RandomFloat(std::mt19937_64& rng) {
++    switch (rng() % 16) {
++    case 0: return 0.0f;
++    case 1: return -0.0f;
++    case 2: return 1.0f;
++    case 3: return -1.0f;
++    case 4: return std::numeric_limits<float>::infinity();
++    case 5: return -std::numeric_limits<float>::infinity();
++    case 6: return std::numeric_limits<float>::quiet_NaN();
++    case 7: return static_cast<float>(static_cast<int>(rng() % 9) - 4);  // small integers: loops and compares meet equal values
++    case 8: return 1e30f;
++    case 9: return 1e-40f;
++    case 10: return static_cast<float>(static_cast<int>(rng() % 400) - 200);
++    default: return std::uniform_real_distribution<float>(-100.0f, 100.0f)(rng);
++    }
++}
++
++struct Tally {
++    u64 trials = 0, differences = 0, failed_runs = 0;
++};
++
++// One entry on `trials` random states. The interpreter and the function are compared by the engine (the counters of GetNativeCheckCounts).
++Tally Differential(const PicaNativeEntry& e, const PicaNativeWords& w, std::mt19937_64& rng, int trials, std::vector<u32>& program,
++                   std::vector<u32>& swizzle) {
++    std::fill(program.begin(), program.end(), 0u);
++    std::fill(swizzle.begin(), swizzle.end(), 0u);
++    std::copy(w.code, w.code + w.code_words, program.begin());
++    std::copy(w.desc, w.desc + w.desc_count, swizzle.begin());
++    Tally tally;
++    InterpreterEngine engine;
++    for (int t = 0; t < trials; ++t) {
++        Uniforms uniforms;
++        for (Vec4& v : uniforms.f) {
++            for (f24& c : v.c) c = f24::FromFloat32(RandomFloat(rng));
++        }
++        for (bool& b : uniforms.b) b = (rng() & 1) != 0;
++        for (auto& i : uniforms.i) {
++            // x is the loop count - 1: mostly small, now and then as large as it goes
++            i[0] = (rng() % 8 == 0) ? static_cast<u8>(rng()) : static_cast<u8>(rng() % 6);
++            i[1] = static_cast<u8>(rng());
++            i[2] = (rng() % 3 == 0) ? static_cast<u8>(rng()) : static_cast<u8>(1 + rng() % 3);
++            i[3] = static_cast<u8>(rng());
++        }
++        NullSink sink;
++        GeometryShaderUnit gs_unit;
++        ShaderUnit vs_unit;
++        gs_unit.SetVertexSink(&sink);
++        gs_unit.ConfigOutput(0xFFFF);
++        ShaderUnit& unit = w.geometry != 0 ? static_cast<ShaderUnit&>(gs_unit) : vs_unit;
++        for (Vec4& v : unit.input) {
++            for (f24& c : v.c) c = f24::FromFloat32(RandomFloat(rng));
++        }
++        for (Vec4& v : unit.temporary) {
++            for (f24& c : v.c) c = f24::FromFloat32(RandomFloat(rng));
++        }
++        for (auto& bank : unit.output) {
++            for (Vec4& v : bank) {
++                for (f24& c : v.c) c = f24::FromFloat32(RandomFloat(rng));
++            }
++        }
++        unit.output_bank = (rng() & 1) != 0;
++        unit.address_registers[0] = static_cast<s32>(rng() % 300) - 150;
++        unit.address_registers[1] = static_cast<s32>(rng() % 300) - 150;
++        unit.address_registers[2] = static_cast<s32>(rng() % 300) - 20;
++        unit.conditional_code[0] = (rng() & 1) != 0;
++        unit.conditional_code[1] = (rng() & 1) != 0;
++        if (w.geometry != 0) {
++            gs_unit.emitter.emit_state.vertex_id = static_cast<u8>(rng() % 4);
++            gs_unit.emitter.emit_state.prim_emit = (rng() & 1) != 0;
++            gs_unit.emitter.emit_state.winding = (rng() & 1) != 0;
++        }
++        ShaderSetup setup;
++        setup.program_code = program.data();
++        setup.swizzle_data = swizzle.data();
++        setup.uniforms = &uniforms;
++        setup.entry_point = w.entry_point;
++        setup.native = e.function;
++        setup.check_native = true;
++        const NativeCheckCounts before = GetNativeCheckCounts();
++        RunError error;
++        const bool ok = engine.Run(setup, unit, error);
++        const NativeCheckCounts after = GetNativeCheckCounts();
++        REQUIRE(after.runs == before.runs + 1);  // the function was run
++        ++tally.trials;
++        tally.differences += after.differences - before.differences;
++        tally.failed_runs += ok ? 0 : 1;
++        if (error.kind == Unhandled::InstructionBudget) {
++            break;  // a program that never ends: the budget (4M instructions) took long enough once
++        }
++    }
++    return tally;
++}
++
++#if defined(MH4N_HAVE_PICA_SYNTH)
++bool Has(const std::vector<std::string>& labels, const std::string& wanted) {
++    for (const std::string& l : labels) {
++        if (l.rfind(wanted + "@", 0) == 0) return true;
++    }
++    return false;
++}
++#endif
++
++}  // namespace
++
++#if defined(MH4N_HAVE_PICA_SYNTH)
++TEST_CASE("pica native: the synthetic programs with control flow are compiled, and the ones that run past the binary are left to the interpreter") {
++    unsigned count = 0, version = 0;
++    const PicaNativeEntry* table = pica_native_table(&count, &version);
++    REQUIRE(table != nullptr);
++    CHECK(version == PICA_NATIVE_VERSION);
++    std::vector<std::string> labels;
++    for (const char* const* l = pica_synth_labels(); *l != nullptr; ++l) labels.emplace_back(*l);
++    REQUIRE(labels.size() == count);
++    // every construct, alone and combined
++    for (const char* wanted : {"loop-add", "loop-al", "loop-mova", "loop-twice", "loop-nested-2-same-end", "loop-nested-2-apart", "loop-nested-3-same-end",
++                               "loop-nested-3-apart", "loop-nested-4-same-end", "loop-nested-4-apart", "loop-nested-5-same-end", "loop-nested-5-apart",
++                               "loop-breakc", "loop-break", "break-outside-loop", "loop-nested-break", "loop-if", "if-loop", "jmpc-forward",
++                               "jmpu-forward-true", "jmpu-forward-false", "jmpc-backward", "jmpc-forever", "jmpu-forever", "jmp-out-of-loop",
++                               "jmp-out-of-if", "call", "callc", "callu", "call-twice", "call-nested", "call-nested-same-end", "call-ends-together-3",
++                               "call-ends-together-4", "call-ends-together-5", "call-in-loop", "loop-in-call", "call-break", "end-middle", "end-in-if",
++                               "end-in-loop", "end-at-loop-end", "if-nested", "ifu-else", "jump-chain", "emit-loop", "emit-call", "emit-vs",
++                               "entry-offset", "two-entries", "arith-everything", "vs-only-loop", "vs-only-plain"}) {
++        CHECK_MESSAGE(Has(labels, wanted), "compiled: ", wanted);
++    }
++    // what a function cannot follow safely stays with the interpreter: the words after the binary are not the binary's
++    for (const char* refused : {"past-the-end", "past-the-end-jump", "if-in-call"}) {
++        CHECK_MESSAGE(!Has(labels, refused), "left to the interpreter: ", refused);
++    }
++    // the ones that need a program counter carry the flag (a loop cannot be followed by C's own control flow)
++    u32 flow = 0;
++    for (unsigned i = 0; i < count; ++i) flow += (table[i].flags & PICA_NATIVE_FLOW) != 0;
++    CHECK(flow >= 60);
++    // the entries of a binary with no geometry shader are marked, and the ones of a binary that has one are not
++    u32 vs_only = 0;
++    for (unsigned i = 0; i < count; ++i) {
++        const bool marked = (table[i].flags & PICA_NATIVE_VS_ONLY) != 0;
++        vs_only += marked;
++        if (labels[i].rfind("vs-only-", 0) == 0) {
++            CHECK_MESSAGE(marked, labels[i]);
++            CHECK(table[i].geometry == 0);
++        } else {
++            CHECK_MESSAGE(!marked, labels[i]);
++        }
++    }
++    CHECK(vs_only == 2);
++}
++
++TEST_CASE("pica native: the synthetic programs give the interpreter's bits, run for run") {
++    unsigned count = 0, words_count = 0, version = 0;
++    const PicaNativeEntry* table = pica_native_table(&count, &version);
++    const PicaNativeWords* words = pica_native_words(&words_count);
++    const char* const* labels = pica_synth_labels();
++    REQUIRE(count == words_count);
++    std::mt19937_64 rng(0x5eed0101);
++    std::vector<u32> program(4096), swizzle(4096);
++    u64 trials = 0, differences = 0, failed = 0;
++    std::string differing;
++    for (unsigned i = 0; i < count; ++i) {
++        const Tally t = Differential(table[i], words[i], rng, 48, program, swizzle);
++        trials += t.trials;
++        differences += t.differences;
++        failed += t.failed_runs;
++        if (t.differences != 0 && differing.size() < 600) differing += std::string(" ") + labels[i];
++    }
++    MESSAGE("synthetic: ", count, " entry points, ", trials, " runs, ", failed, " of them stopped with an error (both ways), ", differences, " differences");
++    CHECK_MESSAGE(differences == 0, "differ:", differing);
++    CHECK(trials >= u64{count} * 8);
++}
++
++TEST_CASE("pica native: a loop does what the interpreter's quirks say, worked out by hand") {
++    unsigned count = 0, words_count = 0, version = 0;
++    const PicaNativeEntry* table = pica_native_table(&count, &version);
++    const PicaNativeWords* words = pica_native_words(&words_count);
++    const char* const* labels = pica_synth_labels();
++    // loop-add: r0 = v0, then (x + 1) times r0 += c1 and r1 += c2, then o0 = r0 and o1 = r1
++    for (unsigned i = 0; i < count; ++i) {
++        if (std::string(labels[i]) != "loop-add@0") continue;
++        std::vector<u32> program(4096, 0), swizzle(4096, 0);
++        std::copy(words[i].code, words[i].code + words[i].code_words, program.begin());
++        std::copy(words[i].desc, words[i].desc + words[i].desc_count, swizzle.begin());
++        Uniforms uniforms;
++        uniforms.f[1].c[0] = f24::FromFloat32(0.5f);
++        uniforms.f[2].c[0] = f24::FromFloat32(2.0f);
++        uniforms.i[0] = {2, 0, 1, 0};  // x = 2: three passes
++        GeometryShaderUnit unit;
++        NullSink sink;
++        unit.SetVertexSink(&sink);
++        unit.input[0].c[0] = f24::FromFloat32(1.0f);
++        ShaderSetup setup;
++        setup.program_code = program.data();
++        setup.swizzle_data = swizzle.data();
++        setup.uniforms = &uniforms;
++        setup.entry_point = 0;
++        setup.native = table[i].function;
++        InterpreterEngine engine;
++        RunError error;
++        REQUIRE(engine.Run(setup, unit, error));  // (the function, not the interpreter: no check_native)
++        CHECK(unit.output[0][0].c[0].value == doctest::Approx(2.5f));   // 1.0 + 3 * 0.5
++        CHECK(unit.output[0][1].c[0].value == doctest::Approx(6.0f));   // 0 + 3 * 2.0
++        return;
++    }
++    FAIL("loop-add was not compiled");
++}
++#endif
++
++TEST_CASE("pica native: the game's programs give the interpreter's bits (needs MH4N_PICA_DIFF_LIB, the player's library)") {
++    const char* path = std::getenv("MH4N_PICA_DIFF_LIB");
++    if (path == nullptr || *path == '\0') {
++        MESSAGE("MH4N_PICA_DIFF_LIB is not set: the game's programs are not run here");
++        return;
++    }
++#if defined(__linux__)
++    void* lib = dlopen(path, RTLD_NOW);
++    REQUIRE_MESSAGE(lib != nullptr, "dlopen failed");
++    using TableFn = const PicaNativeEntry* (*)(unsigned*, unsigned*);
++    using WordsFn = const PicaNativeWords* (*)(unsigned*);
++    const auto table_fn = reinterpret_cast<TableFn>(dlsym(lib, "pica_native_table"));
++    const auto words_fn = reinterpret_cast<WordsFn>(dlsym(lib, "pica_native_words"));
++    REQUIRE(table_fn != nullptr);
++    REQUIRE_MESSAGE(words_fn != nullptr, "the library was not made with --words");
++    unsigned count = 0, version = 0, words_count = 0;
++    const PicaNativeEntry* table = table_fn(&count, &version);
++    const PicaNativeWords* words = words_fn(&words_count);
++    REQUIRE(version == PICA_NATIVE_VERSION);
++    REQUIRE(count == words_count);
++    const int trials = std::getenv("MH4N_PICA_DIFF_TRIALS") != nullptr ? std::atoi(std::getenv("MH4N_PICA_DIFF_TRIALS")) : 200;
++    std::mt19937_64 rng(0x9a3e0101);
++    std::vector<u32> program(4096), swizzle(4096);
++    u64 runs = 0, differences = 0, failed = 0, flow = 0, flow_runs = 0, differing_entries = 0;
++    for (unsigned i = 0; i < count; ++i) {
++        const Tally t = Differential(table[i], words[i], rng, trials, program, swizzle);
++        runs += t.trials;
++        differences += t.differences;
++        failed += t.failed_runs;
++        differing_entries += t.differences != 0;
++        if ((table[i].flags & PICA_NATIVE_FLOW) != 0) {
++            ++flow;
++            flow_runs += t.trials;
++        }
++    }
++    MESSAGE("the game's: ", count, " entry points (", flow, " with control flow), ", runs, " runs (", flow_runs, " of the flow ones), ", failed,
++            " stopped with an error both ways, ", differences, " differences in ", differing_entries, " entry points");
++    CHECK(differences == 0);
++    CHECK(runs >= u64{count} * 8);
++#else
++    MESSAGE("not on Linux: no dlopen");
++#endif
++}
+--- a/tools/pica_native.py
++++ b/tools/pica_native.py
+@@ -16,6 +16,7 @@ from __future__ import annotations
+ 
+ import argparse
+ import os
++import re
+ import struct
+ import sys
+ 
+@@ -253,6 +254,218 @@ class Generator:
+         return False
+ 
+ 
++class Machine(Generator):
++    """An entry point with control flow, as a function that does what Interpret does word by word: the program counter, the three
++    stacks (if, call, loop: circular buffers of the interpreter's sizes), the aL register, the instruction budget and the order
++    of the pops after each instruction are the interpreter's own; only the decoding of each word is done here, once, instead of
++    at every instruction. Entered by the switch on the program counter; no instruction past the code that the program can
++    reach is made (and an entry point whose reach runs past the binary is refused: the words there are not the binary's)."""
++
++    BUDGET = 1 << 22  # kMaxInstructions
++
++    def __init__(self, code: list[int], desc: list[int], entry: int):
++        super().__init__(code, desc)
++        self.entry = entry
++        self.reached: list[int] = []
++        self.kinds: set[str] = set()
++
++    # ---- which words the program can run
++    def reach(self) -> list[int]:
++        code, size = self.code, len(self.code)
++        seen: set[int] = set()
++        work = [self.entry]
++        extra: dict[int, set[int]] = {}
++        loop_ends: set[int] = set()
++        breaks: set[int] = set()
++        past: set[int] = set()
++        calls: dict[int, tuple[int, int]] = {}  # call pc -> (dest, dest + num)
++
++        def add_extra(q: int, target: int) -> None:
++            extra.setdefault(q, set()).add(target)
++            if q in seen and (code[q] >> 26) != END:
++                work.append(target)
++
++        while work:
++            pc = work.pop()
++            if pc in seen:
++                continue
++            if pc >= size or pc >= 4095:
++                raise Unsupported(f"the code can run past the binary at {pc}")
++            seen.add(pc)
++            word = code[pc]
++            op = word >> 26
++            dst, num = (word >> 10) & 0xFFF, word & 0xFF
++            succ: list[int] = []
++            if op != END:
++                if pc + 1 >= size or pc + 1 >= 4095:
++                    past.add(pc)  # decided at the end: only the return of a call may leave the last word this way
++                else:
++                    succ.append(pc + 1)
++            if op in (JMPC, JMPU):
++                succ.append(dst)
++                self.kinds.add("jumps")
++            elif op in (CALL, CALLC, CALLU):
++                succ.append(dst)
++                calls[pc] = (dst, dst + num)
++                if num:
++                    add_extra(dst + num - 1, pc + 1)
++                self.kinds.add("calls")
++            elif op in (IFU, IFC):
++                succ.append(dst)
++                if dst >= 1:
++                    add_extra(dst - 1, dst + num)
++            elif op == LOOP:
++                self.kinds.add("loops")
++                loop_ends.add(dst + 1)
++                add_extra(dst, pc + 1)
++                for q in breaks:
++                    add_extra(q, dst + 1)
++            elif op in (BREAK, BREAKC):
++                self.kinds.add("loops")
++                breaks.add(pc)
++                for e in loop_ends:
++                    succ.append(e)
++            if op != END:
++                succ.extend(extra.get(pc, ()))
++            for t in succ:
++                work.append(t)
++        # A subroutine at the end of the binary: the way on from its last word is the return of the call (the pop sets the counter),
++        # and the word after it is reached only by the interpreter's four-scopes bug (the fourth pop of one instruction leaves the
++        # counter alone), which needs four calls on the stack at once: refused unless every such word ends a call's scope and the
++        # calls nest less than four deep (a call inside its own scope, or a cycle of calls, is refused: no bound)
++        for q in past:
++            if not any(end == q + 1 for _, end in calls.values()):
++                raise Unsupported(f"the code runs past the binary after {q}")
++        if past:
++            depth: dict[int, int] = {}
++
++            def nest(p: int, on_path: tuple[int, ...]) -> int:
++                if p in on_path:
++                    raise Unsupported("calls that can nest without bound")
++                if p not in depth:
++                    inner = [c for c, _ in calls.items() if calls[p][0] <= c < calls[p][1]]
++                    depth[p] = 1 + max((nest(c, on_path + (p,)) for c in inner), default=0)
++                return depth[p]
++            if max((nest(p, ()) for p in calls), default=0) >= 4:
++                raise Unsupported("calls nested four deep at the end of the binary")
++        order = sorted(seen)
++        self.reached = order
++        return order
++
++    # ---- the function
++    def emit(self) -> list[str]:
++        order = self.reach()
++        code = self.code
++        ops = {c >> 26 for c in (code[p] for p in order)}
++        uses_if = bool(ops & {IFU, IFC})
++        uses_call = bool(ops & {CALL, CALLC, CALLU})
++        uses_loop = LOOP in ops
++        uses_break = bool(ops & {BREAK, BREAKC}) and uses_loop
++        self.uses_loop = uses_loop
++        out: list[str] = []
++        out.append(f"    unsigned pc = {self.entry}u, old = 0u, iteration = 0u;")
++        out.append("    int stop = 0;")
++        if uses_break:
++            out.append("    int is_break = 0;")
++        if uses_call:
++            out.append("    pn_call_t call_s[4]; unsigned call_f = 0u, call_n = 0u;")
++        if uses_if:
++            out.append("    pn_if_t if_s[8]; unsigned if_f = 0u, if_n = 0u;")
++        if uses_loop:
++            out.append("    pn_loop_t loop_s[4]; unsigned loop_f = 0u, loop_n = 0u;")
++        out.append("    for (;;) {")
++        out.append("        old = pc;" + (" is_break = 0;" if uses_break else ""))
++        out.append(f"        if (iteration >= {self.BUDGET}u) return -(int)(1u + old);")
++        out.append("        switch (pc) {")
++        for pc in order:
++            self.lines = []
++            self.depth = 2
++            self.instruction(pc, code[pc])
++            out.append(f"        case {pc}u: {{")
++            out.extend(self.lines)
++            out.append("            break;")
++            out.append("        }")
++        out.append("        default: return -(int)(1u + old);")
++        out.append("        }")
++        out.append("        ++pc; ++iteration;")
++        if uses_call:
++            out.append("        { unsigned nx = old + 1u; int i;")
++            out.append("          for (i = 0; i < 4; i++) {")
++            out.append("              if (call_n == 0u || call_s[(call_f + call_n - 1u) % 4u].end_address != nx) break;")
++            out.append("              if (i < 3) { pc = call_s[(call_f + call_n - 1u) % 4u].return_address; nx = pc; }")
++            out.append("              --call_n;")
++            out.append("          } }")
++        if uses_if:
++            out.append("        if (if_n != 0u && if_s[(if_f + if_n - 1u) % 8u].else_address == old + 1u) {")
++            out.append("            pc = if_s[(if_f + if_n - 1u) % 8u].end_address; --if_n;")
++            out.append("        }")
++        if uses_loop:
++            cond = "loop_s[(loop_f + loop_n - 1u) % 4u].end_address == old + 1u" + (" || is_break" if uses_break else "")
++            out.append(f"        if (loop_n != 0u && ({cond})) {{")
++            out.append("            pn_loop_t *lp = &loop_s[(loop_f + loop_n - 1u) % 4u];")
++            out.append("            s->address[2] += lp->address_increment;")
++            if uses_break:
++                out.append("            if (!is_break && lp->loop_downcounter--) {")
++            else:
++                out.append("            if (lp->loop_downcounter--) {")
++            out.append("                pc = lp->entry_address;")
++            out.append("            } else {")
++            out.append("                pc = lp->end_address;")
++            out.append("                if (loop_n > 1u) s->address[2] = lp->previous_aL;")
++            out.append("                --loop_n;")
++            out.append("            }")
++            out.append("        }")
++        out.append("        if (stop) return 1;")
++        out.append("    }")
++        return out
++
++    def instruction(self, pc: int, word: int) -> None:
++        op = word >> 26
++        dst, num = (word >> 10) & 0xFFF, word & 0xFF
++        if op in ARITH_NAMES or op >= 0x30:
++            self.arithmetic(pc, word)
++        elif op == NOP:
++            pass
++        elif op == END:
++            self.out("stop = 1;")
++        elif op == EMIT:
++            self.out("if (!s->emit(s->ctx)) return -(int)(1u + old);")
++            self.out("*s->output_bank = !*s->output_bank;")
++        elif op == SETEMIT:
++            self.out(f"if (!s->setemit(s->ctx, {(word >> 24) & 3}u, {(word >> 23) & 1}u, {(word >> 22) & 1}u)) return -(int)(1u + old);")
++        elif op == JMPC:
++            self.out(f"if ({self.condition(word)}) pc = {dst}u - 1u;")
++        elif op == JMPU:
++            self.out(f"if (s->uniform_b[{(word >> 22) & 0xF}] == {0 if (num & 1) else 1}) pc = {dst}u - 1u;")
++        elif op in (CALL, CALLU, CALLC):
++            cond = "1" if op == CALL else f"s->uniform_b[{(word >> 22) & 0xF}]" if op == CALLU else self.condition(word)
++            self.out(f"if ({cond}) {{")
++            self.out(f"    PN_PUSH(call_s, call_f, call_n, 4u, ((pn_call_t){{{dst + num}u, pc + 1u}}));")
++            self.out(f"    pc = {dst}u - 1u;")
++            self.out("}")
++        elif op in (IFU, IFC):
++            cond = f"s->uniform_b[{(word >> 22) & 0xF}]" if op == IFU else self.condition(word)
++            self.out(f"if ({cond}) {{")
++            self.out(f"    PN_PUSH(if_s, if_f, if_n, 8u, ((pn_if_t){{{dst}u, {dst + num}u}}));")
++            self.out("} else {")
++            self.out(f"    pc = {dst}u - 1u;")
++            self.out("}")
++        elif op == LOOP:
++            ident = (word >> 22) & 0x3
++            self.out(f"const unsigned char *lq = s->uniform_i[{ident}];")
++            self.out("s->address[2] = lq[1];")
++            self.out(f"PN_PUSH(loop_s, loop_f, loop_n, 4u, ((pn_loop_t){{pc + 1u, {dst + 1}u, lq[0], lq[2], (unsigned char)s->address[2]}}));")
++            self.out("s->address[2] = lq[1];")
++        elif op == BREAK:
++            if self.uses_loop:
++                self.out("is_break = 1;")
++        elif op == BREAKC:
++            if self.uses_loop:
++                self.out(f"if ({self.condition(word)}) is_break = 1;")
++        else:
++            raise Unsupported(f"flow instruction {word:08x} at {pc}")
++
++
+ PRELUDE = r"""/* Generated by tools/pica_native.py from the game's shader package: never share or commit this file. */
+ #include <limits.h>
+ #include <math.h>
+@@ -275,6 +488,12 @@ static inline float pn_mul(float a, float b) {
+ 
+ static const float pn_ones[4] = {1.0f, 1.0f, 1.0f, 1.0f};
+ 
++/* the interpreter's three stacks (shader_interpreter.cpp): boost::circular_buffer of 8, 4 and 4 elements; a push onto a full one overwrites the oldest */
++typedef struct { unsigned else_address, end_address; } pn_if_t;
++typedef struct { unsigned end_address, return_address; } pn_call_t;
++typedef struct { unsigned entry_address, end_address; unsigned char loop_downcounter, address_increment, previous_aL; } pn_loop_t;
++#define PN_PUSH(stack, first, size, cap, value)     do {         if ((size) == (cap)) { (first) = ((first) + 1u) % (cap); --(size); }         (stack)[((first) + (size)) % (cap)] = (value);         ++(size);     } while (0)
++
+ /* a float uniform with relative addressing (address 1 a0.x, 2 a0.y, 3 aL) */
+ static inline const float *pn_uniform(const PicaNativeState *s, int index, int address) {
+     int offset = s->address[address - 1];
+@@ -295,38 +514,95 @@ static inline int pn_f2s(float v) {
+ """
+ 
+ 
+-def generate(package: bytes) -> tuple[str, int, int]:
+-    """The C file, the functions in it and the entry points left out."""
++FLOW, VS_ONLY = 1, 2  # PICA_NATIVE_FLOW, PICA_NATIVE_VS_ONLY (tools/recomp/runtime/pica_native.h)
++
++
++def compile_entry(code: list[int], desc: list[int], main: int) -> tuple[list[str], int]:
++    """The lines of one entry point's function and its flags (0: structured code, the interpreter's work done by C's own
++    control flow; 1: the program counter and the interpreter's stacks, for loops, jumps, calls and the like). Unsupported when
++    neither can follow it."""
++    g = Generator(code, desc)
++    try:
++        if not g.block(main, len(code), []):
++            raise Unsupported("a way through the code reaches no END")
++        return g.lines, 0
++    except Unsupported:
++        pass
++    return Machine(code, desc, main).emit(), FLOW
++
++
++def generate_binaries(binaries, with_words: bool = False, machines: bool = True, vs_only: bool = True):
++    """The C file for shader binaries (code words, operand descriptors, [(kind, main offset)]): the text, the entries compiled
++    as (binary, main, kind, flags), and why the others were left to the interpreter (a count by reason). `machines=False`:
++    the structured functions only (what the first version made); `vs_only=False`: only the binaries that have a geometry shader
++    (the first version's too). The entries of a binary with no geometry shader carry the flag VS_ONLY."""
+     parts = [PRELUDE]
+-    table = []
+-    skipped = 0
+-    for b, (code, desc, entries) in enumerate(shader_binaries(package)):
+-        if not any(kind == 1 for kind, _ in entries):
++    table: list[str] = []
++    words: list[str] = []
++    compiled: list[tuple[int, int, int, int]] = []
++    left: dict[str, int] = {}
++    for b, (code, desc, entries) in enumerate(binaries):
++        has_gs = any(kind == 1 for kind, _ in entries)
++        if not has_gs and not vs_only:
+             continue
+         for kind, main in entries:
+-            g = Generator(code, desc)
+             try:
+-                if not g.block(main, len(code), []):
+-                    raise Unsupported("a way through the code reaches no END")
+-            except Unsupported:
+-                skipped += 1
++                lines, flags = compile_entry(code, desc, main)
++                if flags and not machines:
++                    raise Unsupported("control flow")
++                if not has_gs:
++                    flags |= VS_ONLY
++            except Unsupported as why:
++                reason = str(why)
++                reason = re.sub(r"\d+", "N", reason)
++                left[reason] = left.get(reason, 0) + 1
+                 continue
+-            name = f"pn_{b}_{main}"
++            name = f"pn_{b}_{kind}_{main}"
+             parts.append(f"static int {name}(PicaNativeState *s) {{")
+-            parts.extend(g.lines)
+-            parts.append("    return 1;")
++            parts.extend(lines)
++            if not flags & FLOW:
++                parts.append("    return 1;")
+             parts.append("}\n")
+-            table.append(f"    {{{main}u, {len(code)}u, {len(desc)}u, {1 if kind == 1 else 0}u, 0x{fnv(code):016x}ull, "
++            geometry = 1 if kind == 1 else 0
++            table.append(f"    {{{main}u, {len(code)}u, {len(desc)}u, {geometry}u, {flags}u, 0x{fnv(code):016x}ull, "
+                          f"0x{fnv(desc):016x}ull, {name}}},")
++            compiled.append((b, main, kind, flags))
++            if with_words:
++                words.append(f"static const unsigned {name}_code[] = {{{', '.join(f'0x{w:08x}u' for w in code)}}};")
++                words.append(f"static const unsigned {name}_desc[] = {{{', '.join(f'0x{w:08x}u' for w in desc) or '0u'}}};")
+     parts.append("static const PicaNativeEntry pn_table[] = {")
+-    parts.extend(table if table else ["    {0u, 0u, 0u, 0u, 0ull, 0ull, 0},"])
++    parts.extend(table if table else ["    {0u, 0u, 0u, 0u, 0u, 0ull, 0ull, 0},"])
+     parts.append("};\n")
+     parts.append("PN_EXPORT const PicaNativeEntry *pica_native_table(unsigned *count, unsigned *version) {")
+     parts.append(f"    *count = {len(table)}u;")
+     parts.append("    *version = PICA_NATIVE_VERSION;")
+     parts.append("    return pn_table;")
+     parts.append("}")
+-    return "\n".join(parts) + "\n", len(table), skipped
++    if with_words:
++        # (tests only) the words each entry was made from, in the table's order: the differential tests run each one on the
++        # interpreter and on the function
++        parts.append("")
++        parts.append("typedef struct { unsigned entry_point, geometry, flags, code_words, desc_count; const unsigned *code, *desc; } PicaNativeWords;")
++        parts.extend(words)
++        parts.append("static const PicaNativeWords pn_words[] = {")
++        for (b, main, kind, flags), entry in zip(compiled, table):
++            name = f"pn_{b}_{kind}_{main}"
++            code, desc, _ = binaries[b]
++            parts.append(f"    {{{main}u, {1 if kind == 1 else 0}u, {flags}u, {len(code)}u, {len(desc)}u, {name}_code, {name}_desc}},")
++        parts.append("    {0u, 0u, 0u, 0u, 0u, 0, 0},")
++        parts.append("};")
++        parts.append("PN_EXPORT const PicaNativeWords *pica_native_words(unsigned *count) {")
++        parts.append(f"    *count = {len(table)}u;")
++        parts.append("    return pn_words;")
++        parts.append("}")
++    return "\n".join(parts) + "\n", compiled, left
++
++
++def generate(package: bytes, with_words: bool = False, machines: bool = True, vs_only: bool = True) -> tuple[str, int, int]:
++    """The C file, the functions in it and the entry points left out."""
++    binaries = list(shader_binaries(package))
++    text, compiled, left = generate_binaries(binaries, with_words, machines, vs_only)
++    return text, len(compiled), sum(left.values())
+ 
+ 
+ def find_package(romfs: list[str]) -> bytes | None:
+@@ -338,15 +614,23 @@ def main(argv: list[str] | None = None) -> int:
+     ap.add_argument("--romfs", action="append", required=True,
+                     help="a RomFS image (a game folder's romfs.bin) or the base game's .3ds/.cci/.cia dump")
+     ap.add_argument("-o", "--output", required=True)
++    ap.add_argument("--words", action="store_true", help="also write the words of each entry (for the differential tests: private)")
++    ap.add_argument("--structured-only", action="store_true", help="the first version: the binaries that have a geometry shader only, and no program counter (loops, jumps... left to the interpreter)")
+     args = ap.parse_args(argv)
+     package = find_package(args.romfs)
+     if package is None:
+         print(f"{PACKAGE}: in none of {', '.join(args.romfs)}", file=sys.stderr)
+         return 1
+-    text, functions, skipped = generate(package)
++    binaries = list(shader_binaries(package))
++    text, compiled, left = generate_binaries(binaries, args.words, not args.structured_only, not args.structured_only)
+     with open(args.output, "w", encoding="ascii", newline="\n") as f:
+         f.write(text)
+-    print(f"{args.output}: {functions} shader entry points as C ({skipped} left to the interpreter)")
++    flow = sum(1 for _, _, _, flags in compiled if flags & FLOW)
++    only = sum(1 for _, _, _, flags in compiled if flags & VS_ONLY)
++    print(f"{args.output}: {len(compiled)} shader entry points as C ({flow} of them with control flow, {only} of binaries with no geometry shader; "
++          f"{sum(left.values())} left to the interpreter)")
++    for reason, count in sorted(left.items(), key=lambda kv: -kv[1]):
++        print(f"  left to the interpreter: {count} x {reason}")
+     return 0
+ 
+ 
+--- /dev/null
++++ b/tools/pica_native_synth.py
+@@ -0,0 +1,350 @@
++#!/usr/bin/env python3
++"""Synthetic PICA programs for the differential tests of tools/pica_native.py (S7-07, 0101): no data of the game.
++
++    python3 tools/pica_native_synth.py -o pica_synth.c [--fuzz N] [--seed S]
++
++Writes, through the generator itself (pica_native.generate_binaries), the C file of a set of hand-made programs that cover each control-flow
++construct and the ways they combine (loops, nested loops, aL addressing, BREAK and BREAKC, JMPC and JMPU forwards and back, CALL, CALLC and
++CALLU, subroutines after the END, calls inside loops and loops inside calls, IFC and IFU, an END in the middle, EMIT and SETEMIT), and N
++random programs (the fuzz set: random arithmetic, compare and flow words in random places, from a fixed seed). The file has the table
++(pica_native_table), the words of each entry (pica_native_words) and one label per entry (pica_synth_labels), so that
++native/tests/pica_native_diff_test.cpp can run every function and the interpreter on the same random inputs and compare them bit for bit.
++The programs the generator cannot follow are left out of the table, as the real ones are, and counted in pica_synth_left.
++"""
++from __future__ import annotations
++
++import argparse
++import os
++import random
++import sys
++
++sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
++
++import pica_native as pn  # noqa: E402
++
++ADD, DP3, DP4, DPH, EX2, LG2, MUL, SGE, SLT, FLR, MAX, MIN, RCP, RSQ, MOVA, MOV = (
++    0x00, 0x01, 0x02, 0x03, 0x05, 0x06, 0x08, 0x09, 0x0A, 0x0B, 0x0C, 0x0D, 0x0E, 0x0F, 0x12, 0x13)
++DPHI, SGEI, SLTI = 0x18, 0x1A, 0x1B
++BREAK, NOP, END, BREAKC, CALL, CALLC, CALLU, IFU, IFC, LOOP, EMIT, SETEMIT, JMPC, JMPU, CMP = (
++    0x20, 0x21, 0x22, 0x23, 0x24, 0x25, 0x26, 0x27, 0x28, 0x29, 0x2A, 0x2B, 0x2C, 0x2D, 0x2E)
++OR, AND, JUSTX, JUSTY = 0, 1, 2, 3
++EQ, NE, LT, LE, GT, GE = 0, 1, 2, 3, 4, 5
++
++
++def V(n): return n
++def R(n): return 0x10 + n
++def C(n): return 0x20 + n
++def O(n): return n
++def T(n): return 0x10 + n
++
++
++def _regs(s1, s2):
++    """The second source of the common format is a 5-bit field (inputs and temporaries only; a float uniform goes in the first, 7 bits)."""
++    if s2 >= 0x20 and s1 < 0x20:
++        return s2, s1
++    return s1, s2
++
++
++def a(op, dest, s1, s2, desc, idx=0):
++    s1, s2 = _regs(s1, s2)
++    return (op << 26) | (dest << 21) | (idx << 19) | (s1 << 12) | (s2 << 7) | desc
++
++
++def ai(op, dest, s1, s2, desc, idx=0):
++    return (op << 26) | (dest << 21) | (idx << 19) | (s1 << 14) | (s2 << 7) | desc
++
++
++def cmp_(opx, opy, s1, s2, desc):
++    s1, s2 = _regs(s1, s2)
++    return (CMP << 26) | (opx << 24) | (opy << 21) | (s1 << 12) | (s2 << 7) | desc
++
++
++def mad(dest, s1, s2, s3, desc, idx=0):
++    return (0x38 << 26) | (dest << 24) | (idx << 22) | (s1 << 17) | (s2 << 10) | (s3 << 5) | desc
++
++
++def flow(op, dest, num, field22=0, refx=0, refy=0):
++    return (op << 26) | (refx << 25) | (refy << 24) | (field22 << 22) | (dest << 10) | num
++
++
++def cond(op, refx, refy):
++    """field22 of a flow word that tests the condition codes: the operation in bits 22-23, refy 24 and refx 25 are separate."""
++    return op, refx, refy
++
++
++def fc(opcode, dest, num, op, refx, refy):
++    return flow(opcode, dest, num, op, refx, refy)
++
++
++def fu(opcode, dest, num, bool_id):
++    return flow(opcode, dest, num, bool_id)
++
++
++def loop(dest, int_id):
++    return flow(LOOP, dest, 0, int_id)
++
++
++def setemit(vertex_id, prim_emit, winding):
++    return (SETEMIT << 26) | (vertex_id << 24) | (prim_emit << 23) | (winding << 22)
++
++
++kEND = END << 26
++kNOP = NOP << 26
++kEMIT = EMIT << 26
++kBREAK = BREAK << 26
++
++
++def desc(mask=0xF, n1=False, s1="xyzw", n2=False, s2="xyzw", n3=False, s3="xyzw"):
++    lane = {"x": 0, "y": 1, "z": 2, "w": 3}
++    w = mask
++    w |= int(n1) << 4
++    w |= int(n2) << 13
++    w |= int(n3) << 22
++    for c in range(4):
++        w |= lane[s1[c]] << (11 - 2 * c)
++        w |= lane[s2[c]] << (20 - 2 * c)
++        w |= lane[s3[c]] << (29 - 2 * c)
++    return w
++
++
++DESCS = [
++    desc(),                                  # 0: all lanes, in order
++    desc(mask=0x8),                          # 1: x only
++    desc(mask=0x6, s1="wzyx"),               # 2: yz from reversed lanes
++    desc(n1=True, n2=True),                  # 3: both sources negated
++    desc(mask=0xA, s1="xxyy", s2="zzww"),    # 4: x and z, swizzled
++    desc(mask=0x1, s1="wwww", s2="xyzw"),    # 5: w from w
++    desc(mask=0xF, n1=True, s1="yxwz", n2=False, s2="wzyx"),  # 6
++    desc(mask=0xC, n3=True, s3="zzzz"),      # 7: MAD's third source
++]
++
++
++class P:
++    """One program: its words, the operand descriptors, its entry offsets (kind 1: a geometry shader entry; 0: a vertex shader's)."""
++
++    def __init__(self, label, words, entries=((1, 0),)):
++        self.label, self.code, self.entries = label, list(words), list(entries)
++
++
++def hand_made() -> list[P]:
++    progs: list[P] = []
++    add = progs.append
++    # a plain loop that adds c1 to r0 as many times as i0 says (the interpreter runs the body x + 1 times)
++    add(P("loop-add", [a(MOV, T(0), V(0), 0, 0), loop(3, 0), a(ADD, T(0), R(0), C(1), 0), a(ADD, T(1), R(1), C(2), 0),
++                       a(MOV, O(0), R(0), 0, 0), a(MOV, O(1), R(1), 0, 0), kEND]))
++    # aL as a relative address (address register 3): c[2 + aL]
++    add(P("loop-al", [a(MOV, T(0), V(0), 0, 0), loop(2, 1), a(ADD, T(0), R(0), C(2), 0, idx=3), a(MOV, O(0), R(0), 0, 0), kEND]))
++    # a loop that writes aL into a temporary through MOVA's other half (a0.x), then uses it
++    add(P("loop-mova", [a(MOVA, 0, V(1), 0, 0), loop(4, 2), a(ADD, T(0), R(0), C(0), 0, idx=1), a(ADD, T(1), R(1), C(1), 0, idx=3),
++                        a(MOV, O(0), R(0), 0, 0), a(MOV, O(1), R(1), 0, 0), kEND]))
++    # two loops, one after the other
++    add(P("loop-twice", [loop(1, 0), a(ADD, T(0), R(0), C(1), 0), loop(3, 1), a(ADD, T(1), R(1), C(1), 0), a(MOV, O(0), R(0), 0, 0),
++                         a(MOV, O(1), R(1), 0, 0), kEND]))
++    # nested loops, 2, 3, 4 and 5 deep (the loop stack holds four: the fifth overwrites the oldest)
++    for depth in (2, 3, 4, 5):
++        words = [a(MOV, T(0), V(0), 0, 0)]
++        for k in range(depth):
++            words.append(None)  # LOOP, filled once the end is known
++        body = len(words)
++        words.append(a(ADD, T(0), R(0), C(1), 0))
++        end_loop = len(words) - 1
++        for k in range(depth):
++            words[1 + k] = loop(end_loop, k % 4)
++        # the inner loops end at the same word: the interpreter closes one scope an instruction... keep them distinct
++        words.append(a(MOV, O(0), R(0), 0, 0))
++        words.append(kEND)
++        add(P(f"loop-nested-{depth}-same-end", words))
++        words2 = [a(MOV, T(0), V(0), 0, 0)]
++        for k in range(depth):
++            words2.append(None)
++        for k in range(depth):
++            words2.append(a(ADD, T(0), R(0), C(1 + k % 3), 0))
++        # the k-th LOOP ends at the k-th body word from the inside out
++        for k in range(depth):
++            words2[1 + k] = loop(len(words2) - 1 - k, k % 4)
++        words2.append(a(MOV, O(0), R(0), 0, 0))
++        words2.append(kEND)
++        add(P(f"loop-nested-{depth}-apart", words2))
++    # BREAK and BREAKC inside loops
++    add(P("loop-breakc", [a(MOV, T(0), V(0), 0, 0), loop(4, 0), a(ADD, T(0), R(0), C(1), 0), cmp_(GT, GT, R(0), C(3), 0),
++                          fc(BREAKC, 0, 0, OR, 1, 1), a(ADD, T(1), R(1), C(2), 0), a(MOV, O(0), R(0), 0, 0), kEND]))
++    add(P("loop-break", [a(MOV, T(0), V(0), 0, 0), loop(3, 0), a(ADD, T(0), R(0), C(1), 0), kBREAK, a(ADD, T(1), R(1), C(2), 0),
++                         a(MOV, O(0), R(0), 0, 0), a(MOV, O(1), R(1), 0, 0), kEND]))
++    add(P("break-outside-loop", [a(MOV, T(0), V(0), 0, 0), kBREAK, a(MOV, O(0), R(0), 0, 0), fc(BREAKC, 0, 0, OR, 0, 0), kEND]))
++    add(P("loop-nested-break", [loop(7, 0), a(ADD, T(0), R(0), C(1), 0), loop(5, 1), a(ADD, T(1), R(1), C(2), 0), cmp_(LT, LT, R(1), C(4), 0),
++                                fc(BREAKC, 0, 0, AND, 1, 1), a(ADD, T(2), R(2), C(3), 0), a(MOV, O(0), R(0), 0, 0), a(MOV, O(1), R(1), 0, 0), kEND]))
++    # loop around an IF, an IF around a loop
++    add(P("loop-if", [loop(4, 0), fc(IFC, 3, 1, OR, 1, 1), a(ADD, T(0), R(0), C(1), 0), a(ADD, T(1), R(1), C(2), 0), a(ADD, T(2), R(2), C(1), 0),
++                      a(MOV, O(0), R(0), 0, 0), kEND]))
++    add(P("if-loop", [cmp_(EQ, NE, V(0), C(0), 0), fc(IFC, 5, 0, JUSTX, 1, 1), loop(3, 0), a(ADD, T(0), R(0), C(1), 0), a(ADD, T(1), R(1), C(2), 0),
++                      a(MOV, O(0), R(0), 0, 0), kEND]))
++    # JMPC and JMPU forward, over one word and over several; the num field's low bit picks the sense of JMPU
++    add(P("jmpc-forward", [cmp_(LT, GE, V(0), C(0), 0), fc(JMPC, 3, 0, OR, 1, 1), a(ADD, T(0), V(0), C(1), 0), a(ADD, T(1), V(1), C(2), 0),
++                           a(MOV, O(0), R(0), 0, 0), a(MOV, O(1), R(1), 0, 0), kEND]))
++    add(P("jmpu-forward-true", [flow(JMPU, 3, 0, 2), a(ADD, T(0), V(0), C(1), 0), a(ADD, T(1), V(1), C(2), 0), a(MOV, O(0), R(0), 0, 0), kEND]))
++    add(P("jmpu-forward-false", [flow(JMPU, 3, 1, 5), a(ADD, T(0), V(0), C(1), 0), a(ADD, T(1), V(1), C(2), 0), a(MOV, O(0), R(0), 0, 0), kEND]))
++    # JMPC backwards: a loop made of a jump, ending when the condition says so (and an unbounded one: the budget ends it)
++    add(P("jmpc-backward", [a(MOV, T(0), V(0), 0, 0), a(ADD, T(0), R(0), C(1), 0), cmp_(LT, LT, R(0), C(5), 0), fc(JMPC, 1, 0, OR, 1, 1),
++                            a(MOV, O(0), R(0), 0, 0), kEND]))
++    add(P("jmpc-forever", [a(ADD, T(0), R(0), C(1), 0), fc(JMPC, 0, 0, OR, 1, 1), a(MOV, O(0), R(0), 0, 0), kEND]))
++    add(P("jmpu-forever", [a(ADD, T(0), R(0), C(1), 0), flow(JMPU, 0, 0, 1), a(MOV, O(0), R(0), 0, 0), kEND]))
++    # a jump out of a loop, out of an IF, into the middle of a scope
++    add(P("jmp-out-of-loop", [loop(4, 0), a(ADD, T(0), R(0), C(1), 0), cmp_(GT, GT, R(0), C(2), 0), fc(JMPC, 6, 0, OR, 1, 1),
++                              a(ADD, T(1), R(1), C(1), 0), a(ADD, T(2), R(2), C(1), 0), a(MOV, O(0), R(0), 0, 0), kEND]))
++    add(P("jmp-out-of-if", [fc(IFC, 4, 2, OR, 1, 1), a(ADD, T(0), R(0), C(1), 0), flow(JMPU, 6, 0, 1), a(ADD, T(1), R(1), C(1), 0),
++                            a(ADD, T(2), R(2), C(2), 0), a(MOV, O(0), R(0), 0, 0), a(MOV, O(1), R(1), 0, 0), kEND]))
++    # CALL: a subroutine after the END, the return to the word after the call
++    add(P("call", [a(MOV, T(0), V(0), 0, 0), flow(CALL, 4, 2), a(MOV, O(0), R(0), 0, 0), kEND, a(ADD, T(0), R(0), C(1), 0), a(MUL, T(0), R(0), C(2), 0)]))
++    add(P("callc", [cmp_(GT, LT, V(0), C(0), 0), fc(CALLC, 5, 1, AND, 1, 1), a(MOV, O(0), R(0), 0, 0), kEND, kNOP, a(ADD, T(0), V(0), C(1), 0)]))
++    add(P("callu", [flow(CALLU, 4, 1, 3), a(MOV, O(0), R(0), 0, 0), a(MOV, O(1), V(1), 0, 0), kEND, a(ADD, T(0), V(0), C(1), 0)]))
++    add(P("call-twice", [flow(CALL, 6, 1), a(ADD, T(1), R(1), C(2), 0), flow(CALL, 6, 1), a(MOV, O(0), R(0), 0, 0), kEND, kNOP, a(ADD, T(0), R(0), C(1), 0)]))
++    add(P("call-nested", [flow(CALL, 4, 2), a(MOV, O(0), R(0), 0, 0), kEND, kNOP, flow(CALL, 7, 1), a(ADD, T(1), R(1), C(1), 0), kNOP, a(ADD, T(0), R(0), C(1), 0)]))
++    add(P("call-nested-same-end", [flow(CALL, 3, 3), a(MOV, O(0), R(0), 0, 0), kEND, flow(CALL, 5, 1), a(ADD, T(1), R(1), C(1), 0), a(ADD, T(0), R(0), C(1), 0)]))
++    # four, five and six calls whose scopes end together (the interpreter's hardware-bug path: the fourth pop does not update the counter)
++    for n in (3, 4, 5):
++        words = []
++        # main calls level 0; level k is [start_k, end) and calls level k+1 at its first word; they all end at the same word
++        end_marker = 2 + n + 1 + 1
++        words.append(flow(CALL, 2, end_marker - 2))
++        words.append(kEND)
++        # levels: word 2 .. 2+n-1 are the calls, the last word is the body
++        for k in range(n):
++            if k < n - 1:
++                words.append(flow(CALL, 2 + k + 1, end_marker - (2 + k + 1)))
++            else:
++                words.append(a(ADD, T(0), R(0), C(1), 0))
++        words.append(a(ADD, T(1), R(1), C(2), 0))
++        words.append(a(MOV, O(0), R(0), 0, 0))
++        words.append(a(MOV, O(1), V(1), 0, 0))  # (after the scopes' common end: the program goes on, so the four-pop path is the only way out)
++        words.append(kEND)
++        add(P(f"call-ends-together-{n}", words))
++    # calls inside a loop, a loop inside a call
++    add(P("call-in-loop", [loop(2, 0), flow(CALL, 5, 1), a(MOV, O(0), R(0), 0, 0), kEND, kNOP, a(ADD, T(0), R(0), C(1), 0)]))
++    add(P("loop-in-call", [flow(CALL, 3, 3), a(MOV, O(0), R(0), 0, 0), kEND, loop(4, 0), a(ADD, T(0), R(0), C(1), 0), a(ADD, T(1), R(1), C(2), 0)]))
++    add(P("call-break", [flow(CALL, 3, 3), a(MOV, O(0), R(0), 0, 0), kEND, loop(5, 0), a(ADD, T(0), R(0), C(1), 0), kBREAK, a(ADD, T(1), R(1), C(2), 0), kEND]))
++    # an END in the middle, and the code after it only reached by a jump or a call
++    add(P("end-middle", [a(MOV, O(0), V(0), 0, 0), kEND, a(MOV, O(1), V(1), 0, 0), kEND]))
++    add(P("end-in-if", [fc(IFC, 3, 2, OR, 1, 1), a(MOV, O(0), V(0), 0, 0), kEND, a(MOV, O(0), V(1), 0, 0), a(MOV, O(1), V(1), 0, 0), kEND]))
++    add(P("end-in-loop", [loop(3, 0), a(ADD, T(0), R(0), C(1), 0), cmp_(GT, GT, R(0), C(2), 0), kEND, a(MOV, O(0), R(0), 0, 0), kEND]))
++    add(P("end-at-loop-end", [loop(2, 0), a(ADD, T(0), R(0), C(1), 0), kEND, a(MOV, O(0), R(0), 0, 0), kEND]))
++    # IF scopes: nested, with an empty else, ending together
++    add(P("if-nested", [fc(IFC, 4, 2, OR, 1, 1), fc(IFC, 3, 1, OR, 0, 0), a(ADD, T(0), R(0), C(1), 0), a(ADD, T(1), R(1), C(1), 0), a(ADD, T(2), R(2), C(1), 0),
++                        a(MOV, O(0), R(0), 0, 0), kEND]))
++    add(P("ifu-else", [flow(IFU, 3, 2, 4), a(ADD, T(0), R(0), C(1), 0), a(ADD, T(1), R(1), C(1), 0), a(ADD, T(2), R(2), C(2), 0),
++                       a(ADD, T(3), R(3), C(2), 0), a(MOV, O(0), R(0), 0, 0), kEND]))
++    # a jump table made of JMPU, and an if inside a subroutine
++    add(P("jump-chain", [flow(JMPU, 3, 0, 0), flow(JMPU, 5, 0, 1), a(ADD, T(0), R(0), C(1), 0), a(MOV, O(0), R(0), 0, 0), kEND, a(ADD, T(1), R(1), C(2), 0),
++                         a(MOV, O(1), R(1), 0, 0), kEND]))
++    add(P("if-in-call", [flow(CALL, 3, 3), a(MOV, O(0), R(0), 0, 0), kEND, fc(IFC, 5, 1, OR, 1, 1), a(ADD, T(0), R(0), C(1), 0), a(ADD, T(1), R(1), C(2), 0)]))
++    # a geometry program: SETEMIT and EMIT inside a loop and a call
++    add(P("emit-loop", [setemit(0, 0, 0), a(MOV, O(0), V(0), 0, 0), kEMIT, setemit(1, 0, 0), a(MOV, O(0), V(1), 0, 0), kEMIT, setemit(2, 1, 0),
++                        loop(10, 0), a(ADD, T(0), R(0), C(1), 0), a(MOV, O(0), R(0), 0, 0), kEMIT, kEND]))
++    add(P("emit-call", [setemit(0, 0, 0), flow(CALL, 5, 2), setemit(1, 1, 1), kEND, kNOP, a(MOV, O(0), V(0), 0, 0), kEMIT]))
++    add(P("emit-vs", [a(MOV, O(0), V(0), 0, 0), loop(2, 0), kEMIT, kEND, kEND], entries=((0, 0), (1, 4))))  # EMIT on a vertex shader: an error in both
++    # a shader binary with no geometry shader (a vertex shader only): compiled too, with its own flag
++    add(P("vs-only-loop", [a(MOV, T(0), V(0), 0, 0), loop(3, 0), a(ADD, T(0), R(0), C(1), 0), a(MUL, T(1), R(0), C(2), 0), a(MOV, O(0), R(0), 0, 0), kEND],
++          entries=((0, 0),)))
++    add(P("vs-only-plain", [a(MOV, O(0), V(0), 0, 0), kEND], entries=((0, 0),)))
++    add(P("entry-offset", [kEND, kEND, loop(4, 0), a(ADD, T(0), R(0), C(1), 0), a(MOV, O(0), R(0), 0, 0), kEND], entries=((1, 2),)))
++    add(P("two-entries", [loop(2, 0), a(ADD, T(0), R(0), C(1), 0), a(MOV, O(0), R(0), 0, 0), kEND, loop(7, 1), a(ADD, T(1), R(1), C(1), 0), a(MOV, O(1), R(1), 0, 0), kEND],
++          entries=((0, 0), (1, 4))))
++    # what the generator must leave to the interpreter: code that runs past the binary, DST, a call nested for ever
++    add(P("past-the-end", [a(MOV, O(0), V(0), 0, 0), a(ADD, T(0), R(0), C(1), 0)]))
++    add(P("call-forever", [flow(CALL, 1, 1), flow(CALL, 1, 1), kEND]))
++    add(P("past-the-end-jump", [flow(JMPU, 9, 0, 0), kEND]))
++    add(P("arith-everything", [a(DP3, T(0), V(0), C(0), 3), a(DP4, T(1), V(1), C(1), 4), a(DPH, T(2), V(2), C(2), 2), a(MUL, T(3), R(0), R(1), 6),
++                               a(RCP, T(4), R(2), 0, 1), a(RSQ, T(5), R(3), 0, 1), a(EX2, T(6), R(4), 0, 1), a(LG2, T(7), R(5), 0, 1),
++                               a(MAX, T(8), R(6), R(7), 0), a(MIN, T(9), R(8), R(0), 0), a(SGE, T(10), R(9), R(1), 0), a(SLT, T(11), R(10), R(2), 0),
++                               a(FLR, T(12), R(11), 0, 5), mad(T(13), R(12), R(0), R(1), 7), ai(SGEI, T(14), R(13), C(0), 0), ai(SLTI, T(15), R(14), C(1), 0),
++                               a(MOV, O(0), R(15), 0, 0), kEND]))
++    return progs
++
++
++# ---- the random programs --------------------------------------------------------------------------------------------------------
++
++def random_program(rng: random.Random, label: str) -> P:
++    n = rng.randint(8, 40)
++    words: list[int] = []
++
++    def src():
++        k = rng.random()
++        if k < 0.3:
++            return V(rng.randrange(16))
++        if k < 0.6:
++            return R(rng.randrange(16))
++        return C(rng.randrange(96))
++
++    def rsrc():  # a source for a slot that takes only the 5-bit registers (inputs and temporaries)
++        return V(rng.randrange(16)) if rng.random() < 0.5 else R(rng.randrange(16))
++
++    for i in range(n):
++        k = rng.random()
++        here = len(words)
++        if k < 0.42:
++            op = rng.choice((ADD, MUL, DP3, DP4, DPH, MAX, MIN, SGE, SLT))
++            dest = T(rng.randrange(16)) if rng.random() < 0.7 else O(rng.randrange(8))
++            words.append(a(op, dest, src(), rsrc(), rng.randrange(len(DESCS)), idx=rng.choice((0, 0, 0, 1, 2, 3))))
++        elif k < 0.50:
++            words.append(a(rng.choice((MOV, FLR, RCP, RSQ, MOVA, EX2, LG2)), T(rng.randrange(16)), src(), 0, rng.randrange(len(DESCS))))
++        elif k < 0.55:
++            words.append(cmp_(rng.randrange(6), rng.randrange(6), src(), rsrc(), rng.randrange(len(DESCS))))
++        elif k < 0.58:
++            words.append(mad(T(rng.randrange(16)), rsrc(), rsrc(), rsrc(), rng.randrange(len(DESCS))))
++        elif k < 0.64:
++            words.append(kEND)
++        elif k < 0.69:
++            words.append(fc(IFC, here + rng.randint(1, 6), rng.randint(0, 4), rng.randrange(4), rng.randrange(2), rng.randrange(2)))
++        elif k < 0.72:
++            words.append(fu(IFU, here + rng.randint(1, 6), rng.randint(0, 4), rng.randrange(16)))
++        elif k < 0.78:
++            words.append(loop(here + rng.randint(1, 6), rng.randrange(4)))
++        elif k < 0.82:
++            words.append(rng.choice((kBREAK, fc(BREAKC, 0, 0, rng.randrange(4), rng.randrange(2), rng.randrange(2)))))
++        elif k < 0.86:
++            words.append(fc(JMPC, rng.randint(max(0, here - 4), here + 8), rng.randint(0, 1), rng.randrange(4), rng.randrange(2), rng.randrange(2)))
++        elif k < 0.89:
++            words.append(flow(JMPU, rng.randint(max(0, here - 4), here + 8), rng.randint(0, 1), rng.randrange(16)))
++        elif k < 0.94:
++            op = rng.choice((CALL, CALLC, CALLU))
++            if op == CALL:
++                words.append(flow(CALL, here + rng.randint(2, 8), rng.randint(1, 4)))
++            elif op == CALLC:
++                words.append(fc(CALLC, here + rng.randint(2, 8), rng.randint(1, 4), rng.randrange(4), rng.randrange(2), rng.randrange(2)))
++            else:
++                words.append(fu(CALLU, here + rng.randint(2, 8), rng.randint(1, 4), rng.randrange(16)))
++        elif k < 0.97:
++            words.append(rng.choice((setemit(rng.randrange(3), rng.randrange(2), rng.randrange(2)), kEMIT)))
++        else:
++            words.append(kNOP)
++    # a program ends with END more often than not
++    if rng.random() < 0.9:
++        words.append(kEND)
++    return P(label, words, entries=((1, 0),))
++
++
++def main(argv=None) -> int:
++    ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
++    ap.add_argument("-o", "--output", required=True)
++    ap.add_argument("--fuzz", type=int, default=160, help="random programs (default 160)")
++    ap.add_argument("--seed", type=int, default=20261205)
++    ap.add_argument("--structured-only", action="store_true", help="the generator's first version (no program counter): the red run of the tests")
++    args = ap.parse_args(argv)
++    progs = hand_made()
++    rng = random.Random(args.seed)
++    for k in range(args.fuzz):
++        progs.append(random_program(rng, f"fuzz-{k}"))
++    binaries = [(p.code, DESCS, p.entries) for p in progs]
++    text, compiled, left = pn.generate_binaries(binaries, with_words=True, machines=not args.structured_only, vs_only=not args.structured_only)
++    labels = [f"{progs[b].label}@{main}" for b, main, _kind, _flags in compiled]
++    text += "\nstatic const char *const pica_synth_label_table[] = {\n" + ",\n".join(f'    "{l}"' for l in labels) + ",\n    0\n};\n"
++    text += "PN_EXPORT const char *const *pica_synth_labels(void) { return pica_synth_label_table; }\n"
++    text += f"PN_EXPORT unsigned pica_synth_left(void) {{ return {sum(left.values())}u; }}\n"
++    with open(args.output, "w", encoding="ascii", newline="\n") as f:
++        f.write(text)
++    flow_count = sum(1 for _, _, _, flags in compiled if flags)
++    print(f"{args.output}: {len(progs)} programs, {len(compiled)} compiled ({flow_count} with control flow), {sum(left.values())} left to the interpreter")
++    return 0
++
++
++if __name__ == "__main__":
++    sys.exit(main())
+--- a/tools/recomp/runtime/pica_native.h
++++ b/tools/recomp/runtime/pica_native.h
+@@ -12,12 +12,22 @@
+  * A function does what the interpreter (shader_interpreter.cpp) does from the entry point to END, with the same float
+  * operations in the same order. Its state is the shader unit's: the registers are float[4] (the runtime's f24 is a
+  * float), the bool uniforms and the conditional code are one byte each. It returns 1 at END, or -(1 + pc) for the word
+- * at pc that the interpreter would stop at with an error (an EMIT or a SETEMIT the emitter refuses). */
++ * at pc that the interpreter would stop at with an error (an EMIT or a SETEMIT the emitter refuses; also, for a program with
++ * control flow, the instruction budget of the interpreter running out, which the runtime reports as an instruction error).
++ *
++ * Version 2 (MH4 Genesis S7-07, 0101): an entry has `flags`. Bit 0 (PICA_NATIVE_FLOW) marks a function made for a program with
++ * loops, jumps, calls and the like: it keeps the interpreter's program counter and its three stacks and does what the interpreter
++ * does word by word, with the words decoded when the function was made. A function without the flag follows the program's
++ * structure with C's own control flow (version 1's only kind). Bit 1 (PICA_NATIVE_VS_ONLY) marks an entry of a shader binary that has no geometry
++ * shader (version 1 made only the binaries that have one). The runtime can leave the flagged ones out (MH4N_PICA_NATIVE=simple: only the
++ * entries of version 1's kind). */
+ #ifndef PICA_NATIVE_H
+ #define PICA_NATIVE_H
+ 
+-#define PICA_NATIVE_VERSION 1u
++#define PICA_NATIVE_VERSION 2u
+ #define PICA_NATIVE_TABLE_SYMBOL "pica_native_table"
++#define PICA_NATIVE_FLOW 1u
++#define PICA_NATIVE_VS_ONLY 2u
+ 
+ #ifdef __cplusplus
+ extern "C" {
+@@ -48,6 +58,7 @@ typedef struct PicaNativeEntry {
+     unsigned code_words;
+     unsigned desc_count;
+     unsigned geometry; /* 1: the binary's geometry shader entry, 0: its vertex shader */
++    unsigned flags;    /* PICA_NATIVE_FLOW, PICA_NATIVE_VS_ONLY */
+     unsigned long long code_hash;
+     unsigned long long desc_hash;
+     PicaNativeFunction function;

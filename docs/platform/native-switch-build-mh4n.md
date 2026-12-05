@@ -51,6 +51,19 @@ Cada cabecera de parche nombra su procedencia, la adaptación y, si toca fichero
 
 `code-switch` no se ejecutó en mh4n (el volumen es de sólo lectura y no hace falta). Cuidado: el sello de `code-switch` incluye `recomp.h` y `rc_dll.c` del árbol; si algún día difieren, el código de `mh4g-s609a` ya no vale.
 
+**`mh4g-s609` y `mh4g-s609a` son dependencias de la compilación, no restos.** No se borran:
+- **`mh4g-s609`** tiene:
+  - `/s609/game`: `code.bin`, `exheader.bin`, `icon.bin`, `romfs.bin` y `update_romfs.bin`. De `romfs.bin` sale la tabla de PICA;
+  - `/s609/g1-inputs`: `G1.txt` y `observable.txt`;
+  - `/s609/userbase`.
+- **`mh4g-s609a`** tiene en `/code/<variante>/libcode.a` el código del juego que se enlaza en cada NRO, con `pica_native.o`.
+
+El 5 de diciembre se borraron por error en una limpieza, y se rehicieron así:
+- **`mh4g-s609`:** `game/` y `userbase/` se copiaron de `artifacts/S6-09-20261128/sd/switch/mh4g/native/`, y su `g1/` pasó a `g1-inputs/`. Son 2,6 GB, y G1 da con él los *hashes* de E92.
+- **`mh4g-s609a`:** `code-switch g1rt` con `PICA_ROMFS`, con el comando de la sección «S7-05» de abajo: 209 objetos en 347 s. Sólo existe `g1rt`, la de los NRO `view`; `g1` habría que rehacerla con `code-switch g1`.
+
+`artifacts/S6-09-20261128/` es la fuente para rehacerlos: tampoco se borra.
+
 **Ganchos (`port/src`).** `hooks.cpp` de khorne-hub crece en 2705 líneas (Cazador, mapa, tablas de una pantalla, `hunt_aids`...) y `options_template.cpp` añade una opción (`fov = 1`). Todos son por opciones del `mh4u.ini` y no hacen falta puntos nuevos en el C emitido: el código del juego de G1 enlaza sin símbolos nuevos (`rc_code_init`, `rc_build_mode`, y `rc_preempt_word` en `g1rt`). Los símbolos opcionales que el cargador busca (`rc_game_version`, `rc_library_id`, `rc_port_addr_*`, `rc_ext_*`) son opcionales: sin ellos el código carga como antes. `GameAddress` devuelve la misma dirección si la tabla de direcciones está vacía. Con `--deterministic` ninguno actúa: G1 da los mismos hashes (abajo). `config/port_addresses.txt` y `shifts/` son direcciones, no código del juego. Falta la prueba en consola.
 
 ## Los NRO

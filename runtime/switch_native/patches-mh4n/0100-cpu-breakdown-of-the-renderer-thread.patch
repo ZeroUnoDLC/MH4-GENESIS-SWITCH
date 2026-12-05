@@ -1,0 +1,1949 @@
+S7-07 / 0100 (new in this folder; applies after 0099): where the renderer thread's time goes, measured: MH4N_CPU_BREAKDOWN=<frames> makes the renderer log, every <frames> top-screen VBlanks, the thread's wall time and its CPU time by coarse scope, the calls it made to the driver by group, and the PICA programs that ran with their interpreter steps and why a program was interpreted. A measurement only: with the variable unset nothing is logged and the renderer does what it did.
+What. (1) include/mh4n/cpu_breakdown.h (new, ours, pure; its clock is a parameter so tests/cpu_breakdown_test.cpp drives it with a fake one): the switch (ParseFrames), Account (the renderer thread's account: scopes list / transfer / other_gx / vblank, each with its wall time and the thread's CPU time read at its start and its end; the idle wait for work, wall only; what is in no scope is the rest, by difference; Close ends a window), DrawSums (the draw counters of the window: draw_us, vtx_us with cpu_us inside it, compose_us, prep_us, tex_us, tgt_us, the gap between the sections and the draw, pace_us, writeback_us, ring_wait_us, pica_steps), DriverTally and DriverScope (one scope in each rhi function that reaches the driver: record = the recorder's vkCmd* (pipelines, buffers, viewport, scissor, draws, copies, barriers, passes), bind = descriptor sets bound and descriptor writes, cmdbuf = vkBegin/EndCommandBuffer, submit = vkQueueSubmit with the wait for the queue's lock, wait = fence and semaphore waits and polls and the readbacks, map = flushes and invalidates of mapped memory and the rings' Map, alloc = buffers, images, samplers, pipelines, binding sets; the time of an inner scope is taken from the outer one, so a Map that waits for the GPU is a wait and the groups add up), ProgramStats and ProgramId. Only the thread that attached itself (the renderer's) counts its driver calls. (2) src/common/host_thread_cpu.cpp: cpu_breakdown::CurrentThreadCpuNs, the calling thread's own CPU clock (Linux CLOCK_THREAD_CPUTIME_ID; Horizon svcGetInfo(InfoType_ThreadTickCount, threadGetCurHandle(), TickCountInfo_Total), which for the caller itself includes the slice in progress). (3) src/gpu/queue/queue_gpu.cpp: RendererMain attaches its thread and times the wait for work. src/display_mem/display_mem.{h,cpp}: Execute is a scope (SubmitCmdList = list, DisplayTransfer = transfer, the rest other_gx), VBlank is a scope, the window's draw counters are taken at each top-screen VBlank (the frame counters are taken then even without MH4N_GPU_COUNTERS) and after N of them the three lines are logged. src/gpu/native/native_gpu.cpp: the clock reads of the draw's sections (NowUs) are also on with this switch. (4) src/gpu/backend/**: MH4N_DRIVER(group) in the functions that reach the driver (recorder.cpp, targets/ops.cpp, targets/bindings.cpp, targets/images.cpp, core/pipelines.cpp, core/buffers.cpp, core/submit.cpp, state/dynamic.cpp, sync/timestamps.cpp, readback/*.cpp). (5) src/gpu/cpuvertex: Run takes the program's synthetic id (a hash of its words up to the extent a scan from the entry point reaches, and the entry point; never the words) and, when the program is interpreted, why: NativePrograms::Identify and ClassifyProgram (the first of: an instruction the interpreter refuses (other), loops, jumps, calls; none of those: no entry in the table), and records the run with the interpreter's steps (a compiled run counts as a run with none). The lines:
+  breakdown: vblanks=60 game_frames=57 wall_ms=... cpu_ms=... idle_wall_ms=... list[n= wall_ms= cpu_ms=] transfer[...] other_gx[...] vblank[...] rest[wall_ms= cpu_ms=] draws[n= wall_ms= vtx_ms= (cpu_path_ms=) compose_ms= prep_ms= tex_ms= tgt_ms= gap_ms=] list_outside_draws_wall_ms= pace_ms= writeback_ms= ring_wait_ms= pica_steps=
+  breakdown driver: vblanks=60 record[calls= wall_ms=] bind[...] cmdbuf[...] submit[...] wait[...] map[...] alloc[...] total[calls= wall_ms=]
+  breakdown programs: seen=N top=8 [id=1a2b3c4d vs|gs entry=0 runs= steps= compiled_runs= compiled | interpreted:no-table-entry|loops|jumps|calls|other] ...
+Every figure is a sum over the window (ms, not per frame). The CPU time of a scope is the thread's own, read at its two ends only: never in a draw (a system call a draw would be what is measured), so inside a command list the draws' wall time is exact and the list's CPU time is one figure; list_outside_draws_wall_ms is the list's wall time that is not in a draw.
+Why. E165: on the console at 2x the limit is the renderer thread's CPU (22.6 ms a game frame at 1020 MHz, 17.9 at 1785 MHz); +75 % of the clock took only ~21 % off it, so much of it is not compute (memory, the driver, waits). This tells, in one console run, how much of the thread's wall time it is on a CPU, in which scope, what the driver calls cost and how many there are, and which PICA programs the interpreter still runs.
+How to turn off. It is off unless MH4N_CPU_BREAKDOWN is set (on the console: --env MH4N_CPU_BREAKDOWN=120). Off, the cost is a relaxed atomic load in each of the ~50 rhi functions that carry a scope and a static bool at the three scope sites.
+Verified (PC, lavapipe). Tests written first and seen failing against stubs: tests/cpu_breakdown_test.cpp 8 of 8 cases failed (42 of 59 assertions) and 8 of 8 pass now (70 assertions: the switch's text, scopes and idle and rest add up to the window, nested scopes, the draw sums and the gap, the driver groups with a fake clock: only the attached thread, exclusive time, off), tests/cpu_breakdown_programs_test.cpp 4 of 4 failed (12 of 21 assertions) and pass now (25: why a program is interpreted, the extent of the scan, the id, the steps of a run). The village at 2x with the HD pack, the G2 window of the 3x gate, MH4N_CPU_BREAKDOWN=60: the three lines appear; the draws' wall time agrees with the counters (a window: draws wall_ms=224.54 against the list scope's 225.22: list_outside_draws_wall_ms=0.68; draw_us is the draw counter); the driver groups' total (record 306.6 ms, wait 32.3 ms in that window) is inside the draws' time; the programs of the window are the ones the counters' pica_steps counts (616 steps in the window: 4 programs). OVERHEAD (PC, 1500 game frames, --render-thread on, the renderer thread's CPU from the status line's render_cpu, summed over the run): switch off 1.405 and 1.458 ms a game frame (two runs: the noise between runs is ~4 %), on 1.772 ms: +22 to 26 % a game frame, but the run with the switch on also presented 18 % more screens in the same game frames (1814 against 1530 and 1535: the display does not wait the same in each run), and per screen presented it is 1.375 and 1.424 ms off against 1.462 ms on: +4.6 %. The primitives, measured on the PC: reading the thread's CPU clock 130 ns, the steady clock 12.5 ns; a window of 60 VBlanks makes ~300 CPU-clock reads (two for each scope), and ~2 steady-clock reads for each of its driver calls (up to 45 000 in the heaviest window of the run) and ~10 for each draw (the sections): ~2 ms of 60 frames of 1.4 to 1.8 ms each, ~2 %. So the overhead is of that order (2 to 5 %), and what the run to run noise hides. On Horizon the CPU clock is a system call (svcGetInfo): not measured; 300 a window.
+NOT verified: the console (the cost of svcGetInfo for the thread, the numbers themselves: they are what the console run is for); the Android and Windows builds (CurrentThreadCpuNs gives 0 there; the driver groups and the scopes do not need it).
+Section 7: src/gpu/queue/queue_gpu.cpp, src/display_mem/display_mem.{h,cpp}, src/gpu/native/native_gpu.cpp, src/gpu/backend/**, src/gpu/cpuvertex/{cpu_vertex.cpp,geometry_pipeline.{h,cpp},native_programs.{h,cpp},shader_interpreter.{h,cpp}} and src/common/host_thread_cpu.cpp are 4u-native's (khorne-hub; derived from Azahar in places): this patch changes them (GPL-3.0-or-later with the additional terms of section 7, as the rest of those files). cpu_breakdown.h and the two tests are new and ours. The tree built from this folder is a MODIFIED version of khorne-hub's material, under GPL-3.0-or-later with the additional terms of section 7 (ADDITIONAL-TERMS in this folder): it is not the official version and it is not made or endorsed by khorne-hub. Checklist: README.md.
+--- /dev/null
++++ b/native/include/mh4n/cpu_breakdown.h
+@@ -0,0 +1,515 @@
++// (MH4 Genesis S7-07, 0100) Where the renderer thread's time goes: a measurement, off unless MH4N_CPU_BREAKDOWN=<frames> is set.
++//
++// The console's limit at 2x is the renderer thread's CPU, and a plain "draw took 16 ms" does not say whether that is compute, a
++// wait, the driver or a stall in memory. With MH4N_CPU_BREAKDOWN=N, every N top-screen VBlanks the renderer logs three lines:
++//   breakdown: ...         the thread's wall time and its CPU time (the kernel's clock for the thread) by coarse scope: the command lists
++//                          (the draws are inside), display transfers, the other GX commands, the VBlank, the idle wait for work, the rest
++//                          (register writes and the queue's own work); the draws' sections (vtx, cpu, compose, prep, tex, tgt, the gap)
++//   breakdown driver: ...  the calls the renderer thread made to the driver, grouped, with their count and wall time
++//   breakdown programs: .. the PICA programs that ran, the ones with the most interpreter steps first: id, entry, runs, steps, compiled
++//                          or why not
++// The thread's CPU time is read only at the coarse boundaries (the start and the end of a scope: a command list, a transfer, a VBlank, a
++// window), never in a draw: a system call a draw would be what it measures. The driver groups use the steady clock, which is cheap.
++//
++// This file is pure: the accounting takes its clock as a parameter, so tests/cpu_breakdown_test.cpp drives it with a fake one.
++#pragma once
++
++#include <algorithm>
++#include <array>
++#include <atomic>
++#include <chrono>
++#include <cstdlib>
++#include <mutex>
++#include <string>
++#include <vector>
++
++#include <fmt/format.h>
++
++#include "mh4n/types.h"
++
++namespace mh4n::cpu_breakdown {
++
++// ---- the switch ---------------------------------------------------------------------------------------------------------------
++
++// MH4N_CPU_BREAKDOWN=<frames>: the window, in top-screen VBlanks (0 or anything that is not a positive number: off).
++inline u32 ParseFrames(const char* text) {
++    if (text == nullptr || *text == '\0') {
++        return 0;
++    }
++    char* end = nullptr;
++    const long long value = std::strtoll(text, &end, 10);
++    if (end == text || *end != '\0' || value <= 0 || value > 100000) {
++        return 0;
++    }
++    return static_cast<u32>(value);
++}
++
++// the window of this process (read once)
++inline u32 WindowFrames() {
++    static const u32 frames = ParseFrames(std::getenv("MH4N_CPU_BREAKDOWN"));
++    return frames;
++}
++inline bool Enabled() {
++    return WindowFrames() != 0;
++}
++
++// ---- clocks -------------------------------------------------------------------------------------------------------------------
++
++inline u64 SteadyNs() {
++    return static_cast<u64>(std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now().time_since_epoch()).count());
++}
++
++// The CPU time of the calling thread (host_thread_cpu.cpp: the thread's CPU clock; Horizon: svcGetInfo ThreadTickCount of the
++// current thread's handle). 0 where it cannot be read.
++u64 CurrentThreadCpuNs();
++
++struct Clock {
++    u64 (*wall_ns)() = nullptr;  // monotonic
++    u64 (*cpu_ns)() = nullptr;   // the calling thread's CPU time
++};
++inline Clock SystemClock() {
++    return Clock{&SteadyNs, &CurrentThreadCpuNs};
++}
++
++// ---- the thread's scopes ------------------------------------------------------------------------------------------------------
++
++enum class Scope : u32 { List, Transfer, OtherGx, VBlank, Count };
++inline constexpr size_t kScopes = static_cast<size_t>(Scope::Count);
++inline const char* ScopeName(Scope scope) {
++    switch (scope) {
++    case Scope::List: return "list";
++    case Scope::Transfer: return "transfer";
++    case Scope::OtherGx: return "other_gx";
++    case Scope::VBlank: return "vblank";
++    default: return "?";
++    }
++}
++
++struct ScopeTotals {
++    u64 count = 0, wall_ns = 0, cpu_ns = 0;
++};
++
++// What the draw path's own counters add up to in a window (microseconds; they come from the renderer's frame counters).
++struct DrawSums {
++    u64 draws = 0, draw_us = 0, vtx_us = 0, cpu_us = 0, compose_us = 0, prep_us = 0, tex_us = 0, tgt_us = 0;
++    u64 pace_us = 0, writeback_us = 0, ring_wait_us = 0, pica_steps = 0;
++    void Add(const std::string& name, u64 value) {
++        if (name == "native_draws") draws += value;
++        else if (name == "draw_us") draw_us += value;
++        else if (name == "vtx_us") vtx_us += value;
++        else if (name == "cpu_us") cpu_us += value;
++        else if (name == "compose_us") compose_us += value;
++        else if (name == "prep_us") prep_us += value;
++        else if (name == "tex_us") tex_us += value;
++        else if (name == "tgt_us") tgt_us += value;
++        else if (name == "pace_us") pace_us += value;
++        else if (name == "writeback_us") writeback_us += value;
++        else if (name == "ring_wait_us") ring_wait_us += value;
++        else if (name == "pica_steps") pica_steps += value;
++    }
++    // the draws' time that the sections do not cover (vtx includes cpu): the decoding of registers between them and the held draws' tail
++    u64 GapUs() const {
++        const u64 covered = vtx_us + compose_us + prep_us + tex_us + tgt_us;
++        return draw_us > covered ? draw_us - covered : 0;
++    }
++};
++
++// One window of the thread: every number is a sum over the window.
++struct Window {
++    u32 vblanks = 0;
++    u64 wall_ns = 0, cpu_ns = 0;  // the window's total, from its start to its end
++    std::array<ScopeTotals, kScopes> scopes{};
++    u64 idle_wall_ns = 0;  // waiting for work (the CPU time of a wait is not read)
++    // what is in none of the scopes: the register writes, the queue's own work
++    u64 RestWallNs() const {
++        u64 used = idle_wall_ns;
++        for (const ScopeTotals& s : scopes) used += s.wall_ns;
++        return wall_ns > used ? wall_ns - used : 0;
++    }
++    u64 RestCpuNs() const {
++        u64 used = 0;
++        for (const ScopeTotals& s : scopes) used += s.cpu_ns;
++        return cpu_ns > used ? cpu_ns - used : 0;
++    }
++};
++
++// The renderer thread's account. One thread uses it (the renderer's); Close hands the window over and starts the next.
++class Account {
++public:
++    explicit Account(Clock clock) : clock_(clock) {}
++
++    // The window begins (the first call, and after each Close).
++    void Start() {
++        if (!started_) {
++            started_ = true;
++            start_wall_ = clock_.wall_ns();
++            start_cpu_ = clock_.cpu_ns();
++        }
++    }
++    void Begin(Scope scope) {
++        Start();
++        if (open_) {
++            ++nested_;  // inside another scope: part of it
++            return;
++        }
++        open_ = true;
++        current_ = scope;
++        begin_wall_ = clock_.wall_ns();
++        begin_cpu_ = clock_.cpu_ns();
++    }
++    void End() {
++        if (!open_) {
++            return;
++        }
++        if (nested_ > 0) {
++            --nested_;
++            return;
++        }
++        const u64 wall = clock_.wall_ns(), cpu = clock_.cpu_ns();
++        ScopeTotals& t = window_.scopes[static_cast<size_t>(current_)];
++        ++t.count;
++        t.wall_ns += wall - begin_wall_;
++        t.cpu_ns += cpu - begin_cpu_;
++        open_ = false;
++    }
++    // the wait for work: wall time only
++    void BeginIdle() {
++        Start();
++        idle_begin_ = clock_.wall_ns();
++        idling_ = true;
++    }
++    void EndIdle() {
++        if (idling_) {
++            window_.idle_wall_ns += clock_.wall_ns() - idle_begin_;
++            idling_ = false;
++        }
++    }
++    void CountVBlank() {
++        ++window_.vblanks;
++    }
++    u32 VBlanks() const {
++        return window_.vblanks;
++    }
++    // The window so far, closed at this instant, and the next one begun.
++    Window Close() {
++        Start();
++        EndIdle();
++        Window out = window_;
++        out.wall_ns = clock_.wall_ns() - start_wall_;
++        out.cpu_ns = clock_.cpu_ns() - start_cpu_;
++        window_ = Window{};
++        start_wall_ = clock_.wall_ns();
++        start_cpu_ = clock_.cpu_ns();
++        return out;
++    }
++
++private:
++    Clock clock_;
++    bool started_ = false, open_ = false, idling_ = false;
++    u32 nested_ = 0;
++    Scope current_ = Scope::List;
++    u64 start_wall_ = 0, start_cpu_ = 0, begin_wall_ = 0, begin_cpu_ = 0, idle_begin_ = 0;
++    Window window_{};
++};
++
++// The renderer thread's account (one thread uses it: the renderer's; with --render-thread off, the thread that runs the GX commands).
++inline Account& RendererAccount() {
++    static Account account(SystemClock());
++    return account;
++}
++
++// A scope of the renderer thread, from here to the end of the block (nothing when the switch is off).
++class ScopeGuard {
++public:
++    explicit ScopeGuard(Scope scope) : on_(Enabled()) {
++        if (on_) {
++            RendererAccount().Begin(scope);
++        }
++    }
++    ~ScopeGuard() {
++        if (on_) {
++            RendererAccount().End();
++        }
++    }
++    ScopeGuard(const ScopeGuard&) = delete;
++    ScopeGuard& operator=(const ScopeGuard&) = delete;
++
++private:
++    bool on_;
++};
++
++// ---- the driver ---------------------------------------------------------------------------------------------------------------
++
++enum class Group : u32 { Record, Bind, Cmd, Submit, Wait, Map, Alloc, Count };
++inline constexpr size_t kGroups = static_cast<size_t>(Group::Count);
++inline const char* GroupName(Group group) {
++    switch (group) {
++    case Group::Record: return "record";  // vkCmd* of the recorder: pipelines, buffers, viewport, draws, copies, barriers, passes
++    case Group::Bind: return "bind";      // descriptor sets bound and descriptor writes
++    case Group::Cmd: return "cmdbuf";     // vkBeginCommandBuffer, vkEndCommandBuffer
++    case Group::Submit: return "submit";  // vkQueueSubmit (with the wait for the queue's lock)
++    case Group::Wait: return "wait";      // fence and semaphore waits and polls, readbacks
++    case Group::Map: return "map";        // flushes and invalidates of mapped memory, the rings' Map
++    case Group::Alloc: return "alloc";    // buffers, images, samplers, pipelines, binding sets
++    default: return "?";
++    }
++}
++
++struct DriverTotals {
++    u64 calls = 0, ns = 0;
++};
++
++// The driver calls of the renderer thread. A scope costs two clock reads of the steady clock; nothing when off. Scopes nest: the time of an
++// inner one is not counted in the outer one (a Map that waits for the GPU is a wait, and a map for the rest).
++class DriverTally {
++public:
++    static DriverTally& Get() {
++        static DriverTally tally;
++        return tally;
++    }
++    // Only the thread that attached itself (the renderer's) counts; the clock is the steady clock unless a test replaces it.
++    static void Attach() { t_attached() = true; }
++    static void Detach() { t_attached() = false; }
++    static bool Attached() { return t_attached(); }
++    void SetOn(bool on) { on_.store(on, std::memory_order_relaxed); }
++    bool On() const { return on_.load(std::memory_order_relaxed); }
++    void SetClock(u64 (*wall_ns)()) { wall_ = wall_ns != nullptr ? wall_ns : &SteadyNs; }
++    u64 Now() const { return wall_(); }
++
++    void Add(Group group, u64 ns) {
++        const size_t g = static_cast<size_t>(group);
++        calls_[g].fetch_add(1, std::memory_order_relaxed);
++        ns_[g].fetch_add(ns, std::memory_order_relaxed);
++    }
++    // The totals since the last Take, and back to zero.
++    std::array<DriverTotals, kGroups> Take() {
++        std::array<DriverTotals, kGroups> out{};
++        for (size_t g = 0; g < kGroups; ++g) {
++            out[g] = DriverTotals{calls_[g].exchange(0, std::memory_order_relaxed), ns_[g].exchange(0, std::memory_order_relaxed)};
++        }
++        return out;
++    }
++
++    // the stack of the calls open on this thread: the time of the children is taken from the parent
++    struct Frame {
++        u64 begin = 0;
++        u64 children = 0;
++    };
++    static std::array<Frame, 8>& frames() {
++        thread_local std::array<Frame, 8> f{};
++        return f;
++    }
++    static u32& depth() {
++        thread_local u32 d = 0;
++        return d;
++    }
++
++private:
++    static bool& t_attached() {
++        thread_local bool attached = false;
++        return attached;
++    }
++    std::atomic<bool> on_{false};
++    u64 (*wall_)() = &SteadyNs;
++    std::array<std::atomic<u64>, kGroups> calls_{};
++    std::array<std::atomic<u64>, kGroups> ns_{};
++};
++
++class DriverScope {
++public:
++    explicit DriverScope(Group group) {
++        DriverTally& t = DriverTally::Get();
++        if (!t.On() || !DriverTally::Attached()) {
++            return;
++        }
++        u32& depth = DriverTally::depth();
++        if (depth >= DriverTally::frames().size()) {
++            return;  // (deeper than any real nesting: not counted)
++        }
++        active_ = true;
++        group_ = group;
++        DriverTally::Frame& f = DriverTally::frames()[depth++];
++        f.children = 0;
++        f.begin = t.Now();
++    }
++    ~DriverScope() {
++        if (!active_) {
++            return;
++        }
++        DriverTally& t = DriverTally::Get();
++        u32& depth = DriverTally::depth();
++        DriverTally::Frame& f = DriverTally::frames()[--depth];
++        const u64 total = t.Now() - f.begin;
++        t.Add(group_, total > f.children ? total - f.children : 0);
++        if (depth > 0) {
++            DriverTally::frames()[depth - 1].children += total;
++        }
++    }
++    DriverScope(const DriverScope&) = delete;
++    DriverScope& operator=(const DriverScope&) = delete;
++
++private:
++    bool active_ = false;
++    Group group_ = Group::Record;
++};
++
++// The driver calls of the renderer thread are counted from a line of the call's function on: MH4N_DRIVER(Record);
++#define MH4N_DRIVER(group) ::mh4n::cpu_breakdown::DriverScope mh4n_driver_scope(::mh4n::cpu_breakdown::Group::group)
++
++// ---- the PICA programs -------------------------------------------------------------------------------------------------------
++
++// Why a program ran in the interpreter, or that it ran compiled.
++enum class Reason : u32 { Compiled, NoTable, Loops, Jumps, Calls, Other };
++inline const char* ReasonName(Reason reason) {
++    switch (reason) {
++    case Reason::Compiled: return "compiled";
++    case Reason::NoTable: return "interpreted:no-table-entry";
++    case Reason::Loops: return "interpreted:loops";
++    case Reason::Jumps: return "interpreted:jumps";
++    case Reason::Calls: return "interpreted:calls";
++    case Reason::Other: return "interpreted:other";
++    default: return "?";
++    }
++}
++
++struct ProgramEntry {
++    u64 id = 0;  // a hash of the program's words and its entry offset (never the words)
++    u32 entry_point = 0;
++    bool geometry = false;
++    Reason reason = Reason::Other;
++    u64 invocations = 0, steps = 0, compiled_runs = 0;
++};
++
++class ProgramStats {
++public:
++    static ProgramStats& Get() {
++        static ProgramStats stats;
++        return stats;
++    }
++    void SetOn(bool on) { on_.store(on, std::memory_order_relaxed); }
++    bool On() const { return on_.load(std::memory_order_relaxed); }
++
++    // One run: `steps` are the interpreter's instructions (0 for a compiled run: it does not count them).
++    void Record(u64 id, u32 entry_point, bool geometry, Reason reason, u64 steps) {
++        std::lock_guard lock(mutex_);
++        auto at = std::find_if(entries_.begin(), entries_.end(), [&](const ProgramEntry& e) { return e.id == id; });
++        if (at == entries_.end()) {
++            entries_.push_back(ProgramEntry{id, entry_point, geometry, reason, 0, 0, 0});
++            at = entries_.end() - 1;
++        }
++        at->reason = reason;
++        ++at->invocations;
++        at->steps += steps;
++        if (reason == Reason::Compiled) {
++            ++at->compiled_runs;
++        }
++    }
++    // The `n` programs with the most steps (then runs, then the lowest id), and the window starts again.
++    std::vector<ProgramEntry> Take(size_t n, size_t* total_programs = nullptr) {
++        std::lock_guard lock(mutex_);
++        std::vector<ProgramEntry> all = std::move(entries_);
++        entries_.clear();
++        if (total_programs != nullptr) {
++            *total_programs = all.size();
++        }
++        std::sort(all.begin(), all.end(), [](const ProgramEntry& a, const ProgramEntry& b) {
++            if (a.steps != b.steps) return a.steps > b.steps;
++            if (a.invocations != b.invocations) return a.invocations > b.invocations;
++            return a.id < b.id;
++        });
++        if (all.size() > n) {
++            all.resize(n);
++        }
++        return all;
++    }
++
++private:
++    std::atomic<bool> on_{false};
++    std::mutex mutex_;
++    std::vector<ProgramEntry> entries_;
++};
++
++// FNV-1a over the words' bytes (little endian) and then the entry point: the program's synthetic id.
++inline u64 ProgramId(const u32* words, u32 count, u32 entry_point) {
++    u64 h = 0xcbf29ce484222325ull;
++    const auto mix = [&h](u32 w) {
++        for (u32 b = 0; b < 4; ++b) {
++            h ^= (w >> (8 * b)) & 0xFFu;
++            h *= 0x100000001b3ull;
++        }
++    };
++    for (u32 i = 0; i < count; ++i) {
++        mix(words[i]);
++    }
++    mix(entry_point);
++    return h;
++}
++
++// Turns the process-wide parts on when the switch is set (idempotent), and makes the calling thread the renderer's for the driver's calls.
++inline void Init() {
++    static const bool once = [] {
++        if (Enabled()) {
++            DriverTally::Get().SetOn(true);
++            ProgramStats::Get().SetOn(true);
++        }
++        return true;
++    }();
++    (void)once;
++}
++inline void AttachRendererThread() {
++    if (Enabled()) {
++        Init();
++        DriverTally::Attach();
++    }
++}
++
++// ---- the lines ----------------------------------------------------------------------------------------------------------------
++
++inline std::string Ms(u64 ns) {
++    return fmt::format("{:.2f}", static_cast<double>(ns) / 1e6);
++}
++inline std::string MsFromUs(u64 us) {
++    return fmt::format("{:.2f}", static_cast<double>(us) / 1e3);
++}
++
++// "breakdown: ..." (per VBlank in the window: every figure is a sum over `vblanks`; ms are totals, not per frame)
++inline std::string FormatWindow(const Window& w, const DrawSums& d, u64 game_frames) {
++    std::string line = fmt::format("breakdown: vblanks={} game_frames={} wall_ms={} cpu_ms={} idle_wall_ms={}", w.vblanks, game_frames, Ms(w.wall_ns),
++                                   Ms(w.cpu_ns), Ms(w.idle_wall_ns));
++    for (size_t i = 0; i < kScopes; ++i) {
++        const ScopeTotals& s = w.scopes[i];
++        line += fmt::format(" {}[n={} wall_ms={} cpu_ms={}]", ScopeName(static_cast<Scope>(i)), s.count, Ms(s.wall_ns), Ms(s.cpu_ns));
++    }
++    line += fmt::format(" rest[wall_ms={} cpu_ms={}]", Ms(w.RestWallNs()), Ms(w.RestCpuNs()));
++    const u64 list_wall_us = w.scopes[static_cast<size_t>(Scope::List)].wall_ns / 1000;
++    const u64 outside_us = list_wall_us > d.draw_us ? list_wall_us - d.draw_us : 0;
++    line += fmt::format(" draws[n={} wall_ms={} vtx_ms={} (cpu_path_ms={}) compose_ms={} prep_ms={} tex_ms={} tgt_ms={} gap_ms={}]", d.draws,
++                        MsFromUs(d.draw_us), MsFromUs(d.vtx_us), MsFromUs(d.cpu_us), MsFromUs(d.compose_us), MsFromUs(d.prep_us), MsFromUs(d.tex_us),
++                        MsFromUs(d.tgt_us), MsFromUs(d.GapUs()));
++    line += fmt::format(" list_outside_draws_wall_ms={} pace_ms={} writeback_ms={} ring_wait_ms={} pica_steps={}", MsFromUs(outside_us),
++                        MsFromUs(d.pace_us), MsFromUs(d.writeback_us), MsFromUs(d.ring_wait_us), d.pica_steps);
++    return line;
++}
++
++inline std::string FormatDriver(const std::array<DriverTotals, kGroups>& totals, u32 vblanks) {
++    std::string line = fmt::format("breakdown driver: vblanks={}", vblanks);
++    u64 calls = 0, ns = 0;
++    for (size_t g = 0; g < kGroups; ++g) {
++        line += fmt::format(" {}[calls={} wall_ms={}]", GroupName(static_cast<Group>(g)), totals[g].calls, Ms(totals[g].ns));
++        calls += totals[g].calls;
++        ns += totals[g].ns;
++    }
++    line += fmt::format(" total[calls={} wall_ms={}]", calls, Ms(ns));
++    return line;
++}
++
++inline std::string FormatPrograms(const std::vector<ProgramEntry>& top, size_t total_programs) {
++    std::string line = fmt::format("breakdown programs: seen={} top={}", total_programs, top.size());
++    for (const ProgramEntry& e : top) {
++        line += fmt::format(" [id={:08x} {} entry={} runs={} steps={} compiled_runs={} {}]", static_cast<u32>(e.id ^ (e.id >> 32)),
++                            e.geometry ? "gs" : "vs", e.entry_point, e.invocations, e.steps, e.compiled_runs, ReasonName(e.reason));
++    }
++    return line;
++}
++
++}  // namespace mh4n::cpu_breakdown
+--- a/native/src/common/host_thread_cpu.cpp
++++ b/native/src/common/host_thread_cpu.cpp
+@@ -8,6 +8,7 @@
+ 
+ #include <mutex>
+ 
++#include "mh4n/cpu_breakdown.h"
+ #include "mh4n/host_thread_cpu.h"
+ 
+ namespace mh4n::host_thread_cpu {
+@@ -94,3 +95,27 @@ std::optional<double> MsPerFrame(const std::optional<Reading>& before, const std
+ }
+ 
+ }  // namespace mh4n::host_thread_cpu
++
++// (MH4 Genesis S7-07, 0100) the calling thread's own CPU time, for cpu_breakdown.h: the kernel's clock for this thread (Linux: CLOCK_THREAD_CPUTIME_ID;
++// Horizon: svcGetInfo ThreadTickCount of the current thread's handle, which for the caller itself includes the slice in progress). 0 elsewhere.
++namespace mh4n::cpu_breakdown {
++
++u64 CurrentThreadCpuNs() {
++#if defined(__SWITCH__)
++    u64 ticks = 0;
++    if (R_FAILED(svcGetInfo(&ticks, InfoType_ThreadTickCount, threadGetCurHandle(), TickCountInfo_Total))) {
++        return 0;
++    }
++    return armTicksToNs(ticks);
++#elif defined(__linux__)
++    timespec t{};
++    if (clock_gettime(CLOCK_THREAD_CPUTIME_ID, &t) != 0) {
++        return 0;
++    }
++    return static_cast<u64>(t.tv_sec) * 1'000'000'000 + static_cast<u64>(t.tv_nsec);
++#else
++    return 0;
++#endif
++}
++
++}  // namespace mh4n::cpu_breakdown
+--- a/native/src/display_mem/display_mem.cpp
++++ b/native/src/display_mem/display_mem.cpp
+@@ -4,6 +4,7 @@
+ // Copyright 2023-2026 Citra Emulator Project / Azahar Emulator Project (regs_external.h)
+ // Copyright 2023-2024 Citra Emulator Project / Azahar Emulator Project (regs_lcd.h)
+ #include "display_mem/display_mem.h"
++#include "mh4n/cpu_breakdown.h"
+ 
+ #include <algorithm>
+ #include <chrono>
+@@ -108,6 +109,11 @@ u32 DisplayMemGpu::Scale() const {
+ }
+ 
+ void DisplayMemGpu::Execute(const gpu::GxCommand& command) {
++    // (S7-07, 0100) MH4N_CPU_BREAKDOWN: this thread is the renderer's (its driver calls are counted), and the command is a scope of it
++    cpu_breakdown::AttachRendererThread();
++    const u32 id = command.words[0] & 0xFF;  // gx::CommandId: 1 SubmitCmdList, 3 DisplayTransfer
++    const cpu_breakdown::ScopeGuard scope(id == 1 ? cpu_breakdown::Scope::List : id == 3 ? cpu_breakdown::Scope::Transfer
++                                                                                        : cpu_breakdown::Scope::OtherGx);
+     inner_->Execute(command);
+ }
+ 
+@@ -191,7 +197,49 @@ void MarkCounter(const gpu::Counter& c) {
+ }
+ }  // namespace
+ 
++// (S7-07, 0100) the draw counters of a VBlank go into the window's sums
++void DisplayMemGpu::BreakdownFeed(const std::vector<gpu::Counter>& counters) {
++    for (const gpu::Counter& c : counters) {
++        breakdown_draws_.Add(c.name, c.value);
++    }
++}
++
++// (S7-07, 0100) the end of a top-screen VBlank: after N of them the window's three lines
++void DisplayMemGpu::BreakdownEnd() {
++    cpu_breakdown::Account& account = cpu_breakdown::RendererAccount();
++    account.CountVBlank();
++    if (account.VBlanks() < cpu_breakdown::WindowFrames()) {
++        return;
++    }
++    const u32 game_frame = link_ != nullptr ? link_->game_frame.load() : 0;
++    const u32 frames = breakdown_have_base_ ? game_frame - breakdown_base_frame_ : 0;
++    breakdown_have_base_ = true;
++    breakdown_base_frame_ = game_frame;
++    const cpu_breakdown::Window window = account.Close();
++    MH4N_LOG(Info, kLog, "{}", cpu_breakdown::FormatWindow(window, breakdown_draws_, frames));
++    MH4N_LOG(Info, kLog, "{}", cpu_breakdown::FormatDriver(cpu_breakdown::DriverTally::Get().Take(), window.vblanks));
++    size_t seen = 0;
++    const std::vector<cpu_breakdown::ProgramEntry> top = cpu_breakdown::ProgramStats::Get().Take(8, &seen);
++    MH4N_LOG(Info, kLog, "{}", cpu_breakdown::FormatPrograms(top, seen));
++    breakdown_draws_ = cpu_breakdown::DrawSums{};
++}
++
+ void DisplayMemGpu::VBlank(u32 screen) {
++    // (S7-07, 0100) the VBlank is a scope of the renderer's thread; after it (the reporter is made first, so it ends last) the window may end
++    struct BreakdownReporter {
++        DisplayMemGpu* self;
++        bool top;
++        ~BreakdownReporter() {
++            if (top) self->BreakdownEnd();
++        }
++    };
++    const bool breakdown = cpu_breakdown::Enabled();
++    std::optional<BreakdownReporter> reporter;
++    if (breakdown) {
++        cpu_breakdown::AttachRendererThread();
++        reporter.emplace(BreakdownReporter{this, screen == 0});
++    }
++    const cpu_breakdown::ScopeGuard breakdown_scope(cpu_breakdown::Scope::VBlank);
+     inner_->VBlank(screen);
+     // MH4N_GPU_COUNTERS=N: every N top-screen VBlanks, the inner GPU's non-zero frame counters (a debugging aid)
+     static const int counters_every = [] { const char* v = std::getenv("MH4N_GPU_COUNTERS"); return v ? std::atoi(v) : 0; }();
+@@ -199,6 +247,7 @@ void DisplayMemGpu::VBlank(u32 screen) {
+         if (auto* debug = dynamic_cast<gpu::GpuDebug*>(inner_.get())) {
+             std::string line;
+             std::vector<gpu::Counter> taken = debug->TakeFrameCounters();
++            if (breakdown) BreakdownFeed(taken);
+             for (const gpu::Counter& c : taken) {
+                 MarkCounter(c);
+                 if (c.value != 0) {
+@@ -227,10 +276,14 @@ void DisplayMemGpu::VBlank(u32 screen) {
+         }
+     }
+     // the pacing trace (MH4N_PACING_TRACE, without MH4N_GPU_COUNTERS: it takes them): where the renderer's frame went
+-    if (screen == 0 && counters_every <= 0 && pacing::Trace::Get().On()) {
++    if (screen == 0 && counters_every <= 0 && (pacing::Trace::Get().On() || breakdown)) {
+         if (auto* debug = dynamic_cast<gpu::GpuDebug*>(inner_.get())) {
+-            for (const gpu::Counter& c : debug->TakeFrameCounters()) {
+-                MarkCounter(c);
++            const std::vector<gpu::Counter> taken = debug->TakeFrameCounters();
++            if (breakdown) BreakdownFeed(taken);  // (S7-07, 0100) the window's draw sums need the frame's counters taken
++            if (pacing::Trace::Get().On()) {
++                for (const gpu::Counter& c : taken) {
++                    MarkCounter(c);
++                }
+             }
+         }
+     }
+--- a/native/src/display_mem/display_mem.h
++++ b/native/src/display_mem/display_mem.h
+@@ -44,6 +44,7 @@
+ #include <vector>
+ 
+ #include "gpu_capture/image.h"
++#include "mh4n/cpu_breakdown.h"
+ #include "mh4n/gpu.h"
+ #include "mh4n/gpu_debug.h"
+ #include "mh4n/present.h"
+@@ -160,6 +161,12 @@ private:
+     u32 Scale() const;
+     u64 counter_vblanks_ = 0;
+     CounterSums counter_sums_;  // (S7-05, 0065) MH4N_GPU_COUNTERS: the sums of every VBlank's counters
++    // (S7-07, 0100) MH4N_CPU_BREAKDOWN: the draw counters of the window, and where it began in the game's frames
++    cpu_breakdown::DrawSums breakdown_draws_;
++    u32 breakdown_base_frame_ = 0;
++    bool breakdown_have_base_ = false;
++    void BreakdownFeed(const std::vector<gpu::Counter>& counters);
++    void BreakdownEnd();
+     gpu_capture::DisplayShadow shadow_;
+     std::vector<present::ScreenSink*> sinks_;
+     bool shared_wanted_ = false;  // every sink shows shared pictures
+--- a/native/src/gpu/backend/core/buffers.cpp
++++ b/native/src/gpu/backend/core/buffers.cpp
+@@ -8,6 +8,7 @@
+ #include <fmt/format.h>
+ 
+ #include "gpu/backend/core/impl.h"
++#include "mh4n/cpu_breakdown.h"
+ #include "gpu/backend/core/ring_alloc.h"
+ #include "mh4n/log.h"
+ 
+@@ -155,6 +156,7 @@ std::span<u8> Buffer::Mapped() const {
+ }
+ 
+ void Buffer::Flush(u64 offset, u64 size) const {
++    MH4N_DRIVER(Map);
+     if (impl_->mapped != nullptr && offset < impl_->desc.size) {
+         Backend::Impl& backend = *impl_->backend;
+         vmaFlushAllocation(backend.device->allocator, impl_->vulkan()->allocation, offset,
+@@ -163,6 +165,7 @@ void Buffer::Flush(u64 offset, u64 size) const {
+ }
+ 
+ void Buffer::Invalidate(u64 offset, u64 size) const {
++    MH4N_DRIVER(Map);
+     if (impl_->mapped != nullptr && offset < impl_->desc.size) {
+         Backend::Impl& backend = *impl_->backend;
+         vmaInvalidateAllocation(backend.device->allocator, impl_->vulkan()->allocation, offset,
+@@ -176,6 +179,7 @@ thread_local bool t_ring_in_host_memory = false;
+ }  // namespace
+ 
+ Result<std::shared_ptr<Buffer>> Backend::CreateBuffer(const BufferDesc& desc) {
++    MH4N_DRIVER(Alloc);
+     if (desc.size == 0) {
+         return Error{fmt::format("buffer \"{}\": size 0", desc.name)};
+     }
+@@ -257,6 +261,7 @@ u64 Ring::Size() const {
+ }
+ 
+ Result<RingAllocation> Ring::Map(u64 size, u64 alignment) {
++    MH4N_DRIVER(Map);
+     RingState& state = *impl_->state;
+     std::unique_lock lock(state.mutex);
+     bool fresh = false;  // completed_seen was read from the device during this Map
+@@ -362,6 +367,7 @@ static bool RingInHostMemory(BufferUsage usage) {
+ }
+ 
+ Result<std::unique_ptr<Ring>> Backend::CreateRing(u64 size, BufferUsage usage, std::string name, u64 tail_bytes) {
++    MH4N_DRIVER(Alloc);
+     BufferDesc desc;
+     desc.size = size + tail_bytes;
+     desc.heap = Heap::Upload;
+--- a/native/src/gpu/backend/core/pipelines.cpp
++++ b/native/src/gpu/backend/core/pipelines.cpp
+@@ -2,6 +2,7 @@
+ #include <fmt/format.h>
+ 
+ #include "gpu/backend/core/impl.h"
++#include "mh4n/cpu_breakdown.h"
+ #include "gpu/backend/core/to_plume.h"
+ 
+ namespace mh4n::gpu::rhi {
+@@ -146,14 +147,17 @@ Result<void> SetBufferSlot(BindingSet::Impl& set, u32 binding, BindingType type,
+ } // namespace
+ 
+ Result<void> BindingSet::SetUniformBuffer(u32 binding, const Buffer& buffer, u64 offset, u64 size) {
++    MH4N_DRIVER(Bind);
+     return SetBufferSlot(*impl_, binding, BindingType::UniformBuffer, buffer, offset, size);
+ }
+ 
+ Result<void> BindingSet::SetStorageBuffer(u32 binding, const Buffer& buffer, u64 offset, u64 size) {
++    MH4N_DRIVER(Bind);
+     return SetBufferSlot(*impl_, binding, BindingType::StorageBuffer, buffer, offset, size);
+ }
+ 
+ Result<std::shared_ptr<BindingSet>> Backend::CreateBindingSet(const BindingSetDesc& desc) {
++    MH4N_DRIVER(Alloc);
+     return core::MakeBindingSet(impl_, desc, true);
+ }
+ 
+@@ -203,6 +207,7 @@ std::unique_ptr<::plume::RenderShader> MakeShader(Backend::Impl& backend, const
+ } // namespace
+ 
+ Result<std::shared_ptr<Pipeline>> Backend::CreateGraphicsPipeline(const GraphicsPipelineDesc& desc) {
++    MH4N_DRIVER(Alloc);
+     Backend::Impl& backend = *impl_;
+     const Capabilities& caps = backend.caps;
+     const std::string where = fmt::format("pipeline \"{}\": ", desc.name);
+@@ -304,6 +309,7 @@ Result<std::shared_ptr<Pipeline>> Backend::CreateGraphicsPipeline(const Graphics
+ }
+ 
+ Result<std::shared_ptr<Pipeline>> Backend::CreateComputePipeline(const ComputePipelineDesc& desc) {
++    MH4N_DRIVER(Alloc);
+     Backend::Impl& backend = *impl_;
+     const std::string where = fmt::format("compute pipeline \"{}\": ", desc.name);
+     std::string failure;
+--- a/native/src/gpu/backend/core/recorder.cpp
++++ b/native/src/gpu/backend/core/recorder.cpp
+@@ -6,6 +6,7 @@
+ #include <fmt/format.h>
+ 
+ #include "gpu/backend/core/impl.h"
++#include "mh4n/cpu_breakdown.h"
+ #include "mh4n/assert.h"
+ 
+ // Preconditions of the recording calls (a pass is open or not, a capability is on): checked with the
+@@ -194,6 +195,7 @@ void Recorder::EndPrelude() {
+ // ---- Commands ------------------------------------------------------------------------------------
+ 
+ void Recorder::SetPipeline(const Pipeline& pipeline) {
++    MH4N_DRIVER(Record);
+     Impl& r = *impl_;
+     const Pipeline::Impl& p = pipeline.impl();
+     RHI_REQUIRE(!p.compute || !r.in_pass, "a compute pipeline cannot be set inside a pass");
+@@ -213,6 +215,7 @@ void Recorder::SetPipeline(const Pipeline& pipeline) {
+ }
+ 
+ void Recorder::Bind(const BindingSet& set, u32 index) {
++    MH4N_DRIVER(Bind);
+     Impl& r = *impl_;
+     RHI_REQUIRE(r.pipeline != nullptr, "Bind before SetPipeline");
+     RHI_REQUIRE(index < r.pipeline->sets.size() && r.pipeline->sets[index] == set.Desc(),
+@@ -234,6 +237,7 @@ void Recorder::Bind(const BindingSet& set, u32 index) {
+ }
+ 
+ void Recorder::Bind(const BindingSet& set, u32 index, std::span<const u32> dynamic_offsets) {
++    MH4N_DRIVER(Bind);
+     Impl& r = *impl_;
+     RHI_REQUIRE(r.pipeline != nullptr, "Bind before SetPipeline");
+     RHI_REQUIRE(index < r.pipeline->sets.size() && r.pipeline->sets[index] == set.Desc(),
+@@ -272,6 +276,7 @@ static bool BindCacheOn() {
+ }
+ 
+ void Recorder::SetVertexBuffers(u32 first_binding, std::span<const VertexBufferBinding> buffers) {
++    MH4N_DRIVER(Record);
+     RHI_REQUIRE(first_binding + buffers.size() <= kMaxVertexBindings, "at most {} vertex bindings", kMaxVertexBindings);
+     if (BindCacheOn() && !buffers.empty()) {
+         // The bindings this command buffer has already are skipped; the rest go to the driver in one call, straight
+@@ -320,6 +325,7 @@ void Recorder::SetVertexBuffers(u32 first_binding, std::span<const VertexBufferB
+ }
+ 
+ void Recorder::SetIndexBuffer(const Buffer& buffer, u64 offset, IndexType type) {
++    MH4N_DRIVER(Record);
+     RHI_REQUIRE(HasUsage(buffer.Usage(), BufferUsage::Index), "an index buffer needs Index usage");
+     RHI_REQUIRE(type != IndexType::U8 || impl_->backend->caps.index_uint8,
+                 "8-bit indices need Capabilities::index_uint8: widen them");
+@@ -344,6 +350,7 @@ void Recorder::SetIndexBuffer(const Buffer& buffer, u64 offset, IndexType type)
+ }
+ 
+ void Recorder::SetViewport(const Viewport& v) {
++    MH4N_DRIVER(Record);
+     Impl& r = *impl_;
+     if (r.viewport_known && r.viewport.x == v.x && r.viewport.y == v.y && r.viewport.width == v.width &&
+         r.viewport.height == v.height && r.viewport.min_depth == v.min_depth && r.viewport.max_depth == v.max_depth) {
+@@ -356,6 +363,7 @@ void Recorder::SetViewport(const Viewport& v) {
+ }
+ 
+ void Recorder::SetScissor(const Rect& r) {
++    MH4N_DRIVER(Record);
+     Impl& self = *impl_;
+     if (self.scissor_known && self.scissor.x == r.x && self.scissor.y == r.y && self.scissor.width == r.width &&
+         self.scissor.height == r.height) {
+@@ -390,6 +398,7 @@ static void EndDrawQuery(::plume::VulkanCommandList& list, u32 index) {
+ }
+ 
+ void Recorder::Draw(u32 vertex_count, u32 instance_count, u32 first_vertex, u32 first_instance) {
++    MH4N_DRIVER(Record);
+     RHI_REQUIRE(impl_->in_pass, "Draw outside a pass");
+     if (impl_->vulkan_list()->activeRenderPass == VK_NULL_HANDLE) Tally().render_passes.fetch_add(1, std::memory_order_relaxed);
+     const u32 query = BeginDrawQuery(*impl_->vulkan_list());
+@@ -399,6 +408,7 @@ void Recorder::Draw(u32 vertex_count, u32 instance_count, u32 first_vertex, u32
+ 
+ void Recorder::DrawIndexed(u32 index_count, u32 instance_count, u32 first_index, s32 vertex_offset,
+                            u32 first_instance) {
++    MH4N_DRIVER(Record);
+     RHI_REQUIRE(impl_->in_pass, "DrawIndexed outside a pass");
+     if (impl_->vulkan_list()->activeRenderPass == VK_NULL_HANDLE) Tally().render_passes.fetch_add(1, std::memory_order_relaxed);
+     const u32 query = BeginDrawQuery(*impl_->vulkan_list());
+@@ -407,11 +417,13 @@ void Recorder::DrawIndexed(u32 index_count, u32 instance_count, u32 first_index,
+ }
+ 
+ void Recorder::Dispatch(u32 x, u32 y, u32 z) {
++    MH4N_DRIVER(Record);
+     RHI_REQUIRE(!impl_->in_pass, "Dispatch inside a pass");
+     impl_->vulkan_list()->dispatch(x, y, z);
+ }
+ 
+ void Recorder::CopyBuffer(const Buffer& dst, u64 dst_offset, const Buffer& src, u64 src_offset, u64 size) {
++    MH4N_DRIVER(Record);
+     RHI_REQUIRE(!impl_->in_pass, "CopyBuffer inside a pass");
+     RHI_REQUIRE(HasUsage(dst.Usage(), BufferUsage::Transfer) && HasUsage(src.Usage(), BufferUsage::Transfer),
+                 "CopyBuffer needs Transfer usage on both buffers");
+@@ -422,6 +434,7 @@ void Recorder::CopyBuffer(const Buffer& dst, u64 dst_offset, const Buffer& src,
+ }
+ 
+ void Recorder::Barrier(Stage from, Stage to) {
++    MH4N_DRIVER(Record);
+     RHI_REQUIRE(!impl_->in_pass, "Barrier inside a pass");
+     const StageMasks source = MasksOf(from);
+     const StageMasks target = MasksOf(to);
+@@ -434,6 +447,7 @@ void Recorder::Barrier(Stage from, Stage to) {
+ }
+ 
+ void Recorder::BeginPass(const PassDesc& pass) {
++    MH4N_DRIVER(Record);
+     Impl& r = *impl_;
+     RHI_REQUIRE(!r.in_pass, "BeginPass inside a pass");
+     RHI_REQUIRE(pass.width > 0 && pass.height > 0, "a pass needs a size");
+@@ -453,6 +467,7 @@ void Recorder::BeginPass(const PassDesc& pass) {
+ }
+ 
+ void Recorder::EndPass() {
++    MH4N_DRIVER(Record);
+     Impl& r = *impl_;
+     RHI_REQUIRE(r.in_pass, "EndPass outside a pass");
+     r.vulkan_list()->setFramebuffer(nullptr); // ends the pass the first draw began
+--- a/native/src/gpu/backend/core/submit.cpp
++++ b/native/src/gpu/backend/core/submit.cpp
+@@ -8,6 +8,7 @@
+ #include "gpu/backend/core/impl.h"
+ #include "gpu/backend/core/submit_spans.h"
+ #include "gpu/backend/driver_hooks.h"
++#include "mh4n/cpu_breakdown.h"
+ #include "mh4n/assert.h"
+ #include "mh4n/log.h"
+ #include "mh4n/pacing_trace.h"
+@@ -86,6 +87,7 @@ void Backend::Impl::DeviceLost(const char* where, VkResult result) {
+ // ---- Completed value and waiting -----------------------------------------------------------------
+ 
+ TimelineValue Backend::Impl::Completed() {
++    MH4N_DRIVER(Wait);
+     if (timeline != VK_NULL_HANDLE) {
+         u64 value = 0;
+         if (const VkResult r = vkGetSemaphoreCounterValue(device->vk, timeline, &value); r != VK_SUCCESS) {
+@@ -111,6 +113,7 @@ TimelineValue Backend::Impl::Completed() {
+ }
+ 
+ void Backend::Impl::WaitFor(TimelineValue value) {
++    MH4N_DRIVER(Wait);
+     if (value == 0) {
+         return;
+     }
+@@ -182,7 +185,10 @@ std::unique_ptr<::plume::RenderCommandList> TakeCommandList(Backend::Impl& backe
+         MH4N_ASSERT(list != nullptr && static_cast<::plume::VulkanCommandList*>(list.get())->vk != VK_NULL_HANDLE,
+                     "the command list could not be made");
+     }
+-    static_cast<::plume::VulkanCommandList*>(list.get())->begin();
++    {
++        MH4N_DRIVER(Cmd);
++        static_cast<::plume::VulkanCommandList*>(list.get())->begin();
++    }
+     return list;
+ }
+ 
+@@ -254,7 +260,10 @@ TimelineValue SubmitRecorder(Backend::Impl& backend, Recorder&& recorder, std::s
+ #endif
+ 
+     MH4N_ASSERT(!r.in_prelude, "a recorder was submitted between BeginPrelude and EndPrelude");
+-    r.vulkan_list()->end();
++    {
++        MH4N_DRIVER(Cmd);
++        r.vulkan_list()->end();
++    }
+     // The prelude first, ended by its barrier: what its compute work wrote is visible to every graphics stage after it
+     // (the index and vertex reads, the shaders' reads).
+     const ::plume::RenderCommandList* lists[4] = {r.list.get(), nullptr, nullptr, nullptr};
+@@ -268,7 +277,10 @@ TimelineValue SubmitRecorder(Backend::Impl& backend, Recorder&& recorder, std::s
+                                 VK_ACCESS_VERTEX_ATTRIBUTE_READ_BIT;
+         vkCmdPipelineBarrier(prelude->vk, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_ALL_GRAPHICS_BIT, 0, 1, &barrier,
+                              0, nullptr, 0, nullptr);
+-        prelude->end();
++        {
++            MH4N_DRIVER(Cmd);
++            prelude->end();
++        }
+         lists[0] = r.other.get();
+         lists[1] = r.list.get();
+         list_count = 2;
+@@ -295,6 +307,7 @@ TimelineValue SubmitRecorder(Backend::Impl& backend, Recorder&& recorder, std::s
+     const u64 submit_begin_ns = traced ? pacing::NowNs() : 0;
+     pacing::g_submit_begin_ns = submit_begin_ns;  // (for the hooks below: the GPU timestamps' bracket)
+     {
++        MH4N_DRIVER(Submit);
+         std::lock_guard submit_lock(backend.submit_mutex);
+         value = ++backend.last_submitted;
+         std::vector<::plume::RenderCommandSemaphore*> wait_semaphores;
+@@ -378,6 +391,7 @@ TimelineValue Backend::Submit(Recorder&& recorder) {
+ // ---- ReadBuffer ----------------------------------------------------------------------------------
+ 
+ Result<void> Backend::ReadBuffer(const Buffer& buffer, u64 offset, std::span<u8> out, TimelineValue after) {
++    MH4N_DRIVER(Wait);
+     if (offset + out.size() > buffer.Size()) {
+         return Error{fmt::format("ReadBuffer: [{}, {}) is outside the buffer of {} bytes", offset, offset + out.size(),
+                                  buffer.Size())};
+--- a/native/src/gpu/backend/readback/image.cpp
++++ b/native/src/gpu/backend/readback/image.cpp
+@@ -6,6 +6,7 @@
+ #include <fmt/format.h>
+ 
+ #include "gpu/backend/readback/impl.h"
++#include "mh4n/cpu_breakdown.h"
+ 
+ namespace mh4n::gpu::rhi {
+ 
+@@ -40,6 +41,7 @@ u32 TexelBytes(Format format) {
+ }  // namespace
+ 
+ Result<std::vector<u8>> Backend::ReadImage(const Image& image, u32 x, u32 y, u32 width, u32 height) {
++    MH4N_DRIVER(Wait);
+     Image::Impl& img = image.impl();
+     const u32 texel = TexelBytes(img.format);
+     if (texel == 0) {
+--- a/native/src/gpu/backend/readback/readback.cpp
++++ b/native/src/gpu/backend/readback/readback.cpp
+@@ -20,6 +20,7 @@
+ #include <fmt/format.h>
+ 
+ #include "gpu/backend/readback/impl.h"
++#include "mh4n/cpu_breakdown.h"
+ #include "gpu/backend/sync/sync.h"
+ #include "mh4n/log.h"
+ #include "mh4n/spirv_target.h"
+@@ -215,6 +216,7 @@ Result<void> Backend::PrepareReadback() {
+ }
+ 
+ Result<void> Backend::ReadbackToGuest(const Image& image, Rect rect, PicaFormat format, std::span<u8> dest, u32 scale) {
++    MH4N_DRIVER(Wait);
+     Image::Impl& img = image.impl();
+     const u32 bpp = BytesPerPixel(format);
+     if (bpp == 0) return Error{"ReadbackToGuest: unknown PICA format"};
+--- a/native/src/gpu/backend/state/dynamic.cpp
++++ b/native/src/gpu/backend/state/dynamic.cpp
+@@ -3,18 +3,22 @@
+ // another pipeline. Vulkan wants each set once per command buffer before the first draw that uses it; the core sets
+ // no defaults, so the caller does (rhi.h, the comment on FixedFunctionState).
+ #include "gpu/backend/core/impl.h"
++#include "mh4n/cpu_breakdown.h"
+ 
+ namespace mh4n::gpu::rhi {
+ 
+ void Recorder::SetBlendConstants(const std::array<float, 4>& rgba) {
++    MH4N_DRIVER(Record);
+     impl_->vulkan_list()->setBlendConstants(rgba.data());
+ }
+ 
+ void Recorder::SetStencilReference(u32 reference) {
++    MH4N_DRIVER(Record);
+     impl_->vulkan_list()->setStencilReference(reference);
+ }
+ 
+ void Recorder::SetStencilMasks(u32 compare_mask, u32 write_mask) {
++    MH4N_DRIVER(Record);
+     impl_->vulkan_list()->setStencilCompareMask(compare_mask);
+     impl_->vulkan_list()->setStencilWriteMask(write_mask);
+ }
+--- a/native/src/gpu/backend/sync/timestamps.cpp
++++ b/native/src/gpu/backend/sync/timestamps.cpp
+@@ -21,6 +21,7 @@
+ 
+ #include "gpu/backend/core/submit_spans.h"
+ #include "gpu/backend/sync/impl.h"
++#include "mh4n/cpu_breakdown.h"
+ #include "gpu/backend/sync/span_marks.h"
+ #include "mh4n/log.h"
+ #include "mh4n/pacing_trace.h"
+@@ -185,6 +186,7 @@ size_t FramesInFlight(Backend& backend) {
+ }  // namespace sync
+ 
+ void Recorder::MarkFrame(FrameMark mark) {
++    MH4N_DRIVER(Record);
+     Recorder::Impl& r = *impl_;
+     Backend::Impl* backend = r.backend.get();
+     SyncData& data = SyncState(*backend);
+--- a/native/src/gpu/backend/targets/bindings.cpp
++++ b/native/src/gpu/backend/targets/bindings.cpp
+@@ -11,6 +11,7 @@
+ #include <fmt/format.h>
+ 
+ #include "gpu/backend/targets/impl.h"
++#include "mh4n/cpu_breakdown.h"
+ 
+ namespace mh4n::gpu::rhi {
+ 
+@@ -94,6 +95,7 @@ Result<void> PrepareSampledImage(const Image& image) {
+ }
+ 
+ Result<void> BindingSet::SetSampledImage(u32 binding, const Image& image, ImageView view) {
++    MH4N_DRIVER(Bind);
+     Result<int> slot = CheckSlot(*impl_, binding, BindingType::SampledImage, "sampled image");
+     if (!slot.ok()) return Error{slot.error()};
+     Image::Impl& img = image.impl();
+@@ -108,6 +110,7 @@ Result<void> BindingSet::SetSampledImage(u32 binding, const Image& image, ImageV
+ }
+ 
+ Result<void> BindingSet::SetStorageImage(u32 binding, const Image& image, ImageView view) {
++    MH4N_DRIVER(Bind);
+     Result<int> slot = CheckSlot(*impl_, binding, BindingType::StorageImage, "storage image");
+     if (!slot.ok()) return Error{slot.error()};
+     Image::Impl& img = image.impl();
+@@ -125,6 +128,7 @@ Result<void> BindingSet::SetStorageImage(u32 binding, const Image& image, ImageV
+ }
+ 
+ Result<void> BindingSet::SetImagesAndSamplers(std::span<const ImageWrite> images, std::span<const SamplerWrite> samplers) {
++    MH4N_DRIVER(Bind);
+     constexpr size_t kMax = 16;
+     if (images.size() + samplers.size() > kMax) return Error{"SetImagesAndSamplers: more than 16 bindings"};
+     ::plume::VulkanDescriptorSet* set = Plume(*impl_);
+@@ -174,6 +178,7 @@ Result<std::shared_ptr<BindingSet>> MakeKeptBindingSet(Backend& backend, const B
+ }
+ 
+ Result<void> BindingSet::SetSampler(u32 binding, const Sampler& sampler) {
++    MH4N_DRIVER(Bind);
+     Result<int> slot = CheckSlot(*impl_, binding, BindingType::Sampler, "sampler");
+     if (!slot.ok()) return Error{slot.error()};
+     Plume(*impl_)->setSampler(static_cast<u32>(*slot), sampler.impl().sampler.get());
+@@ -181,6 +186,7 @@ Result<void> BindingSet::SetSampler(u32 binding, const Sampler& sampler) {
+ }
+ 
+ Result<void> BindingSet::SetTexelBuffer(u32 binding, const Buffer& buffer, Format format) {
++    MH4N_DRIVER(Bind);
+     Result<int> slot = CheckSlot(*impl_, binding, BindingType::TexelBuffer, "texel buffer");
+     if (!slot.ok()) return Error{slot.error()};
+     if (!HasUsage(buffer.Usage(), BufferUsage::Texel)) {
+--- a/native/src/gpu/backend/targets/images.cpp
++++ b/native/src/gpu/backend/targets/images.cpp
+@@ -5,6 +5,7 @@
+ #include <fmt/format.h>
+ 
+ #include "gpu/backend/targets/impl.h"
++#include "mh4n/cpu_breakdown.h"
+ 
+ namespace mh4n::gpu::rhi {
+ 
+@@ -247,6 +248,7 @@ Sampler::Sampler(std::unique_ptr<Impl> impl) : impl_(std::move(impl)) {}
+ Sampler::~Sampler() = default;
+ 
+ Result<std::shared_ptr<Image>> Backend::CreateImage(const ImageDesc& desc) {
++    MH4N_DRIVER(Alloc);
+     return targets::MakeImage(impl_, desc);
+ }
+ 
+@@ -272,6 +274,7 @@ namespace {
+ } // namespace
+ 
+ Result<std::shared_ptr<Sampler>> Backend::CreateSampler(const SamplerDesc& desc) {
++    MH4N_DRIVER(Alloc);
+     if (desc.custom_border_color && !impl_->caps.custom_border_color) {
+         // The core's bit is the device query ANDed with what plume enabled (patch 12): check it before asking
+         // plume for a CUSTOM sampler, which would only print to stderr and return a null handle.
+--- a/native/src/gpu/backend/targets/ops.cpp
++++ b/native/src/gpu/backend/targets/ops.cpp
+@@ -7,6 +7,7 @@
+ #include <fmt/format.h>
+ 
+ #include "gpu/backend/targets/impl.h"
++#include "mh4n/cpu_breakdown.h"
+ #include "gpu/backend/targets/upload.h"
+ 
+ namespace mh4n::gpu::rhi {
+@@ -44,6 +45,7 @@ void CheckMip(const Image::Impl& image, u32 mip, u32 layer) {
+ // ---- Copies ---------------------------------------------------------------------------------------
+ 
+ void Recorder::CopyImage(const Image& src, Image& dst, std::span<const ImageCopyRegion> regions) {
++    MH4N_DRIVER(Record);
+     Impl& r = *impl_;
+     Image::Impl& s = src.impl();
+     Image::Impl& d = dst.impl();
+@@ -80,6 +82,7 @@ void Recorder::CopyImage(const Image& src, Image& dst, std::span<const ImageCopy
+ }
+ 
+ void Recorder::CopyImages(std::span<const ImageCopyJob> jobs) {
++    MH4N_DRIVER(Record);
+     Impl& r = *impl_;
+     Settle(r);
+     std::vector<Image::Impl*> images;
+@@ -121,6 +124,7 @@ void Recorder::CopyImages(std::span<const ImageCopyJob> jobs) {
+ }
+ 
+ void Recorder::Blit(const Image& src, Image& dst, std::span<const ImageBlitRegion> regions, bool linear) {
++    MH4N_DRIVER(Record);
+     Impl& r = *impl_;
+     Image::Impl& s = src.impl();
+     Image::Impl& d = dst.impl();
+@@ -160,6 +164,7 @@ void Recorder::Blit(const Image& src, Image& dst, std::span<const ImageBlitRegio
+ }
+ 
+ void Recorder::GenerateMips(Image& image) {
++    MH4N_DRIVER(Record);
+     Impl& r = *impl_;
+     Image::Impl& img = image.impl();
+     if (img.mip_levels < 2) return;
+@@ -200,6 +205,7 @@ void Recorder::GenerateMips(Image& image) {
+ }
+ 
+ void Recorder::ClearImage(Image& image, const ClearValue& value, u32 mip_level, u32 layer) {
++    MH4N_DRIVER(Record);
+     Impl& r = *impl_;
+     Image::Impl& img = image.impl();
+     Settle(r);
+@@ -224,6 +230,7 @@ void Recorder::ClearImage(Image& image, const ClearValue& value, u32 mip_level,
+ }
+ 
+ void Recorder::CopyBufferToImage(const Buffer& src, Image& dst, std::span<const BufferImageRegion> regions) {
++    MH4N_DRIVER(Record);
+     Impl& r = *impl_;
+     Image::Impl& img = dst.impl();
+     Settle(r);
+@@ -248,6 +255,7 @@ void Recorder::CopyBufferToImage(const Buffer& src, Image& dst, std::span<const
+ }
+ 
+ void Recorder::CopyImageToBuffer(const Image& src, Buffer& dst, std::span<const BufferImageRegion> regions) {
++    MH4N_DRIVER(Record);
+     Impl& r = *impl_;
+     Image::Impl& img = src.impl();
+     Settle(r);
+@@ -308,6 +316,7 @@ void ClearAttachments(Recorder::Impl& r, const TargetPass& pass, const TargetPas
+ }  // namespace
+ 
+ void Recorder::BeginTargetPass(const TargetPassDesc& desc) {
++    MH4N_DRIVER(Record);
+     Impl& r = *impl_;
+     RecorderTargetsData& data = Data(r);
+     Image::Impl* color = desc.color != nullptr ? &desc.color->impl() : nullptr;
+@@ -388,6 +397,7 @@ void Recorder::BeginTargetPass(const TargetPassDesc& desc) {
+ // ---- The feedback copy ----------------------------------------------------------------------------
+ 
+ Image& Recorder::FeedbackCopy(Image& target) {
++    MH4N_DRIVER(Record);
+     Impl& r = *impl_;
+     RecorderTargetsData& data = Data(r);
+     Image::Impl& t = target.impl();
+@@ -443,6 +453,7 @@ Image& Recorder::FeedbackCopy(Image& target) {
+ // ---- Presentation ---------------------------------------------------------------------------------
+ 
+ void Recorder::PrepareForPresent(Image& image) {
++    MH4N_DRIVER(Record);
+     Impl& r = *impl_;
+     Image::Impl& img = image.impl();
+     RHI_TARGETS_REQUIRE(img.wrapped, "PrepareForPresent is for a wrapped swapchain image only");
+--- a/native/src/gpu/cpuvertex/cpu_vertex.cpp
++++ b/native/src/gpu/cpuvertex/cpu_vertex.cpp
+@@ -414,6 +414,11 @@ RunStatus CpuVertexRunner::Impl::RunImmediate(const pica::DrawCall& draw, const
+     setup.entry_point = BitsOf(s.regs[reg::kVs + reg::kShaderMainOffset], 0, 16);
+     setup.native = native.Find(s.vs, setup.entry_point, false);
+     setup.check_native = check_native;
++    if (cpu_breakdown::ProgramStats::Get().On()) {  // (S7-07, 0100) the program report
++        const ProgramIdent ident = native.Identify(s.vs, setup.entry_point, false, setup.native != nullptr);
++        setup.stats_id = ident.id;
++        setup.stats_reason = static_cast<u32>(ident.reason);
++    }
+     shader_unit.LoadInput(VsInputConfig(s.regs), input);
+     RunError error;
+     ++counters.vertices;
+@@ -493,6 +498,11 @@ RunStatus CpuVertexRunner::Impl::RunLoadVertices(gpu::Host& host, const pica::Dr
+     setup.entry_point = BitsOf(s.regs[reg::kVs + reg::kShaderMainOffset], 0, 16);
+     setup.native = native.Find(s.vs, setup.entry_point, false);
+     setup.check_native = check_native;
++    if (cpu_breakdown::ProgramStats::Get().On()) {  // (S7-07, 0100) the program report
++        const ProgramIdent ident = native.Identify(s.vs, setup.entry_point, false, setup.native != nullptr);
++        setup.stats_id = ident.id;
++        setup.stats_reason = static_cast<u32>(ident.reason);
++    }
+     const ShaderInputConfig vs_config = VsInputConfig(s.regs);
+     const u32 vs_output_mask = BitsOf(s.regs[reg::kVs + reg::kShaderOutputMask], 0, 16);
+ 
+@@ -682,9 +692,15 @@ RunStatus CpuVertexRunner::Impl::Run(gpu::Host& host, const pica::DrawCall& draw
+     ReadOutputMap(s);
+     CopyVsUniforms(s);
+     pipeline.SetState(s, &engine);
+-    pipeline.SetNative(native.Empty() ? nullptr
+-                                      : native.Find(s.gs, BitsOf(s.regs[reg::kGs + reg::kShaderMainOffset], 0, 16), true),
+-                       check_native);
++    const u32 gs_entry = BitsOf(s.regs[reg::kGs + reg::kShaderMainOffset], 0, 16);
++    const PicaNativeFunction gs_native = native.Empty() ? nullptr : native.Find(s.gs, gs_entry, true);
++    pipeline.SetNative(gs_native, check_native);
++    if (cpu_breakdown::ProgramStats::Get().On()) {  // (S7-07, 0100) the program report
++        const ProgramIdent ident = native.Identify(s.gs, gs_entry, true, gs_native != nullptr);
++        pipeline.SetStats(ident.id, static_cast<u32>(ident.reason));
++    } else {
++        pipeline.SetStats(0, 0);
++    }
+     if (mode == RunMode::Full) {
+         SyncGsUniforms(s);
+     }
+--- a/native/src/gpu/cpuvertex/geometry_pipeline.cpp
++++ b/native/src/gpu/cpuvertex/geometry_pipeline.cpp
+@@ -413,6 +413,9 @@ bool GeometryPipeline::SubmitVertex(const AttributeBuffer& input) {
+         setup.entry_point = BitsOf(state_->regs[reg::kGs + reg::kShaderMainOffset], 0, 16);
+         setup.native = native_;
+         setup.check_native = check_native_;
++        setup.stats_id = stats_id_;
++        setup.stats_reason = stats_reason_;
++        setup.stats_geometry = true;
+         ++invocations_;
+         if (!engine_->Run(setup, gs_unit_, error_)) {
+             return false;
+--- a/native/src/gpu/cpuvertex/geometry_pipeline.h
++++ b/native/src/gpu/cpuvertex/geometry_pipeline.h
+@@ -62,6 +62,12 @@ public:
+         check_native_ = check;
+     }
+ 
++    // (S7-07, 0100) the geometry shader's id and why it is interpreted, for the program report (0: not reported); after SetState.
++    void SetStats(u64 id, u32 reason) {
++        stats_id_ = id;
++        stats_reason_ = reason;
++    }
++
+     // Reconfigure(): builds the backend `state.geometry` describes (none for GeometryMode::None).
+     // With `adopt_cursors` the backend also takes the cursors and buffers of `state.geometry` (the
+     // state of a capture's INIT record, for a pipeline that has not been configured yet). False if
+@@ -106,6 +112,8 @@ private:
+     const InterpreterEngine* engine_ = nullptr;
+     PicaNativeFunction native_ = nullptr;
+     bool check_native_ = false;
++    u64 stats_id_ = 0;
++    u32 stats_reason_ = 0;
+     std::unique_ptr<GeometryPipelineBackend> backend_;
+     // (opt101) The backends let go kept for the next of their mode, made again in place (Reconfigure runs at every
+     // draw, and each made a backend on the heap and freed one). MH4N_GS_BACKEND_REUSE=0: a new one each time, as before.
+--- a/native/src/gpu/cpuvertex/native_programs.cpp
++++ b/native/src/gpu/cpuvertex/native_programs.cpp
+@@ -19,12 +19,98 @@ bool ByWords() {
+ 
+ }  // namespace
+ 
++ProgramScan ClassifyProgram(std::span<const u32> program, u32 entry_point) {
++    constexpr u32 kLast = 4095;  // (the interpreter takes the last word of the program memory as END)
++    const u32 size = static_cast<u32>(std::min<size_t>(program.size(), kLast));
++    bool loops = false, jumps = false, calls = false, other = false, seen_end = false;
++    u32 horizon = entry_point;  // one past the farthest word a scope (IF, CALL, LOOP, JMP) reaches
++    u32 pc = entry_point;
++    u32 extent = size;
++    for (; pc < size; ++pc) {
++        const u32 word = program[pc];
++        const u32 op = word >> 26;
++        const u32 dest = (word >> 10) & 0xFFF, num = word & 0xFF;
++        switch (op) {
++        case 0x22:  // END
++            seen_end = true;
++            break;
++        case 0x29:  // LOOP: its scope is dest + 1
++            loops = true;
++            horizon = std::max(horizon, dest + 1);
++            break;
++        case 0x2C:  // JMPC
++        case 0x2D:  // JMPU
++            jumps = true;
++            horizon = std::max(horizon, dest + 1);
++            break;
++        case 0x24:  // CALL
++        case 0x25:  // CALLC
++        case 0x26:  // CALLU
++            calls = true;
++            horizon = std::max(horizon, dest + num);
++            break;
++        case 0x27:  // IFU
++        case 0x28:  // IFC
++            horizon = std::max(horizon, dest + num);
++            break;
++        case 0x04: case 0x07: case 0x19:                                  // DST, LIT, DSTI: the interpreter stops with an error
++        case 0x10: case 0x11: case 0x14: case 0x15: case 0x16: case 0x17:  // opcodes that do not exist
++        case 0x1C: case 0x1D: case 0x1E: case 0x1F:
++            other = true;
++            break;
++        default:  // arithmetic, BREAK, BREAKC, NOP, EMIT, SETEMIT, CMP, MAD: nothing to say
++            break;
++        }
++        if (seen_end && pc + 1 >= horizon) {
++            extent = pc + 1;
++            break;
++        }
++    }
++    ProgramScan out;
++    out.extent = extent;
++    out.reason = other ? cpu_breakdown::Reason::Other : loops ? cpu_breakdown::Reason::Loops : jumps ? cpu_breakdown::Reason::Jumps
++                 : calls ? cpu_breakdown::Reason::Calls : cpu_breakdown::Reason::NoTable;
++    return out;
++}
++
++ProgramIdent NativePrograms::Identify(const pica::ShaderSetup& unit, u32 entry_point, bool geometry, bool compiled) {
++    const auto finish = [&](const ProgramIdent& scanned) {
++        ProgramIdent out = scanned;
++        if (compiled) {
++            out.reason = cpu_breakdown::Reason::Compiled;
++        }
++        return out;
++    };
++    const bool serials = unit.program_serial != 0 && unit.swizzle_serial != 0;
++    if (serials) {
++        for (const Identified& k : identified_) {
++            if (k.program_serial == unit.program_serial && k.swizzle_serial == unit.swizzle_serial && k.entry_point == entry_point &&
++                k.geometry == geometry) {
++                return finish(k.ident);
++            }
++        }
++    }
++    const ProgramScan scan = ClassifyProgram(std::span<const u32>(unit.program_code.data(), unit.program_code.size()), entry_point);
++    ProgramIdent ident;
++    ident.id = cpu_breakdown::ProgramId(unit.program_code.data(), scan.extent, entry_point);
++    ident.reason = scan.reason;
++    if (serials) {
++        constexpr size_t kKept = 64;
++        if (identified_.size() >= kKept) {
++            identified_.erase(identified_.begin());
++        }
++        identified_.push_back(Identified{unit.program_serial, unit.swizzle_serial, entry_point, geometry, ident});
++    }
++    return finish(ident);
++}
++
+ void NativePrograms::SetTable(const PicaNativeEntry* entries, u32 count) {
+     entries_.assign(entries, entries + (entries != nullptr ? count : 0));
+     known_.clear();
+     groups_.clear();
+     seen_.clear();
+     seen_next_ = 0;
++    identified_.clear();
+     for (const PicaNativeEntry& e : entries_) {
+         if (e.code_words > pica::kMaxProgramWords || e.desc_count > pica::kMaxSwizzleWords) {
+             continue;  // (never matches: Hashed leaves it out)
+--- a/native/src/gpu/cpuvertex/native_programs.h
++++ b/native/src/gpu/cpuvertex/native_programs.h
+@@ -16,14 +16,37 @@
+ 
+ #include <vector>
+ 
++#include <span>
++
+ #include "gpu/pica/state.h"
++#include "mh4n/cpu_breakdown.h"
+ #include "mh4n/types.h"
+ #include "pica_native.h"
+ 
+ namespace mh4n::gpu::cpuvertex {
+ 
++// (S7-07, 0100) MH4N_CPU_BREAKDOWN: what in a program stops it from being compiled, by a scan from its entry point over the code it can
++// reach (forward as far as the IF, CALL, LOOP and JMP scopes go, up to the END that nothing is still to come after). `reason` is the first of
++// Other (an instruction the interpreter itself refuses: DST, LIT, an opcode that does not exist), Loops, Jumps, Calls; NoTable when the program
++// has none of them (a program like that is compiled if the table has it, so it is not in the table). `extent` is the number of words of the
++// program from word 0 up to the last one scanned.
++struct ProgramScan {
++    cpu_breakdown::Reason reason = cpu_breakdown::Reason::NoTable;
++    u32 extent = 0;
++};
++ProgramScan ClassifyProgram(std::span<const u32> program, u32 entry_point);
++
++struct ProgramIdent {
++    u64 id = 0;
++    cpu_breakdown::Reason reason = cpu_breakdown::Reason::NoTable;
++};
++
+ class NativePrograms {
+ public:
++    // The program's synthetic id (a hash of its words up to the extent of the scan, and the entry point) and whether it ran compiled or why
++    // not. Kept by the unit's serials like Find's answers (the scan runs once per program).
++    ProgramIdent Identify(const pica::ShaderSetup& unit, u32 entry_point, bool geometry, bool compiled);
++
+     // The table of a code library (none: no program is compiled).
+     void SetTable(const PicaNativeEntry* entries, u32 count);
+     bool Empty() const { return entries_.empty(); }
+@@ -59,6 +82,13 @@ private:
+     std::vector<Group> groups_;
+     std::vector<Seen> seen_;
+     size_t seen_next_ = 0;
++    struct Identified {
++        u64 program_serial = 0, swizzle_serial = 0;
++        u32 entry_point = 0;
++        bool geometry = false;
++        ProgramIdent ident;
++    };
++    std::vector<Identified> identified_;
+ };
+ 
+ }  // namespace mh4n::gpu::cpuvertex
+--- a/native/src/gpu/cpuvertex/shader_interpreter.cpp
++++ b/native/src/gpu/cpuvertex/shader_interpreter.cpp
+@@ -23,6 +23,7 @@
+ #include <string_view>
+ #include <vector>
+ 
++#include "mh4n/cpu_breakdown.h"
+ #include "mh4n/log.h"
+ 
+ #if defined(__aarch64__)
+@@ -502,6 +503,7 @@ inline void VStore(f24* dest, const DecodedOp& d, float32x4_t r) {
+ 
+ std::atomic<bool> g_decoded_off{false};
+ std::atomic<u64> g_work_steps{0}, g_work_decodes{0};  // TakeDecodedWork
++thread_local u64 g_last_steps = 0;  // (S7-07, 0100) the steps of this thread's last interpreter run (the program report)
+ std::atomic<bool> g_decoded_scalar{false};  // MH4N_PICA_DECODED=scalar, or the MH4N_AB phase "decvec": no lanes at once
+ std::atomic<u64> g_decoded_runs{0};
+ std::atomic<u64> g_decoded_differences{0};
+@@ -652,6 +654,7 @@ bool InterpreterEngine::InterpretDecoded(const ShaderSetup& setup, ShaderUnit& s
+         const u32& steps;
+         u32 decodes = 0;
+         ~Work() {
++            g_last_steps = steps;
+             g_work_steps.fetch_add(steps, std::memory_order_relaxed);
+             if (decodes != 0) g_work_decodes.fetch_add(decodes, std::memory_order_relaxed);
+         }
+@@ -1078,6 +1081,20 @@ NativeCheckCounts GetNativeCheckCounts() {
+ }
+ 
+ bool InterpreterEngine::Run(const ShaderSetup& setup, ShaderUnit& state, RunError& error) const {
++    if (setup.stats_id == 0 || !cpu_breakdown::ProgramStats::Get().On()) {
++        return RunInner(setup, state, error);
++    }
++    // (S7-07, 0100) MH4N_CPU_BREAKDOWN: the run is reported by the program's id, with the steps the interpreter took (a compiled run has none)
++    g_last_steps = 0;
++    const bool ok = RunInner(setup, state, error);
++    const bool compiled = setup.native != nullptr;
++    cpu_breakdown::ProgramStats::Get().Record(setup.stats_id, setup.entry_point, setup.stats_geometry,
++                                              compiled ? cpu_breakdown::Reason::Compiled : static_cast<cpu_breakdown::Reason>(setup.stats_reason),
++                                              compiled ? 0 : g_last_steps);
++    return ok;
++}
++
++bool InterpreterEngine::RunInner(const ShaderSetup& setup, ShaderUnit& state, RunError& error) const {
+     if (setup.native == nullptr) {
+         switch (DecodedModeOf()) {
+         case DecodedMode::Off:
+@@ -1247,6 +1264,11 @@ bool InterpreterEngine::Interpret(const ShaderSetup& setup, ShaderUnit& state, R
+     static const f24 dummy_vec4_float24_ones[4] = {f24::One(), f24::One(), f24::One(), f24::One()};
+ 
+     u32 iteration = 0;
++    // (S7-07, 0100) the steps of this run, for the program report
++    struct Steps {
++        const u32& steps;
++        ~Steps() { g_last_steps = steps; }
++    } steps_of_run{iteration};
+     bool should_stop = false;
+     while (!should_stop) {
+         bool is_break = false;
+--- a/native/src/gpu/cpuvertex/shader_interpreter.h
++++ b/native/src/gpu/cpuvertex/shader_interpreter.h
+@@ -69,6 +69,11 @@ struct ShaderSetup {
+     // (NativeCheckCounts).
+     PicaNativeFunction native = nullptr;
+     bool check_native = false;
++    // (S7-07, 0100) MH4N_CPU_BREAKDOWN: the program's synthetic id (NativePrograms::Identify; 0: not reported) and why it is interpreted
++    // (a cpu_breakdown::Reason); Run records the run, with the steps the interpreter took, when the report is on.
++    u64 stats_id = 0;
++    u32 stats_reason = 0;
++    bool stats_geometry = false;
+ };
+ 
+ // MH4N_PICA_NATIVE=check: the runs compared and those that differed (all threads).
+@@ -225,6 +230,7 @@ public:
+     struct DecodedCache;  // (shader_interpreter.cpp)
+ 
+ private:
++    bool RunInner(const ShaderSetup& setup, ShaderUnit& state, RunError& error) const;
+     bool Interpret(const ShaderSetup& setup, ShaderUnit& state, RunError& error) const;
+     bool InterpretDecoded(const ShaderSetup& setup, ShaderUnit& state, RunError& error) const;
+     bool InterpretBoth(const ShaderSetup& setup, ShaderUnit& state, RunError& error) const;
+--- a/native/src/gpu/native/native_gpu.cpp
++++ b/native/src/gpu/native/native_gpu.cpp
+@@ -50,6 +50,7 @@
+ #include "gpu/backend/vulkan_access.h"
+ #include "gpu/cpuvertex/cpu_vertex.h"
+ #include "mh4n/ab_switches.h"
++#include "mh4n/cpu_breakdown.h"
+ #include "gpu/cpuvertex/primitive_assembly.h"
+ #include "gpu/cpuvertex/shader_interpreter.h"
+ #include "gpu/cpuvertex/triangle_batch.h"
+@@ -2201,7 +2202,7 @@ private:
+     static u64 NowUs() {
+         static const bool counting = [] {
+             const char* v = std::getenv("MH4N_GPU_COUNTERS");
+-            return v != nullptr && *v != '0';
++            return (v != nullptr && *v != '0') || cpu_breakdown::Enabled();  // (S7-07, 0100: MH4N_CPU_BREAKDOWN needs the sections' times too)
+         }();
+         if (!counting) return 0;
+         return static_cast<u64>(std::chrono::duration_cast<std::chrono::microseconds>(
+--- a/native/src/gpu/queue/queue_gpu.cpp
++++ b/native/src/gpu/queue/queue_gpu.cpp
+@@ -9,6 +9,7 @@
+ #include <fmt/format.h>
+ 
+ #include "gpu/backend/rhi.h"
++#include "mh4n/cpu_breakdown.h"
+ #include "mh4n/log.h"
+ #include "mh4n/pacing_trace.h"
+ #include "mh4n/host_thread_cpu.h"
+@@ -187,11 +188,15 @@ QueueGpu::~QueueGpu() {
+ }
+ 
+ void QueueGpu::RendererMain() {
++    cpu_breakdown::AttachRendererThread();  // (S7-07, 0100) MH4N_CPU_BREAKDOWN: this thread's driver calls are counted
++    const bool breakdown = cpu_breakdown::Enabled();
+     for (;;) {
+         std::function<void()> item;
+         {
++            if (breakdown) cpu_breakdown::RendererAccount().BeginIdle();  // the wait for work (wall time only)
+             std::unique_lock lock(mutex_);
+             work_cv_.wait(lock, [this] { return !queue_.empty() || stopping_; });
++            if (breakdown) cpu_breakdown::RendererAccount().EndIdle();
+             if (queue_.empty()) {
+                 break; // stopping, and everything queued has run
+             }
+--- /dev/null
++++ b/native/tests/cpu_breakdown_programs_test.cpp
+@@ -0,0 +1,124 @@
++// The PICA programs report of MH4N_CPU_BREAKDOWN (MH4 Genesis S7-07, 0100): why a program is interpreted, its synthetic id, and the interpreter
++// steps a run counts. Synthetic programs only.
++#include <doctest/doctest.h>
++
++#include <array>
++#include <memory>
++#include <vector>
++
++#include "gpu/cpuvertex/native_programs.h"
++#include "gpu/cpuvertex/shader_interpreter.h"
++#include "gpu/pica/state.h"
++#include "mh4n/cpu_breakdown.h"
++
++using namespace mh4n;
++using namespace mh4n::gpu::cpuvertex;
++namespace cb = mh4n::cpu_breakdown;
++namespace pica = mh4n::gpu::pica;
++
++namespace {
++
++enum : u32 { MOV = 0x13, DST = 0x04, BREAK = 0x20, NOP = 0x21, END = 0x22, CALL = 0x24, IFC = 0x28, LOOP = 0x29, JMPC = 0x2C };
++u32 Flow(u32 op, u32 dest, u32 num, u32 field22 = 0) { return (op << 26) | (field22 << 22) | (dest << 10) | num; }
++u32 Mov(u32 dest, u32 src) { return (MOV << 26) | (dest << 21) | (src << 12); }  // operand descriptor 0: all four lanes, in order
++constexpr u32 kEnd = END << 26;
++constexpr u32 kDesc0 = 0xF | (0u << 11) | (1u << 9) | (2u << 7) | (3u << 5);  // write mask xyzw, source 1 xyzw
++
++struct Program {
++    std::vector<u32> code;
++    u32 entry = 0;
++    std::array<u32, 4096> memory{};
++    std::array<u32, 4096> swizzle{};
++    Program(std::vector<u32> words, u32 at = 0) : code(std::move(words)), entry(at) {
++        for (size_t i = 0; i < code.size(); ++i) memory[at + i] = code[i];
++        swizzle[0] = kDesc0;
++    }
++    std::span<const u32> Words() const { return memory; }
++};
++
++cb::Reason Why(const Program& p) {
++    return ClassifyProgram(p.Words(), p.entry).reason;
++}
++
++}  // namespace
++
++TEST_CASE("programs: a program that is interpreted says why, by the first thing a compiler could not follow") {
++    CHECK(Why(Program({Mov(0x10, 0), kEnd})) == cb::Reason::NoTable);              // plain: if it is not compiled, it is not in the table
++    CHECK(Why(Program({Flow(LOOP, 2, 0), Mov(0x10, 0), Mov(0x11, 0), kEnd})) == cb::Reason::Loops);
++    CHECK(Why(Program({Flow(JMPC, 3, 0), Mov(0x10, 0), kEnd, kEnd})) == cb::Reason::Jumps);
++    CHECK(Why(Program({Flow(CALL, 2, 1), kEnd, Mov(0x10, 0)})) == cb::Reason::Calls);
++    CHECK(Why(Program({Mov(0x10, 0), DST << 26, kEnd})) == cb::Reason::Other);      // DST: the interpreter itself refuses it
++    CHECK(Why(Program({Flow(IFC, 2, 0), Mov(0x10, 0), kEnd})) == cb::Reason::NoTable);
++    // a loop and a call: loops first
++    CHECK(Why(Program({Flow(CALL, 3, 1), Flow(LOOP, 2, 0), kEnd, Mov(0x10, 0)})) == cb::Reason::Loops);
++    // the scan starts at the entry point: a loop before it does not count
++    Program from_two({Flow(LOOP, 1, 0), kEnd, Mov(0x10, 0), kEnd});
++    from_two.entry = 2;
++    CHECK(Why(from_two) == cb::Reason::NoTable);
++}
++
++TEST_CASE("programs: the scan reaches as far as the code the program can reach and no further") {
++    Program p({Mov(0x10, 0), kEnd, Mov(0x11, 0), kEnd});
++    CHECK(ClassifyProgram(p.Words(), 0).extent == 2);
++    Program q({Flow(CALL, 3, 1), kEnd, 0, Mov(0x10, 0)});  // the subroutine is past the END
++    CHECK(ClassifyProgram(q.Words(), 0).extent == 4);
++}
++
++TEST_CASE("programs: the id depends on the program's words and on the entry point, and the same program has the same id") {
++    pica::ShaderSetup unit;
++    unit.program_code[0] = Mov(0x10, 0);
++    unit.program_code[1] = kEnd;
++    unit.program_serial = 1;
++    unit.swizzle_serial = 1;
++    NativePrograms programs;
++    const ProgramIdent a = programs.Identify(unit, 0, false, false);
++    const ProgramIdent same = programs.Identify(unit, 0, false, false);
++    CHECK(a.id != 0);
++    CHECK(a.id == same.id);
++    unit.program_code[0] = Mov(0x11, 0);  // another program (a new upload: a new serial)
++    unit.program_serial = 2;
++    CHECK(programs.Identify(unit, 0, false, false).id != a.id);
++    // ... with the old words back, the id is the old one again, whatever the serial
++    unit.program_code[0] = Mov(0x10, 0);
++    unit.program_serial = 3;
++    CHECK(programs.Identify(unit, 0, false, false).id == a.id);
++    CHECK(programs.Identify(unit, 1, false, false).id != a.id);
++    // compiled: the reason says so
++    CHECK(programs.Identify(unit, 0, false, true).reason == cb::Reason::Compiled);
++    CHECK(programs.Identify(unit, 0, false, false).reason == cb::Reason::NoTable);
++}
++
++TEST_CASE("programs: a run counts the interpreter's steps, and a compiled run counts as a run with none") {
++    cb::ProgramStats& stats = cb::ProgramStats::Get();
++    stats.SetOn(true);
++    stats.Take(100);
++    Program p({Mov(0x10, 0), Mov(0x11, 0), kEnd});
++    Uniforms uniforms;
++    InterpreterEngine engine;
++    ShaderSetup setup;
++    setup.program_code = p.memory.data();
++    setup.swizzle_data = p.swizzle.data();
++    setup.uniforms = &uniforms;
++    setup.entry_point = 0;
++    setup.stats_id = 0xABCD;
++    setup.stats_reason = static_cast<u32>(cb::Reason::NoTable);
++    for (int i = 0; i < 2; ++i) {
++        ShaderUnit unit;
++        RunError error;
++        REQUIRE(engine.Run(setup, unit, error));
++    }
++    setup.stats_id = 0;  // no id: not recorded
++    {
++        ShaderUnit unit;
++        RunError error;
++        REQUIRE(engine.Run(setup, unit, error));
++    }
++    size_t seen = 0;
++    const std::vector<cb::ProgramEntry> top = stats.Take(4, &seen);
++    REQUIRE(seen == 1);
++    CHECK(top[0].id == 0xABCD);
++    CHECK(top[0].invocations == 2);
++    CHECK(top[0].steps == 6);  // three instructions a run: two MOV and the END
++    CHECK(top[0].reason == cb::Reason::NoTable);
++    stats.SetOn(false);
++}
+--- /dev/null
++++ b/native/tests/cpu_breakdown_test.cpp
+@@ -0,0 +1,232 @@
++// mh4n/cpu_breakdown.h: where the renderer thread's time goes (MH4 Genesis S7-07, 0100). Pure; a fake clock and synthetic data.
++#include <doctest/doctest.h>
++
++#include <thread>
++
++#include "mh4n/cpu_breakdown.h"
++
++using namespace mh4n;
++namespace cb = mh4n::cpu_breakdown;
++
++namespace {
++u64 g_wall = 0, g_cpu = 0;
++u64 FakeWall() { return g_wall; }
++u64 FakeCpu() { return g_cpu; }
++cb::Clock Fake() { return cb::Clock{&FakeWall, &FakeCpu}; }
++void Tick(u64 wall, u64 cpu) { g_wall += wall; g_cpu += cpu; }
++}  // namespace
++
++TEST_CASE("cpu_breakdown: the switch is a positive number of frames and nothing else") {
++    CHECK(cb::ParseFrames(nullptr) == 0);
++    CHECK(cb::ParseFrames("") == 0);
++    CHECK(cb::ParseFrames("0") == 0);
++    CHECK(cb::ParseFrames("-5") == 0);
++    CHECK(cb::ParseFrames("abc") == 0);
++    CHECK(cb::ParseFrames("12x") == 0);
++    CHECK(cb::ParseFrames("120") == 120);
++    CHECK(cb::ParseFrames("1") == 1);
++    CHECK(cb::ParseFrames("100001") == 0);
++}
++
++TEST_CASE("cpu_breakdown: the scopes, the idle wait and the rest add up to the window") {
++    g_wall = 1000, g_cpu = 500;
++    cb::Account a(Fake());
++    a.Start();
++    a.BeginIdle();
++    Tick(5, 0);
++    a.EndIdle();
++    a.Begin(cb::Scope::List);
++    Tick(10, 4);
++    a.End();
++    a.Begin(cb::Scope::Transfer);
++    Tick(3, 3);
++    a.End();
++    Tick(7, 2);  // outside every scope: register writes, the queue's own work
++    a.Begin(cb::Scope::VBlank);
++    Tick(2, 1);
++    a.End();
++    a.CountVBlank();
++    const cb::Window w = a.Close();
++    CHECK(w.vblanks == 1);
++    CHECK(w.wall_ns == 27);
++    CHECK(w.cpu_ns == 10);
++    CHECK(w.idle_wall_ns == 5);
++    CHECK(w.scopes[static_cast<size_t>(cb::Scope::List)].count == 1);
++    CHECK(w.scopes[static_cast<size_t>(cb::Scope::List)].wall_ns == 10);
++    CHECK(w.scopes[static_cast<size_t>(cb::Scope::List)].cpu_ns == 4);
++    CHECK(w.scopes[static_cast<size_t>(cb::Scope::Transfer)].wall_ns == 3);
++    CHECK(w.scopes[static_cast<size_t>(cb::Scope::OtherGx)].count == 0);
++    CHECK(w.scopes[static_cast<size_t>(cb::Scope::VBlank)].cpu_ns == 1);
++    CHECK(w.RestWallNs() == 7);
++    CHECK(w.RestCpuNs() == 2);
++    u64 wall_sum = w.idle_wall_ns + w.RestWallNs(), cpu_sum = w.RestCpuNs();
++    for (const cb::ScopeTotals& s : w.scopes) wall_sum += s.wall_ns, cpu_sum += s.cpu_ns;
++    CHECK(wall_sum == w.wall_ns);
++    CHECK(cpu_sum == w.cpu_ns);
++}
++
++TEST_CASE("cpu_breakdown: a scope inside a scope is part of the outer one, and a window starts again after Close") {
++    g_wall = 0, g_cpu = 0;
++    cb::Account a(Fake());
++    a.Begin(cb::Scope::List);
++    Tick(4, 2);
++    a.Begin(cb::Scope::Transfer);  // inside the list: counted in it
++    Tick(6, 3);
++    a.End();
++    Tick(1, 1);
++    a.End();
++    cb::Window w = a.Close();
++    CHECK(w.scopes[static_cast<size_t>(cb::Scope::List)].count == 1);
++    CHECK(w.scopes[static_cast<size_t>(cb::Scope::List)].wall_ns == 11);
++    CHECK(w.scopes[static_cast<size_t>(cb::Scope::List)].cpu_ns == 6);
++    CHECK(w.scopes[static_cast<size_t>(cb::Scope::Transfer)].count == 0);
++    Tick(9, 9);
++    w = a.Close();
++    CHECK(w.wall_ns == 9);
++    CHECK(w.cpu_ns == 9);
++    CHECK(w.scopes[static_cast<size_t>(cb::Scope::List)].count == 0);
++}
++
++TEST_CASE("cpu_breakdown: the draw counters add by name and the gap is what the sections do not cover") {
++    cb::DrawSums d;
++    d.Add("draw_us", 1000);
++    d.Add("vtx_us", 400);
++    d.Add("cpu_us", 300);  // inside vtx: not added again
++    d.Add("compose_us", 200);
++    d.Add("prep_us", 100);
++    d.Add("tex_us", 50);
++    d.Add("tgt_us", 30);
++    d.Add("native_draws", 7);
++    d.Add("something_else", 99);
++    CHECK(d.draws == 7);
++    CHECK(d.cpu_us == 300);
++    CHECK(d.GapUs() == 1000 - (400 + 200 + 100 + 50 + 30));
++    cb::DrawSums small;
++    small.Add("draw_us", 10);
++    small.Add("vtx_us", 20);
++    CHECK(small.GapUs() == 0);
++}
++
++TEST_CASE("cpu_breakdown: the driver groups count the calls of the attached thread, the inner call's time is not the outer's") {
++    cb::DriverTally& t = cb::DriverTally::Get();
++    t.Take();
++    t.SetClock(&FakeWall);
++    t.SetOn(true);
++    g_wall = 100;
++    {  // not attached: nothing
++        cb::DriverScope s(cb::Group::Record);
++        Tick(50, 0);
++    }
++    CHECK(t.Take()[static_cast<size_t>(cb::Group::Record)].calls == 0);
++    cb::DriverTally::Attach();
++    {
++        cb::DriverScope s(cb::Group::Record);
++        Tick(10, 0);
++    }
++    {
++        cb::DriverScope wait(cb::Group::Wait);
++        Tick(10, 0);
++        {
++            cb::DriverScope map(cb::Group::Map);
++            Tick(10, 0);
++        }
++        Tick(10, 0);
++    }
++    {
++        cb::DriverScope s(cb::Group::Record);
++        Tick(5, 0);
++    }
++    std::thread other([] {  // another thread never attached: not counted
++        cb::DriverScope s(cb::Group::Submit);
++        Tick(1000, 0);
++    });
++    other.join();
++    auto totals = t.Take();
++    CHECK(totals[static_cast<size_t>(cb::Group::Record)].calls == 2);
++    CHECK(totals[static_cast<size_t>(cb::Group::Record)].ns == 15);
++    CHECK(totals[static_cast<size_t>(cb::Group::Wait)].calls == 1);
++    CHECK(totals[static_cast<size_t>(cb::Group::Wait)].ns == 20);  // 30 in all, 10 of them the map's
++    CHECK(totals[static_cast<size_t>(cb::Group::Map)].calls == 1);
++    CHECK(totals[static_cast<size_t>(cb::Group::Map)].ns == 10);
++    CHECK(totals[static_cast<size_t>(cb::Group::Submit)].calls == 0);
++    // off: nothing, and Take starts again from zero
++    t.SetOn(false);
++    {
++        cb::DriverScope s(cb::Group::Alloc);
++        Tick(3, 0);
++    }
++    totals = t.Take();
++    CHECK(totals[static_cast<size_t>(cb::Group::Alloc)].calls == 0);
++    cb::DriverTally::Detach();
++    t.SetClock(nullptr);
++}
++
++TEST_CASE("cpu_breakdown: the programs come out by steps, then runs, then id, and a window starts again after Take") {
++    cb::ProgramStats& p = cb::ProgramStats::Get();
++    p.Take(100);
++    p.Record(0x30, 4, true, cb::Reason::Loops, 100);
++    p.Record(0x30, 4, true, cb::Reason::Loops, 50);
++    p.Record(0x10, 0, false, cb::Reason::Compiled, 0);
++    p.Record(0x10, 0, false, cb::Reason::Compiled, 0);
++    p.Record(0x10, 0, false, cb::Reason::Compiled, 0);
++    p.Record(0x20, 8, false, cb::Reason::Jumps, 150);
++    p.Record(0x40, 9, false, cb::Reason::NoTable, 150);
++    size_t total = 0;
++    const std::vector<cb::ProgramEntry> top = p.Take(3, &total);
++    CHECK(total == 4);
++    REQUIRE(top.size() == 3);
++    CHECK(top[0].id == 0x30);  // 150 steps in two runs: before the ones with 150 steps in one
++    CHECK(top[0].invocations == 2);
++    CHECK(top[0].steps == 150);
++    CHECK(top[1].id == 0x20);  // equal steps and runs: the lower id first
++    CHECK(top[2].id == 0x40);
++    CHECK(top[1].reason == cb::Reason::Jumps);
++    size_t again = 99;
++    CHECK(p.Take(3, &again).empty());
++    CHECK(again == 0);
++    p.Record(0x10, 0, false, cb::Reason::Compiled, 0);
++    p.Record(0x10, 0, false, cb::Reason::Compiled, 0);
++    const auto compiled = p.Take(3);
++    REQUIRE(compiled.size() == 1);
++    CHECK(compiled[0].compiled_runs == 2);
++    CHECK(compiled[0].steps == 0);
++}
++
++TEST_CASE("cpu_breakdown: a program's id depends on its words and on its entry offset, and on nothing else") {
++    const u32 code[4] = {0x11111111u, 0x22222222u, 0x33333333u, 0x44444444u};
++    const u32 other[4] = {0x11111111u, 0x22222222u, 0x33333333u, 0x44444445u};
++    CHECK(cb::ProgramId(code, 4, 0) == cb::ProgramId(code, 4, 0));
++    CHECK(cb::ProgramId(code, 4, 0) != cb::ProgramId(code, 4, 1));
++    CHECK(cb::ProgramId(code, 4, 0) != cb::ProgramId(other, 4, 0));
++    CHECK(cb::ProgramId(code, 3, 0) != cb::ProgramId(code, 4, 0));
++}
++
++TEST_CASE("cpu_breakdown: the lines name what they sum") {
++    cb::Window w;
++    w.vblanks = 60;
++    w.wall_ns = 2'000'000'000;
++    w.cpu_ns = 1'500'000'000;
++    w.idle_wall_ns = 500'000'000;
++    w.scopes[static_cast<size_t>(cb::Scope::List)] = cb::ScopeTotals{120, 1'000'000'000, 900'000'000};
++    cb::DrawSums d;
++    d.draws = 3000;
++    d.draw_us = 800'000;
++    d.vtx_us = 400'000;
++    d.cpu_us = 300'000;
++    const std::string line = cb::FormatWindow(w, d, 55);
++    CHECK(line.find("breakdown: vblanks=60 game_frames=55 wall_ms=2000.00 cpu_ms=1500.00 idle_wall_ms=500.00") == 0);
++    CHECK(line.find("list[n=120 wall_ms=1000.00 cpu_ms=900.00]") != std::string::npos);
++    CHECK(line.find("draws[n=3000 wall_ms=800.00 vtx_ms=400.00 (cpu_path_ms=300.00)") != std::string::npos);
++    CHECK(line.find("list_outside_draws_wall_ms=200.00") != std::string::npos);
++    CHECK(line.find("rest[wall_ms=500.00 cpu_ms=600.00]") != std::string::npos);
++    std::array<cb::DriverTotals, cb::kGroups> totals{};
++    totals[static_cast<size_t>(cb::Group::Submit)] = cb::DriverTotals{9, 2'500'000};
++    const std::string driver = cb::FormatDriver(totals, 60);
++    CHECK(driver.find("breakdown driver: vblanks=60") == 0);
++    CHECK(driver.find("submit[calls=9 wall_ms=2.50]") != std::string::npos);
++    CHECK(driver.find("total[calls=9 wall_ms=2.50]") != std::string::npos);
++    std::vector<cb::ProgramEntry> top{cb::ProgramEntry{0x0f1e2d3c4b5a6978ull, 17, true, cb::Reason::Loops, 5, 99, 0}};
++    const std::string programs = cb::FormatPrograms(top, 12);
++    CHECK(programs.find("breakdown programs: seen=12 top=1") == 0);
++    CHECK(programs.find("gs entry=17 runs=5 steps=99 compiled_runs=0 interpreted:loops") != std::string::npos);
++}

@@ -1,0 +1,871 @@
+S7-07 / 0102 (new in this folder; applies after 0101): what a draw derives from the draw before is not built again when nothing it is made of changed: the vertex shader config and its hash (MakeVertexShaderConfig and Hash()), and the pipeline key (the 700-byte PipelineKey that PrepareAccelerated and DrawComposer::Draw built and compared at every draw). The same pipelines, the same hashes; MH4N_VS_MEMO=0 puts the building back, MH4N_VS_MEMO=check does both and counts any difference.
+What. (1) src/gpu/shader/vertex_shader.{h,cpp}: VsConfigMemo keeps the last config and its hash and answers from them when every input of MakeVertexShaderConfig is what it was: the program's and the swizzle's serials (ShaderSetup::program_serial and swizzle_serial, bumped by every upload that changes a word) and the sizes the config takes from them (biggest_program_size and biggest_swizzle_size, capped), the registers the config reads (the vertex shader's entry offset and output mask, the output map's total and its attribute words below the total), each input register's conversion and alias_w, the options (use_clip_planes, geometry_stage, capture_outputs, exact_arithmetic, pull_fixup; geometry_stage and pull_fixup as the config takes them), the renderer's PS1 wish, whether there is a loaded draw, and, when the lighting fix-up pulls the vertices, each input's pulled attribute (binding, format, per_instance, offset, stride). A serial of 0 (the state does not say) is never memoized. The comparison reads the live values against the stored ones and stops at the first that differs; the config is built (MakeVertexShaderConfig, ps1 = the wish unless the geometry stage has the draw, Hash()) only when one does. VsMemoMode: on (the default), off (MH4N_VS_MEMO=0: built at every draw: the code of before), check (built at every draw as before and returned; the memo asked beside it: a hit whose answer is not the fresh one counts as a mismatch, and a program or swizzle hash that is not the hash of the words as they are now counts as a stale hash: a change that went by without its serial). (2) src/gpu/native/pipeline_key.h: KeyPieces, MakePipelineKey (the one place that says how the pieces become a key; DrawComposer::KeyOf uses it) and KeyIs(key, pieces): `key == MakePipelineKey(pieces)` field by field without building the key (the pass kind, the vertex stage, the fix-up stage, the fragment key: 280 bytes compared as KeyOf's copy of it would be, the fixed-function state, the topology and, for a Normal pass, the formats; a shadow pass has none). (3) src/gpu/native/compose.{h,cpp}: DrawComposer::PiecesOf and KeyIs; Draw asks KeyIs of the last draw's key and builds the key only to look it up or to replace the last one. (4) src/gpu/native/native_gpu.cpp: DrawImpl takes the config and its hash from vs_memo_.Get; PrepareAccelerated asks KeyIs of the last ready key and builds `own` only when it is not the same; one line at start when the switch is not default; the counts are logged at 4096, 8192, ... draws and at the end: "vertex shader config memo: N draws, H hits (x%), M mismatches, S stale hashes; pipeline key: C compared, T the same (y%), M mismatches".
+Every input of the config and of the key is in the lists above and each is a test: tests/vs_memo_test.cpp changes them one at a time and the answer after must be the fresh one (a hit that is not the fresh answer is the bug this guards against); for the key, 4000 random pairs of pieces: KeyIs says what comparing the two built keys says.
+Why. E125 and docs/research/s7-05-cpu-renderer.md (proposal 4): MakeVertexShaderConfig 2.0 %, Hash 1.25 %, PrepareAccelerated 2.7 %, PipelineKey::operator== 0.8 % and KeyOf of the renderer thread in the PC profile, with 249 draws a frame that nearly always repeat the draw before's program and key.
+How to turn off. MH4N_VS_MEMO=0 (a line at start). =check: both ways and the counts.
+Verified (PC). Tests written first and seen failing against stubs (VsConfigMemo::Get that builds every draw, KeyIs that says no): tests/vs_memo_test.cpp 6 of 7 cases failed (9 assertions), 8 of 8 pass now (4160 assertions: the same draw twice is a hit and the fresh answer; the 16 inputs of the config, one at a time, each a miss with the fresh answer, the pulled attributes' five fields, what the config does not read does not matter and a serial of 0 is never memoized, off and check including a planted missed invalidation that check counts, the key's 16 pieces and 4000 random pairs, MH4N_VS_MEMO's text). G2 (the 3x village window, 2352 frames) with MH4N_VS_MEMO=check (with MH4N_PICA_NATIVE=check too): 267 503 draws, 206 650 hits (77.3 %), 0 mismatches, 0 stale hashes; pipeline key 559 791 comparisons (PrepareAccelerated and DrawComposer::Draw ask once each of nearly every draw), 348 120 the same (62.2 %), 0 mismatches. Default (on): 268 324 draws, 77.4 % hits; key 62.4 % the same, 0 mismatches.
+NOT verified: the console; a game state that changes a program word without UpdateProgramCode or its range versions (the capture player's INIT loads whole states: those load the serials too); check mode on the whole game.
+Section 7: src/gpu/shader/vertex_shader.{h,cpp}, src/gpu/native/{pipeline_key.h,compose.h,compose.cpp,native_gpu.cpp} are 4u-native's (khorne-hub; derived from Azahar in places): this patch changes them (GPL-3.0-or-later with the additional terms of section 7, as the rest of those files). tests/vs_memo_test.cpp is new and ours. The tree built from this folder is a MODIFIED version of khorne-hub's material, under GPL-3.0-or-later with the additional terms of section 7 (ADDITIONAL-TERMS in this folder): it is not the official version and it is not made or endorsed by khorne-hub. Checklist: README.md.
+--- a/native/src/gpu/native/compose.cpp
++++ b/native/src/gpu/native/compose.cpp
+@@ -1,5 +1,6 @@
+ // Written for this package from the design: nothing is copied from Azahar here.
+ #include "gpu/native/compose.h"
++#include "gpu/shader/vertex_shader.h"
+ 
+ #include <algorithm>
+ #include <array>
+@@ -346,24 +347,28 @@ static FixupDecision FixupOf(const DrawDesc& d, const rhi::Capabilities& caps, c
+     return DecideFixup(d.needs.fixup_gs, d.vertex.kind, caps.geometry_shader, registry != nullptr && registry->Has());
+ }
+ 
++KeyPieces DrawComposer::PiecesOf(const DrawDesc& d) const {
++    KeyPieces p;
++    p.pass = d.needs.shadow_write_pass ? PassKind::ShadowWrite : PassKind::Normal;
++    p.vertex = &d.vertex;
++    p.fixup = FixupOf(d, impl_->backend->Caps(), fixup_) == FixupDecision::Applied ? FixupStage::FixedGeometry : FixupStage::None;
++    p.fragment = d.fragment;
++    p.state = &d.state;
++    p.topology = d.topology;
++    p.color_format = d.color_format;
++    p.depth_format = d.depth_format;
++    return p;
++}
++
+ PipelineKey DrawComposer::KeyOf(const DrawDesc& d) const {
+-    PipelineKey key;
+-    key.pass = d.needs.shadow_write_pass ? PassKind::ShadowWrite : PassKind::Normal;
+-    key.vertex = d.vertex;
+-    key.fixup = FixupOf(d, impl_->backend->Caps(), fixup_) == FixupDecision::Applied ? FixupStage::FixedGeometry : FixupStage::None;
+-    key.fragment.kind = FragmentKind::Specialised;
+-    if (d.fragment != nullptr) {
+-        key.fragment.key = *d.fragment;
+-    }
+-    key.state = d.state;
+-    key.topology = d.topology;
+-    if (key.pass == PassKind::Normal) {
+-        key.color_format = d.color_format;
+-        key.depth_format = d.depth_format;
+-    }
++    const PipelineKey key = MakePipelineKey(PiecesOf(d));
+     return d.fallback_only ? key.AsFallback() : key;
+ }
+ 
++bool DrawComposer::KeyIs(const PipelineKey& key, const DrawDesc& d) const {
++    return !d.fallback_only && native::KeyIs(key, PiecesOf(d));
++}
++
+ rhi::Result<DrawResult> DrawComposer::Draw(rhi::Recorder& rec, const DrawDesc& d) {
+     Impl& im = *impl_;
+     if (d.fragment == nullptr) {
+@@ -388,11 +393,35 @@ rhi::Result<DrawResult> DrawComposer::Draw(rhi::Recorder& rec, const DrawDesc& d
+         ++counters_.stubbed_fixup;
+         ++frame_.stubbed_fixup;
+     }
+-    const PipelineKey key = KeyOf(d);
++    // (S7-07, 0102) The draw before mostly had the same key, and it is not built to be compared: KeyIs says what comparing it would (MH4N_VS_MEMO=0: built and
++    // compared as before; =check: both, and any difference counted). The key is built only when it is needed (a lookup, or a change of the last key).
++    const shader::VsMemoMode memo = shader::VsMemoModeFromEnv();
++    std::optional<PipelineKey> built;
++    const auto key_of = [&]() -> const PipelineKey& {
++        if (!built) {
++            built = KeyOf(d);
++        }
++        return *built;
++    };
++    bool same_as_last = false;
++    if (im.last_handle) {
++        if (memo == shader::VsMemoMode::Off) {
++            same_as_last = im.last_key == key_of();
++        } else if (d.fallback_only) {
++            same_as_last = im.last_key == key_of();
++        } else {
++            same_as_last = KeyIs(im.last_key, d);
++            KeyMemo().asked.fetch_add(1, std::memory_order_relaxed);
++            KeyMemo().same.fetch_add(same_as_last ? 1 : 0, std::memory_order_relaxed);
++            if (memo == shader::VsMemoMode::Check && same_as_last != (im.last_key == key_of())) {
++                KeyMemo().mismatches.fetch_add(1, std::memory_order_relaxed);
++            }
++        }
++    }
+     // The draw before mostly had the same key: its handle again, without the provider's hash and table (not a fallback:
+     // that one is asked for again, so the key's own pipeline is taken as soon as it is built).
+-    rhi::Result<PipelineHandle> handle = im.last_handle && !im.last_handle->fallback && im.last_key == key ? rhi::Result<PipelineHandle>(*im.last_handle)
+-                                                                              : provider_.Lookup(key);
++    rhi::Result<PipelineHandle> handle = same_as_last && !im.last_handle->fallback ? rhi::Result<PipelineHandle>(*im.last_handle)
++                                                                                    : provider_.Lookup(key_of());
+     if (!handle.ok()) {
+         return Err(handle.error());
+     }
+@@ -402,8 +431,8 @@ rhi::Result<DrawResult> DrawComposer::Draw(rhi::Recorder& rec, const DrawDesc& d
+         out.skipped = true;
+         return out;
+     }
+-    if (!im.last_handle || !(im.last_key == key)) {
+-        im.last_key = key;
++    if (!im.last_handle || !same_as_last) {
++        im.last_key = key_of();
+         im.last_handle = *handle;
+     }
+     out.fallback = handle->fallback || d.fallback_only;
+--- a/native/src/gpu/native/compose.h
++++ b/native/src/gpu/native/compose.h
+@@ -205,6 +205,10 @@ public:
+     // The key the draw would use (pass kind and fix-up stage decided), without recording anything. The tests and
+     // N2-16 use it.
+     PipelineKey KeyOf(const DrawDesc& draw) const;
++    // (S7-07, 0102) the pieces KeyOf makes the draw's key from (the pass kind and the fix-up stage are decided here), and whether `key` is the key KeyOf would
++    // make of the draw, without making it. A fallback draw (DrawDesc::fallback_only) is never "the same": its key is made.
++    KeyPieces PiecesOf(const DrawDesc& draw) const;
++    bool KeyIs(const PipelineKey& key, const DrawDesc& draw) const;
+ 
+     rhi::Result<DrawResult> Draw(rhi::Recorder& rec, const DrawDesc& draw);
+ 
+--- a/native/src/gpu/native/native_gpu.cpp
++++ b/native/src/gpu/native/native_gpu.cpp
+@@ -916,6 +916,7 @@ public:
+     }
+ 
+     ~Impl() override {
++        LogMemoStats();
+         if (check_thread_.joinable()) {  // (the pipeline check, over before the backend is let go here)
+             check_thread_.join();
+         }
+@@ -925,6 +926,19 @@ public:
+         }
+     }
+ 
++    // (S7-07, 0102) what the memo of the draw's config and keys did: the config's hits, the keys' (asked: draws that had a last key to compare with)
++    void LogMemoStats() const {
++        const shader::VsMemoStats& c = vs_memo_.stats();
++        if (vs_memo_.mode() == shader::VsMemoMode::Off || c.draws == 0) {
++            return;
++        }
++        const KeyMemoCounters& k = KeyMemo();
++        const u64 asked = k.asked.load(), same = k.same.load();
++        MH4N_LOG(Info, kLog, "vertex shader config memo: {} draws, {} hits ({:.1f}%), {} mismatches, {} stale hashes; pipeline key: {} compared, {} the same ({:.1f}%), {} mismatches",
++                 c.draws, c.hits, 100.0 * static_cast<double>(c.hits) / static_cast<double>(c.draws), c.mismatches, c.stale_hashes, asked, same,
++                 asked != 0 ? 100.0 * static_cast<double>(same) / static_cast<double>(asked) : 0.0, k.mismatches.load());
++    }
++
+     // ---- Gpu ----
+     void Execute(const GxCommand& command) override {
+         FlushHeldCpuDraw();
+@@ -2515,6 +2529,11 @@ private:
+         MH4N_LOG(Info, kLog, "textures: images up to {} MB (the device's memory {} MB), {}{}", TextureBudgetBytes() >> 20,
+                  DeviceMemoryMb(), cache_config.release_pixels ? "decoded copies let go once uploaded" : "decoded copies kept",
+                  !cache_config.spot_check ? ", no spot check" : cache_config.rolling_check ? "" : ", no rolling check");
++        if (vs_memo_.mode() == shader::VsMemoMode::Off) {  // (S7-07, 0102)
++            MH4N_LOG(Info, kLog, "vertex shader config and pipeline key: MH4N_VS_MEMO=0, built (and hashed) at every draw, as before 0102");
++        } else if (vs_memo_.mode() == shader::VsMemoMode::Check) {
++            MH4N_LOG(Info, kLog, "vertex shader config and pipeline key: MH4N_VS_MEMO=check, built at every draw as before and asked of the memo too; any difference is counted");
++        }
+         if (MapFrontOffByEnv()) {  // (S7-05, 0072)
+             MH4N_LOG(Info, kLog, "texture lookups: MH4N_TEX_LOOKUP_MAP=1, the plain std::maps (no table of iterators in front of them)");
+         }
+@@ -7510,8 +7529,7 @@ private:
+         bool cpu_fallback = false;  // N2-16: an accelerated draw shaded on the CPU while its pipeline is built
+         bool hold = false;          // a CPU-path draw held back for the next ones to join (JoinHeldCpuDraw)
+         vertex::LoadedDraw& loaded = loaded_scratch_;  // its storage kept from draw to draw
+-        shader::VertexShaderConfig vs_config;
+-        u64 vs_hash = 0;  // vs_config.Hash(), once a draw
++        u64 vs_hash = 0;  // the vertex shader config's Hash(), once a draw
+         bool pull_draw = false;  // the lighting fix-up in the vertex stage, which reads its own vertices (PullRange)
+         if (!use_cpu) {
+             // (the vertices are copied once, into the ring, below; a draw that may take the fix-up in the vertex stage keeps
+@@ -7534,16 +7552,20 @@ private:
+             options.geometry_stage = !pull_draw && DecideFixup(needs.fixup_gs, VertexStageKind::Translated,
+                                                                 backend_->Caps().geometry_shader,
+                                                                 FixupGeneratorRegistry::Global().Has()) == FixupDecision::Applied;
+-            vs_config = shader::MakeVertexShaderConfig(state, &loaded, options);
+-            vs_config.ps1 = ps1_geometry && !vs_config.geometry_stage;  // (its own program id only when set)
+-            vs_hash = vs_config.Hash();
++            // (S7-07, 0102) the config and its hash come from the draw before when nothing they read changed (MH4N_VS_MEMO=0: built and hashed at every
++            // draw, as before; =check: both, and any difference counted)
++            const shader::VsConfigMemo::Result vs_config = vs_memo_.Get(state, &loaded, options, ps1_geometry);
++            vs_hash = vs_config.hash;
++            if (const u64 n = vs_memo_.stats().draws; vs_memo_.mode() != shader::VsMemoMode::Off && n >= 4096 && (n & (n - 1)) == 0) {
++                LogMemoStats();  // (at 4096, 8192, ... draws: a run that is ended from outside has still said how it went)
++            }
+             // The program is translated with its pipeline (PipelineBuilder::Build; under N2-16's provider on a worker). Azahar
+             // falls back to the software path when AccelerateDrawBatch fails (a program that does not translate): Failed. A
+             // pipeline still being built: the CPU path and the ubershader meanwhile (design 4.5, fallback (ii)).
+             // (a lookup under the builder's lock a draw: not for the program of the draw before, registered already; the
+             // builder never forgets one)
+             if (vs_hash != last_vs_source_) {
+-                builder_->AddVertexSource(vs_config, state.vs, vs_hash);
++                builder_->AddVertexSource(vs_config.config, state.vs, vs_hash);
+                 last_vs_source_ = vs_hash;
+             }
+             const bool big = BigDraw(draw, geometry, width, height, draw_scale);
+@@ -8731,7 +8753,25 @@ private:
+         probe.topology = pull ? rhi::Topology::TriangleList : ToRhiTopology(loaded.topology);
+         probe.color_format = color ? rhi::Format::Rgba8Unorm : rhi::Format::Undefined;
+         probe.depth_format = depth ? DepthImageFormat(depth_format) : rhi::Format::Undefined;
+-        const PipelineKey own = composer_->KeyOf(probe);
++        // (S7-07, 0102) The key of the draw before, found ready then, is the key of this one nearly always: KeyIs says so without building the key
++        // (MH4N_VS_MEMO=0: built and compared as before; =check: both, and any difference counted). `own` is built when it is needed.
++        const shader::VsMemoMode memo = vs_memo_.mode();
++        bool same_as_last = false;
++        if (last_ready_valid_ && memo != shader::VsMemoMode::Off) {
++            same_as_last = composer_->KeyIs(last_ready_key_, probe);
++            KeyMemo().asked.fetch_add(1, std::memory_order_relaxed);
++            KeyMemo().same.fetch_add(same_as_last ? 1 : 0, std::memory_order_relaxed);
++        }
++        std::optional<PipelineKey> own_built;
++        const auto own_key = [&]() -> const PipelineKey& {
++            if (!own_built) {
++                own_built = composer_->KeyOf(probe);
++            }
++            return *own_built;
++        };
++        if (memo == shader::VsMemoMode::Check && last_ready_valid_ && same_as_last != (own_key() == last_ready_key_)) {
++            KeyMemo().mismatches.fetch_add(1, std::memory_order_relaxed);
++        }
+         static const VertexInputKey batch_input = InputKeyOf(cpuvertex::MakeBatchVertexLayout());
+         PipelineKey fallback;
+         bool have_fallback = false;
+@@ -8747,7 +8787,9 @@ private:
+         };
+         // The key of the draw before, found ready then, is ready still (a pipeline never leaves the provider): no lookup.
+         PipelineReadiness readiness = PipelineReadiness::Ready;
+-        if (!(last_ready_valid_ && own == last_ready_key_)) {
++        const bool is_last = last_ready_valid_ && (memo == shader::VsMemoMode::On ? same_as_last : own_key() == last_ready_key_);
++        if (!is_last) {
++            const PipelineKey& own = own_key();
+             readiness = provider_->Prepare(own, fallback_key());
+             last_ready_valid_ = readiness == PipelineReadiness::Ready;
+             if (last_ready_valid_) last_ready_key_ = own;
+@@ -9302,6 +9344,7 @@ private:
+     std::array<const char*, 8> stub_names_{};
+     size_t stub_count_ = 0;
+     PipelineKey last_ready_key_{};  // the last key PrepareAccelerated found ready (a pipeline never leaves the provider)
++    shader::VsConfigMemo vs_memo_{shader::VsMemoModeFromEnv()};  // (S7-07, 0102) the vertex shader config of the draw before, and the keys it makes
+     bool last_ready_valid_ = false;
+     // the draw path's lists, kept from draw to draw so that a draw allocates none (BindTextures, BindUnit, DrawImpl)
+     std::vector<texture::TextureRef> draw_refs_;
+--- a/native/src/gpu/native/pipeline_key.h
++++ b/native/src/gpu/native/pipeline_key.h
+@@ -22,6 +22,7 @@
+ #pragma once
+ 
+ #include <array>
++#include <atomic>
+ #include <bit>
+ #include <cstddef>
+ #include <functional>
+@@ -204,6 +205,68 @@ struct PipelineKeyHash {
+     size_t operator()(const PipelineKey& key) const noexcept { return static_cast<size_t>(key.Hash()); }
+ };
+ 
++// (MH4 Genesis S7-07, 0102) The pieces a draw's own key is made of (DrawComposer::KeyOf makes it from a DrawDesc's: the pass kind and the fix-up stage are
++// the composer's). MakePipelineKey is the one place that says how they become a key; KeyIs says whether a key is the one the pieces make WITHOUT building
++// it (a key is 700 bytes: the draw before has nearly always the same one, and building it to compare it was a copy and a compare for nothing).
++// The pieces are pointers to the caller's; `fragment` null: the key has the zero fragment key, as KeyOf makes it for a draw with none.
++struct KeyPieces {
++    PassKind pass = PassKind::Normal;
++    const VertexStageKey* vertex = nullptr;
++    FixupStage fixup = FixupStage::None;
++    const fragment::FragmentKey* fragment = nullptr;
++    const rhi::FixedFunctionState* state = nullptr;
++    rhi::Topology topology = rhi::Topology::TriangleList;
++    rhi::Format color_format = rhi::Format::Undefined;  // (taken only by a Normal pass)
++    rhi::Format depth_format = rhi::Format::Undefined;
++};
++
++inline PipelineKey MakePipelineKey(const KeyPieces& p) {
++    PipelineKey key;
++    key.pass = p.pass;
++    key.vertex = *p.vertex;
++    key.fixup = p.fixup;
++    key.fragment.kind = FragmentKind::Specialised;
++    if (p.fragment != nullptr) {
++        key.fragment.key = *p.fragment;
++    }
++    key.state = *p.state;
++    key.topology = p.topology;
++    if (key.pass == PassKind::Normal) {
++        key.color_format = p.color_format;
++        key.depth_format = p.depth_format;
++    }
++    return key;
++}
++
++// `key == MakePipelineKey(p)`, field by field and without the copy.
++inline bool KeyIs(const PipelineKey& key, const KeyPieces& p) {
++    if (key.pass != p.pass || key.fixup != p.fixup || key.topology != p.topology || !(key.vertex == *p.vertex) ||
++        key.fragment.kind != FragmentKind::Specialised || key.fragment.uber != UberModule::Color || !SameFixedFunctionState(key.state, *p.state)) {
++        return false;
++    }
++    if (p.pass == PassKind::Normal) {
++        if (key.color_format != p.color_format || key.depth_format != p.depth_format) {
++            return false;
++        }
++    } else if (key.color_format != rhi::Format::Undefined || key.depth_format != rhi::Format::Undefined) {
++        return false;
++    }
++    if (p.fragment != nullptr) {
++        return key.fragment.key == *p.fragment;
++    }
++    static const fragment::FragmentKey kZero{};  // (a draw with no fragment key: the key's is zero)
++    return key.fragment.key == kZero;
++}
++
++// How often a draw's key was answered by KeyIs, and (MH4N_VS_MEMO=check) how often that answer was not what building and comparing says.
++struct KeyMemoCounters {
++    std::atomic<u64> asked{0}, same{0}, mismatches{0};
++};
++inline KeyMemoCounters& KeyMemo() {
++    static KeyMemoCounters counters;
++    return counters;
++}
++
+ // The version of the key's types: lists keep it in their header (N2-16). Combines the fragment key's struct hash with
+ // the layout of the vertex-input key and of `rhi::FixedFunctionState`, and a number bumped by hand when `Hash()` or
+ // the lists' serialisation changes what it feeds.
+--- a/native/src/gpu/shader/vertex_shader.cpp
++++ b/native/src/gpu/shader/vertex_shader.cpp
+@@ -14,6 +14,8 @@
+ #include "gpu/shader/vertex_shader.h"
+ 
+ #include <cstddef>
++#include <cstdlib>
++#include <string_view>
+ #include <cstring>
+ #include <algorithm>
+ #include <span>
+@@ -22,6 +24,7 @@
+ 
+ #include "gpu/pica/regs.h"
+ #include "gpu/shader/glsl_decompiler.h"
++#include "mh4n/log.h"
+ 
+ namespace mh4n::gpu::shader {
+ 
+@@ -209,6 +212,168 @@ VertexShaderConfig MakeVertexShaderConfig(const pica::PicaState& state, const ve
+     return config;
+ }
+ 
++VsMemoMode VsMemoModeOf(const char* text) {
++    if (text == nullptr || *text == '\0') {
++        return VsMemoMode::On;
++    }
++    if (std::string_view(text) == "check") {
++        return VsMemoMode::Check;
++    }
++    return text[0] == '0' && text[1] == '\0' ? VsMemoMode::Off : VsMemoMode::On;
++}
++
++VsMemoMode VsMemoModeFromEnv() {
++    static const VsMemoMode mode = VsMemoModeOf(std::getenv("MH4N_VS_MEMO"));
++    return mode;
++}
++
++namespace {
++
++// What MakeVertexShaderConfig takes of one input register's loader attribute when the lighting fix-up pulls its vertices.
++PullAttribute PullOf(const vertex::LoadedDraw& loaded, u32 r) {
++    PullAttribute out;
++    const vertex::VertexAttribute& a = loaded.attributes[r];
++    if (a.binding >= loaded.buffers.size()) {
++        return out;  // (the caller does not take this path for such a draw)
++    }
++    const vertex::VertexBuffer& b = loaded.buffers[a.binding];
++    out = PullAttribute{static_cast<u8>(a.binding), a.format, static_cast<u8>(b.per_instance ? 1 : 0), 0, static_cast<u16>(a.offset),
++                        static_cast<u16>(b.stride)};
++    return out;
++}
++
++}  // namespace
++
++bool VsConfigMemo::Matches(const pica::PicaState& state, const vertex::LoadedDraw* loaded, const ConfigOptions& options,
++                           bool ps1_geometry) const {
++    if (!valid_) {
++        return false;
++    }
++    const pica::ShaderSetup& vs = state.vs;
++    const Inputs& in = inputs_;
++    // (a serial of 0 says nothing about the words: every draw is built again)
++    if (vs.program_serial == 0 || vs.swizzle_serial == 0 || in.program_serial != vs.program_serial || in.swizzle_serial != vs.swizzle_serial ||
++        in.program_words != std::min(vs.biggest_program_size, kMaxProgramWords) ||
++        in.swizzle_words != std::min(vs.biggest_swizzle_size, kMaxSwizzleWords)) {
++        return false;
++    }
++    if (in.main_offset != pica::BitsOf(state.regs[pica::reg::kVs + pica::reg::kShaderMainOffset], 0, 16) ||
++        in.output_mask != pica::BitsOf(state.regs[pica::reg::kVs + pica::reg::kShaderOutputMask], 0, 16)) {
++        return false;
++    }
++    const u32 total = pica::BitsOf(state.regs[reg::kVsOutputTotal], 0, 3);
++    if (in.outmap_total != total) {
++        return false;
++    }
++    for (u32 i = 0; i < total; ++i) {
++        if (in.outmap_attributes[i] != state.regs[reg::kVsOutputAttributes + i]) {
++            return false;
++        }
++    }
++    const bool geometry = options.geometry_stage && !options.pull_fixup;
++    const bool pull = options.pull_fixup && loaded != nullptr;
++    if (in.use_clip_planes != options.use_clip_planes || in.geometry_stage != geometry || in.capture_outputs != options.capture_outputs ||
++        in.exact_arithmetic != options.exact_arithmetic || in.pull_fixup != pull || in.ps1 != ps1_geometry || in.loaded_present != (loaded != nullptr)) {
++        return false;
++    }
++    if (loaded != nullptr) {
++        for (u32 r = 0; r < 16; ++r) {
++            if (in.inputs[r].conversion != loaded->attributes[r].conversion || in.inputs[r].alias_w != loaded->attributes[r].alias_w) {
++                return false;
++            }
++        }
++        if (pull) {
++            for (u32 r = 0; r < 16; ++r) {
++                if (!(in.pull[r] == PullOf(*loaded, r))) {
++                    return false;
++                }
++            }
++        }
++    }
++    return true;
++}
++
++void VsConfigMemo::Remember(const pica::PicaState& state, const vertex::LoadedDraw* loaded, const ConfigOptions& options, bool ps1_geometry) {
++    const pica::ShaderSetup& vs = state.vs;
++    Inputs in;
++    in.program_serial = vs.program_serial;
++    in.swizzle_serial = vs.swizzle_serial;
++    in.program_words = std::min(vs.biggest_program_size, kMaxProgramWords);
++    in.swizzle_words = std::min(vs.biggest_swizzle_size, kMaxSwizzleWords);
++    in.main_offset = pica::BitsOf(state.regs[pica::reg::kVs + pica::reg::kShaderMainOffset], 0, 16);
++    in.output_mask = pica::BitsOf(state.regs[pica::reg::kVs + pica::reg::kShaderOutputMask], 0, 16);
++    in.outmap_total = pica::BitsOf(state.regs[reg::kVsOutputTotal], 0, 3);
++    for (u32 i = 0; i < in.outmap_total; ++i) {
++        in.outmap_attributes[i] = state.regs[reg::kVsOutputAttributes + i];
++    }
++    in.loaded_present = loaded != nullptr;
++    in.use_clip_planes = options.use_clip_planes;
++    in.geometry_stage = options.geometry_stage && !options.pull_fixup;
++    in.capture_outputs = options.capture_outputs;
++    in.exact_arithmetic = options.exact_arithmetic;
++    in.pull_fixup = options.pull_fixup && loaded != nullptr;
++    in.ps1 = ps1_geometry;
++    if (loaded != nullptr) {
++        for (u32 r = 0; r < 16; ++r) {
++            in.inputs[r].conversion = loaded->attributes[r].conversion;
++            in.inputs[r].alias_w = loaded->attributes[r].alias_w;
++            if (in.pull_fixup) {
++                in.pull[r] = PullOf(*loaded, r);
++            }
++        }
++    }
++    inputs_ = in;
++    valid_ = true;
++}
++
++VsConfigMemo::Result VsConfigMemo::Get(const pica::PicaState& state, const vertex::LoadedDraw* loaded, const ConfigOptions& options,
++                                       bool ps1_geometry) {
++    ++stats_.draws;
++    const auto build = [&](VertexShaderConfig& out) {
++        out = MakeVertexShaderConfig(state, loaded, options);
++        out.ps1 = ps1_geometry && !out.geometry_stage;  // (its own program id only when set)
++        return out.Hash();
++    };
++    if (mode_ == VsMemoMode::Off) {
++        hash_ = build(config_);
++        return Result{config_, hash_};
++    }
++    const bool hit = Matches(state, loaded, options, ps1_geometry);
++    if (mode_ == VsMemoMode::Check) {
++        // the old way for real, the memo asked beside it: the answer is the fresh one whatever the memo says
++        const u64 fresh_hash = build(fresh_);
++        if (hit) {
++            ++stats_.hits;
++            if (!(fresh_ == config_) || fresh_hash != hash_) {
++                if (++stats_.mismatches <= 8) {
++                    MH4N_LOG(Warning, "VsMemo", "the memo's vertex shader config is not the fresh one (draw {}, main offset {}, {} program words)",
++                             stats_.draws, fresh_.main_offset, fresh_.program_words);
++                }
++            }
++        }
++        // the hash of the words that the config took by their serial, against the hash of the words as they are now
++        if (HashWords(state.vs.program_code.data(), fresh_.program_words) != fresh_.program_hash ||
++            HashWords(state.vs.swizzle_data.data(), fresh_.swizzle_words) != fresh_.swizzle_hash) {
++            if (++stats_.stale_hashes <= 8) {
++                MH4N_LOG(Warning, "VsMemo", "a program or swizzle word changed without its serial (draw {})", stats_.draws);
++            }
++        }
++        if (!hit || !(fresh_ == config_) || fresh_hash != hash_) {
++            config_ = fresh_;
++            hash_ = fresh_hash;
++            Remember(state, loaded, options, ps1_geometry);
++        }
++        return Result{fresh_, fresh_hash};
++    }
++    if (hit) {
++        ++stats_.hits;
++        return Result{config_, hash_};
++    }
++    hash_ = build(config_);
++    Remember(state, loaded, options, ps1_geometry);
++    return Result{config_, hash_};
++}
++
+ namespace {
+ 
+ // The output map and semantic map of a key (PicaVSConfigState::Init, PicaGSConfigState::GetSemanticMaps).
+--- a/native/src/gpu/shader/vertex_shader.h
++++ b/native/src/gpu/shader/vertex_shader.h
+@@ -272,6 +272,60 @@ struct ConfigOptions {
+ VertexShaderConfig MakeVertexShaderConfig(const pica::PicaState& state, const vertex::LoadedDraw* loaded,
+                                           const ConfigOptions& options = {});
+ 
++// ---- the memo of the config a draw makes (MH4 Genesis S7-07, 0102) ----------------------------------------------------------------
++//
++// The draw before has nearly always the same vertex shader config (the same program, the same output map, the same input conversions): MakeVertexShaderConfig
++// and Hash() were built again for each draw. VsConfigMemo keeps the last config and its hash, and answers from them when every input of
++// MakeVertexShaderConfig is what it was: the program's and the swizzle's serials (and the sizes the config takes), the registers it reads (the entry,
++// the output mask, the output map's total and the attribute words below it), each input register's conversion and alias_w, the options, the PS1 wish,
++// and (with pull_fixup) each input's pulled attribute. An unknown serial (0) is never memoized. MH4N_VS_MEMO=0: always build (as before 0102);
++// =check: build as before, ask the memo too, and count when the two differ (and when the program's hash of the memo is not the hash of the words now).
++enum class VsMemoMode : u8 { On, Off, Check };
++VsMemoMode VsMemoModeOf(const char* text);  // MH4N_VS_MEMO's text: "check", "0" (off), anything else or nothing (on)
++VsMemoMode VsMemoModeFromEnv();
++
++struct VsMemoStats {
++    u64 draws = 0;
++    u64 hits = 0;
++    u64 mismatches = 0;    // check: the memo's answer was not the fresh one
++    u64 stale_hashes = 0;  // check: the program's or the swizzle's hash was not that of the words now (a change that went by without its serial)
++};
++
++class VsConfigMemo {
++public:
++    explicit VsConfigMemo(VsMemoMode mode = VsMemoMode::On) : mode_(mode) {}
++    struct Result {
++        const VertexShaderConfig& config;
++        u64 hash;
++    };
++    // The config of the draw with `ps1_geometry` as the renderer's PS1 wish (the config's ps1 is that wish unless the geometry stage has the draw), and its Hash().
++    // The reference stays valid until the next call.
++    Result Get(const pica::PicaState& state, const vertex::LoadedDraw* loaded, const ConfigOptions& options, bool ps1_geometry);
++    const VsMemoStats& stats() const { return stats_; }
++    VsMemoMode mode() const { return mode_; }
++
++private:
++    VsMemoMode mode_;
++    VsMemoStats stats_;
++    bool valid_ = false;
++    VertexShaderConfig config_;
++    u64 hash_ = 0;
++    // the inputs config_ was made from
++    struct Inputs {
++        u64 program_serial = 0, swizzle_serial = 0;
++        u32 program_words = 0, swizzle_words = 0;
++        u32 main_offset = 0, output_mask = 0, outmap_total = 0;
++        std::array<u32, 7> outmap_attributes{};
++        bool loaded_present = false;
++        std::array<InputRegisterConfig, 16> inputs{};
++        bool use_clip_planes = true, geometry_stage = false, capture_outputs = false, exact_arithmetic = true, pull_fixup = false, ps1 = false;
++        std::array<PullAttribute, 16> pull{};
++    } inputs_;
++    VertexShaderConfig fresh_;  // check: the reference answer
++    bool Matches(const pica::PicaState& state, const vertex::LoadedDraw* loaded, const ConfigOptions& options, bool ps1_geometry) const;
++    void Remember(const pica::PicaState& state, const vertex::LoadedDraw* loaded, const ConfigOptions& options, bool ps1_geometry);
++};
++
+ // ---- the result --------------------------------------------------------------------------------------
+ 
+ struct SemanticSlot {
+--- /dev/null
++++ b/native/tests/vs_memo_test.cpp
+@@ -0,0 +1,292 @@
++// What a draw derives from the draw before (MH4 Genesis S7-07, 0102): the vertex shader config and its hash, and the pipeline key. Pure; synthetic state.
++//
++// The memo may reuse the config only when every input of MakeVertexShaderConfig is what it was; the tests change each input in turn, and the
++// answer after the change must be the fresh one (a hit that is not the fresh answer is the bug this guards against). The key is compared without
++// being built (KeyIs): for any two sets of pieces it must say exactly what comparing the two built keys says.
++#include <doctest/doctest.h>
++
++#include <functional>
++#include <memory>
++#include <random>
++#include <string>
++
++#include "gpu/native/pipeline_key.h"
++#include "gpu/pica/regs.h"
++#include "gpu/pica/state.h"
++#include "gpu/shader/vertex_shader.h"
++#include "gpu/vertex/vertex_loader.h"
++
++using namespace mh4n;
++using namespace mh4n::gpu;
++using namespace mh4n::gpu::native;
++namespace sh = mh4n::gpu::shader;
++namespace pica = mh4n::gpu::pica;
++namespace vx = mh4n::gpu::vertex;
++
++namespace {
++
++struct World {
++    std::unique_ptr<pica::PicaState> state = std::make_unique<pica::PicaState>();
++    vx::LoadedDraw loaded;
++    sh::ConfigOptions options;
++    bool ps1 = false;
++    bool no_loaded = false;
++
++    World() {
++        pica::ShaderSetup& vs = state->vs;
++        for (u32 i = 0; i < 12; ++i) vs.UpdateProgramCode(i, 0x1000u + i);
++        for (u32 i = 0; i < 6; ++i) vs.UpdateSwizzleData(i, 0x20u + i);
++        state->regs[pica::reg::kVs + pica::reg::kShaderMainOffset] = 3;
++        state->regs[pica::reg::kVs + pica::reg::kShaderOutputMask] = 0x7;
++        state->regs[sh::reg::kVsOutputTotal] = 3;
++        for (u32 i = 0; i < 7; ++i) state->regs[sh::reg::kVsOutputAttributes + i] = 0x01020304u * (i + 1);
++        loaded.buffers.resize(2);
++        loaded.buffers[0].stride = 16;
++        loaded.buffers[1].stride = 8;
++        for (u32 r = 0; r < 16; ++r) {
++            loaded.attributes[r].binding = r % 2;
++            loaded.attributes[r].offset = 4 * r;
++        }
++    }
++};
++
++}  // namespace
++
++TEST_CASE("vs memo: the same draw twice is one build and one hit, and both are the fresh answer") {
++    World w;
++    sh::VsConfigMemo memo(sh::VsMemoMode::On);
++    const sh::VertexShaderConfig fresh = sh::MakeVertexShaderConfig(*w.state, &w.loaded, w.options);
++    const auto first = memo.Get(*w.state, &w.loaded, w.options, false);
++    CHECK(first.config == fresh);
++    CHECK(first.hash == fresh.Hash());
++    const auto second = memo.Get(*w.state, &w.loaded, w.options, false);
++    CHECK(second.config == fresh);
++    CHECK(second.hash == fresh.Hash());
++    CHECK(memo.stats().draws == 2);
++    CHECK(memo.stats().hits == 1);
++}
++
++TEST_CASE("vs memo: every input that MakeVertexShaderConfig reads invalidates it") {
++    struct Change {
++        const char* what;
++        std::function<void(World&)> apply;
++    };
++    const std::vector<Change> changes = {
++        {"a program word", [](World& w) { w.state->vs.UpdateProgramCode(4, 0xDEADu); }},
++        {"a program word past the loaded size (the size grows)", [](World& w) { w.state->vs.UpdateProgramCode(30, 0xBEEFu); }},
++        {"a swizzle word", [](World& w) { w.state->vs.UpdateSwizzleData(2, 0x77u); }},
++        {"the main offset", [](World& w) { w.state->regs[pica::reg::kVs + pica::reg::kShaderMainOffset] = 5; }},
++        {"the output mask", [](World& w) { w.state->regs[pica::reg::kVs + pica::reg::kShaderOutputMask] = 0xF; }},
++        {"the output total", [](World& w) { w.state->regs[sh::reg::kVsOutputTotal] = 4; }},
++        {"an output attribute word inside the total", [](World& w) { w.state->regs[sh::reg::kVsOutputAttributes + 1] ^= 0x1F; }},
++        {"an input's conversion", [](World& w) { w.loaded.attributes[3].conversion = vx::Conversion::FromSint; }},
++        {"an input's alias_w", [](World& w) { w.loaded.attributes[11].alias_w = true; }},
++        {"use_clip_planes", [](World& w) { w.options.use_clip_planes = !w.options.use_clip_planes; }},
++        {"geometry_stage", [](World& w) { w.options.geometry_stage = true; }},
++        {"capture_outputs", [](World& w) { w.options.capture_outputs = true; }},
++        {"exact_arithmetic", [](World& w) { w.options.exact_arithmetic = false; }},
++        {"pull_fixup", [](World& w) { w.options.pull_fixup = true; }},
++        {"the PS1 geometry", [](World& w) { w.ps1 = true; }},
++        {"no loaded draw at all", [](World& w) { w.no_loaded = true; }},
++    };
++    for (const Change& change : changes) {
++        CAPTURE(change.what);
++        World w;
++        sh::VsConfigMemo memo(sh::VsMemoMode::On);
++        memo.Get(*w.state, &w.loaded, w.options, w.ps1);
++        memo.Get(*w.state, &w.loaded, w.options, w.ps1);
++        REQUIRE(memo.stats().hits == 1);
++        change.apply(w);
++        const vx::LoadedDraw* loaded = w.no_loaded ? nullptr : &w.loaded;
++        const auto after = memo.Get(*w.state, loaded, w.options, w.ps1);
++        sh::VertexShaderConfig fresh = sh::MakeVertexShaderConfig(*w.state, loaded, w.options);
++        fresh.ps1 = w.ps1 && !fresh.geometry_stage;
++        CHECK_MESSAGE(memo.stats().hits == 1, "the change was a hit: ", change.what);
++        CHECK_MESSAGE(after.config == fresh, "the config after the change is the fresh one: ", change.what);
++        CHECK_MESSAGE(after.hash == fresh.Hash(), "the hash after the change is the fresh one: ", change.what);
++    }
++}
++
++TEST_CASE("vs memo: the pulled attributes of the lighting fix-up are inputs too") {
++    const std::vector<std::pair<const char*, std::function<void(World&)>>> changes = {
++        {"binding", [](World& w) { w.loaded.attributes[3].binding = 0; }},
++        {"format", [](World& w) { w.loaded.attributes[2].format = vx::VertexFormat::R32G32B32_FLOAT; }},
++        {"offset", [](World& w) { w.loaded.attributes[5].offset += 4; }},
++        {"stride", [](World& w) { w.loaded.buffers[1].stride = 12; }},
++        {"per_instance", [](World& w) { w.loaded.buffers[0].per_instance = true; }},
++    };
++    for (const auto& [what, apply] : changes) {
++        CAPTURE(what);
++        World w;
++        w.options.pull_fixup = true;
++        sh::VsConfigMemo memo(sh::VsMemoMode::On);
++        const auto before = memo.Get(*w.state, &w.loaded, w.options, false);
++        CHECK(before.config.pull_fixup);
++        memo.Get(*w.state, &w.loaded, w.options, false);
++        REQUIRE(memo.stats().hits == 1);
++        apply(w);
++        const auto after = memo.Get(*w.state, &w.loaded, w.options, false);
++        const sh::VertexShaderConfig fresh = sh::MakeVertexShaderConfig(*w.state, &w.loaded, w.options);
++        CHECK_MESSAGE(memo.stats().hits == 1, "a hit after changing the pulled attribute's ", what);
++        CHECK_MESSAGE(after.config == fresh, what);
++    }
++}
++
++TEST_CASE("vs memo: what the config does not read does not matter, and an unknown serial is never memoized") {
++    World w;
++    sh::VsConfigMemo memo(sh::VsMemoMode::On);
++    memo.Get(*w.state, &w.loaded, w.options, false);
++    // an output attribute word past the total, a loaded attribute's other fields, the uniforms: not in the config
++    w.state->regs[sh::reg::kVsOutputAttributes + 6] = 0x2468ACE0u;
++    w.loaded.attributes[4].offset += 8;
++    w.state->vs.uniform_f[3].c[0] = 1.5f;
++    const auto again = memo.Get(*w.state, &w.loaded, w.options, false);
++    CHECK(again.config == sh::MakeVertexShaderConfig(*w.state, &w.loaded, w.options));
++    // a setup that has no serials (a state made another way): every draw is built again
++    World bare;
++    bare.state->vs.program_serial = 0;
++    sh::VsConfigMemo memo2(sh::VsMemoMode::On);
++    memo2.Get(*bare.state, &bare.loaded, bare.options, false);
++    memo2.Get(*bare.state, &bare.loaded, bare.options, false);
++    CHECK(memo2.stats().hits == 0);
++}
++
++TEST_CASE("vs memo: off builds every draw, and check builds both ways and counts what differs") {
++    World w;
++    sh::VsConfigMemo off(sh::VsMemoMode::Off);
++    off.Get(*w.state, &w.loaded, w.options, false);
++    off.Get(*w.state, &w.loaded, w.options, false);
++    CHECK(off.stats().hits == 0);
++    CHECK(off.stats().mismatches == 0);
++
++    sh::VsConfigMemo check(sh::VsMemoMode::Check);
++    for (int i = 0; i < 5; ++i) check.Get(*w.state, &w.loaded, w.options, false);
++    CHECK(check.stats().hits == 4);
++    CHECK(check.stats().mismatches == 0);
++    CHECK(check.stats().stale_hashes == 0);
++    // a program word that changes without the serial changing (a write that did not go through UpdateProgramCode): the memo cannot know; the check does
++    w.state->vs.program_code[4] ^= 0x1u;
++    const auto got = check.Get(*w.state, &w.loaded, w.options, false);
++    CHECK(check.stats().mismatches + check.stats().stale_hashes >= 1);
++    // in check mode the answer is the fresh one anyway: the check never changes what is drawn
++    CHECK(got.config == sh::MakeVertexShaderConfig(*w.state, &w.loaded, w.options));
++}
++
++// ---- the pipeline key without building it ------------------------------------------------------------------------------------------
++
++namespace {
++
++struct Pieces {
++    PassKind pass = PassKind::Normal;
++    VertexStageKey vertex;
++    FixupStage fixup = FixupStage::None;
++    fragment::FragmentKey fragment_key{};
++    bool has_fragment = true;
++    rhi::FixedFunctionState state;
++    rhi::Topology topology = rhi::Topology::TriangleList;
++    rhi::Format color = rhi::Format::Rgba8Unorm;
++    rhi::Format depth = rhi::Format::Undefined;
++
++    KeyPieces View() const {
++        return KeyPieces{pass, &vertex, fixup, has_fragment ? &fragment_key : nullptr, &state, topology, color, depth};
++    }
++};
++
++Pieces BasePieces() {
++    Pieces p;
++    p.vertex.kind = VertexStageKind::Translated;
++    p.vertex.program = 0xABCDEF;
++    p.vertex.input.binding_count = 1;
++    p.vertex.input.attribute_count = 2;
++    p.vertex.input.bindings[0].stride = 16;
++    p.vertex.input.attributes[0] = VertexInputKey::Attribute{0, 0, rhi::Format::Rgba32Float, 0};
++    p.vertex.input.attributes[1] = VertexInputKey::Attribute{1, 0, rhi::Format::Rgba32Float, 16};
++    p.depth = rhi::Format::D24S8;
++    p.state.depth_test = true;
++    reinterpret_cast<unsigned char*>(&p.fragment_key)[40] = 0x5A;  // (not the zero key: "no fragment key" must differ from it)
++    return p;
++}
++
++}  // namespace
++
++TEST_CASE("key memo: the key built from the pieces is the key the pieces are compared with, and any piece that differs says no") {
++    const Pieces base = BasePieces();
++    const PipelineKey key = MakePipelineKey(base.View());
++    CHECK(KeyIs(key, base.View()));
++    const std::vector<std::pair<const char*, std::function<void(Pieces&)>>> changes = {
++        {"pass", [](Pieces& p) { p.pass = PassKind::ShadowWrite; }},
++        {"vertex kind", [](Pieces& p) { p.vertex.kind = VertexStageKind::Trivial; }},
++        {"program", [](Pieces& p) { p.vertex.program += 1; }},
++        {"a binding's stride", [](Pieces& p) { p.vertex.input.bindings[0].stride = 32; }},
++        {"an attribute's format", [](Pieces& p) { p.vertex.input.attributes[1].format = rhi::Format::Rg32Float; }},
++        {"an attribute's offset", [](Pieces& p) { p.vertex.input.attributes[1].offset = 12; }},
++        {"the fix-up stage", [](Pieces& p) { p.fixup = FixupStage::FixedGeometry; }},
++        {"a byte of the fragment key", [](Pieces& p) { reinterpret_cast<unsigned char*>(&p.fragment_key)[137] ^= 0x10; }},
++        {"no fragment key", [](Pieces& p) { p.has_fragment = false; }},
++        {"depth test", [](Pieces& p) { p.state.depth_test = false; }},
++        {"blend", [](Pieces& p) { p.state.blend_enabled = true; }},
++        {"cull", [](Pieces& p) { p.state.cull = rhi::CullMode::Back; }},
++        {"depth bias", [](Pieces& p) { p.state.depth_bias_slope = 1.5f; }},
++        {"topology", [](Pieces& p) { p.topology = rhi::Topology::TriangleStrip; }},
++        {"colour format", [](Pieces& p) { p.color = rhi::Format::Undefined; }},
++        {"depth format", [](Pieces& p) { p.depth = rhi::Format::D16Unorm; }},
++    };
++    for (const auto& [what, apply] : changes) {
++        CAPTURE(what);
++        Pieces other = base;
++        apply(other);
++        CHECK_MESSAGE(!KeyIs(key, other.View()), "KeyIs says the key is still the draw's after changing the ", what);
++        CHECK_MESSAGE(KeyIs(key, other.View()) == (MakePipelineKey(other.View()) == key), what);
++        // and the other way: the key of the changed pieces is not the base's
++        const PipelineKey other_key = MakePipelineKey(other.View());
++        CHECK_MESSAGE(!KeyIs(other_key, base.View()), what);
++    }
++    // a shadow pass takes no formats: the key has none whatever the pieces say
++    Pieces shadow = base;
++    shadow.pass = PassKind::ShadowWrite;
++    const PipelineKey shadow_key = MakePipelineKey(shadow.View());
++    CHECK(shadow_key.color_format == rhi::Format::Undefined);
++    CHECK(shadow_key.depth_format == rhi::Format::Undefined);
++    CHECK(KeyIs(shadow_key, shadow.View()));
++}
++
++TEST_CASE("key memo: for any two sets of pieces KeyIs says what comparing the two built keys says") {
++    std::mt19937 rng(0x0102);
++    const auto random_pieces = [&rng]() {
++        Pieces p = BasePieces();
++        const auto some = [&rng]() { return (rng() % 10) == 0; };  // (a tenth of the pieces differ from the base's: the pairs are often alike)
++        if (some()) p.pass = PassKind::ShadowWrite;
++        if (some()) p.vertex.program = 1 + rng() % 2;
++        if (some()) p.vertex.kind = VertexStageKind::Trivial;
++        if (some()) p.vertex.input.attributes[1].offset = 12;
++        if (some()) p.fixup = FixupStage::FixedGeometry;
++        if (some()) reinterpret_cast<unsigned char*>(&p.fragment_key)[(rng() % 3) * 90] ^= static_cast<unsigned char>(1 + rng() % 2);
++        if (some()) p.has_fragment = false;
++        if (some()) p.state.depth_test = false;
++        if (some()) p.state.blend_enabled = true;
++        if (some()) p.topology = rhi::Topology::TriangleStrip;
++        if (some()) p.color = rhi::Format::Undefined;
++        if (some()) p.depth = rhi::Format::Undefined;
++        return p;
++    };
++    int same = 0;
++    for (int i = 0; i < 4000; ++i) {
++        const Pieces a = random_pieces(), b = random_pieces();
++        const PipelineKey ka = MakePipelineKey(a.View());
++        const bool built = MakePipelineKey(b.View()) == ka;
++        same += built ? 1 : 0;
++        REQUIRE(KeyIs(ka, b.View()) == built);
++    }
++    CHECK(same > 20);  // (the random pieces were not all different)
++}
++
++TEST_CASE("vs memo: MH4N_VS_MEMO is on unless it says 0, and check when it says check") {
++    CHECK(sh::VsMemoModeOf(nullptr) == sh::VsMemoMode::On);
++    CHECK(sh::VsMemoModeOf("") == sh::VsMemoMode::On);
++    CHECK(sh::VsMemoModeOf("1") == sh::VsMemoMode::On);
++    CHECK(sh::VsMemoModeOf("on") == sh::VsMemoMode::On);
++    CHECK(sh::VsMemoModeOf("0") == sh::VsMemoMode::Off);
++    CHECK(sh::VsMemoModeOf("check") == sh::VsMemoMode::Check);
++    CHECK(sh::VsMemoModeOf("checked") == sh::VsMemoMode::On);
++    CHECK(sh::VsMemoModeOf("00") == sh::VsMemoMode::On);
++}
