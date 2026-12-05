@@ -1,0 +1,150 @@
+S7-07 / 0105 (new in this folder; applies after 0104): no flush of host-coherent memory. The renderer flushed the rings after every commit (vmaFlushAllocation); on memory that is host-coherent the allocator returns at once, but the call, its lock and its bookkeeping were ~1.3 a draw in the thread's "map" group.
+What. core/buffers.cpp: Buffer::Impl.coherent is read once, when a mapped buffer is made (vmaGetAllocationMemoryProperties: HOST_COHERENT), and Buffer::Flush returns before anything when it is set; the new Buffer::Coherent() (rhi.h) says it. Invalidate is unchanged. A non-coherent type (the console's `1:0 DL HV HC` is cached, and the host-visible types it reports may not be coherent) is flushed exactly as before: nothing is batched or dropped there. The breakdown's commands line has a `flush[issued=a skipped=b]` entry (cpu_breakdown.h). MH4N_FLUSH_SKIP=0 puts the call back (one line at start).
+Why. E167: map 1131 calls a frame at 2x. The ring's own Map/Commit are our code (a lock and a counter: not driver calls); the rest were flushes.
+How to turn off. MH4N_FLUSH_SKIP=0.
+Verified (PC). Test first against a stub that always flushed: gpu_backend_core_test, the new case failed (1 assertion: Coherent() said no, against a stub that always said so); 57 of 57 cases pass (2115 assertions): Coherent() is what the memory type says, a flush of coherent memory is counted skipped and one of non-coherent memory issued, and an upload through a flushed ring reads back what was written. G2 per game frame (medians of 8 windows): flushes 785 issued -> 0 (all the PC's memory is coherent); total commands issued 1659 -> 876 with the dOff leg of MH4N_FLUSH_SKIP=0 and MH4N_POLL_CACHE=0 as the "before". The map group of the breakdown (which counted every Flush entered) then holds the Ring::Map calls only.
+NOT verified: the console (whether its memory types are coherent: the log says; if they are not, this changes nothing there and the flushes cost what they did).
+Section 7: src/gpu/backend/{core/buffers.cpp,core/impl.h,rhi.h} are 4u-native's (khorne-hub; derived from Azahar in places): this patch changes them (GPL-3.0-or-later with the additional terms of section 7, as the rest of those files). tests/gpu_backend_core_test.cpp is khorne-hub's. The tree built from this folder is a MODIFIED version of khorne-hub's material, under GPL-3.0-or-later with the additional terms of section 7 (ADDITIONAL-TERMS in this folder): it is not the official version and it is not made or endorsed by khorne-hub. Checklist: README.md.
+--- a/native/include/mh4n/cpu_breakdown.h
++++ b/native/include/mh4n/cpu_breakdown.h
+@@ -365,7 +365,7 @@ private:
+ //                            many answers came from the value read before (served), and the waits that block (vkWaitSemaphores)
+ // Like the groups, only the renderer thread counts, and only with MH4N_CPU_BREAKDOWN.
+ 
+-enum class Cmd : u32 { Pipeline, Bind, VertexBuffers, IndexBuffer, Viewport, Scissor, Dynamic, Draw, Count };
++enum class Cmd : u32 { Pipeline, Bind, VertexBuffers, IndexBuffer, Viewport, Scissor, Dynamic, Draw, Flush, Count };
+ inline constexpr size_t kCmds = static_cast<size_t>(Cmd::Count);
+ inline const char* CmdName(Cmd cmd) {
+     switch (cmd) {
+@@ -377,6 +377,7 @@ inline const char* CmdName(Cmd cmd) {
+     case Cmd::Scissor: return "scissor";
+     case Cmd::Dynamic: return "dynamic";
+     case Cmd::Draw: return "draw";
++    case Cmd::Flush: return "flush";
+     default: return "?";
+     }
+ }
+--- a/native/src/gpu/backend/core/buffers.cpp
++++ b/native/src/gpu/backend/core/buffers.cpp
+@@ -155,8 +155,32 @@ std::span<u8> Buffer::Mapped() const {
+     return impl_->mapped != nullptr ? std::span<u8>(impl_->mapped, impl_->desc.size) : std::span<u8>();
+ }
+ 
++bool Buffer::Coherent() const {
++    return impl_->coherent;
++}
++
++// MH4N_FLUSH_SKIP=0 (a measurement aid): the flush of coherent memory is asked of the allocator as before (which then returns at once)
++static bool FlushSkipOn() {
++    static const bool on = [] {
++        const char* v = std::getenv("MH4N_FLUSH_SKIP");
++        const bool on = v == nullptr || !(v[0] == '0' && v[1] == '\0');
++        if (!on) {
++            MH4N_LOG(Info, "RHI", "rhi: MH4N_FLUSH_SKIP=0 (diagnostic): the flush of host-coherent memory is asked of the allocator at every commit");
++        }
++        return on;
++    }();
++    return on;
++}
++
+ void Buffer::Flush(u64 offset, u64 size) const {
++    if (impl_->coherent && FlushSkipOn()) {
++        // (S7-07, 0105) host-coherent memory: the host's writes are visible to the GPU without a flush (the allocator would return at once);
++        // not a driver scope: the breakdown's map group counts the calls that are made
++        cpu_breakdown::NoteCmd(cpu_breakdown::Cmd::Flush, false);
++        return;
++    }
+     MH4N_DRIVER(Map);
++    cpu_breakdown::NoteCmd(cpu_breakdown::Cmd::Flush, true);
+     if (impl_->mapped != nullptr && offset < impl_->desc.size) {
+         Backend::Impl& backend = *impl_->backend;
+         vmaFlushAllocation(backend.device->allocator, impl_->vulkan()->allocation, offset,
+@@ -215,6 +239,9 @@ Result<std::shared_ptr<Buffer>> Backend::CreateBuffer(const BufferDesc& desc) {
+         if (impl->mapped == nullptr) {
+             return Error{fmt::format("buffer \"{}\" could not be mapped", desc.name)};
+         }
++        VkMemoryPropertyFlags memory_flags = 0;
++        vmaGetAllocationMemoryProperties(impl_->device->allocator, impl->vulkan()->allocation, &memory_flags);
++        impl->coherent = (memory_flags & VK_MEMORY_PROPERTY_HOST_COHERENT_BIT) != 0;
+     }
+     return std::make_shared<Buffer>(std::move(impl));
+ }
+--- a/native/src/gpu/backend/core/impl.h
++++ b/native/src/gpu/backend/core/impl.h
+@@ -278,6 +278,7 @@ struct Buffer::Impl {
+     std::unique_ptr<::plume::RenderBuffer> buffer; // a ::plume::VulkanBuffer
+     BufferDesc desc;
+     u8* mapped = nullptr; // the whole buffer, for the Upload and Readback heaps
++    bool coherent = false; // (S7-07, 0105) the memory is host-coherent: Flush has nothing to do
+ 
+     ::plume::VulkanBuffer* vulkan() const { return static_cast<::plume::VulkanBuffer*>(buffer.get()); }
+ };
+--- a/native/src/gpu/backend/rhi.h
++++ b/native/src/gpu/backend/rhi.h
+@@ -483,6 +483,8 @@ public:
+     // No-ops on coherent memory; call them anyway.
+     void Flush(u64 offset, u64 size) const;
+     void Invalidate(u64 offset, u64 size) const;
++    // (S7-07, 0105) Whether the buffer's memory is host-coherent: its Flush then has nothing to do and is not made. false for the Device heap.
++    bool Coherent() const;
+ 
+     Impl& impl() const { return *impl_; }
+ 
+--- a/native/tests/gpu_backend_core_test.cpp
++++ b/native/tests/gpu_backend_core_test.cpp
+@@ -28,6 +28,7 @@
+ #endif
+ 
+ #include "gpu/backend/core/impl.h"
++#include "mh4n/cpu_breakdown.h"
+ #include "gpu/backend/core/policy.h"
+ #include "gpu/backend/core/ring_alloc.h"
+ #include "gpu/backend/core/to_plume.h"
+@@ -2197,3 +2198,47 @@ TEST_CASE("loading/no_driver_gives_an_error_with_a_message_and_the_process_goes_
+     test::SkipCase("the subprocess check runs on Linux only (this case is registered as skipped elsewhere)");
+ #endif
+ }
++
++// ---- flushes of coherent memory (S7-07, 0105) ----------------------------------------------------------------------------------------
++
++TEST_CASE("buffer/a_flush_of_coherent_memory_is_not_made_and_is_counted_as_skipped") {
++    std::shared_ptr<Backend> backend = test::RequireBackend();
++    if (!backend) return;
++    std::shared_ptr<Buffer> upload = Make(*backend, 256, Heap::Upload, BufferUsage::Transfer);
++    std::shared_ptr<Buffer> device = Make(*backend, 256, Heap::Device, BufferUsage::Transfer);
++    // what Coherent says is what the memory type says
++    VkMemoryPropertyFlags flags = 0;
++    vmaGetAllocationMemoryProperties(backend->impl().device->allocator, upload->impl().vulkan()->allocation, &flags);
++    CHECK(upload->Coherent() == ((flags & VK_MEMORY_PROPERTY_HOST_COHERENT_BIT) != 0));
++    CHECK_FALSE(device->Coherent());  // (nothing to flush there either way: no host pointer)
++    namespace cb = mh4n::cpu_breakdown;
++    cb::DriverTally::Get().SetOn(true);
++    cb::DriverTally::Attach();
++    cb::DetailTally::Get().Take();
++    upload->Flush(0, 64);
++    upload->Flush(64, 64);
++    const cb::Detail d = cb::DetailTally::Get().Take();
++    cb::DriverTally::Detach();
++    cb::DriverTally::Get().SetOn(false);
++    const auto& flush = d.cmds[static_cast<size_t>(cb::Cmd::Flush)];
++    if (upload->Coherent()) {
++        CHECK(flush.issued == 0);
++        CHECK(flush.skipped == 2);
++    } else {
++        CHECK(flush.issued == 2);
++        CHECK(flush.skipped == 0);
++    }
++    // the data is where the GPU reads it either way
++    for (u32 i = 0; i < 64; ++i) {
++        reinterpret_cast<u32*>(upload->Mapped().data())[i] = 0xAB000000u + i;
++    }
++    upload->Flush(0, 256);
++    Recorder rec = backend->BeginRecording();
++    rec.CopyBuffer(*device, 0, *upload, 0, 256);
++    std::shared_ptr<Buffer> back = Make(*backend, 256, Heap::Readback, BufferUsage::Transfer);
++    rec.CopyBuffer(*back, 0, *device, 0, 256);
++    const TimelineValue v = backend->Submit(std::move(rec));
++    std::vector<u8> bytes(256);
++    REQUIRE(backend->ReadBuffer(*back, 0, bytes, v).ok());
++    CHECK(reinterpret_cast<const u32*>(bytes.data())[63] == 0xAB00003Fu);
++}

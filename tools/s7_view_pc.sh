@@ -59,6 +59,8 @@ if [ -z "${INSIDE:-}" ]; then
         -e MH4N_SUBMIT_AT_PASS="${MH4N_SUBMIT_AT_PASS:-}" -e MH4N_TEX_LOOKUP_MAP="${MH4N_TEX_LOOKUP_MAP:-}" \
         -e MH4N_GX_FAST="${MH4N_GX_FAST:-}" -e MH4N_INDEX_ONE_PASS="${MH4N_INDEX_ONE_PASS:-}" \
         -e MH4N_CPU_BREAKDOWN="${MH4N_CPU_BREAKDOWN:-}" -e MH4N_VS_MEMO="${MH4N_VS_MEMO:-}" \
+        -e MH4N_POLL_CACHE="${MH4N_POLL_CACHE:-}" -e MH4N_FLUSH_SKIP="${MH4N_FLUSH_SKIP:-}" \
+        -e MH4N_GPU_PASSES="${MH4N_GPU_PASSES:-}" -e MH4N_AA_QUALITY="${MH4N_AA_QUALITY:-}" \
         -e MH4U_SINGLE_SCREEN="${MH4U_SINGLE_SCREEN:-}" -e MH4N_ONESCREEN_TRACE="${MH4N_ONESCREEN_TRACE:-}" \
         -e MH4N_ONESCREEN_NO_CUT="${MH4N_ONESCREEN_NO_CUT:-}" -e MH4U_WIDESCREEN="${MH4U_WIDESCREEN:-}" \
         -e MH4U_WIDE_RENDER="${MH4U_WIDE_RENDER:-}" -e MH4U_HUD_EDGES="${MH4U_HUD_EDGES:-}" \
@@ -119,6 +121,13 @@ stage_run() {
     # config and the pipeline key built at every draw as before; check: both ways, compared); not asked for: not set inside (the defaults stand)
     [ -n "${MH4N_CPU_BREAKDOWN:-}" ] || unset MH4N_CPU_BREAKDOWN
     [ -n "${MH4N_VS_MEMO:-}" ] || unset MH4N_VS_MEMO
+    # S7-07 (0104, 0105, 0106, 0107): MH4N_POLL_CACHE=0 (the GPU's progress asked of the device at every place, as before), MH4N_FLUSH_SKIP=0 (the flush
+    # of coherent memory asked of the allocator as before), MH4N_GPU_PASSES=<transfers> (the GPU's time by pass, one line a window) and MH4N_AA_QUALITY
+    # (0: the light edge-AA preset; 1, 2, 3); not asked for: not set inside (the defaults stand)
+    [ -n "${MH4N_POLL_CACHE:-}" ] || unset MH4N_POLL_CACHE
+    [ -n "${MH4N_FLUSH_SKIP:-}" ] || unset MH4N_FLUSH_SKIP
+    [ -n "${MH4N_GPU_PASSES:-}" ] || unset MH4N_GPU_PASSES
+    [ -n "${MH4N_AA_QUALITY:-}" ] || unset MH4N_AA_QUALITY
     # S7-06a: the port's one-screen mode (4u-native's single_screen; MH4U_SINGLE_SCREEN=1|on|off) and its two debug switches
     # (MH4N_ONESCREEN_TRACE=1, MH4N_ONESCREEN_NO_CUT=1); not asked for: not set inside, so the port's own default (off) stands
     [ -n "${MH4U_SINGLE_SCREEN:-}" ] || unset MH4U_SINGLE_SCREEN

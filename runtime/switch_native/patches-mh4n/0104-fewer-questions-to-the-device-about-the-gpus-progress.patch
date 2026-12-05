@@ -1,0 +1,530 @@
+S7-07 / 0104 (new in this folder; applies after 0103): the renderer thread asks the device how far the GPU has got far less often. Each answer was a driver call (vkGetSemaphoreCounterValue, or a fence's status) and the renderer made ~26 a game frame at 2x (E167's "24 waits, 1.5 ms": the group named wait holds these polls; the blocking waits were 0-1 a window).
+What. (1) core/impl.h, core/submit.cpp: Backend::Impl keeps `completed_hint`, the highest value this backend has seen the GPU pass (every real query and every wait that returned raises it; it is a lower bound, never above the truth). CompletedHint(site) answers from it with no driver call (counted as `served` in the polls line). MH4N_POLL_CACHE=0 makes the hint the device's answer every time (the code of before; one line at start). (2) The askers that only need "has it passed?" for something they can do later use the hint first and ask the device only when it does not say yes and something would change: TakeCommandList (a free list; the device is asked only when none is free and some are in flight), BindingArena::Acquire (a free set, one query when none is free), Backend::Retire (an object listed instead of released; the list is drained at the drain points, and at 32 listed), DrainRetired (nothing listed: nothing asked; a frame's Begin drains with the hint only), MarkFrame's harvest of the frames' timestamps (the readers FrameGpuTimeNs/FrameGpuTimeTotalNs and TakeSectionTimes still ask for a fresh value), UploadToImage's staging release, and DrawComposer's kept binding sets (the hint first, then the device if none is free). Backend::CompletedValueHint() is the public form. Not changed: Ring::Map (it asks when the ring has no room, as before), the waits, the screens' ready checks (CompletedValue as before).
+Why. The polls were ~1 in 4 of the thread's "wait" calls and they sit on the path of every recording, binding set and retirement; nothing needs a fresh value there: the things they free are freed one look later at most.
+How to turn off. MH4N_POLL_CACHE=0.
+Verified (PC). Tests first, against stubs: tests/gpu_backend_sync_test.cpp, the new poll_cache cases failed against stubs that always asked, in four steps as they were added (3 cases and 6 assertions, then 1 and 4 for the public hint, 1 and 1 for the drain, 1 and 1 for the frame's Begin); 24 of 24 cases pass (430 assertions, both legs with and without timeline semaphores). The pictures cannot change (what is released or reused is the same objects at most one look later; no draw reads a value), shown by the gates. G2 (3x village, 2352 frames), per game frame, medians of 8 windows: device queries 26.1 -> 7.2 (served from the hint 18 more), the wait group's calls 26.1 -> 7.3; with MH4N_POLL_CACHE=0 26.2 again.
+NOT verified: the console (what 1.5 ms of E167's waits were: time of the 24 calls, or the one blocking wait a window; the polls line says it by place).
+Section 7: src/gpu/backend/{core/impl.h,core/submit.cpp,core/buffers.cpp,sync/submit.cpp,sync/impl.h,sync/timestamps.cpp,targets/bindings.cpp,targets/upload.cpp,rhi.h} and src/gpu/native/compose.cpp are 4u-native's (khorne-hub; derived from Azahar in places): this patch changes them (GPL-3.0-or-later with the additional terms of section 7, as the rest of those files). The tests are in khorne-hub's gpu_backend_sync_test.cpp. The tree built from this folder is a MODIFIED version of khorne-hub's material, under GPL-3.0-or-later with the additional terms of section 7 (ADDITIONAL-TERMS in this folder): it is not the official version and it is not made or endorsed by khorne-hub. Checklist: README.md.
+--- a/native/src/gpu/backend/core/impl.h
++++ b/native/src/gpu/backend/core/impl.h
+@@ -142,6 +142,20 @@ struct Backend::Impl : std::enable_shared_from_this<Backend::Impl> {
+ 
+     // (S7-07, 0103) `site` is who asked, for the breakdown's polls line
+     TimelineValue Completed(cpu_breakdown::Poll site = cpu_breakdown::Poll::Other);
++    // (S7-07, 0104) The highest value this backend has seen the GPU pass: every real query and every wait that returned raises it. It is never
++    // more than the truth, so it is a lower bound: a place that only needs "has the GPU passed this?" for something it can do later (an object
++    // to release, a set or a command list to reuse) asks the hint first and the device only when the hint does not say yes. MH4N_POLL_CACHE=0:
++    // the hint is the device's answer every time (the code of before).
++    TimelineValue CompletedHint(cpu_breakdown::Poll site);
++    void NoteCompleted(TimelineValue value) {
++        TimelineValue seen = completed_hint.load(std::memory_order_relaxed);
++        while (seen < value && !completed_hint.compare_exchange_weak(seen, value, std::memory_order_relaxed)) {
++        }
++    }
++    std::atomic<TimelineValue> completed_hint{0};
++    bool poll_cache = PollCacheOn();
++    static bool PollCacheOn();
++    TimelineValue QueryCompleted();
+     void WaitFor(TimelineValue value);
+ };
+ 
+--- a/native/src/gpu/backend/core/submit.cpp
++++ b/native/src/gpu/backend/core/submit.cpp
+@@ -86,9 +86,33 @@ void Backend::Impl::DeviceLost(const char* where, VkResult result) {
+ 
+ // ---- Completed value and waiting -----------------------------------------------------------------
+ 
++bool Backend::Impl::PollCacheOn() {
++    const char* v = std::getenv("MH4N_POLL_CACHE");
++    const bool on = v == nullptr || !(v[0] == '0' && v[1] == '\0');
++    static std::atomic<bool> said{false};
++    if (!on && !said.exchange(true)) {
++        MH4N_LOG(Info, "RHI", "rhi: MH4N_POLL_CACHE=0 (diagnostic): the GPU's progress is asked of the device at every place that needs it");
++    }
++    return on;
++}
++
++TimelineValue Backend::Impl::CompletedHint(cpu_breakdown::Poll site) {
++    if (!poll_cache) {
++        return Completed(site);
++    }
++    cpu_breakdown::NotePoll(site, true);
++    return completed_hint.load(std::memory_order_relaxed);
++}
++
+ TimelineValue Backend::Impl::Completed(cpu_breakdown::Poll site) {
+     MH4N_DRIVER(Wait);
+     cpu_breakdown::NotePoll(site, false);
++    const TimelineValue value = QueryCompleted();
++    NoteCompleted(value);
++    return value;
++}
++
++TimelineValue Backend::Impl::QueryCompleted() {
+     if (timeline != VK_NULL_HANDLE) {
+         u64 value = 0;
+         if (const VkResult r = vkGetSemaphoreCounterValue(device->vk, timeline, &value); r != VK_SUCCESS) {
+@@ -138,6 +162,9 @@ void Backend::Impl::WaitFor(TimelineValue value) {
+         const u64 wait_begin = cpu_breakdown::CountingHere() ? cpu_breakdown::SteadyNs() : 0;
+         const VkResult result = device_lost.load() ? VK_ERROR_DEVICE_LOST : vkWaitSemaphores(device->vk, &info, UINT64_MAX);
+         if (wait_begin != 0) NoteBlock(cpu_breakdown::SteadyNs() - wait_begin);  // (S7-07, 0103)
++        if (result == VK_SUCCESS) {
++            NoteCompleted(value);  // (S7-07, 0104)
++        }
+         if (result == VK_ERROR_DEVICE_LOST) {
+             DeviceLost("a wait", result);
+         } else if (result != VK_SUCCESS) {
+@@ -164,6 +191,9 @@ void Backend::Impl::WaitFor(TimelineValue value) {
+ TimelineValue Backend::CompletedValue() const {
+     return impl_->Completed(cpu_breakdown::Poll::Public);
+ }
++TimelineValue Backend::CompletedValueHint() const {
++    return impl_->CompletedHint(cpu_breakdown::Poll::Public);
++}
+ TimelineValue Backend::LastSubmittedValue() const {
+     return impl_->last_submitted.load();
+ }
+@@ -180,17 +210,26 @@ namespace core {
+ 
+ std::unique_ptr<::plume::RenderCommandList> TakeCommandList(Backend::Impl& backend) {
+     std::unique_ptr<::plume::RenderCommandList> list;
+-    const TimelineValue completed = backend.Completed(cpu_breakdown::Poll::Recorder);
+-    {
+-        std::lock_guard lock(backend.list_mutex);
+-        while (!backend.in_flight_lists.empty() && backend.in_flight_lists.front().value <= completed) {
+-            backend.free_lists.push_back(std::move(backend.in_flight_lists.front().list));
+-            backend.in_flight_lists.pop_front();
++    // (S7-07, 0104) with the value the backend has seen pass; the device is asked only when that gives no list and some are in flight
++    TimelineValue completed = backend.CompletedHint(cpu_breakdown::Poll::Recorder);
++    for (int attempt = 0; attempt < 2 && list == nullptr; ++attempt) {
++        bool in_flight = false;
++        {
++            std::lock_guard lock(backend.list_mutex);
++            while (!backend.in_flight_lists.empty() && backend.in_flight_lists.front().value <= completed) {
++                backend.free_lists.push_back(std::move(backend.in_flight_lists.front().list));
++                backend.in_flight_lists.pop_front();
++            }
++            if (!backend.free_lists.empty()) {
++                list = std::move(backend.free_lists.back());
++                backend.free_lists.pop_back();
++            }
++            in_flight = !backend.in_flight_lists.empty();
+         }
+-        if (!backend.free_lists.empty()) {
+-            list = std::move(backend.free_lists.back());
+-            backend.free_lists.pop_back();
++        if (list != nullptr || !in_flight || !backend.poll_cache) {
++            break;
+         }
++        completed = backend.Completed(cpu_breakdown::Poll::Recorder);
+     }
+     if (list == nullptr) {
+         list = backend.queue_owner->createCommandList();
+--- a/native/src/gpu/backend/rhi.h
++++ b/native/src/gpu/backend/rhi.h
+@@ -1087,6 +1087,9 @@ public:
+     void WaitIdle(TimelineValue value);
+     void WaitIdle();
+     TimelineValue CompletedValue() const;      // the highest value the GPU has passed
++    // (S7-07, 0104) The highest value this backend has SEEN the GPU pass: never above CompletedValue(), and no driver call. For what can wait
++    // for a later look (a set or a buffer to reuse, a staging buffer to release): ask CompletedValue() when this one does not say yes.
++    TimelineValue CompletedValueHint() const;
+     TimelineValue LastSubmittedValue() const;  // the highest value returned so far
+     // Reads `out.size()` bytes of `buffer` at `offset` into `out`, after waiting for `after` (and, for a
+     // buffer in the Device heap, through an internal copy). Does not need, and does not disturb, the
+--- a/native/src/gpu/backend/sync/impl.h
++++ b/native/src/gpu/backend/sync/impl.h
+@@ -62,9 +62,10 @@ SyncData& SyncState(Backend::Impl& backend);
+ namespace sync {
+ 
+ // Reads the frames whose End has passed and recycles the pools of the finished ones (frame_mutex held by the caller).
+-void HarvestFrames(Backend::Impl& backend, SyncData& data);
++void HarvestFrames(Backend::Impl& backend, SyncData& data, bool fresh = true);
+ // Releases the retired objects whose value has passed.
+-void DrainRetired(Backend::Impl& backend, cpu_breakdown::Poll site = cpu_breakdown::Poll::Submit);
++// (S7-07, 0104) `ask_device` false: only the value the backend has seen pass (a frame's Begin: what it does not release now is released at the next drain)
++void DrainRetired(Backend::Impl& backend, cpu_breakdown::Poll site = cpu_breakdown::Poll::Submit, bool ask_device = true);
+ 
+ }  // namespace sync
+ }  // namespace mh4n::gpu::rhi
+--- a/native/src/gpu/backend/sync/submit.cpp
++++ b/native/src/gpu/backend/sync/submit.cpp
+@@ -38,9 +38,21 @@ SyncData& SyncState(Backend::Impl& backend) {
+ 
+ namespace sync {
+ 
+-void DrainRetired(Backend::Impl& backend, cpu_breakdown::Poll site) {
++void DrainRetired(Backend::Impl& backend, cpu_breakdown::Poll site, bool ask_device) {
+     SyncData& data = SyncState(backend);
+-    const TimelineValue completed = backend.Completed(site);
++    // (S7-07, 0104) nothing listed: nothing to ask; else the value the backend has seen pass, and the device only when the lowest listed value is above it
++    TimelineValue lowest = 0;
++    {
++        std::lock_guard lock(data.retire_mutex);
++        if (data.retired.empty()) {
++            return;
++        }
++        lowest = std::min_element(data.retired.begin(), data.retired.end(), [](const Retired& a, const Retired& b) { return a.value < b.value; })->value;
++    }
++    TimelineValue completed = backend.CompletedHint(site);
++    if (lowest > completed && backend.poll_cache && ask_device) {
++        completed = backend.Completed(site);
++    }
+     std::vector<Retired> due;
+     {
+         std::lock_guard lock(data.retire_mutex);
+@@ -102,16 +114,23 @@ void Backend::Retire(std::shared_ptr<void> object, TimelineValue last_use) {
+         return;
+     }
+     Backend::Impl& backend = *impl_;
+-    if (last_use <= backend.Completed(cpu_breakdown::Poll::Retire)) {
++    // (S7-07, 0104) The value the backend has seen pass first. When that is not enough the object is listed, and the list is drained at the
++    // drain points (a submission with waits, a frame's Begin, DrainRetired) and, here, when it holds 32: asking the device at every Retire
++    // (twice: here and in the drain) was ~24 queries a frame of the renderer thread. Released a frame later at most; the same objects.
++    if (last_use <= backend.CompletedHint(cpu_breakdown::Poll::Retire)) {
+         object.reset();  // the GPU has passed it already: released here
+         return;
+     }
++    size_t listed = 0;
+     {
+         SyncData& data = SyncState(backend);
+         std::lock_guard lock(data.retire_mutex);
+         data.retired.push_back(Retired{last_use, std::move(object)});
++        listed = data.retired.size();
++    }
++    if (!backend.poll_cache || listed >= 32) {
++        sync::DrainRetired(backend, cpu_breakdown::Poll::Retire);
+     }
+-    sync::DrainRetired(backend, cpu_breakdown::Poll::Retire);
+ }
+ 
+ }  // namespace mh4n::gpu::rhi
+--- a/native/src/gpu/backend/sync/timestamps.cpp
++++ b/native/src/gpu/backend/sync/timestamps.cpp
+@@ -71,8 +71,11 @@ namespace sync {
+ 
+ void HarvestSpans(Backend::Impl& backend, SyncData& data);
+ 
+-void HarvestFrames(Backend::Impl& backend, SyncData& data) {
+-    const TimelineValue completed = backend.Completed(cpu_breakdown::Poll::Frame);
++// (S7-07, 0104) `fresh`: the device is asked; else the value the backend has seen pass (the frames that have passed since are read at the next
++// harvest: MarkFrame only recycles pools, and the readers of the frames' times ask for a fresh one)
++void HarvestFrames(Backend::Impl& backend, SyncData& data, bool fresh) {
++    const TimelineValue completed =
++        fresh ? backend.Completed(cpu_breakdown::Poll::Frame) : backend.CompletedHint(cpu_breakdown::Poll::Frame);
+     for (auto it = data.frames.begin(); it != data.frames.end();) {
+         FrameQuery& frame = *it;
+         bool done = false;
+@@ -84,7 +87,7 @@ void HarvestFrames(Backend::Impl& backend, SyncData& data) {
+             // dropped as done, and their queries stay unwritten (VK_NOT_READY). That was the first line of an Adreno 610's
+             // lost device (4u-native #47 on 0.1.9.2, the vivo Y21T of Discord on 1.0: "vkGetQueryPoolResults failed with
+             // error code 0x1", then vkQueueSubmit -4): what the GPU did is said so, not as plume's bare line.
+-            u64 written[2] = {};
++            u64 written[2] = {};  // (raw ticks)
+             const VkResult r = vkGetQueryPoolResults(backend.device->vk, static_cast<::plume::VulkanQueryPool*>(frame.pool.get())->vk,
+                                                      0, 2, sizeof written, written, sizeof(u64), VK_QUERY_RESULT_64_BIT);
+             if (r == VK_SUCCESS) {
+@@ -191,13 +194,13 @@ void Recorder::MarkFrame(FrameMark mark) {
+     Backend::Impl* backend = r.backend.get();
+     SyncData& data = SyncState(*backend);
+     if (mark == FrameMark::Begin) {
+-        sync::DrainRetired(*backend, cpu_breakdown::Poll::Frame);  // a frame boundary is a point where the GPU has usually passed something
++        sync::DrainRetired(*backend, cpu_breakdown::Poll::Frame, false);  // a frame boundary is a point where the GPU has usually passed something
+     }
+     std::lock_guard lock(data.frame_mutex);
+     if (!TimestampsUsable(*backend, data)) {
+         return;
+     }
+-    sync::HarvestFrames(*backend, data);
++    sync::HarvestFrames(*backend, data, false);
+ 
+     if (mark == FrameMark::Begin) {
+         if (r.in_pass) {
+--- a/native/src/gpu/backend/targets/bindings.cpp
++++ b/native/src/gpu/backend/targets/bindings.cpp
+@@ -296,9 +296,13 @@ Result<BindingSet*> BindingArena::Acquire(const BindingSetDesc& desc) {
+     if (recorder == nullptr) {
+         return Error{"BindingArena::Acquire: the calling thread has no open recorder to attach the set to"};
+     }
+-    const TimelineValue completed = backend.Completed(cpu_breakdown::Poll::Arena);
++    // (S7-07, 0104) the value the backend has seen pass; when no entry is free with it, the device is asked once and the entries looked at again
++    TimelineValue completed = backend.CompletedHint(cpu_breakdown::Poll::Arena);
++    bool refreshed = !backend.poll_cache;
+     ArenaEntry* chosen = nullptr;
+-    {
++    for (;;) {
++        bool ask_device = false;
++        {
+         std::lock_guard lock(state.mutex);
+         ArenaList* found = nullptr;
+         for (const auto& [d, l] : state.by_desc) {
+@@ -323,7 +327,9 @@ Result<BindingSet*> BindingArena::Acquire(const BindingSetDesc& desc) {
+                 break;
+             }
+         }
+-        if (chosen == nullptr) {
++        if (chosen == nullptr && !refreshed && !list.empty()) {
++            ask_device = true;
++        } else if (chosen == nullptr) {
+             Result<std::shared_ptr<BindingSet>> made = core::MakeBindingSet(backend.shared_from_this(), desc, false);
+             if (!made.ok()) return Error{made.error()};
+             auto entry = std::make_unique<ArenaEntry>();
+@@ -338,8 +344,17 @@ Result<BindingSet*> BindingArena::Acquire(const BindingSetDesc& desc) {
+             chosen = entry.get();
+             list.push_back(std::move(entry));
+         }
+-        chosen->pending = true;
+-        chosen->stamped = false;
++        if (!ask_device) {
++            chosen->pending = true;
++            chosen->stamped = false;
++        }
++        }
++        if (ask_device) {
++            refreshed = true;
++            completed = backend.Completed(cpu_breakdown::Poll::Arena);
++            continue;
++        }
++        break;
+     }
+     recorder->on_submit.push_back([weak = std::weak_ptr<ArenaState>(impl_->state), chosen](TimelineValue value) {
+         if (std::shared_ptr<ArenaState> state = weak.lock()) {
+--- a/native/src/gpu/backend/targets/upload.cpp
++++ b/native/src/gpu/backend/targets/upload.cpp
+@@ -17,7 +17,7 @@ Result<void> UploadToImage(Backend& backend, Recorder& recorder, Image& image, c
+     TargetsData& targets = Data(backend.impl());
+     {
+         // Staging buffers of earlier submissions whose value has passed are released here.
+-        const TimelineValue completed = backend.CompletedValue();
++        const TimelineValue completed = backend.CompletedValueHint();  // (S7-07, 0104: released a little later, never earlier)
+         std::lock_guard lock(targets.staging_mutex);
+         std::erase_if(targets.staging_pending, [&](const auto& entry) { return entry.first <= completed; });
+     }
+--- a/native/src/gpu/native/compose.cpp
++++ b/native/src/gpu/native/compose.cpp
+@@ -152,14 +152,20 @@ struct DrawComposer::Impl {
+         } else {
+             if (kept1.size() >= kKeptSets) EvictKept();
+             std::shared_ptr<rhi::BindingSet> set;
+-            const rhi::TimelineValue completed = backend->CompletedValue();
+-            for (size_t i = 0; i < kept_free.size(); ++i) {
+-                if (kept_free[i].first <= completed) {
+-                    set = std::move(kept_free[i].second);
+-                    kept_free[i] = std::move(kept_free.back());
+-                    kept_free.pop_back();
+-                    break;
++            // (S7-07, 0104) a free set whose value the backend has seen pass; the device is asked only when there is none and some wait
++            const auto take_free = [&](rhi::TimelineValue completed) {
++                for (size_t i = 0; i < kept_free.size(); ++i) {
++                    if (kept_free[i].first <= completed) {
++                        set = std::move(kept_free[i].second);
++                        kept_free[i] = std::move(kept_free.back());
++                        kept_free.pop_back();
++                        return;
++                    }
+                 }
++            };
++            take_free(backend->CompletedValueHint());
++            if (set == nullptr && !kept_free.empty()) {
++                take_free(backend->CompletedValue());
+             }
+             if (set == nullptr) {
+                 rhi::Result<std::shared_ptr<rhi::BindingSet>> made =
+--- a/native/tests/gpu_backend_sync_test.cpp
++++ b/native/tests/gpu_backend_sync_test.cpp
+@@ -1025,3 +1025,195 @@ TEST_CASE("timestamps/every_frame_read_gives_the_tick_rate_a_sample_and_a_short_
+     CHECK(check.used_ns == doctest::Approx(backend->Caps().timestamp_period));
+     CHECK(check.driver_ns == doctest::Approx(backend->impl().limits.timestampPeriod));
+ }
++
++// ---- the polls of the GPU's progress (S7-07, 0104) -----------------------------------------------------------------------------------
++
++namespace {
++
++namespace cb = mh4n::cpu_breakdown;
++
++// Counts the polls the calling thread makes (the breakdown's tally, attached to this thread) while it lives.
++struct PollCount {
++    PollCount() {
++        cb::DriverTally::Get().SetOn(true);
++        cb::DriverTally::Attach();
++        cb::DetailTally::Get().Take();
++    }
++    ~PollCount() {
++        cb::DriverTally::Detach();
++        cb::DriverTally::Get().SetOn(false);
++    }
++    cb::Detail Take() { return cb::DetailTally::Get().Take(); }
++    static u64 Queries(const cb::Detail& d) {
++        u64 n = 0;
++        for (const cb::PollTotals& p : d.polls) n += p.queries;
++        return n;
++    }
++    static u64 Served(const cb::Detail& d) {
++        u64 n = 0;
++        for (const cb::PollTotals& p : d.polls) n += p.served;
++        return n;
++    }
++};
++
++}  // namespace
++
++TEST_CASE("poll_cache/an_object_retired_for_a_value_the_backend_saw_pass_is_released_without_asking_the_device") {
++    for (const bool masked : kLegs) {
++        std::shared_ptr<Backend> backend = LegBackend(masked);
++        if (!backend) return;
++        Recorder rec = backend->BeginRecording();
++        const TimelineValue v = backend->Submit(std::move(rec));
++        backend->WaitIdle(v);  // the backend has seen v pass
++        PollCount counts;
++        std::atomic<bool> gone{false};
++        backend->Retire(std::make_shared<Probe>(&gone), v);
++        CHECK(gone.load());  // released at once, as before
++        const cb::Detail d = counts.Take();
++        CHECK(PollCount::Queries(d) == 0);
++        CHECK(PollCount::Served(d) >= 1);
++        CHECK(sync::RetiredCount(*backend) == 0);
++    }
++}
++
++TEST_CASE("poll_cache/a_value_the_device_passed_unseen_is_found_by_the_next_drain_not_by_the_retire") {
++    std::shared_ptr<Backend> backend = MakeBackend();
++    if (!backend) return;
++    if (backend->impl().timeline == VK_NULL_HANDLE) return;
++    Recorder rec = backend->BeginRecording();
++    const TimelineValue v = backend->Submit(std::move(rec));
++    // the GPU passes v, and the backend is not told: it waits on the semaphore itself
++    VkSemaphoreWaitInfo info = {};
++    info.sType = VK_STRUCTURE_TYPE_SEMAPHORE_WAIT_INFO;
++    info.semaphoreCount = 1;
++    info.pSemaphores = &backend->impl().timeline;
++    TimelineValue value = v;
++    info.pValues = &value;
++    REQUIRE(vkWaitSemaphores(Handles(*backend).device, &info, UINT64_MAX) == VK_SUCCESS);
++    std::atomic<bool> gone{false};
++    backend->Retire(std::make_shared<Probe>(&gone), v);
++    // (it may be released at once or not, by what the backend knew: but never lost)
++    sync::DrainRetired(*backend);
++    CHECK(gone.load());
++    CHECK(sync::RetiredCount(*backend) == 0);
++}
++
++TEST_CASE("poll_cache/a_binding_set_is_reused_after_the_gpu_passed_it_with_no_query_and_never_before") {
++    std::shared_ptr<Backend> backend = MakeBackend();
++    if (!backend) return;
++    const std::shared_ptr<Sampler> sampler = NearestSampler(*backend);
++    const std::shared_ptr<Image> texture = MakeImage(*backend, Format::Rgba8Unorm, 4, 4);
++    BindingArena arena(backend);
++    Gate gate(*backend);
++    // a set is in use by a submission the gate holds: the next acquisition must be another set
++    Recorder first = backend->BeginRecording();
++    gate.Close(first);
++    BindingSet* held = SampleSet(arena, *texture, *sampler);
++    const TimelineValue v = backend->Submit(std::move(first));
++    REQUIRE(backend->CompletedValue() < v);
++    Recorder second = backend->BeginRecording();
++    BindingSet* other = SampleSet(arena, *texture, *sampler);
++    CHECK(other != held);
++    backend->Submit(std::move(second));
++    gate.Open();
++    backend->WaitIdle();  // the backend has seen both pass
++    PollCount counts;
++    Recorder third = backend->BeginRecording();
++    BindingSet* again = SampleSet(arena, *texture, *sampler);
++    CHECK((again == held || again == other));  // one of the two sets, not a third
++    const cb::Detail d = counts.Take();
++    CHECK(PollCount::Queries(d) == 0);
++    backend->WaitIdle(backend->Submit(std::move(third)));
++}
++
++TEST_CASE("poll_cache/a_command_list_comes_back_with_no_query_once_the_backend_saw_it_pass") {
++    std::shared_ptr<Backend> backend = MakeBackend();
++    if (!backend) return;
++    backend->WaitIdle(backend->Submit(backend->BeginRecording()));
++    PollCount counts;
++    Recorder again = backend->BeginRecording();
++    CHECK(PollCount::Queries(counts.Take()) == 0);
++    backend->WaitIdle(backend->Submit(std::move(again)));
++}
++
++TEST_CASE("poll_cache/MH4N_POLL_CACHE_0_asks_the_device_every_time_as_before") {
++    setenv("MH4N_POLL_CACHE", "0", 1);
++    std::shared_ptr<Backend> backend = MakeBackend();
++    unsetenv("MH4N_POLL_CACHE");
++    if (!backend) return;
++    const TimelineValue v = backend->Submit(backend->BeginRecording());
++    backend->WaitIdle(v);
++    PollCount counts;
++    std::atomic<bool> gone{false};
++    backend->Retire(std::make_shared<Probe>(&gone), v);
++    CHECK(gone.load());
++    const cb::Detail d = counts.Take();
++    CHECK(PollCount::Queries(d) >= 1);
++    CHECK(PollCount::Served(d) == 0);
++}
++
++TEST_CASE("poll_cache/the_public_hint_never_exceeds_the_device_and_catches_up_with_every_wait_and_every_query") {
++    for (const bool masked : kLegs) {
++        std::shared_ptr<Backend> backend = LegBackend(masked);
++        if (!backend) return;
++        CHECK(backend->CompletedValueHint() == 0);
++        Gate gate(*backend);
++        Recorder rec = backend->BeginRecording();
++        gate.Close(rec);
++        const TimelineValue v = backend->Submit(std::move(rec));
++        CHECK(backend->CompletedValueHint() < v);
++        gate.Open();
++        backend->WaitIdle(v);
++        CHECK(backend->CompletedValueHint() >= v);
++        CHECK(backend->CompletedValueHint() <= backend->CompletedValue());
++        const TimelineValue w = backend->Submit(backend->BeginRecording());
++        const TimelineValue seen = backend->CompletedValueHint();
++        CHECK(seen <= w);
++        while (backend->CompletedValue() < w) std::this_thread::sleep_for(1ms);  // (the query raises the hint)
++        CHECK(backend->CompletedValueHint() >= w);
++    }
++}
++
++TEST_CASE("poll_cache/a_drain_with_nothing_listed_or_nothing_due_by_the_hint_asks_the_device_only_when_it_could_matter") {
++    std::shared_ptr<Backend> backend = MakeBackend();
++    if (!backend) return;
++    Gate gate(*backend);
++    PollCount counts;
++    sync::DrainRetired(*backend);  // nothing listed: nothing to ask
++    CHECK(PollCount::Queries(counts.Take()) == 0);
++    Recorder rec = backend->BeginRecording();
++    gate.Close(rec);
++    const TimelineValue v = backend->Submit(std::move(rec));
++    std::atomic<bool> gone{false};
++    backend->Retire(std::make_shared<Probe>(&gone), v);  // listed: the hint says the GPU has not passed v
++    counts.Take();
++    sync::DrainRetired(*backend);  // something is listed above the hint: the device is asked, and it says no
++    CHECK(PollCount::Queries(counts.Take()) == 1);
++    CHECK_FALSE(gone.load());
++    gate.Open();
++    backend->WaitIdle(v);
++    sync::DrainRetired(*backend);
++    CHECK(gone.load());
++}
++
++TEST_CASE("poll_cache/a_frames_begin_drains_with_the_hint_and_does_not_ask_the_device") {
++    std::shared_ptr<Backend> backend = MakeBackend();
++    if (!backend) return;
++    Gate gate(*backend);
++    Recorder held = backend->BeginRecording();
++    gate.Close(held);
++    const TimelineValue v = backend->Submit(std::move(held));
++    std::atomic<bool> gone{false};
++    backend->Retire(std::make_shared<Probe>(&gone), v);  // listed above the hint
++    PollCount counts;
++    Recorder rec = backend->BeginRecording();
++    counts.Take();
++    rec.MarkFrame(FrameMark::Begin);
++    CHECK(PollCount::Queries(counts.Take()) == 0);
++    CHECK_FALSE(gone.load());
++    rec.MarkFrame(FrameMark::End);
++    gate.Open();
++    backend->WaitIdle(backend->Submit(std::move(rec)));
++    sync::DrainRetired(*backend);
++    CHECK(gone.load());
++}

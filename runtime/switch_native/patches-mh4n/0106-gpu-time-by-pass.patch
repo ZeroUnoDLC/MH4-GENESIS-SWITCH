@@ -1,0 +1,540 @@
+S7-07 / 0106 (new in this folder; applies after 0105): the GPU's time by pass, measurable on the console. Off unless MH4N_GPU_PASSES=<transfers> is set.
+What. (1) mh4n/gpu_passes.h (ours, pure): the sections (other, upright, aa, fsr, snapshot, present), SplitFrame (a frame's converted time shared out by the raw ticks between its marks; the sections add up to the frame) and the line "gpu passes: vblanks=N frames=F total_ms=T other_ms=.. upright_ms=.. aa_ms=.. fsr_ms=.. snapshot_ms=.. present_ms=..". (2) gpu/backend: Recorder::MarkSection(section) writes a timestamp into a pool of the frame's own (up to 32 marks) between the frame's marks; Backend::SetSectionTimes(true) turns it on; Backend::TakeSectionTimes() returns the sums of the frames read since the last call. Nothing is written with the times off. (3) gpu/native/native_gpu.cpp: the screen transfer marks upright (the scene's picture copied upright), aa (the edge AA pass), fsr (EASU and RCAS), present (the hand-over and the copy for the host) and snapshot (the guest-memory snapshot blit); everything before the first mark is `other` (the scene's draws). A line every N screen transfers (the top and the touch screen each count). At start: "GPU passes: MH4N_GPU_PASSES=N, ...".
+Why. E167: 31.8 ms of GPU a frame at 3x and no way to say where; edge AA was ~4-6 ms in E151 by A/B. This says which pass costs what, in one run.
+How to turn off. Off by default.
+Verified (PC). Tests first: gpu_passes_test 0 of 5 cases passed against stubs (21 of 31 assertions failed), 5 of 5 pass (31 assertions: the switch, the split adds up and follows the marks, marks out of order or past the end, the window's line); gpu_backend_sync_test: the two sections cases failed against stubs (7 assertions), 24 of 24 pass (the sections add up to the frame's time, off by default counts nothing, no marks is all other). lavapipe cannot time a GPU, but the pass shares run: G2 at 3x with MH4N_GPU_PASSES=120 prints the line every window with the five sections filled.
+NOT verified: the console (the real shares; the tick factor of the console's timestamps (1.6276) is applied by the frame's own conversion, which is what is shared out).
+Section 7: src/gpu/backend/{rhi.h,sync/impl.h,sync/timestamps.cpp} and src/gpu/native/native_gpu.cpp are 4u-native's (khorne-hub; derived from Azahar in places): this patch changes them (GPL-3.0-or-later with the additional terms of section 7, as the rest of those files). mh4n/gpu_passes.h and tests/gpu_passes_test.cpp are new and ours; tests/gpu_backend_sync_test.cpp is khorne-hub's. The tree built from this folder is a MODIFIED version of khorne-hub's material, under GPL-3.0-or-later with the additional terms of section 7 (ADDITIONAL-TERMS in this folder): it is not the official version and it is not made or endorsed by khorne-hub. Checklist: README.md.
+--- /dev/null
++++ b/native/include/mh4n/gpu_passes.h
+@@ -0,0 +1,130 @@
++// (MH4 Genesis S7-07, 0106) The GPU's time by pass, off unless MH4N_GPU_PASSES=<VBlanks> is set.
++//
++// The renderer's frame has two GPU timestamps (the first recording after the last screen, and the screen's transfer: rhi.h MarkFrame), so the
++// GPU time of a frame was one number. Where the renderer builds a screen's picture it now also writes a timestamp each time the kind of work
++// changes (Recorder::MarkSection), and the time between two marks belongs to the section the first one names: the scene's draws and
++// everything not named (other), the upright copy of the screen's picture (upright), the edge anti-aliasing (aa), FSR 1's two passes (fsr),
++// the snapshot the guest's memory is written back from (snapshot) and the copies that hand the picture over (present). Every N top and bottom
++// VBlanks one line sums the window:
++//   gpu passes: vblanks=N frames=F total_ms=T other_ms=.. upright_ms=.. aa_ms=.. fsr_ms=.. snapshot_ms=.. present_ms=..
++// `frames` are the screens' frames read in the window (the top screen's and the touch screen's each count), and the times are sums: the
++// sections add up to the total. The ticks are the raw ones; the frame's converted time (the one the frame mark gives, with the clock's
++// correction) is what is shared out in proportion, so that the correction of the console's timestamps applies here as well.
++//
++// This file is pure: tests/gpu_passes_test.cpp drives it with synthetic ticks.
++#pragma once
++
++#include <algorithm>
++#include <array>
++#include <cstdlib>
++#include <string>
++
++#include <fmt/format.h>
++
++#include "mh4n/types.h"
++
++namespace mh4n::gpu_passes {
++
++enum class Section : u32 { Other, Upright, Aa, Fsr, Snapshot, Present, Count };
++inline constexpr size_t kSections = static_cast<size_t>(Section::Count);
++inline constexpr size_t kMaxMarks = 32;  // marks of one frame; the ones after are not written
++
++inline const char* SectionName(Section section) {
++    switch (section) {
++    case Section::Other: return "other";
++    case Section::Upright: return "upright";
++    case Section::Aa: return "aa";
++    case Section::Fsr: return "fsr";
++    case Section::Snapshot: return "snapshot";
++    case Section::Present: return "present";
++    default: return "?";
++    }
++}
++
++// MH4N_GPU_PASSES=<VBlanks>: the window (0 or anything that is not a positive number: off)
++inline u32 ParseWindow(const char* text) {
++    if (text == nullptr || *text == '\0') {
++        return 0;
++    }
++    char* end = nullptr;
++    const long long value = std::strtoll(text, &end, 10);
++    if (end == text || *end != '\0' || value <= 0 || value > 100000) {
++        return 0;
++    }
++    return static_cast<u32>(value);
++}
++inline u32 WindowVBlanks() {
++    static const u32 window = ParseWindow(std::getenv("MH4N_GPU_PASSES"));
++    return window;
++}
++inline bool Enabled() {
++    return WindowVBlanks() != 0;
++}
++
++struct Mark {
++    u32 section;  // a Section; anything else counts as Other
++    u64 tick;     // raw
++};
++
++// One frame: the raw ticks of its two marks, its converted time and the marks between them in the order they were written. The time from
++// each mark to the next (the last to the end) is the mark's section's; the time before the first mark is Other's. A tick outside
++// [previous tick, end] is taken as the nearest one (a mark can not give time back). The share is the frame's time in proportion to the ticks;
++// what rounding leaves goes to Other, so the sections add up to `frame_ns`. A frame whose end is not after its begin has nothing.
++inline std::array<u64, kSections> SplitFrame(u64 begin_tick, u64 end_tick, u64 frame_ns, const Mark* marks, size_t count) {
++    std::array<u64, kSections> out{};
++    if (end_tick <= begin_tick || frame_ns == 0) {
++        return out;
++    }
++    std::array<u64, kSections> ticks{};
++    u64 at = begin_tick;
++    size_t current = static_cast<size_t>(Section::Other);
++    for (size_t i = 0; i < count; ++i) {
++        const u64 tick = std::clamp(marks[i].tick, at, end_tick);
++        ticks[current] += tick - at;
++        at = tick;
++        current = marks[i].section < kSections ? marks[i].section : static_cast<size_t>(Section::Other);
++    }
++    ticks[current] += end_tick - at;
++    const u64 total_ticks = end_tick - begin_tick;
++    u64 given = 0;
++    for (size_t s = 0; s < kSections; ++s) {
++        out[s] = static_cast<u64>(static_cast<unsigned __int128>(ticks[s]) * frame_ns / total_ticks);
++        given += out[s];
++    }
++    out[static_cast<size_t>(Section::Other)] += frame_ns - given;
++    return out;
++}
++
++struct Window {
++    u64 frames = 0, total_ns = 0;
++    std::array<u64, kSections> ns{};
++};
++
++class Totals {
++public:
++    void Add(const std::array<u64, kSections>& split, u64 frame_ns) {
++        ++window_.frames;
++        window_.total_ns += frame_ns;
++        for (size_t s = 0; s < kSections; ++s) {
++            window_.ns[s] += split[s];
++        }
++    }
++    Window Take() {
++        const Window out = window_;
++        window_ = Window{};
++        return out;
++    }
++
++private:
++    Window window_;
++};
++
++inline std::string FormatLine(const Window& w, u32 vblanks) {
++    std::string line = fmt::format("gpu passes: vblanks={} frames={} total_ms={:.2f}", vblanks, w.frames, static_cast<double>(w.total_ns) / 1e6);
++    for (size_t s = 0; s < kSections; ++s) {
++        line += fmt::format(" {}_ms={:.2f}", SectionName(static_cast<Section>(s)), static_cast<double>(w.ns[s]) / 1e6);
++    }
++    return line;
++}
++
++}  // namespace mh4n::gpu_passes
+--- a/native/src/gpu/backend/rhi.h
++++ b/native/src/gpu/backend/rhi.h
+@@ -23,6 +23,7 @@
+ // submission that used it (Backend::Retire hands that job to the backend).
+ #pragma once
+ 
++#include "mh4n/gpu_passes.h"
+ #include <atomic>
+ 
+ #include <array>
+@@ -1026,6 +1027,10 @@ public:
+     // ---- readback and timing (N2-28) ----
+     // Writes one of the two timestamps of the frame; Backend::FrameGpuTimeNs() is their difference.
+     void MarkFrame(FrameMark mark);
++    // (S7-07, 0106) With Backend::SetSectionTimes(true): from here to the next MarkSection (or the frame's End) the frame's GPU time belongs to
++    // `section` (a number of the caller's: mh4n/gpu_passes.h names the renderer's). Written outside a pass, between the frame's marks; nothing
++    // without a frame open or with the times off. The sums come out of Backend::TakeSectionTimes().
++    void MarkSection(u32 section);
+ 
+     // The thread that began this recorder.
+     std::thread::id Thread() const;
+@@ -1133,6 +1138,10 @@ public:
+     Result<std::vector<u8>> ReadImage(const Image& image, u32 x, u32 y, u32 width, u32 height);
+     // The GPU time between the two MarkFrame marks of the last frame whose submission has passed.
+     u64 FrameGpuTimeNs() const;
++    // (S7-07, 0106) The time by section of every frame read since the last call (a frame is read once its End submission has passed), summed;
++    // the sections add up to the frames' time. Nothing, and no mark is written, unless SetSectionTimes(true) was called before the frame began.
++    void SetSectionTimes(bool on);
++    gpu_passes::Window TakeSectionTimes();
+     // The sum of that time over every frame whose submission has passed so far (it does not wait for the GPU).
+     u64 FrameGpuTimeTotalNs() const;
+     // The device memory the allocator holds, over every heap: its blocks (what the driver gave it) and the
+--- a/native/src/gpu/backend/sync/impl.h
++++ b/native/src/gpu/backend/sync/impl.h
+@@ -30,6 +30,10 @@ struct FrameQuery {
+     u64 recorded_ns = 0;            // the CPU's time when the Begin was recorded (S7-05: tick_rate.h)
+     u64 begin_submit_ns = 0;        // when the call that submitted the Begin's work began (0067; pacing trace only, 0 otherwise)
+     u64 end_submit_ns = 0;          // ... and the End's
++    // (S7-07, 0106) the sections' timestamps: a pool of its own (plume reads a pool whole, and these are written only as far as `marks`),
++    // and the section each mark names, in the order they were written
++    std::unique_ptr<::plume::RenderQueryPool> section_pool;
++    std::vector<u32> marks;
+ };
+ 
+ struct SyncData {
+@@ -52,6 +56,10 @@ struct SyncData {
+     u64 last_begin_ns = 0;
+     u64 last_end_ns = 0;
+     u64 total_ns = 0;  // the GPU time of every frame read so far (Backend::FrameGpuTimeTotalNs)
++    // (S7-07, 0106) the time by section (Recorder::MarkSection), when asked for
++    bool sections_on = false;
++    gpu_passes::Totals section_totals;
++    std::vector<std::unique_ptr<::plume::RenderQueryPool>> spare_section_pools;
+     sync::TickRate tick_rate;  // made with the queue's timestampValidBits when the timestamps are checked (S7-05)
+     sync::GpuClock gpu_clock;  // the same ticks on the CPU's clock, for the pacing trace only (S7-05, 0067)
+     bool gpu_clock_logged = false;  // the line "GPU timeline: ..." of the first frames
+--- a/native/src/gpu/backend/sync/timestamps.cpp
++++ b/native/src/gpu/backend/sync/timestamps.cpp
+@@ -113,6 +113,22 @@ void HarvestFrames(Backend::Impl& backend, SyncData& data, bool fresh) {
+                 data.last_begin_ns = ticks[0];
+                 data.last_end_ns = ticks[1];
+                 data.total_ns += ticks[1] > ticks[0] ? ticks[1] - ticks[0] : 0;
++                if (data.sections_on) {
++                    // (S7-07, 0106) the frame's converted time shared out by the raw ticks of its marks
++                    std::array<gpu_passes::Mark, gpu_passes::kMaxMarks> marks{};
++                    std::array<u64, gpu_passes::kMaxMarks> raw{};
++                    size_t n = std::min(frame.marks.size(), marks.size());
++                    if (n > 0 && frame.section_pool != nullptr &&
++                        vkGetQueryPoolResults(backend.device->vk, static_cast<::plume::VulkanQueryPool*>(frame.section_pool.get())->vk, 0,
++                                              static_cast<uint32_t>(n), sizeof(u64) * n, raw.data(), sizeof(u64), VK_QUERY_RESULT_64_BIT) != VK_SUCCESS) {
++                        n = 0;  // (not written: the frame counts as all Other)
++                    }
++                    for (size_t i = 0; i < n; ++i) {
++                        marks[i] = gpu_passes::Mark{frame.marks[i], raw[i]};
++                    }
++                    const u64 frame_ns = ticks[1] > ticks[0] ? ticks[1] - ticks[0] : 0;
++                    data.section_totals.Add(gpu_passes::SplitFrame(written[0], written[1], frame_ns, marks.data(), n), frame_ns);
++                }
+             } else if (++data.unrun_frames <= 3) {
+                 MH4N_LOG(Error, "RHI",
+                          "rhi: a frame's GPU work never ran though its submission {} passed (its timestamps: {}): the GPU "
+@@ -128,6 +144,9 @@ void HarvestFrames(Backend::Impl& backend, SyncData& data, bool fresh) {
+             if (data.spare_pools.size() < kSparePools) {
+                 data.spare_pools.push_back(std::move(frame.pool));
+             }
++            if (frame.section_pool != nullptr && data.spare_section_pools.size() < kSparePools) {
++                data.spare_section_pools.push_back(std::move(frame.section_pool));
++            }
+             it = data.frames.erase(it);
+         } else {
+             ++it;
+@@ -226,6 +245,19 @@ void Recorder::MarkFrame(FrameMark mark) {
+         frame.recorded_ns = CpuNs();  // (before the mark is recorded: the GPU writes it later)
+         r.list->resetQueryPool(frame.pool.get(), 0, 2);
+         r.list->writeTimestamp(frame.pool.get(), 0);
++        if (data.sections_on) {  // (S7-07, 0106)
++            if (!data.spare_section_pools.empty()) {
++                frame.section_pool = std::move(data.spare_section_pools.back());
++                data.spare_section_pools.pop_back();
++            } else {
++                frame.section_pool = backend->device_owner->createQueryPool(static_cast<uint32_t>(gpu_passes::kMaxMarks));
++            }
++            if (frame.section_pool != nullptr && static_cast<::plume::VulkanQueryPool*>(frame.section_pool.get())->vk != VK_NULL_HANDLE) {
++                r.list->resetQueryPool(frame.section_pool.get(), 0, static_cast<uint32_t>(gpu_passes::kMaxMarks));
++            } else {
++                frame.section_pool.reset();
++            }
++        }
+         const u64 id = frame.id;
+         data.current_frame = id;
+         data.frames.push_back(std::move(frame));
+@@ -275,6 +307,38 @@ void Recorder::MarkFrame(FrameMark mark) {
+     });
+ }
+ 
++// (S7-07, 0106) a timestamp where the kind of GPU work changes: the time up to the next one is `section`'s
++void Recorder::MarkSection(u32 section) {
++    Recorder::Impl& r = *impl_;
++    SyncData& data = SyncState(*r.backend);
++    std::lock_guard lock(data.frame_mutex);
++    if (!data.sections_on) {
++        return;
++    }
++    FrameQuery* frame = Find(data, data.current_frame);
++    if (frame == nullptr || frame->section_pool == nullptr || frame->marks.size() >= gpu_passes::kMaxMarks) {
++        return;
++    }
++    r.list->writeTimestamp(frame->section_pool.get(), static_cast<uint32_t>(frame->marks.size()));
++    frame->marks.push_back(section);
++}
++
++void Backend::SetSectionTimes(bool on) {
++    SyncData& data = SyncState(*impl_);
++    std::lock_guard lock(data.frame_mutex);
++    data.sections_on = on;
++}
++
++gpu_passes::Window Backend::TakeSectionTimes() {
++    Backend::Impl& backend = *impl_;
++    SyncData& data = SyncState(backend);
++    std::lock_guard lock(data.frame_mutex);
++    if (TimestampsUsable(backend, data)) {
++        sync::HarvestFrames(backend, data);
++    }
++    return data.section_totals.Take();
++}
++
+ u64 Backend::FrameGpuTimeTotalNs() const {
+     Backend::Impl& backend = *impl_;
+     SyncData& data = SyncState(backend);
+--- a/native/src/gpu/native/native_gpu.cpp
++++ b/native/src/gpu/native/native_gpu.cpp
+@@ -51,6 +51,7 @@
+ #include "gpu/cpuvertex/cpu_vertex.h"
+ #include "mh4n/ab_switches.h"
+ #include "mh4n/cpu_breakdown.h"
++#include "mh4n/gpu_passes.h"
+ #include "gpu/cpuvertex/primitive_assembly.h"
+ #include "gpu/cpuvertex/shader_interpreter.h"
+ #include "gpu/cpuvertex/triangle_batch.h"
+@@ -2369,6 +2370,12 @@ private:
+             if (game_mips_ && !game_mips_blit_) {
+                 MH4N_LOG(Info, kLog, "Game textures: the device cannot blit RGBA8 with a linear filter, the game's images have level 0 alone (no mipmaps)");
+             }
++            // (S7-07, 0106) MH4N_GPU_PASSES=<n>: the GPU's time by pass, one line every n screen transfers (gpu_passes.h)
++            if (gpu_passes::Enabled()) {
++                backend_->SetSectionTimes(true);
++                MH4N_LOG(Info, kLog, "GPU passes: MH4N_GPU_PASSES={}, one line every {} screen transfers with the GPU's time of the scene, the upright copy, the edge AA, FSR, the snapshot and the hand-over copies",
++                         gpu_passes::WindowVBlanks(), gpu_passes::WindowVBlanks());
++            }
+             // Edge anti-aliasing of the top screen's picture (S7-06o, 0093; edge_aa.h): one fragment pass, FXAA's way, from the picture the
+             // renderer draws upright into the image the display publishes; on unless MH4N_AA=0 (exactly). A fixed built-in pipeline made with
+             // the screens' own (EnsureScreenPipeline): not a game pipeline, so no key and no stored shader of the game's changes.
+@@ -4740,6 +4747,15 @@ private:
+         }).detach();
+     }
+ 
++    // (S7-07, 0106) every MH4N_GPU_PASSES screen transfers: the GPU's time by pass of the frames read since the last line
++    void PassesLine() {
++        if (!gpu_passes::Enabled() || ++passes_transfers_ < gpu_passes::WindowVBlanks()) {
++            return;
++        }
++        passes_transfers_ = 0;
++        MH4N_LOG(Info, kLog, "{}", gpu_passes::FormatLine(backend_->TakeSectionTimes(), gpu_passes::WindowVBlanks()));
++    }
++
+     void PaceGpu(u64 ready) {
+         texture_spent_us_ = 0;  // (a screen's frame ends here: the texture budget starts again)
+         ReserveTextureMemory();
+@@ -5309,6 +5325,7 @@ private:
+             pass.color = aa ? aa_scratch_.get() : (fsr ? fsr_src_.get() : &target);
+             pass.color_load = rhi::LoadOp::Load;
+             pass.area = rhi::Rect{0, 0, image_width, image_height};
++            rec_->MarkSection(static_cast<u32>(gpu_passes::Section::Upright));  // (S7-07, 0106)
+             rec_->BeginTargetPass(pass);
+             rec_->SetPipeline(*screen_pipeline_);
+             rec_->Bind(**set, 0);
+@@ -5338,6 +5355,7 @@ private:
+                     return nullptr;
+                 }
+                 pass.color = fsr ? fsr_src_.get() : &target;
++                rec_->MarkSection(static_cast<u32>(gpu_passes::Section::Aa));  // (S7-07, 0106)
+                 rec_->BeginTargetPass(pass);
+                 rec_->SetPipeline(*aa_pipeline_);
+                 rec_->Bind(**aa_set, 0);
+@@ -5357,6 +5375,7 @@ private:
+                 rhi::TargetPassDesc fsr_pass;
+                 fsr_pass.color_load = rhi::LoadOp::Load;
+                 fsr_pass.area = rhi::Rect{0, 0, pub.width, pub.height};
++                rec_->MarkSection(static_cast<u32>(gpu_passes::Section::Fsr));  // (S7-07, 0106)
+                 struct Step {
+                     rhi::Pipeline* pipeline;
+                     rhi::Image* from;
+@@ -5388,6 +5407,7 @@ private:
+                     frame_.fsr_px += u64{pub.width} * pub.height;
+                 }
+             }
++            rec_->MarkSection(static_cast<u32>(gpu_passes::Section::Present));  // (S7-07, 0106) the hand-over of the picture
+             if (slot != nullptr) {
+                 shared_->Release(*rec_, *slot->image);
+                 slot->released = true;
+@@ -5405,6 +5425,7 @@ private:
+             }
+         }
+         if (snapshot) {
++            rec_->MarkSection(static_cast<u32>(gpu_passes::Section::Snapshot));  // (S7-07, 0106)
+             // The source rows the transfer reads, at 1x (a nearest blit: the sample a write-back takes), in a target's row
+             // order: guest rows [first_row, first_row + snapshot_rows) are the source image's rows
+             // [(height - first_row - snapshot_rows) N, (height - first_row) N).
+@@ -5500,6 +5521,7 @@ private:
+             frame_marked_ = false;
+         }
+         FlushRecording();
++        PassesLine();  // (S7-07, 0106)
+         entry->ready = last_submit_;
+         entry->valid = picture;
+         if (owed_check_entry_ == entry) {
+@@ -9421,6 +9443,7 @@ private:
+     std::thread check_thread_;  // the pipeline check after the device is made (EnsureRenderer), joined by the destructor
+     // MH4N_OWED_CHECK: the snapshots taken, the old way's copy of the one being checked, its entry, the totals
+     u64 owed_checks_ = 0, owed_compared_ = 0, owed_differ_ = 0;
++    u32 passes_transfers_ = 0;  // (S7-07, 0106) screen transfers since the last "gpu passes:" line
+     u32 owed_logs_ = 0;  // (TakeOwed's lines: the first 32)
+     std::shared_ptr<rhi::Image> owed_check_;
+     const ScaledScreen* owed_check_entry_ = nullptr;
+--- a/native/tests/gpu_backend_sync_test.cpp
++++ b/native/tests/gpu_backend_sync_test.cpp
+@@ -1152,6 +1152,62 @@ TEST_CASE("poll_cache/MH4N_POLL_CACHE_0_asks_the_device_every_time_as_before") {
+     CHECK(PollCount::Served(d) == 0);
+ }
+ 
++// ---- the GPU's time by section (S7-07, 0106) -------------------------------------------------------------------------------------------
++
++TEST_CASE("sections/the_marks_split_a_frames_gpu_time_and_the_sections_add_up_to_it") {
++    for (const bool masked : kLegs) {
++        std::shared_ptr<Backend> backend = LegBackend(masked);
++        if (!backend) return;
++        namespace gp = mh4n::gpu_passes;
++        backend->SetSectionTimes(true);
++        std::shared_ptr<Image> image = MakeImage(*backend, Format::Rgba8Unorm, 256, 256);
++        Recorder rec = backend->BeginRecording();
++        rec.MarkSection(static_cast<u32>(gp::Section::Fsr));  // no frame is open: nothing is written
++        rec.MarkFrame(FrameMark::Begin);
++        rec.ClearImage(*image, ClearValue{});
++        rec.MarkSection(static_cast<u32>(gp::Section::Aa));
++        rec.ClearImage(*image, ClearValue{});
++        rec.MarkSection(static_cast<u32>(gp::Section::Present));
++        rec.ClearImage(*image, ClearValue{});
++        rec.MarkFrame(FrameMark::End);
++        backend->WaitIdle(backend->Submit(std::move(rec)));
++        const u64 ns = backend->FrameGpuTimeNs();
++        REQUIRE(ns > 0);
++        const gp::Window w = backend->TakeSectionTimes();
++        CHECK(w.frames == 1);
++        CHECK(w.total_ns == ns);
++        u64 sum = 0;
++        for (u64 v : w.ns) sum += v;
++        CHECK(sum == ns);  // (what rounding leaves is Other's)
++        CHECK(backend->TakeSectionTimes().frames == 0);  // taken
++    }
++}
++
++TEST_CASE("sections/off_by_default_a_frame_is_not_counted_and_a_frame_with_no_marks_is_all_other") {
++    std::shared_ptr<Backend> backend = MakeBackend();
++    if (!backend) return;
++    namespace gp = mh4n::gpu_passes;
++    std::shared_ptr<Image> image = MakeImage(*backend, Format::Rgba8Unorm, 64, 64);
++    {
++        Recorder rec = backend->BeginRecording();
++        rec.MarkFrame(FrameMark::Begin);
++        rec.MarkSection(static_cast<u32>(gp::Section::Aa));
++        rec.ClearImage(*image, ClearValue{});
++        rec.MarkFrame(FrameMark::End);
++        backend->WaitIdle(backend->Submit(std::move(rec)));
++    }
++    CHECK(backend->TakeSectionTimes().frames == 0);
++    backend->SetSectionTimes(true);
++    Recorder rec = backend->BeginRecording();
++    rec.MarkFrame(FrameMark::Begin);
++    rec.ClearImage(*image, ClearValue{});
++    rec.MarkFrame(FrameMark::End);
++    backend->WaitIdle(backend->Submit(std::move(rec)));
++    const gp::Window w = backend->TakeSectionTimes();
++    CHECK(w.frames == 1);
++    CHECK(w.ns[static_cast<size_t>(gp::Section::Other)] == w.total_ns);
++}
++
+ TEST_CASE("poll_cache/the_public_hint_never_exceeds_the_device_and_catches_up_with_every_wait_and_every_query") {
+     for (const bool masked : kLegs) {
+         std::shared_ptr<Backend> backend = LegBackend(masked);
+--- /dev/null
++++ b/native/tests/gpu_passes_test.cpp
+@@ -0,0 +1,87 @@
++// mh4n/gpu_passes.h: the GPU's time by pass (MH4 Genesis S7-07, 0106). Pure; synthetic ticks.
++#include <doctest/doctest.h>
++
++#include "mh4n/gpu_passes.h"
++
++using namespace mh4n;
++namespace gp = mh4n::gpu_passes;
++
++namespace {
++constexpr size_t Idx(gp::Section s) { return static_cast<size_t>(s); }
++}  // namespace
++
++TEST_CASE("gpu_passes: the switch is a positive number of VBlanks and nothing else") {
++    CHECK(gp::ParseWindow(nullptr) == 0);
++    CHECK(gp::ParseWindow("") == 0);
++    CHECK(gp::ParseWindow("0") == 0);
++    CHECK(gp::ParseWindow("-3") == 0);
++    CHECK(gp::ParseWindow("12x") == 0);
++    CHECK(gp::ParseWindow("120") == 120);
++    CHECK(gp::ParseWindow("100001") == 0);
++}
++
++TEST_CASE("gpu_passes: a frame's time goes to the section the last mark named, and the sections add up to the frame") {
++    const gp::Mark marks[] = {{static_cast<u32>(gp::Section::Aa), 1200}, {static_cast<u32>(gp::Section::Other), 1500}};
++    const auto split = gp::SplitFrame(1000, 2000, 1000, marks, 2);
++    CHECK(split[Idx(gp::Section::Aa)] == 300);
++    CHECK(split[Idx(gp::Section::Other)] == 700);  // the start up to the first mark, and the end after the last
++    u64 sum = 0;
++    for (u64 v : split) sum += v;
++    CHECK(sum == 1000);
++    // the converted time is what is split: 2000 ns for 1000 ticks
++    const auto doubled = gp::SplitFrame(1000, 2000, 2000, marks, 2);
++    CHECK(doubled[Idx(gp::Section::Aa)] == 600);
++    CHECK(doubled[Idx(gp::Section::Other)] == 1400);
++}
++
++TEST_CASE("gpu_passes: marks of the same section in a row, several sections, an unknown section and no marks") {
++    const gp::Mark marks[] = {{static_cast<u32>(gp::Section::Upright), 100},
++                              {static_cast<u32>(gp::Section::Aa), 300},
++                              {static_cast<u32>(gp::Section::Fsr), 600},
++                              {99, 700},  // not a section: counted as Other
++                              {static_cast<u32>(gp::Section::Present), 900}};
++    const auto split = gp::SplitFrame(0, 1000, 1000, marks, 5);
++    CHECK(split[Idx(gp::Section::Upright)] == 200);
++    CHECK(split[Idx(gp::Section::Aa)] == 300);
++    CHECK(split[Idx(gp::Section::Fsr)] == 100);
++    CHECK(split[Idx(gp::Section::Present)] == 100);
++    CHECK(split[Idx(gp::Section::Other)] == 100 + 200);  // [0,100) and the unknown mark's [700,900)
++    const auto none = gp::SplitFrame(0, 1000, 800, nullptr, 0);
++    CHECK(none[Idx(gp::Section::Other)] == 800);
++}
++
++TEST_CASE("gpu_passes: ticks that do not make sense give nothing instead of garbage") {
++    const gp::Mark late[] = {{static_cast<u32>(gp::Section::Aa), 5000}};  // after the end
++    auto a = gp::SplitFrame(1000, 2000, 1000, late, 1);
++    CHECK(a[Idx(gp::Section::Aa)] == 0);
++    CHECK(a[Idx(gp::Section::Other)] == 1000);
++    const gp::Mark backwards[] = {{static_cast<u32>(gp::Section::Aa), 1600}, {static_cast<u32>(gp::Section::Fsr), 1400}};
++    auto b = gp::SplitFrame(1000, 2000, 1000, backwards, 2);
++    u64 sum = 0;
++    for (u64 v : b) sum += v;
++    CHECK(sum == 1000);
++    CHECK(b[Idx(gp::Section::Aa)] == 0);  // (a mark before the one before it opens an empty span)
++    auto c = gp::SplitFrame(2000, 1000, 500, nullptr, 0);  // the end before the begin
++    u64 total = 0;
++    for (u64 v : c) total += v;
++    CHECK(total == 0);
++}
++
++TEST_CASE("gpu_passes: the window adds the frames and the line names what it sums") {
++    gp::Totals totals;
++    std::array<u64, gp::kSections> one{};
++    one[Idx(gp::Section::Aa)] = 4'000'000;
++    one[Idx(gp::Section::Other)] = 16'000'000;
++    totals.Add(one, 20'000'000);
++    totals.Add(one, 20'000'000);
++    const gp::Window w = totals.Take();
++    CHECK(w.frames == 2);
++    CHECK(w.total_ns == 40'000'000);
++    CHECK(w.ns[Idx(gp::Section::Aa)] == 8'000'000);
++    const std::string line = gp::FormatLine(w, 120);
++    CHECK(line.find("gpu passes: vblanks=120 frames=2 total_ms=40.00") == 0);
++    CHECK(line.find("aa_ms=8.00") != std::string::npos);
++    CHECK(line.find("other_ms=32.00") != std::string::npos);
++    CHECK(line.find("fsr_ms=0.00") != std::string::npos);
++    CHECK(totals.Take().frames == 0);
++}

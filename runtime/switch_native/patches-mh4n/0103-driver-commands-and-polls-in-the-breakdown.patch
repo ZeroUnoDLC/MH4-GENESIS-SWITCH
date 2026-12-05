@@ -1,0 +1,577 @@
+S7-07 / 0103 (new in this folder; applies after 0102): what the driver groups of 0100 are made of, measured. Two more lines of the MH4N_CPU_BREAKDOWN window, and nothing else: no behaviour of the renderer changes.
+What. (1) mh4n/cpu_breakdown.h: Cmd/CmdTotals/Detail/DetailTally and NoteCmd, NotePoll, NoteWait (counted only on the renderer thread and only with MH4N_CPU_BREAKDOWN), FormatCommands and FormatPolls. "breakdown commands: vblanks=N pipeline[issued=a skipped=b] bind[..] vertex[..] index[..] viewport[..] scissor[..] dynamic[..] draw[..] total[..]": per kind of command, the RHI calls that reached the driver (issued) and the ones the command buffer already had (skipped: the pipeline, the descriptor sets with their dynamic offsets, the vertex and index buffers, the viewport and the scissor were bound already). "breakdown polls: vblanks=N ring[queries=q served=s] recorder[..] arena[..] retire[..] submit[..] frame[..] spans[..] public[..] other[..] total_queries=.. total_served=.. blocking_waits[calls=c blocked=b blocked_ms=t]": the questions "how far has the GPU got?" (vkGetSemaphoreCounterValue, or a fence's status) by the place that asked, and the waits for the GPU (vkWaitSemaphores; blocked = it took 50 us or more). `served` is for 0104 (answers that came from a value read before: 0 here). (2) gpu/backend/rhi.h is not changed; core/impl.h: Backend::Impl::Completed takes the asker (default Other). (3) src/gpu/backend/core/{recorder.cpp,submit.cpp,buffers.cpp,submit_spans.cpp}, state/dynamic.cpp, sync/{submit.cpp,timestamps.cpp,impl.h}, targets/bindings.cpp, display_mem/display_mem.cpp: the notes at the commands and the polls, the two lines in the window.
+Why. E167: the driver groups said 3040 calls and 5.7 ms a frame on the renderer thread, 24 of them "waits" taking 1.5 ms and 1131 "maps". Whether those were waits, queries, or our own code (the "map" group is the rings' Map and the flushes: no driver call) had to be told by the program, not guessed.
+How to turn off. It is part of MH4N_CPU_BREAKDOWN: without it nothing is counted (two relaxed loads at a note).
+Verified (PC). Tests first, against stubs: tests/cpu_breakdown_test.cpp, 2 of 10 cases failed (18 assertions); 10 of 10 pass (95 assertions: the counts of the attached thread only, off counts nothing, Take starts again, the two lines name what they sum). G2 (the 3x village, 2352 frames) with MH4N_CPU_BREAKDOWN=120, before any change of 0104..0106: per window of 20 game frames, commands issued 3.07 a draw (5842 draws: pipeline 2282 issued / 3880 skipped, bind 7522 / 10160, vertex 800 / 0, index 20 / 4940, viewport 482 / 5360, scissor 482 / 5360, dynamic 540 / 0, draw 5842); polls 571 queries (frame 222, arena 202, recorder 101, public 41, ring 5; 0 served).
+NOT verified: the console (the same counts there, and what the 24 waits of E167 are by place).
+Section 7: the files above are 4u-native's (khorne-hub; derived from Azahar in places) except mh4n/cpu_breakdown.h and tests/cpu_breakdown_test.cpp, which are ours: this patch changes them (GPL-3.0-or-later with the additional terms of section 7, as the rest of those files). The tree built from this folder is a MODIFIED version of khorne-hub's material, under GPL-3.0-or-later with the additional terms of section 7 (ADDITIONAL-TERMS in this folder): it is not the official version and it is not made or endorsed by khorne-hub. Checklist: README.md.
+--- a/native/include/mh4n/cpu_breakdown.h
++++ b/native/include/mh4n/cpu_breakdown.h
+@@ -356,6 +356,117 @@ private:
+ // The driver calls of the renderer thread are counted from a line of the call's function on: MH4N_DRIVER(Record);
+ #define MH4N_DRIVER(group) ::mh4n::cpu_breakdown::DriverScope mh4n_driver_scope(::mh4n::cpu_breakdown::Group::group)
+ 
++// ---- the commands, the polls and the blocking waits (S7-07, 0103) -------------------------------------------------------------
++//
++// The driver groups above count calls of the RHI's functions, and some of those return before they reach the driver (a pipeline that is
++// bound already, a flush of coherent memory). Two more lines say what the groups are made of:
++//   breakdown commands: ...  per kind of command, how many reached the driver (issued) and how many the command buffer already had (skipped)
++//   breakdown polls: ...     the queries of the GPU's progress (vkGetSemaphoreCounterValue or a fence's status) by the place that asked, how
++//                            many answers came from the value read before (served), and the waits that block (vkWaitSemaphores)
++// Like the groups, only the renderer thread counts, and only with MH4N_CPU_BREAKDOWN.
++
++enum class Cmd : u32 { Pipeline, Bind, VertexBuffers, IndexBuffer, Viewport, Scissor, Dynamic, Draw, Count };
++inline constexpr size_t kCmds = static_cast<size_t>(Cmd::Count);
++inline const char* CmdName(Cmd cmd) {
++    switch (cmd) {
++    case Cmd::Pipeline: return "pipeline";
++    case Cmd::Bind: return "bind";
++    case Cmd::VertexBuffers: return "vertex";
++    case Cmd::IndexBuffer: return "index";
++    case Cmd::Viewport: return "viewport";
++    case Cmd::Scissor: return "scissor";
++    case Cmd::Dynamic: return "dynamic";
++    case Cmd::Draw: return "draw";
++    default: return "?";
++    }
++}
++struct CmdTotals {
++    u64 issued = 0, skipped = 0;
++};
++
++// Who asked for the GPU's progress.
++enum class Poll : u32 { RingMap, Recorder, Arena, Retire, Submit, Frame, Spans, Public, Other, Count };
++inline constexpr size_t kPolls = static_cast<size_t>(Poll::Count);
++inline const char* PollName(Poll poll) {
++    switch (poll) {
++    case Poll::RingMap: return "ring";       // a ring that has no room with the value it saw
++    case Poll::Recorder: return "recorder";  // a command list taken for a new recording
++    case Poll::Arena: return "arena";        // a binding set taken from an arena
++    case Poll::Retire: return "retire";      // an object handed over to be released when the GPU passes it
++    case Poll::Submit: return "submit";      // the release of what the GPU has passed, after a submission
++    case Poll::Frame: return "frame";        // the frame timestamps' harvest
++    case Poll::Spans: return "spans";        // the submission spans' harvest (the pacing trace)
++    case Poll::Public: return "public";      // Backend::CompletedValue(): the renderer's own questions (screens, uploads)
++    case Poll::Other: return "other";
++    default: return "?";
++    }
++}
++struct PollTotals {
++    u64 queries = 0, served = 0;
++};
++struct BlockTotals {
++    u64 calls = 0, blocked = 0, blocked_ns = 0;
++};
++
++struct Detail {
++    std::array<CmdTotals, kCmds> cmds{};
++    std::array<PollTotals, kPolls> polls{};
++    BlockTotals wait{};
++};
++
++class DetailTally {
++public:
++    static DetailTally& Get() {
++        static DetailTally tally;
++        return tally;
++    }
++    void Cmd(mh4n::cpu_breakdown::Cmd cmd, bool issued) {
++        (issued ? cmds_issued_ : cmds_skipped_)[static_cast<size_t>(cmd)].fetch_add(1, std::memory_order_relaxed);
++    }
++    void Poll(mh4n::cpu_breakdown::Poll poll, bool served) {
++        (served ? polls_served_ : polls_queries_)[static_cast<size_t>(poll)].fetch_add(1, std::memory_order_relaxed);
++    }
++    void Wait(bool blocked, u64 ns) {
++        wait_calls_.fetch_add(1, std::memory_order_relaxed);
++        if (blocked) {
++            wait_blocked_.fetch_add(1, std::memory_order_relaxed);
++            wait_ns_.fetch_add(ns, std::memory_order_relaxed);
++        }
++    }
++    // The totals since the last Take, and back to zero.
++    Detail Take() {
++        Detail out;
++        for (size_t i = 0; i < kCmds; ++i) {
++            out.cmds[i] = CmdTotals{cmds_issued_[i].exchange(0, std::memory_order_relaxed), cmds_skipped_[i].exchange(0, std::memory_order_relaxed)};
++        }
++        for (size_t i = 0; i < kPolls; ++i) {
++            out.polls[i] = PollTotals{polls_queries_[i].exchange(0, std::memory_order_relaxed), polls_served_[i].exchange(0, std::memory_order_relaxed)};
++        }
++        out.wait = BlockTotals{wait_calls_.exchange(0, std::memory_order_relaxed), wait_blocked_.exchange(0, std::memory_order_relaxed),
++                               wait_ns_.exchange(0, std::memory_order_relaxed)};
++        return out;
++    }
++
++private:
++    std::array<std::atomic<u64>, kCmds> cmds_issued_{}, cmds_skipped_{};
++    std::array<std::atomic<u64>, kPolls> polls_queries_{}, polls_served_{};
++    std::atomic<u64> wait_calls_{0}, wait_blocked_{0}, wait_ns_{0};
++};
++
++// (the three notes are for the renderer thread's call sites: a branch on two flags when off)
++inline bool CountingHere() {
++    return DriverTally::Get().On() && DriverTally::Attached();
++}
++inline void NoteCmd(Cmd cmd, bool issued) {
++    if (CountingHere()) DetailTally::Get().Cmd(cmd, issued);
++}
++inline void NotePoll(Poll poll, bool served) {
++    if (CountingHere()) DetailTally::Get().Poll(poll, served);
++}
++inline void NoteWait(bool blocked, u64 ns) {
++    if (CountingHere()) DetailTally::Get().Wait(blocked, ns);
++}
++
+ // ---- the PICA programs -------------------------------------------------------------------------------------------------------
+ 
+ // Why a program ran in the interpreter, or that it ran compiled.
+@@ -503,6 +614,31 @@ inline std::string FormatDriver(const std::array<DriverTotals, kGroups>& totals,
+     return line;
+ }
+ 
++inline std::string FormatCommands(const Detail& d, u32 vblanks) {
++    std::string line = fmt::format("breakdown commands: vblanks={}", vblanks);
++    u64 issued = 0, skipped = 0;
++    for (size_t i = 0; i < kCmds; ++i) {
++        line += fmt::format(" {}[issued={} skipped={}]", CmdName(static_cast<Cmd>(i)), d.cmds[i].issued, d.cmds[i].skipped);
++        issued += d.cmds[i].issued;
++        skipped += d.cmds[i].skipped;
++    }
++    line += fmt::format(" total[issued={} skipped={}]", issued, skipped);
++    return line;
++}
++
++inline std::string FormatPolls(const Detail& d, u32 vblanks) {
++    std::string line = fmt::format("breakdown polls: vblanks={}", vblanks);
++    u64 queries = 0, served = 0;
++    for (size_t i = 0; i < kPolls; ++i) {
++        line += fmt::format(" {}[queries={} served={}]", PollName(static_cast<Poll>(i)), d.polls[i].queries, d.polls[i].served);
++        queries += d.polls[i].queries;
++        served += d.polls[i].served;
++    }
++    line += fmt::format(" total_queries={} total_served={} blocking_waits[calls={} blocked={} blocked_ms={}]", queries, served, d.wait.calls,
++                        d.wait.blocked, Ms(d.wait.blocked_ns));
++    return line;
++}
++
+ inline std::string FormatPrograms(const std::vector<ProgramEntry>& top, size_t total_programs) {
+     std::string line = fmt::format("breakdown programs: seen={} top={}", total_programs, top.size());
+     for (const ProgramEntry& e : top) {
+--- a/native/src/display_mem/display_mem.cpp
++++ b/native/src/display_mem/display_mem.cpp
+@@ -218,6 +218,9 @@ void DisplayMemGpu::BreakdownEnd() {
+     const cpu_breakdown::Window window = account.Close();
+     MH4N_LOG(Info, kLog, "{}", cpu_breakdown::FormatWindow(window, breakdown_draws_, frames));
+     MH4N_LOG(Info, kLog, "{}", cpu_breakdown::FormatDriver(cpu_breakdown::DriverTally::Get().Take(), window.vblanks));
++    const cpu_breakdown::Detail detail = cpu_breakdown::DetailTally::Get().Take();
++    MH4N_LOG(Info, kLog, "{}", cpu_breakdown::FormatCommands(detail, window.vblanks));
++    MH4N_LOG(Info, kLog, "{}", cpu_breakdown::FormatPolls(detail, window.vblanks));
+     size_t seen = 0;
+     const std::vector<cpu_breakdown::ProgramEntry> top = cpu_breakdown::ProgramStats::Get().Take(8, &seen);
+     MH4N_LOG(Info, kLog, "{}", cpu_breakdown::FormatPrograms(top, seen));
+--- a/native/src/gpu/backend/core/buffers.cpp
++++ b/native/src/gpu/backend/core/buffers.cpp
+@@ -280,7 +280,7 @@ Result<RingAllocation> Ring::Map(u64 size, u64 alignment) {
+             return Error{"Ring::Map: " + r.error};
+         }
+         if (!fresh) {
+-            state.completed_seen = std::max(state.completed_seen, state.backend->Completed());
++            state.completed_seen = std::max(state.completed_seen, state.backend->Completed(cpu_breakdown::Poll::RingMap));
+             fresh = true;
+             continue;
+         }
+@@ -292,7 +292,7 @@ Result<RingAllocation> Ring::Map(u64 size, u64 alignment) {
+                                            std::chrono::steady_clock::now() - wait_start).count()),
+                                        std::memory_order_relaxed);
+         lock.lock();
+-        state.completed_seen = std::max(state.completed_seen, state.backend->Completed());
++        state.completed_seen = std::max(state.completed_seen, state.backend->Completed(cpu_breakdown::Poll::RingMap));
+     }
+ }
+ 
+--- a/native/src/gpu/backend/core/impl.h
++++ b/native/src/gpu/backend/core/impl.h
+@@ -17,6 +17,7 @@
+ #include "gpu/backend/core/policy.h"
+ #include "gpu/backend/rhi.h"
+ #include "gpu/backend/vulkan_access.h"
++#include "mh4n/cpu_breakdown.h"
+ #include "plume_vulkan.h"
+ 
+ #ifndef MH4N_RHI_CHECKS
+@@ -139,7 +140,8 @@ struct Backend::Impl : std::enable_shared_from_this<Backend::Impl> {
+     Slot<StateData> state{nullptr, nullptr};
+     Slot<SubmitSpansData> spans{nullptr, nullptr};  // (S7-05, 0069: core's own, for the pacing trace's span of each submission)
+ 
+-    TimelineValue Completed();
++    // (S7-07, 0103) `site` is who asked, for the breakdown's polls line
++    TimelineValue Completed(cpu_breakdown::Poll site = cpu_breakdown::Poll::Other);
+     void WaitFor(TimelineValue value);
+ };
+ 
+--- a/native/src/gpu/backend/core/recorder.cpp
++++ b/native/src/gpu/backend/core/recorder.cpp
+@@ -200,8 +200,10 @@ void Recorder::SetPipeline(const Pipeline& pipeline) {
+     const Pipeline::Impl& p = pipeline.impl();
+     RHI_REQUIRE(!p.compute || !r.in_pass, "a compute pipeline cannot be set inside a pass");
+     if (!p.compute && r.pipeline == &p) {
++        cpu_breakdown::NoteCmd(cpu_breakdown::Cmd::Pipeline, false);
+         return;  // bound already (a pipeline stays bound in the command buffer across passes)
+     }
++    cpu_breakdown::NoteCmd(cpu_breakdown::Cmd::Pipeline, true);
+     if (p.compute || r.pipeline == nullptr || r.pipeline->compute || !(r.pipeline->sets == p.sets)) {
+         r.bound_sets = {};  // (sets are kept by a pipeline with the same set shapes only)
+     }
+@@ -228,12 +230,14 @@ void Recorder::Bind(const BindingSet& set, u32 index) {
+         if (index < r.bound_sets.size()) {
+             Impl::BoundSet& bound = r.bound_sets[index];
+             if (bound.set == vk_set && bound.offset_count == 0) {
++                cpu_breakdown::NoteCmd(cpu_breakdown::Cmd::Bind, false);
+                 return;
+             }
+             bound = Impl::BoundSet{vk_set, {}, 0};
+         }
+         r.vulkan_list()->setGraphicsDescriptorSet(plume_set, index);
+     }
++    cpu_breakdown::NoteCmd(cpu_breakdown::Cmd::Bind, true);
+ }
+ 
+ void Recorder::Bind(const BindingSet& set, u32 index, std::span<const u32> dynamic_offsets) {
+@@ -255,12 +259,14 @@ void Recorder::Bind(const BindingSet& set, u32 index, std::span<const u32> dynam
+         Impl::BoundSet& bound = r.bound_sets[index];
+         if (bound.set == vk_set && bound.offset_count == dynamic_offsets.size() &&
+             std::equal(dynamic_offsets.begin(), dynamic_offsets.end(), bound.offsets.begin())) {
++            cpu_breakdown::NoteCmd(cpu_breakdown::Cmd::Bind, false);
+             return;
+         }
+         bound.set = vk_set;
+         bound.offset_count = static_cast<u32>(dynamic_offsets.size());
+         std::copy(dynamic_offsets.begin(), dynamic_offsets.end(), bound.offsets.begin());
+     }
++    cpu_breakdown::NoteCmd(cpu_breakdown::Cmd::Bind, true);
+     vkCmdBindDescriptorSets(list->vk, r.pipeline->compute ? VK_PIPELINE_BIND_POINT_COMPUTE : VK_PIPELINE_BIND_POINT_GRAPHICS,
+                             layout->vk, index, 1, &vk_set, static_cast<uint32_t>(dynamic_offsets.size()),
+                             dynamic_offsets.data());
+@@ -295,8 +301,10 @@ void Recorder::SetVertexBuffers(u32 first_binding, std::span<const VertexBufferB
+             same = same && (b.vertex_known & (1u << slot)) != 0 && b.vertex[slot] == vk[i] && b.vertex_offset[slot] == offsets[i];
+         }
+         if (same) {
++            cpu_breakdown::NoteCmd(cpu_breakdown::Cmd::VertexBuffers, false);
+             return;
+         }
++        cpu_breakdown::NoteCmd(cpu_breakdown::Cmd::VertexBuffers, true);
+         vkCmdBindVertexBuffers(impl_->vulkan_list()->vk, first_binding, static_cast<uint32_t>(buffers.size()), vk.data(),
+                                offsets.data());
+         for (size_t i = 0; i < buffers.size(); ++i) {
+@@ -307,6 +315,7 @@ void Recorder::SetVertexBuffers(u32 first_binding, std::span<const VertexBufferB
+         }
+         return;
+     }
++    cpu_breakdown::NoteCmd(cpu_breakdown::Cmd::VertexBuffers, true);
+     thread_local std::vector<::plume::RenderVertexBufferView> views;
+     thread_local std::vector<::plume::RenderInputSlot> slots;
+     views.clear();
+@@ -333,6 +342,7 @@ void Recorder::SetIndexBuffer(const Buffer& buffer, u64 offset, IndexType type)
+         Impl::BoundBuffers& b = impl_->buffers;
+         const VkBuffer vk = static_cast<const ::plume::VulkanBuffer*>(buffer.impl().buffer.get())->vk;
+         if (b.index_known && b.index == vk && b.index_offset == offset && b.index_type == type) {
++            cpu_breakdown::NoteCmd(cpu_breakdown::Cmd::IndexBuffer, false);
+             return;
+         }
+         b.index = vk;
+@@ -340,6 +350,7 @@ void Recorder::SetIndexBuffer(const Buffer& buffer, u64 offset, IndexType type)
+         b.index_type = type;
+         b.index_known = true;
+     }
++    cpu_breakdown::NoteCmd(cpu_breakdown::Cmd::IndexBuffer, true);
+     ::plume::RenderFormat format = ::plume::RenderFormat::R16_UINT;
+     if (type == IndexType::U8) format = ::plume::RenderFormat::R8_UINT;
+     if (type == IndexType::U32) format = ::plume::RenderFormat::R32_UINT;
+@@ -354,8 +365,10 @@ void Recorder::SetViewport(const Viewport& v) {
+     Impl& r = *impl_;
+     if (r.viewport_known && r.viewport.x == v.x && r.viewport.y == v.y && r.viewport.width == v.width &&
+         r.viewport.height == v.height && r.viewport.min_depth == v.min_depth && r.viewport.max_depth == v.max_depth) {
++        cpu_breakdown::NoteCmd(cpu_breakdown::Cmd::Viewport, false);
+         return;
+     }
++    cpu_breakdown::NoteCmd(cpu_breakdown::Cmd::Viewport, true);
+     r.viewport_known = true;
+     r.viewport = v;
+     const ::plume::RenderViewport viewport(v.x, v.y, v.width, v.height, v.min_depth, v.max_depth);
+@@ -367,8 +380,10 @@ void Recorder::SetScissor(const Rect& r) {
+     Impl& self = *impl_;
+     if (self.scissor_known && self.scissor.x == r.x && self.scissor.y == r.y && self.scissor.width == r.width &&
+         self.scissor.height == r.height) {
++        cpu_breakdown::NoteCmd(cpu_breakdown::Cmd::Scissor, false);
+         return;
+     }
++    cpu_breakdown::NoteCmd(cpu_breakdown::Cmd::Scissor, true);
+     self.scissor_known = true;
+     self.scissor = r;
+     const ::plume::RenderRect scissor(r.x, r.y, r.x + static_cast<s32>(r.width), r.y + static_cast<s32>(r.height));
+@@ -401,6 +416,7 @@ void Recorder::Draw(u32 vertex_count, u32 instance_count, u32 first_vertex, u32
+     MH4N_DRIVER(Record);
+     RHI_REQUIRE(impl_->in_pass, "Draw outside a pass");
+     if (impl_->vulkan_list()->activeRenderPass == VK_NULL_HANDLE) Tally().render_passes.fetch_add(1, std::memory_order_relaxed);
++    cpu_breakdown::NoteCmd(cpu_breakdown::Cmd::Draw, true);
+     const u32 query = BeginDrawQuery(*impl_->vulkan_list());
+     impl_->vulkan_list()->drawInstanced(vertex_count, instance_count, first_vertex, first_instance);
+     EndDrawQuery(*impl_->vulkan_list(), query);
+@@ -411,6 +427,7 @@ void Recorder::DrawIndexed(u32 index_count, u32 instance_count, u32 first_index,
+     MH4N_DRIVER(Record);
+     RHI_REQUIRE(impl_->in_pass, "DrawIndexed outside a pass");
+     if (impl_->vulkan_list()->activeRenderPass == VK_NULL_HANDLE) Tally().render_passes.fetch_add(1, std::memory_order_relaxed);
++    cpu_breakdown::NoteCmd(cpu_breakdown::Cmd::Draw, true);
+     const u32 query = BeginDrawQuery(*impl_->vulkan_list());
+     impl_->vulkan_list()->drawIndexedInstanced(index_count, instance_count, first_index, vertex_offset, first_instance);
+     EndDrawQuery(*impl_->vulkan_list(), query);
+--- a/native/src/gpu/backend/core/submit.cpp
++++ b/native/src/gpu/backend/core/submit.cpp
+@@ -86,8 +86,9 @@ void Backend::Impl::DeviceLost(const char* where, VkResult result) {
+ 
+ // ---- Completed value and waiting -----------------------------------------------------------------
+ 
+-TimelineValue Backend::Impl::Completed() {
++TimelineValue Backend::Impl::Completed(cpu_breakdown::Poll site) {
+     MH4N_DRIVER(Wait);
++    cpu_breakdown::NotePoll(site, false);
+     if (timeline != VK_NULL_HANDLE) {
+         u64 value = 0;
+         if (const VkResult r = vkGetSemaphoreCounterValue(device->vk, timeline, &value); r != VK_SUCCESS) {
+@@ -112,6 +113,13 @@ TimelineValue Backend::Impl::Completed() {
+     return fence_completed.load();
+ }
+ 
++namespace {
++// (S7-07, 0103) one wait of the renderer thread for the GPU: it blocked when it took 50 us or more (a call that finds the value passed returns at once)
++void NoteBlock(u64 ns) {
++    cpu_breakdown::NoteWait(ns >= 50'000, ns);
++}
++}  // namespace
++
+ void Backend::Impl::WaitFor(TimelineValue value) {
+     MH4N_DRIVER(Wait);
+     if (value == 0) {
+@@ -127,7 +135,9 @@ void Backend::Impl::WaitFor(TimelineValue value) {
+         info.semaphoreCount = 1;
+         info.pSemaphores = &timeline;
+         info.pValues = &value;
++        const u64 wait_begin = cpu_breakdown::CountingHere() ? cpu_breakdown::SteadyNs() : 0;
+         const VkResult result = device_lost.load() ? VK_ERROR_DEVICE_LOST : vkWaitSemaphores(device->vk, &info, UINT64_MAX);
++        if (wait_begin != 0) NoteBlock(cpu_breakdown::SteadyNs() - wait_begin);  // (S7-07, 0103)
+         if (result == VK_ERROR_DEVICE_LOST) {
+             DeviceLost("a wait", result);
+         } else if (result != VK_SUCCESS) {
+@@ -137,6 +147,7 @@ void Backend::Impl::WaitFor(TimelineValue value) {
+     }
+     // Fences, in submission order. The wait runs in short slices under the fence mutex so that no
+     // other thread resets a fence being waited for. (A lost device: no more, DeviceLost)
++    const u64 wait_begin = cpu_breakdown::CountingHere() ? cpu_breakdown::SteadyNs() : 0;
+     while (!device_lost.load() && Completed() < value) {
+         std::lock_guard lock(fence_mutex);
+         if (pending_fences.empty()) {
+@@ -147,10 +158,11 @@ void Backend::Impl::WaitFor(TimelineValue value) {
+             DeviceLost("a fence's wait", r);
+         }
+     }
++    if (wait_begin != 0) NoteBlock(cpu_breakdown::SteadyNs() - wait_begin);  // (S7-07, 0103)
+ }
+ 
+ TimelineValue Backend::CompletedValue() const {
+-    return impl_->Completed();
++    return impl_->Completed(cpu_breakdown::Poll::Public);
+ }
+ TimelineValue Backend::LastSubmittedValue() const {
+     return impl_->last_submitted.load();
+@@ -168,7 +180,7 @@ namespace core {
+ 
+ std::unique_ptr<::plume::RenderCommandList> TakeCommandList(Backend::Impl& backend) {
+     std::unique_ptr<::plume::RenderCommandList> list;
+-    const TimelineValue completed = backend.Completed();
++    const TimelineValue completed = backend.Completed(cpu_breakdown::Poll::Recorder);
+     {
+         std::lock_guard lock(backend.list_mutex);
+         while (!backend.in_flight_lists.empty() && backend.in_flight_lists.front().value <= completed) {
+--- a/native/src/gpu/backend/core/submit_spans.cpp
++++ b/native/src/gpu/backend/core/submit_spans.cpp
+@@ -123,7 +123,7 @@ u32 HarvestSubmitSpans(Backend::Impl& backend, const std::function<void(const Sp
+         if (!data.usable) {
+             return 0;
+         }
+-        const TimelineValue completed = backend.Completed();
++        const TimelineValue completed = backend.Completed(cpu_breakdown::Poll::Spans);
+         const VkQueryPool pool = PoolOf(data);
+         data.book->Harvest(
+             completed,
+--- a/native/src/gpu/backend/state/dynamic.cpp
++++ b/native/src/gpu/backend/state/dynamic.cpp
+@@ -9,16 +9,19 @@ namespace mh4n::gpu::rhi {
+ 
+ void Recorder::SetBlendConstants(const std::array<float, 4>& rgba) {
+     MH4N_DRIVER(Record);
++    cpu_breakdown::NoteCmd(cpu_breakdown::Cmd::Dynamic, true);
+     impl_->vulkan_list()->setBlendConstants(rgba.data());
+ }
+ 
+ void Recorder::SetStencilReference(u32 reference) {
+     MH4N_DRIVER(Record);
++    cpu_breakdown::NoteCmd(cpu_breakdown::Cmd::Dynamic, true);
+     impl_->vulkan_list()->setStencilReference(reference);
+ }
+ 
+ void Recorder::SetStencilMasks(u32 compare_mask, u32 write_mask) {
+     MH4N_DRIVER(Record);
++    cpu_breakdown::NoteCmd(cpu_breakdown::Cmd::Dynamic, true);
+     impl_->vulkan_list()->setStencilCompareMask(compare_mask);
+     impl_->vulkan_list()->setStencilWriteMask(write_mask);
+ }
+--- a/native/src/gpu/backend/sync/impl.h
++++ b/native/src/gpu/backend/sync/impl.h
+@@ -64,7 +64,7 @@ namespace sync {
+ // Reads the frames whose End has passed and recycles the pools of the finished ones (frame_mutex held by the caller).
+ void HarvestFrames(Backend::Impl& backend, SyncData& data);
+ // Releases the retired objects whose value has passed.
+-void DrainRetired(Backend::Impl& backend);
++void DrainRetired(Backend::Impl& backend, cpu_breakdown::Poll site = cpu_breakdown::Poll::Submit);
+ 
+ }  // namespace sync
+ }  // namespace mh4n::gpu::rhi
+--- a/native/src/gpu/backend/sync/submit.cpp
++++ b/native/src/gpu/backend/sync/submit.cpp
+@@ -38,9 +38,9 @@ SyncData& SyncState(Backend::Impl& backend) {
+ 
+ namespace sync {
+ 
+-void DrainRetired(Backend::Impl& backend) {
++void DrainRetired(Backend::Impl& backend, cpu_breakdown::Poll site) {
+     SyncData& data = SyncState(backend);
+-    const TimelineValue completed = backend.Completed();
++    const TimelineValue completed = backend.Completed(site);
+     std::vector<Retired> due;
+     {
+         std::lock_guard lock(data.retire_mutex);
+@@ -102,7 +102,7 @@ void Backend::Retire(std::shared_ptr<void> object, TimelineValue last_use) {
+         return;
+     }
+     Backend::Impl& backend = *impl_;
+-    if (last_use <= backend.Completed()) {
++    if (last_use <= backend.Completed(cpu_breakdown::Poll::Retire)) {
+         object.reset();  // the GPU has passed it already: released here
+         return;
+     }
+@@ -111,7 +111,7 @@ void Backend::Retire(std::shared_ptr<void> object, TimelineValue last_use) {
+         std::lock_guard lock(data.retire_mutex);
+         data.retired.push_back(Retired{last_use, std::move(object)});
+     }
+-    sync::DrainRetired(backend);
++    sync::DrainRetired(backend, cpu_breakdown::Poll::Retire);
+ }
+ 
+ }  // namespace mh4n::gpu::rhi
+--- a/native/src/gpu/backend/sync/timestamps.cpp
++++ b/native/src/gpu/backend/sync/timestamps.cpp
+@@ -72,7 +72,7 @@ namespace sync {
+ void HarvestSpans(Backend::Impl& backend, SyncData& data);
+ 
+ void HarvestFrames(Backend::Impl& backend, SyncData& data) {
+-    const TimelineValue completed = backend.Completed();
++    const TimelineValue completed = backend.Completed(cpu_breakdown::Poll::Frame);
+     for (auto it = data.frames.begin(); it != data.frames.end();) {
+         FrameQuery& frame = *it;
+         bool done = false;
+@@ -191,7 +191,7 @@ void Recorder::MarkFrame(FrameMark mark) {
+     Backend::Impl* backend = r.backend.get();
+     SyncData& data = SyncState(*backend);
+     if (mark == FrameMark::Begin) {
+-        sync::DrainRetired(*backend);  // a frame boundary is a point where the GPU has usually passed something
++        sync::DrainRetired(*backend, cpu_breakdown::Poll::Frame);  // a frame boundary is a point where the GPU has usually passed something
+     }
+     std::lock_guard lock(data.frame_mutex);
+     if (!TimestampsUsable(*backend, data)) {
+--- a/native/src/gpu/backend/targets/bindings.cpp
++++ b/native/src/gpu/backend/targets/bindings.cpp
+@@ -296,7 +296,7 @@ Result<BindingSet*> BindingArena::Acquire(const BindingSetDesc& desc) {
+     if (recorder == nullptr) {
+         return Error{"BindingArena::Acquire: the calling thread has no open recorder to attach the set to"};
+     }
+-    const TimelineValue completed = backend.Completed();
++    const TimelineValue completed = backend.Completed(cpu_breakdown::Poll::Arena);
+     ArenaEntry* chosen = nullptr;
+     {
+         std::lock_guard lock(state.mutex);
+--- a/native/tests/cpu_breakdown_test.cpp
++++ b/native/tests/cpu_breakdown_test.cpp
+@@ -230,3 +230,73 @@ TEST_CASE("cpu_breakdown: the lines name what they sum") {
+     CHECK(programs.find("breakdown programs: seen=12 top=1") == 0);
+     CHECK(programs.find("gs entry=17 runs=5 steps=99 compiled_runs=0 interpreted:loops") != std::string::npos);
+ }
++
++TEST_CASE("cpu_breakdown: the commands count what reached the driver and what the command buffer already had (S7-07, 0103)") {
++    cb::DriverTally& t = cb::DriverTally::Get();
++    cb::DetailTally& d = cb::DetailTally::Get();
++    d.Take();
++    t.SetOn(true);
++    {  // not attached: nothing
++        cb::NoteCmd(cb::Cmd::Pipeline, true);
++        cb::NotePoll(cb::Poll::Retire, false);
++        cb::NoteWait(true, 100);
++    }
++    cb::Detail none = d.Take();
++    CHECK(none.cmds[static_cast<size_t>(cb::Cmd::Pipeline)].issued == 0);
++    CHECK(none.polls[static_cast<size_t>(cb::Poll::Retire)].queries == 0);
++    CHECK(none.wait.calls == 0);
++    cb::DriverTally::Attach();
++    cb::NoteCmd(cb::Cmd::Pipeline, true);
++    cb::NoteCmd(cb::Cmd::Pipeline, false);
++    cb::NoteCmd(cb::Cmd::Pipeline, false);
++    cb::NoteCmd(cb::Cmd::Draw, true);
++    cb::NotePoll(cb::Poll::Retire, false);
++    cb::NotePoll(cb::Poll::Retire, false);
++    cb::NotePoll(cb::Poll::Retire, true);
++    cb::NotePoll(cb::Poll::RingMap, false);
++    cb::NoteWait(false, 5);
++    cb::NoteWait(true, 2'000);
++    std::thread other([] {  // another thread: not counted
++        cb::NoteCmd(cb::Cmd::Draw, true);
++        cb::NotePoll(cb::Poll::Other, false);
++    });
++    other.join();
++    cb::Detail got = d.Take();
++    CHECK(got.cmds[static_cast<size_t>(cb::Cmd::Pipeline)].issued == 1);
++    CHECK(got.cmds[static_cast<size_t>(cb::Cmd::Pipeline)].skipped == 2);
++    CHECK(got.cmds[static_cast<size_t>(cb::Cmd::Draw)].issued == 1);
++    CHECK(got.cmds[static_cast<size_t>(cb::Cmd::Draw)].skipped == 0);
++    CHECK(got.polls[static_cast<size_t>(cb::Poll::Retire)].queries == 2);
++    CHECK(got.polls[static_cast<size_t>(cb::Poll::Retire)].served == 1);
++    CHECK(got.polls[static_cast<size_t>(cb::Poll::RingMap)].queries == 1);
++    CHECK(got.polls[static_cast<size_t>(cb::Poll::Other)].queries == 0);
++    CHECK(got.wait.calls == 2);
++    CHECK(got.wait.blocked == 1);
++    CHECK(got.wait.blocked_ns == 2'000);
++    // Take starts again; off counts nothing
++    CHECK(d.Take().cmds[static_cast<size_t>(cb::Cmd::Pipeline)].issued == 0);
++    t.SetOn(false);
++    cb::NoteCmd(cb::Cmd::Pipeline, true);
++    CHECK(d.Take().cmds[static_cast<size_t>(cb::Cmd::Pipeline)].issued == 0);
++    cb::DriverTally::Detach();
++}
++
++TEST_CASE("cpu_breakdown: the commands' and the polls' lines name what they sum (S7-07, 0103)") {
++    cb::Detail d;
++    d.cmds[static_cast<size_t>(cb::Cmd::Bind)] = cb::CmdTotals{300, 700};
++    d.cmds[static_cast<size_t>(cb::Cmd::Draw)] = cb::CmdTotals{1000, 0};
++    d.polls[static_cast<size_t>(cb::Poll::Retire)] = cb::PollTotals{8, 40};
++    d.polls[static_cast<size_t>(cb::Poll::Arena)] = cb::PollTotals{3, 0};
++    d.wait = cb::BlockTotals{12, 2, 1'500'000};
++    const std::string commands = cb::FormatCommands(d, 120);
++    CHECK(commands.find("breakdown commands: vblanks=120") == 0);
++    CHECK(commands.find("bind[issued=300 skipped=700]") != std::string::npos);
++    CHECK(commands.find("draw[issued=1000 skipped=0]") != std::string::npos);
++    CHECK(commands.find("pipeline[issued=0 skipped=0]") != std::string::npos);
++    const std::string polls = cb::FormatPolls(d, 120);
++    CHECK(polls.find("breakdown polls: vblanks=120") == 0);
++    CHECK(polls.find("retire[queries=8 served=40]") != std::string::npos);
++    CHECK(polls.find("arena[queries=3 served=0]") != std::string::npos);
++    CHECK(polls.find("blocking_waits[calls=12 blocked=2 blocked_ms=1.50]") != std::string::npos);
++    CHECK(polls.find("total_queries=11") != std::string::npos);
++}

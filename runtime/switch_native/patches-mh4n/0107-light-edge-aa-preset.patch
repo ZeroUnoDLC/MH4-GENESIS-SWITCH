@@ -1,0 +1,134 @@
+S7-07 / 0107 (new in this folder; applies after 0106): a lighter edge-AA preset, behind a switch, off by default. It CHANGES the picture at 3x (fewer edge pixels smoothed): the default stays quality 1 and the picture of before.
+What. gpu/native/edge_aa.h: MH4N_AA_QUALITY=0 is a new preset: thresholds {0.333, 0.0833} (FXAA's own "low"), sub-pixel 0.25 and a search of 3 taps a side (quality 1: {0.25, 0.0625}, 0.5, 6). Same pass, same pipeline shape: only the shader's constants change, so the pass skips more pixels and ends its search sooner. The start line says "Edge AA: MH4N_AA_QUALITY=0 (the light preset...)".
+Why. Edge AA was ~4-6 ms of GPU a frame at 3x (E151) with the GPU the limit there (E167). The director decides on the console whether the 0 preset looks acceptable; the 3x gate and every default are quality 1.
+How to turn off. It is off: only MH4N_AA_QUALITY=0 selects it.
+Verified (PC). Tests first, against the old header: gpu_edge_aa_test 3 of 8 cases failed (9 assertions: the quality parser, the presets' order, the info lines; later the shader text); 8 of 8 pass (8167 assertions, with the pass run on lavapipe at quality 0: a flat picture stays identical, a hard diagonal changes only at its edge pixels and keeps alpha 255). env_option_test 11 of 11.
+NOT verified: the console (the GPU time it saves: MH4N_GPU_PASSES shows aa_ms at 0 and at 1; whether the picture is acceptable).
+Section 7: src/gpu/native/edge_aa.h (ours since 0093, in khorne-hub's folder) and tests/gpu_edge_aa_test.cpp: this patch changes them (GPL-3.0-or-later with the additional terms of section 7, as the rest of those files). The tree built from this folder is a MODIFIED version of khorne-hub's material, under GPL-3.0-or-later with the additional terms of section 7 (ADDITIONAL-TERMS in this folder): it is not the official version and it is not made or endorsed by khorne-hub. Checklist: README.md.
+--- a/native/src/gpu/native/edge_aa.h
++++ b/native/src/gpu/native/edge_aa.h
+@@ -16,7 +16,7 @@
+ //
+ // Pure decisions only, here, so the PC can test them:
+ //   - the switch MH4N_AA=0 (exactly "0"; read once at the renderer's start): the picture of 0092, pixel for pixel;
+-//   - MH4N_AA_QUALITY=1, 2 (default) or 3: the thresholds and the length of the search;
++//   - MH4N_AA_QUALITY=0 (the light preset, S7-07 0107, off by default), 1 (default), 2 or 3: the thresholds and the length of the search;
+ //   - which screen's picture, at which scale, gets the pass (the top screen's, from scale 2, drawn as the renderer's own upright image);
+ //   - the Info lines, and the shader's text with the preset in it (the pass is a fixed built-in pipeline, like the screens' own).
+ #pragma once
+@@ -40,12 +40,12 @@ inline bool EdgeAaSwitchedOff(const char* v) {
+     return v != nullptr && v[0] == '0' && v[1] == '\0';
+ }
+ 
+-// "1", "2" or "3" (exactly)
++// "0", "1", "2" or "3" (exactly)
+ inline bool EdgeAaQualityIsValid(const char* v) {
+-    return v != nullptr && v[0] >= '1' && v[0] <= '3' && v[1] == '\0';
++    return v != nullptr && v[0] >= '0' && v[0] <= '3' && v[1] == '\0';
+ }
+ 
+-// "1", "2" or "3" (exactly): that preset; anything else: the default
++// "0", "1", "2" or "3" (exactly): that preset; anything else: the default
+ inline u32 EdgeAaQualityOf(const char* v) {
+     return EdgeAaQualityIsValid(v) ? static_cast<u32>(v[0] - '0') : kEdgeAaDefaultQuality;
+ }
+@@ -59,6 +59,7 @@ struct EdgeAaPreset {
+ 
+ inline EdgeAaPreset EdgeAaPresetOf(u32 quality) {
+     switch (quality) {
++    case 0: return {0.333f, 0.0833f, 0.25f, 3};   // light (S7-07, 0107; not the default): FXAA's own "low" thresholds, a search of three taps a side
+     case 2: return {0.166f, 0.0625f, 0.75f, 10};  // medium
+     case 3: return {0.125f, 0.0312f, 0.75f, 16};  // high: the long search, nearly every contrast
+     default: return {0.250f, 0.0625f, 0.50f, 6};  // 1, light (the default): the short search, the stronger skip
+@@ -88,7 +89,10 @@ inline std::string EdgeAaEnvLine(const char* aa, const char* quality) {
+     }
+     if (quality != nullptr && *quality != '\0') {
+         if (!EdgeAaQualityIsValid(quality)) {
+-            return fmt::format("Edge AA: MH4N_AA_QUALITY={} is not 1, 2 or 3: quality {}", quality, kEdgeAaDefaultQuality);
++            return fmt::format("Edge AA: MH4N_AA_QUALITY={} is not 0, 1, 2 or 3: quality {}", quality, kEdgeAaDefaultQuality);
++        }
++        if (quality[0] == '0') {
++            return "Edge AA: MH4N_AA_QUALITY=0 (the light preset: a shorter search, more pixels skipped, less of the mean)";
+         }
+         return fmt::format("Edge AA: MH4N_AA_QUALITY={}", quality);
+     }
+--- a/native/tests/gpu_edge_aa_test.cpp
++++ b/native/tests/gpu_edge_aa_test.cpp
+@@ -38,14 +38,14 @@ TEST_CASE("edge_aa/the_switch_is_exactly_0") {
+     CHECK_FALSE(EdgeAaSwitchedOff("0 "));
+ }
+ 
+-TEST_CASE("edge_aa/the_quality_is_1_2_or_3_and_1_otherwise") {
++TEST_CASE("edge_aa/the_quality_is_0_1_2_or_3_and_1_otherwise") {
+     CHECK(kEdgeAaDefaultQuality == 1);  // (S7-06o: the lightest preset measured the least flicker and the least blur on the PC)
+     CHECK(EdgeAaQualityOf(nullptr) == 1);
+     CHECK(EdgeAaQualityOf("") == 1);
+     CHECK(EdgeAaQualityOf("1") == 1);
+     CHECK(EdgeAaQualityOf("2") == 2);
+     CHECK(EdgeAaQualityOf("3") == 3);
+-    CHECK(EdgeAaQualityOf("0") == 1);
++    CHECK(EdgeAaQualityOf("0") == 0);  // (S7-07, 0107: the light preset, behind the switch; the default stays 1)
+     CHECK(EdgeAaQualityOf("4") == 1);
+     CHECK(EdgeAaQualityOf("12") == 1);
+     CHECK(EdgeAaQualityOf("high") == 1);
+@@ -63,8 +63,14 @@ TEST_CASE("edge_aa/the_presets_search_further_and_skip_less_as_the_quality_grows
+     CHECK(low.subpixel <= mid.subpixel);
+     CHECK(mid.subpixel <= high.subpixel);
+     // an unknown quality is the default's (1)
+-    CHECK(EdgeAaPresetOf(0).search_steps == low.search_steps);
+     CHECK(EdgeAaPresetOf(9).search_steps == low.search_steps);
++    // (S7-07, 0107) quality 0 is lighter than 1 at every knob: a shorter search, a stronger skip, less of the mean
++    const EdgeAaPreset light = EdgeAaPresetOf(0);
++    CHECK(light.search_steps == 3);
++    CHECK(light.search_steps < low.search_steps);
++    CHECK(light.edge_threshold > low.edge_threshold);
++    CHECK(light.edge_threshold_min > low.edge_threshold_min);
++    CHECK(light.subpixel < low.subpixel);
+     for (u32 q = 1; q <= 3; ++q) {
+         const EdgeAaPreset p = EdgeAaPresetOf(q);
+         CHECK(p.edge_threshold > 0.0f);
+@@ -107,12 +113,15 @@ TEST_CASE("edge_aa/the_info_lines") {
+     CHECK(EdgeAaEnvLine("0", nullptr) == "Edge AA: MH4N_AA=0 (diagnostic), the top screen is not smoothed (the picture of 0092)");
+     CHECK(EdgeAaEnvLine("1", nullptr) == "Edge AA: MH4N_AA=1 is not 0: the anti-aliasing stays on (only 0 turns it off)");
+     CHECK(EdgeAaEnvLine(nullptr, "3") == "Edge AA: MH4N_AA_QUALITY=3");
+-    CHECK(EdgeAaEnvLine(nullptr, "7") == "Edge AA: MH4N_AA_QUALITY=7 is not 1, 2 or 3: quality 1");
++    CHECK(EdgeAaEnvLine(nullptr, "7") == "Edge AA: MH4N_AA_QUALITY=7 is not 0, 1, 2 or 3: quality 1");
++    CHECK(EdgeAaEnvLine(nullptr, "0") == "Edge AA: MH4N_AA_QUALITY=0 (the light preset: a shorter search, more pixels skipped, less of the mean)");
+     CHECK(EdgeAaEnvLine(nullptr, "1") == "Edge AA: MH4N_AA_QUALITY=1");
+     CHECK(EdgeAaEnvLine(nullptr, "2") == "Edge AA: MH4N_AA_QUALITY=2");
+     CHECK(EdgeAaEnvLine("0", "3") == "Edge AA: MH4N_AA=0 (diagnostic), the top screen is not smoothed (the picture of 0092)");  // (off: no word on the quality)
+     CHECK(EdgeAaInfoLine(true, 1, 1200, 720) ==
+           "Edge AA: on, FXAA quality 1 (6 search steps), the top screen's 1200x720 picture, one full-screen pass");
++    CHECK(EdgeAaInfoLine(true, 0, 1200, 720) ==
++          "Edge AA: on, FXAA quality 0 (3 search steps), the top screen's 1200x720 picture, one full-screen pass");
+     CHECK(EdgeAaInfoLine(true, 2, 1200, 720) ==
+           "Edge AA: on, FXAA quality 2 (10 search steps), the top screen's 1200x720 picture, one full-screen pass");
+     CHECK(EdgeAaInfoLine(true, 3, 800, 480) ==
+@@ -129,7 +138,8 @@ TEST_CASE("edge_aa/the_shader_text_carries_the_preset") {
+     CHECK(mid.find("void main()") != std::string::npos);
+     CHECK(low != mid);
+     CHECK(mid != high);
+-    CHECK(EdgeAaFragmentGlsl(0) == low);  // unknown: the default's (1)
++    CHECK(EdgeAaFragmentGlsl(0).find("#define EDGE_AA_STEPS 3\n") != std::string::npos);  // (S7-07, 0107) the light preset
++    CHECK(EdgeAaFragmentGlsl(9) == low);  // unknown: the default's (1)
+     CHECK(std::string(kEdgeAaVertexGlsl).find("gl_VertexIndex") != std::string::npos);
+ }
+ 
+@@ -273,7 +283,7 @@ TEST_CASE("edge_aa/a_flat_picture_comes_out_identical_at_every_quality") {
+     if (!backend) return;
+     const std::vector<u32> vs = VertexSpirv();
+     const std::shared_ptr<rhi::Pipeline> flat = Make(*backend, vs, kFlatGlsl, {}, "edge aa test flat");
+-    for (u32 quality = 1; quality <= 3; ++quality) {
++    for (u32 quality = 0; quality <= 3; ++quality) {
+         INFO("quality " << quality);
+         const Result r = Run(backend, vs, flat, quality);
+         CHECK(At(r.before, 5, 5)[0] == 51);  // 0.2 of 255: the source is what was drawn
+@@ -286,7 +296,7 @@ TEST_CASE("edge_aa/a_hard_diagonal_changes_at_its_edge_pixels_only_and_flat_area
+     if (!backend) return;
+     const std::vector<u32> vs = VertexSpirv();
+     const std::shared_ptr<rhi::Pipeline> diagonal = Make(*backend, vs, kDiagonalGlsl, {}, "edge aa test diagonal");
+-    for (u32 quality = 1; quality <= 3; ++quality) {
++    for (u32 quality = 0; quality <= 3; ++quality) {
+         INFO("quality " << quality);
+         const Result r = Run(backend, vs, diagonal, quality);
+         // the source: white at x >= y, black above the diagonal (x < y), alpha 255
