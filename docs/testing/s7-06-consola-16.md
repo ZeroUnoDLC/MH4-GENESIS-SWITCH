@@ -1,6 +1,6 @@
 # S7-06, sesión de consola 16: el menú en caliente (`0097`–`0099`) y 3× con las frecuencias al máximo
 
-Estado: **guía**, del 5 de diciembre. Es la única sesión del bloque: junta todo lo pendiente.
+Estado: **hecha** (5 de diciembre; [E165](../EXPERIMENTOS.md)). El menú en caliente funciona en la consola, con `nxlink` y desde la lista del cargador: 2× ↔ 3× y el suavizado, con tirones de 62–153 ms y ningún error; `settings.ini` se respeta al volver a abrir. FSR y su nitidez no se cambiaron en la consola. P1 se hizo dentro de L1, en el campo, con sys-clk puesto en plena corrida: la CPU y la memoria llegaron al máximo y la GPU quedó en 614,4 MHz; a 3× el límite pasó a ser la GPU. Guía del 5 de diciembre: era la única sesión del bloque.
 
 La sesión tiene dos preguntas:
 
@@ -20,7 +20,7 @@ De dónde sale:
 
 ## Qué hay que tener
 
-- **El NRO**, `artifacts/S7-06w-20261205/view/send/dekopon-game.nro`. Empieza por `d0505868…`, lleva `0075`–`0099` y es privado. Su ELF está al lado.
+- **El NRO**, `artifacts/S7-06w-20261205/view/send/dekopon-game.nro`. Empieza por `d0505868…`, lleva `0075`–`0099` y es privado. Su ELF está en `view/`, junto a la misma imagen con su nombre original.
 - **La GPU a 460,8 MHz con sys-clk** para L1 y L2; **todo al máximo** sólo para P1.
 - **El *hotspot* encendido** durante la sesión y apagado después.
 

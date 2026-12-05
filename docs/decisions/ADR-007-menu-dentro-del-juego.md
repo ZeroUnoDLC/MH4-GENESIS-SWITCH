@@ -1,6 +1,14 @@
 # ADR 007 · Un menú dentro del juego para elegir la imagen, abierto con L3
 
-**Estado:** aceptada por el director el 2026-12-04 (la opción C, con el diseño recomendado y sin 1×). El paso A está en `0097` ([E159](../EXPERIMENTOS.md)); el mismo día el director cerró sus tres preguntas abiertas (la carpeta de la partida, cuándo vale el archivo y el texto del aviso), que se ven abajo. La condición de revisión está al final.
+**Estado:** aceptada por el director el 2026-12-04 (la opción C, con el diseño recomendado y sin 1×). El paso A está en `0097` ([E159](../EXPERIMENTOS.md)); el mismo día el director cerró sus tres preguntas abiertas (la carpeta de la partida, cuándo vale el archivo y el texto del aviso), que se ven abajo. La condición de revisión está al final. **Cerrada el 5 de diciembre** con la [sesión 16](../testing/s7-06-consola-16.md) ([E165](../EXPERIMENTOS.md)).
+
+**Cierre del 5 de diciembre.**
+- **En la consola funciona el paso B:**
+  - la resolución (2× ↔ 3×) y el suavizado cambian en plena partida, con un tirón de 62–153 ms y sin ningún error;
+  - funciona con `nxlink` y desde la lista del cargador;
+  - al volver a abrir, `settings.ini` trae lo último aplicado.
+- **Visto sólo en la PC** ([E164](../EXPERIMENTOS.md)): FSR y su nitidez en caliente.
+- **Lo que sigue abierto, fuera de este ADR:** la falla del programa relanzado (E163), que el menú ya no usa.
 
 **Cambio del 4 de diciembre, tras la [sesión 15](../testing/s7-06-consola-15.md) ([E163](../EXPERIMENTOS.md)).**
 - **Qué pasó:** el programa relanzado con «Guardar y reiniciar» se cierra con un error cerca de la pantalla de título, sin informe de Atmosphère. Se cumplió la condición 2.

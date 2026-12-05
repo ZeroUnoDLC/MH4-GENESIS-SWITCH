@@ -50,6 +50,11 @@ Leído en el código del juego (USA v1.3.0; la copia es privada y no se citó na
 
 **Corrección del agente sobre el estudio:** el estudio supone que la pantalla de abajo se muestra en la Switch. **Con la configuración por defecto (`--layout single`), sus dibujos ya se dejan afuera**. Lo dice la línea `gpu bottom 1x: off (… its draws are left out already)` de las corridas de la [sesión 14](../testing/s7-06-consola-14.md). Por eso, pasar a la GPU los dibujos con *shader* de geometría **rinde poco en la Switch hoy**: del orden de 0,6 ms. Rendiría más con las dos pantallas o en pantallas cargadas de interfaz, como la lista de misiones (~7 ms).
 
+**Corrección del 5 de diciembre ([E165](../EXPERIMENTOS.md)), a la corrección de arriba:** los ~0,6 ms valen para la aldea, no para el campo.
+- **En el campo**, con la pantalla de abajo oculta, siguen pasando por la CPU ~80–100 dibujos por cuadro, y todos usan el *shader* de geometría. Cuestan **3,6–5,2 ms por cuadro** (`cpu_us`, medido con la CPU a 1785 MHz).
+- **El intérprete de PICA** corre ahí 54–79 mil pasos por cuadro, contra 0,6–2 mil en la aldea. Esos pasos son de programas sin compilar: según E111, `0066` deja sin compilar 47, los que tienen bucles o saltos. Cuánto de los 3,6–5,2 ms es el intérprete y cuánto el resto del camino de la CPU (los vértices y la geometría) no está medido.
+- **Qué cambia:** compilar esos programas, o llevar esos dibujos a la GPU, sí rinde en el campo. El primer bloque de la opción 1 empieza por compilarlos.
+
 ## 4. Los demás subsistemas
 
 | Subsistema | Qué se sabe | Dificultad a nivel motor |
@@ -70,7 +75,7 @@ Leído en el código del juego (USA v1.3.0; la copia es privada y no se citó na
   - el intérprete de la lista GX;
   - memorizar las claves de *shader*: `MakeVertexShaderConfig` con `Hash`, y el atajo al último *pipeline* que hoy llega tarde.
 - **El mismo documento** mide `compose_us` en 6,6 ms en la consola (10× la PC), una parte de eso es el *driver* (NXVK), y ≥13 % del hilo en la PC es *lavapipe*. **El costo de hablar con el *driver* es candidato fuerte**: menos llamadas a Vulkan, y grabar comandos en paralelo en el núcleo libre.
-- **Los *shaders* de geometría en la GPU:** valen la pena sólo para las dos pantallas o las pantallas de interfaz (ver la corrección de arriba).
+- **Los *shaders* de geometría en la GPU:** en la aldea valen la pena sólo para las dos pantallas o las pantallas de interfaz; en el campo cuestan 3,6–5,2 ms por cuadro (ver las dos correcciones de la sección 3).
 
 ## 6. Qué falta antes de una opción B
 
