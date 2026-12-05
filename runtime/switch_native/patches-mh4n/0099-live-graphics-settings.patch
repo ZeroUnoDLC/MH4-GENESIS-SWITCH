@@ -1,0 +1,552 @@
+S7-06w / 0099 (new in this folder; applies after 0098): the renderer takes the menu's choices LIVE: the internal resolution, FSR 1 (on or off, its sharpness) and the edge smoothing change while the game runs (ADR-007 step B; the menu is 0097), and with no nxlink the output goes to the SD card. Before this `scale_` was fixed when the renderer was made, and FSR, the sharpness and the smoothing were read once from the environment.
+What. (1) gpu/native/native_gpu.cpp: Impl implements live::LiveGraphicsControl (include/mh4n/live_graphics.h, 0097). Request (any thread) stores the wanted settings and raises a flag; the renderer takes it on its own thread at a frame boundary, the first GX command after a display transfer (Execute -> ApplyLive), and says what happened in Status; Current is what runs. THE SCALE: `scale_` and `bottom_1x_` are no longer const, and the display GPU's thread reads the scale through an atomic (scale_public_: ScreenScale, ScreenScaleOf, HasScreens). ChangeScale first asks the memory (live::PlanScaleChange: the growth is the pixels of the targets times the difference of the squares, and a reserve of 256 MB, MH4N_LIVE_RESERVE_MB; a refusal changes nothing and the menu is told «No hay memoria para 3x»), then, in this order: MaterializeOverlapping (a framebuffer a deferred transfer still owes goes to memory), WriteBackAll (what the scaled targets drew since their last write-back goes to guest memory, which is what the new images start from: nothing that was drawn only once is lost, Dekopon's bug), FlushRecording, WaitIdle, ForgetScaledScreens (the pictures of the framebuffers), and every target that is not a shadow map is made again at the new scale in place (RescaleTarget: the same steps as the shadow source's remake in GetTarget: its screen pictures become ordinary images, the old image, twin and upload are given back when the GPU has passed them, and the target is stale, so the next draw that uses it loads it from guest memory as any stale target); the texture cache and the vertex cache are told that anything may have been written. The pipelines are not touched: nothing in a pipeline's key depends on the scale (it is in the draw's viewport and in the images' sizes); the images of the edge smoothing and FSR are sized by the picture and made again by their own checks. The touch screen's 1x targets are let go when the scale falls below --gpu-bottom-1x-from and the mode turns off. FSR and the smoothing: `aa_on_` switches (the smoothing's pass is made when it turns on and was never made), FSR on or off and its sharpness change `fsr_on_` and `fsr_sharpness_`, the EASU and RCAS pipelines and images are let go and made again by the next picture (the sharpness is in the RCAS shader's text: EnsureFsr is keyed by it too), and the published size of the top screen follows (848x480 without FSR, 1272x720 with it at 2x in the console's layout; the screen's image is made again when its size changes, as it always was). One line per change: "live settings applied in N ms: scale 2 -> 3, FSR ... edge smoothing ...", or "live settings REFUSED (memory)". (2) display_mem.{h,cpp}: the display GPU read the renderer's scale once, in its constructor; it reads it for each picture now (one reading for each use), and DisplayMemGpu is a gpu::WrapperGpu so that gpu::FindGpu finds the renderer inside it. (3) include/mh4n/sd_log.h (new, pure) and runner/switch_entry.cpp: when nxlink stdio is not connected, stdout and the runtime's log lines (a sink with the default sink's format) go to switch/mh4g/native/logs/stdout.txt, overwritten on each start, and stray stderr output to stderr.txt, buffered and flushed about once a second by a thread that is stopped and joined before the entry returns (0098) and at the end. Nxlink runs are as before.
+Why this way. The scaled targets are the only thing that holds the scale; guest memory is the 1x truth (scaled_screens.h), so writing everything back and making each target again, stale, is the path the renderer already trusts for a target that is replaced (the shadow source) and for every target that the CPU makes stale. Making the targets in place keeps every pointer to them valid (the texture cache, the copies of tiles, the screens' records), and Dekopon's lost HUD (docs/troubleshooting/cambio-de-resolucion-escala-1.md: its cache served targets with the old scale) cannot happen: no target keeps the old scale and the first draw after the change loads what the write-back wrote. The frame boundary is the first command after a display transfer, so a screen is never cut in the middle of a command list.
+How to turn off. The change only happens when something asks for it (the menu's Aplicar, or MH4N_LIVE_SCRIPT, a PC aid). Without it nothing here runs: the start is as before.
+Verified (PC, lavapipe, the village of the 3x gate: 2352 frames, the camera turning from f2150, `--layout single --screens-zero-copy on`, the display waiting for each picture, a shot of every frame): the discriminating comparison, written first and seen failing. A run that starts at 2x and ignores the script (the const scale: the same renderer without this patch) against a run started at 3x: 52 of 52 frames differ in the window f2100..f2151 (43,601,576 pixels, largest channel difference 247); the same for FSR (a run with FSR on against one started with FSR off: 52 of 52 frames of another size) and for the smoothing (52 of 52 differ, 18,868,323 pixels, largest difference 161). With the patch, a run that starts at 2x and asks 2x -> 3x at game frame 1800 and 3x -> 2x at 2200 (the changes took 246.2 and 26.7 ms on lavapipe): the 52 frames f2100..f2151 are IDENTICAL BYTE FOR BYTE to those of a run started at 3x, and the 52 frames f2300..f2351 to those of a run started at 2x (the whole top screen, the HUD included). FSR on -> off at 1800 and off -> on with the smoothing off at 2200: 52 of 52 identical to a run started with FSR off (f2100..f2151) and to one started with FSR on and the smoothing off (f2300..f2351). The same with the change made only 20 frames before the first window and 10 before the second (2x -> 3x at f2080, 3x -> 2x at f2290): 52 of 52 identical in both. The sharpness changed live from 0.8 to 0.3 at f1800: the 104 frames of both windows are identical to a run started with 0.3 (and a run with 0.3 differs from one with 0.8 in 52 of 52: 16,254,259 pixels, largest difference 31). Tests of the pure parts (0097): live_graphics_test 4/4; sd_log_test 2/2 (written first against a stub: 2 of 2 failed). display_mem_test 19/19, capture_player_test 38/38, gpu_fsr_test 10/10, gpu_edge_aa_test 8/8, present_test 23/23 and the rest of the PC suite as before; G1 does not move (svc 083bb72d, ipc 221f8e01, state 3263684a); with nothing asked the 3x village shots are identical byte for byte to S7-06p's (52 of 52 in a run on its own; a first run of this build gave 50 of 52 and so did the old renderer's under load: that gate, which runs without the display waiting for each picture, depends on the timing of the threads), and in the deterministic configuration (the display waiting for each picture) this build with nothing asked is identical to the old one in the 104 frames of both windows. The menu itself on a run (MH4N_MENU_SHOW, MH4N_MENU_PRESS=right,down,down,down,down,accept): the file is written, the renderer applies 2x -> 3x and the panel says «Aplicado». The NRO compiles with 0 warnings.
+NOT verified: the console. The hitch while the change is made (a write-back of every target, a wait for the GPU and the targets made again: 26 to 246 ms on lavapipe); the memory headroom at 3x (the check uses the free memory and the reserve, with E153/E157's ~40 MB more at 3x; the old images are given back (Retire) after the new ones are made, so for a moment both exist; the 256 MB reserve covers that: the targets are ~10 MB at 2x and ~21 MB at 3x in E153/E157's logs); the HUD after a switch on the console's driver; the first frame after the change shows the framebuffer from guest memory (one frame at 1x, enlarged; the log says so); a scale of 1 and of more than 3 (the menu offers 2 and 3; the renderer takes 1..10); the SD log (it is Horizon-only code: it compiles, it has not run) and that the flusher thread is joined (0098's line at exit counts it); the shadow maps (they stay 1x and are not remade).
+Section 7: gpu/native/native_gpu.cpp, display_mem/display_mem.{h,cpp} are 4u-native's (khorne-hub, derived from Azahar in places): this patch changes them (GPL-3.0-or-later with the additional terms of section 7, as the rest of those files). runner/switch_entry.cpp is a file of this folder; sd_log.h and sd_log_test.cpp are new and ours. The tree built from this folder is a MODIFIED version of khorne-hub's material, under GPL-3.0-or-later with the additional terms of section 7 (ADDITIONAL-TERMS in this folder): it is not the official version and it is not made or endorsed by khorne-hub. Checklist: README.md.
+--- /dev/null
++++ b/native/include/mh4n/sd_log.h
+@@ -0,0 +1,36 @@
++// (MH4 Genesis S7-06w, 0099) The runtime's log lines when the console has no nxlink: the entry (runner/switch_entry.cpp) sends stdout and the
++// runtime's log to switch/mh4g/native/logs/stdout.txt (overwritten on each start; buffered and flushed about once a second and at the end) and
++// whatever else is written to stderr to stderr.txt, so that a run that fails away from the PC leaves a readable log. The line is the default
++// sink's (common/log.cpp): "[Level] Category: message", with the file and line after an error.
++#pragma once
++
++#include <string>
++
++#include "mh4n/log.h"
++
++namespace mh4n {
++
++inline constexpr const char* kSdStdoutFile = "switch/mh4g/native/logs/stdout.txt";
++inline constexpr const char* kSdStderrFile = "switch/mh4g/native/logs/stderr.txt";
++
++inline std::string SdLogLine(const LogRecord& record) {
++    std::string line;
++    line.reserve(record.message.size() + 48);
++    line += '[';
++    line += LogLevelName(record.level);
++    line += "] ";
++    line += record.category;
++    line += ": ";
++    line += record.message;
++    if (record.level >= LogLevel::Error && !record.file.empty()) {
++        line += " (";
++        line += record.file;
++        line += ':';
++        line += std::to_string(record.line);
++        line += ')';
++    }
++    line += '\n';
++    return line;
++}
++
++}  // namespace mh4n
+--- a/native/src/gpu/native/native_gpu.cpp
++++ b/native/src/gpu/native/native_gpu.cpp
+@@ -85,6 +85,7 @@
+ #include "gpu/texture/texture_regs.h"
+ #include "gpu/vertex/vertex_loader.h"
+ #include "mh4n/bottom_1x.h"
++#include "mh4n/live_graphics.h"
+ #include "mh4n/log.h"
+ #include "mh4n/map_front.h"
+ #include "mh4n/registry.h"
+@@ -886,13 +887,18 @@
+ 
+ // ---- the GPU --------------------------------------------------------------------------------------------------------
+ 
+-class Impl final : public NativeGpu, public pica::Backend, public ScaledScreens {
++class Impl final : public NativeGpu, public pica::Backend, public ScaledScreens, public live::LiveGraphicsControl {
+ public:
+     Impl(Host& host, const NativeOptions& options)
+         : host_(host), options_(options), gx_(host), processor_(host, *this), registry_(&fragment::FeatureRegistry::Global()),
+           scale_(std::clamp<u32>(options.scale, 1, kMaxScale)), async_(options.async_screens),
+           bottom_1x_(bottom1x::Applies(options.bottom_1x, std::clamp<u32>(options.scale, 1, kMaxScale), options.bottom_1x_from)) {
+         processor_.SetRegisterWriteLog(options.register_write_log);
++        scale_public_.store(scale_);
++        live_applied_.scale = scale_;  // (what runs before the renderer reads its environment: the members' defaults; Current() is right from the start)
++        live_applied_.fsr = fsr_on_;
++        live_applied_.sharpness = fsr_sharpness_;
++        live_applied_.aa = aa_on_;
+         if (scale_ > 1) {
+             MH4N_LOG(Info, kLog, "internal resolution {}x", scale_);
+         }
+@@ -921,6 +927,12 @@
+     // ---- Gpu ----
+     void Execute(const GxCommand& command) override {
+         FlushHeldCpuDraw();
++        // (S7-06w, 0099) a change of the internal resolution, FSR or the edge smoothing that the menu asked for: taken at a frame boundary, which is
++        // the first command after a display transfer (the game has just finished a screen)
++        if (live_after_transfer_ && live_pending_.load(std::memory_order_acquire)) {
++            ApplyLive();
++        }
++        live_after_transfer_ = (command.words[0] & 0xFF) == static_cast<u32>(gx::CommandId::DisplayTransfer);
+         if ((command.words[0] & 0xFF) == 1) {  // SubmitCmdList
+             const u32 vaddr = command.words[1];
+             const u32 paddr = vaddr == 0 ? 0 : host_.VirtualToPhysical(vaddr).value_or(vaddr);
+@@ -1265,17 +1277,203 @@
+ 
+     void VBlank(u32) override {}
+ 
++    // ---- live graphics settings (MH4 Genesis S7-06w, 0099; ADR-007 step B; mh4n/live_graphics.h) ----
++    live::LiveGraphics Current() const override {
++        std::lock_guard lock(live_mutex_);
++        return live_applied_;
++    }
++    u64 Request(const live::LiveGraphics& wanted) override {
++        std::lock_guard lock(live_mutex_);
++        live_request_ = wanted;
++        live_status_ = live::LiveStatus{};
++        live_status_.state = live::LiveStatus::State::Pending;
++        live_status_.serial = ++live_serial_;
++        live_pending_.store(true, std::memory_order_release);
++        return live_serial_;
++    }
++    live::LiveStatus Status() const override {
++        std::lock_guard lock(live_mutex_);
++        return live_status_;
++    }
++
++    // The live request, on the renderer's thread at a frame boundary: the guest memory gets what only the scaled images hold, the GPU is waited for,
++    // the targets are made again at the new scale (they load from guest memory as any stale target does) and the pictures of the screens are
++    // forgotten; FSR and the edge smoothing are switched, their images and pipelines made when they are needed (as at the start) and let go when
++    // they are off. Pipelines do not depend on the scale (the scale is in the draw's viewport and the images' sizes), so none is remade.
++    void ApplyLive() {
++        live::LiveGraphics want;
++        u64 serial = 0;
++        {
++            std::lock_guard lock(live_mutex_);
++            want = live_request_;
++            serial = live_serial_;
++            live_pending_.store(false, std::memory_order_release);
++        }
++        const auto started = std::chrono::steady_clock::now();
++        const live::LiveGraphics before = Current();
++        live::Refusal refusal = live::Refusal::None;
++        bool scale_done = false;
++        if (want.scale != scale_) {
++            std::vector<std::pair<u32, u32>> sizes;
++            for (const auto& t : targets_) {
++                if (!t->shadow) sizes.emplace_back(t->width, t->height);
++            }
++            const long free_kb = AvailableMemoryKb();
++            static const u64 reserve_mb = [] {
++                const char* v = std::getenv("MH4N_LIVE_RESERVE_MB");
++                return v != nullptr ? static_cast<u64>(std::max(0LL, std::atoll(v))) : u64{256};
++            }();
++            const live::ScalePlan plan =
++                live::PlanScaleChange(scale_, want.scale, live::ScaleGrowthBytes(sizes, scale_, want.scale),
++                                      free_kb < 0 ? live::kUnknownMemory : static_cast<u64>(free_kb) * 1024, reserve_mb << 20);
++            if (!plan.ok) {
++                refusal = plan.refusal;
++            } else {
++                ChangeScale(want.scale);
++                scale_done = true;
++            }
++        }
++        if (refusal == live::Refusal::None) {
++            // (FSR and the smoothing take nothing from the memory worth refusing: a pass and two images)
++            if (want.aa != aa_on_) {
++                aa_on_ = want.aa;
++                if (aa_on_ && aa_pipeline_ == nullptr && screen_pipeline_ != nullptr) {
++                    EnsureEdgeAaPipeline();
++                }
++            }
++            const float sharpness = static_cast<float>(std::lround(static_cast<double>(want.sharpness) * 10.0)) / 10.0f;
++            if (want.fsr != fsr_on_ || (want.fsr && sharpness != fsr_sharpness_)) {
++                fsr_on_ = want.fsr;
++                fsr_sharpness_ = sharpness;
++                fsr_failed_ = false;  // (a failure of the shaders of other sizes does not count against the new ones)
++                fsr_lines_ = 0;
++                fsr_said_src_ = {};
++                fsr_said_dst_ = {};
++                // made again for the next picture (the sharpness is in the RCAS shader's text), or let go: the GPU may still be using them
++                FlushRecording();
++                for (std::shared_ptr<rhi::Pipeline>* old : {&fsr_easu_, &fsr_rcas_}) {
++                    if (*old != nullptr) backend_->Retire(std::move(*old), last_submit_);
++                    old->reset();
++                }
++                for (std::shared_ptr<rhi::Image>* old : {&fsr_src_, &fsr_mid_}) {
++                    if (*old != nullptr) backend_->Retire(std::move(*old), last_submit_);
++                    old->reset();
++                }
++                fsr_built_src_ = {};
++                fsr_built_dst_ = {};
++            }
++        }
++        const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - started).count();
++        {
++            std::lock_guard lock(live_mutex_);
++            if (refusal == live::Refusal::None) {
++                live_applied_.scale = scale_;
++                live_applied_.fsr = fsr_on_;
++                live_applied_.sharpness = fsr_sharpness_;
++                live_applied_.aa = aa_on_;
++            }
++            if (live_serial_ == serial) {  // (a newer request is already waiting: its own answer comes)
++                live_status_ = live::LiveStatus{};
++                live_status_.serial = serial;
++                live_status_.state = refusal == live::Refusal::None ? live::LiveStatus::State::Applied : live::LiveStatus::State::Refused;
++                live_status_.refusal = refusal;
++                live_status_.ms = ms;
++            }
++        }
++        if (refusal != live::Refusal::None) {
++            MH4N_LOG(Info, kLog, "live settings REFUSED ({}): scale {} stays, asked {}", refusal == live::Refusal::Memory ? "memory" : "scale", scale_, want.scale);
++        } else {
++            MH4N_LOG(Info, kLog, "live settings applied in {:.1f} ms: scale {} -> {}, FSR {} -> {} (sharpness {:.1f} -> {:.1f}), edge smoothing {} -> {}{}", ms,
++                     before.scale, scale_, before.fsr ? "on" : "off", fsr_on_ ? "on" : "off", before.sharpness, fsr_sharpness_,
++                     before.aa ? "on" : "off", aa_on_ ? "on" : "off", scale_done ? " (the targets were made again)" : "");
++        }
++    }
++
++    // The internal resolution changes: see ApplyLive. Never lets go of what only exists at the old scale before it is in guest memory.
++    void ChangeScale(u32 scale) {
++        if (renderer_ready_) {
++            const CauseScope cause(*this, WritebackCause::Other);
++            const StaleWhy why(*this, "the internal resolution changed");
++            MaterializeOverlapping(0, 0xFFFFFFFFu);  // (a framebuffer a deferred transfer still owes goes to memory first)
++            WriteBackAll();                           // what the scaled targets drew since their last write-back
++            FlushRecording();
++            backend_->WaitIdle();
++            ForgetScaledScreens(GxWrites{{}, true});
++            for (auto& t : targets_) {
++                if (!t->shadow) RescaleTarget(*t, scale);
++            }
++            if (texture_cache_) texture_cache_->OnGpuWrite(0, 0xFFFFFFFFu);
++            VcDrop(0, 0xFFFFFFFFull);
++        }
++        scale_ = scale;
++        scale_public_.store(scale, std::memory_order_release);
++        const bool one_x = bottom1x::Applies(options_.bottom_1x, scale, options_.bottom_1x_from);
++        if (one_x != bottom_1x_) {
++            bottom_1x_ = one_x;
++            if (!one_x) {  // (the touch screen's turn is drawn at the scale again: its private 1x targets are let go)
++                for (std::unique_ptr<Target>* slot : {&touch1x_color_, &touch1x_depth_}) {
++                    if (*slot != nullptr) {
++                        RetireTouchTarget(**slot);
++                        slot->reset();
++                    }
++                }
++                touch_turn_1x_ = false;
++            }
++        }
++    }
++
++    // `t` made again at `scale`: its image, its twin and its upload go (given back when the GPU has passed the recording that may use them), its
++    // screen pictures become ordinary images (as for a shadow map), and it is stale: loaded from guest memory, which holds what it drew (ChangeScale
++    // wrote it back), by the next draw that uses it.
++    void RescaleTarget(Target& t, u32 scale) {
++        rhi::ImageDesc desc;
++        desc.format = t.depth ? DepthImageFormat(t.format) : rhi::Format::Rgba8Unorm;
++        desc.width = t.width * scale;
++        desc.height = t.height * scale;
++        desc.name = t.depth ? "pica depth buffer" : "pica colour buffer";
++        rhi::Result<std::shared_ptr<rhi::Image>> image = backend_->CreateImage(desc);
++        if (!image.ok()) {
++            MH4N_LOG(Error, kLog, "render target {}x{} at {}x: {}", t.width, t.height, scale, image.error());
++            return;  // (it keeps its old image and scale: its draws are scaled by scale_, so the target is dropped from use below)
++        }
++        if (t.screen != nullptr) {
++            DemoteScreenTarget(t);
++        }
++        backend_->Retire(t.image, last_submit_);
++        if (t.twin != nullptr) backend_->Retire(t.twin, last_submit_);
++        if (t.upload != nullptr) backend_->Retire(t.upload, last_submit_);
++        t.image = *image;
++        t.twin.reset();
++        t.upload.reset();
++        t.scale = scale;
++        t.Changed(0, t.height);
++        t.TwinSame();
++        t.copied.clear();
++        t.area = {};
++        t.cleared_once = false;
++        t.clear_pending = false;
++        t.pass_boxes.clear();
++        t.pass_boxes_before.clear();
++        t.pass_boxes_before2.clear();
++        t.pass_index = 0;
++        t.gpu_dirty = false;
++        t.dirty_first = t.dirty_last = 0;
++        t.stale = true;
++        t.stale_rows.clear();
++        NoteStale(t);
++    }
++
+     // ---- ScaledScreens ----
+-    u32 ScreenScale() const override { return scale_; }
++    u32 ScreenScale() const override { return scale_public_.load(std::memory_order_acquire); }
+     u32 ScreenScaleOf(u32 paddr) const override {
+         for (const ScaledScreen& s : scaled_screens_) {
+             if (s.valid && s.address == paddr && s.scale != 0) {
+                 return s.scale;  // (S7-05, 0070: 1 for the touch screen's picture of a turn drawn at 1x)
+             }
+         }
+-        return scale_;
+-    }
+-    bool HasScreens() const override { return scale_ > 1 || async_; }
++        return scale_public_.load(std::memory_order_acquire);
++    }
++    bool HasScreens() const override { return scale_public_.load(std::memory_order_acquire) > 1 || async_; }
+ 
+     ScreenRead ReadScaledScreen(u32 paddr, u32 format, u32 stride, u32 rows, std::vector<u8>& rgba, bool wait,
+                                 u64* sequence) override {
+@@ -2181,6 +2379,12 @@
+                     MH4N_LOG(Info, kLog, "{}", line);
+                 }
+                 MH4N_LOG(Info, kLog, "{}", fsr1::StartLine(fsr_on_, fsr_sharpness_, fsr_shown_.known, fsr_shown_.factor));
++                {
++                    std::lock_guard lock(live_mutex_);  // (what the menu shows as running)
++                    live_applied_.fsr = fsr_on_;
++                    live_applied_.sharpness = fsr_sharpness_;
++                    live_applied_.aa = aa_on_;
++                }
+             }
+             profile_.lod_all_units = GameMipsLodAllUnits(hd_.mips_active(), GameMipsOn());  // (the lookups compute the level of detail: DeviceProfile::lod_all_units)
+             if (hd_.active()) {
+@@ -4209,7 +4413,8 @@
+         if (fsr_failed_) {
+             return false;
+         }
+-        if (fsr_easu_ != nullptr && fsr_built_src_ == src && fsr_built_dst_ == dst && fsr_src_ != nullptr && fsr_mid_ != nullptr) {
++        if (fsr_easu_ != nullptr && fsr_built_src_ == src && fsr_built_dst_ == dst && fsr_src_ != nullptr && fsr_mid_ != nullptr &&
++            fsr_built_sharpness_ == fsr_sharpness_) {
+             return true;
+         }
+         std::vector<u32> vs, easu_fs, rcas_fs;
+@@ -4277,6 +4482,7 @@
+         fsr_mid_ = images[1];
+         fsr_built_src_ = src;
+         fsr_built_dst_ = dst;
++        fsr_built_sharpness_ = fsr_sharpness_;
+         return true;
+     }
+ 
+@@ -8971,9 +9177,10 @@
+     gx::GxEngine gx_;
+     pica::CommandProcessor processor_;
+     const fragment::FeatureRegistry* registry_;
+-    const u32 scale_;  // the internal resolution, 1 to kMaxScale
++    u32 scale_;  // the internal resolution, 1 to kMaxScale (the renderer thread's; changed live at a frame boundary: ApplyLive)
++    std::atomic<u32> scale_public_{1};  // the same, for the display GPU's thread (ScreenScale)
+     const bool async_;  // --async-screens
+-    const bool bottom_1x_;  // (S7-05, 0070) --gpu-bottom-1x on, and the internal scale has reached --gpu-bottom-1x-from
++    bool bottom_1x_;  // (S7-05, 0070) --gpu-bottom-1x on, and the internal scale has reached --gpu-bottom-1x-from
+     bool skip_blit_ = false;  // the next display transfer the engine runs is not blitted (TryAsyncTransfer)
+     WritebackCause writeback_cause_ = WritebackCause::Other;
+     // --exact-shaders (or MH4N_EXACT_SHADERS=1): the vertex programs' arithmetic to the PICA's last bit (the capture
+@@ -9116,6 +9323,15 @@
+     std::shared_ptr<rhi::Sampler> fsr_sampler_;
+     std::shared_ptr<rhi::Image> fsr_src_, fsr_mid_;
+     fsr1::Size fsr_built_src_, fsr_built_dst_;
++    float fsr_built_sharpness_ = -1.0f;
++    // (S7-06w, 0099) the live request: the menu writes it, the renderer's thread takes it (ApplyLive)
++    mutable std::mutex live_mutex_;
++    live::LiveGraphics live_request_;
++    live::LiveGraphics live_applied_;
++    live::LiveStatus live_status_;
++    u64 live_serial_ = 0;
++    std::atomic<bool> live_pending_{false};
++    bool live_after_transfer_ = false;
+     bool fsr_failed_ = false;
+     fsr1::Size fsr_said_src_, fsr_said_dst_;
+     u32 fsr_lines_ = 0;
+--- a/native/src/display_mem/display_mem.h
++++ b/native/src/display_mem/display_mem.h
+@@ -108,12 +108,14 @@
+     std::atomic<u32> game_frame{0};
+ };
+ 
+-class DisplayMemGpu final : public gpu::Gpu, public present::Display {
++class DisplayMemGpu final : public gpu::Gpu, public present::Display, public gpu::WrapperGpu {
+ public:
+     // `inner` is the GPU every call is forwarded to; its register file seeds the shadow.
+     DisplayMemGpu(gpu::Host& host, std::unique_ptr<gpu::Gpu> inner);
+ 
+     void Execute(const gpu::GxCommand& command) override;
++    // (S7-06w, 0099) gpu::WrapperGpu: the renderer inside is found through this one (gpu::FindGpu), for the menu's live settings
++    gpu::Gpu* WrappedGpu() override { return inner_.get(); }
+     void WriteReg(u32 addr, u32 value) override;
+     u32 ReadReg(u32 addr) override;
+     void SetBufferSwap(u32 screen, const gpu::FrameBufferInfo& info) override;
+@@ -154,7 +156,8 @@
+     gpu::Host& host_;
+     std::unique_ptr<gpu::Gpu> inner_;
+     gpu::ScaledScreens* scaled_ = nullptr;  // the inner GPU's, when it renders above 1x
+-    u32 scale_ = 1;
++    u32 scale_ = 1;  // (S7-06w, 0099: only what the constructor saw; Scale() is the renderer's now, which can change it live)
++    u32 Scale() const;
+     u64 counter_vblanks_ = 0;
+     CounterSums counter_sums_;  // (S7-05, 0065) MH4N_GPU_COUNTERS: the sums of every VBlank's counters
+     gpu_capture::DisplayShadow shadow_;
+--- a/native/src/display_mem/display_mem.cpp
++++ b/native/src/display_mem/display_mem.cpp
+@@ -100,6 +100,11 @@
+     if (scaled_ != nullptr && !scaled_->HasScreens()) {
+         scaled_ = nullptr;  // (a scale of 1 without asynchronous screens: the screens come from guest memory)
+     }
++}
++
++// (S7-06w, 0099) The renderer's scale NOW: the menu can change it while the game runs.
++u32 DisplayMemGpu::Scale() const {
++    return scaled_ != nullptr ? std::max<u32>(scaled_->ScreenScale(), 1) : scale_;
+ }
+ 
+ void DisplayMemGpu::Execute(const gpu::GxCommand& command) {
+@@ -357,7 +362,7 @@
+         }
+         last_scaled_[screen] = LastScaled{};
+         PrepareScreenMemory(screen);  // a framebuffer the renderer still owes (asynchronous screens) is written first
+-        if (scale_ > 1) {
++        if (Scale() > 1) {
+             LogMemoryScreen(screen);
+         }
+     }
+@@ -393,11 +398,11 @@
+         (*pixels)[4 * i + 2] = image.rgb[3 * i + 2];
+         (*pixels)[4 * i + 3] = 0xFF;
+     }
+-    if (scale_ > 1) {
++    if (const u32 scale = Scale(); scale > 1) {  // (one reading: the renderer's scale can change in between)
+         // The renderer has no picture of this framebuffer at its scale: the 1x one, as large.
+-        pixels = Enlarge(*pixels, result.width, result.height, scale_);
+-        result.width *= scale_;
+-        result.height *= scale_;
++        pixels = Enlarge(*pixels, result.width, result.height, scale);
++        result.width *= scale;
++        result.height *= scale;
+     }
+     result.pixels = std::move(pixels);
+     result.region = {0, 0, result.width, result.height};
+@@ -477,7 +482,7 @@
+     }
+     // what the picture is made of: the registers and the bytes
+     u64 key = XXH3_64bits(data, static_cast<size_t>(stored));
+-    const u32 params[5] = {address, format, stride, columns, scale_};
++    const u32 params[5] = {address, format, stride, columns, Scale()};
+     key = XXH3_64bits_withSeed(params, sizeof(params), key);
+     LastScreen& last = last_screen_[screen];
+     if (last.valid && last.key == key) {
+@@ -489,7 +494,7 @@
+     const size_t bytes = static_cast<size_t>(columns) * stride * 4;
+     std::shared_ptr<std::vector<u8>> pixels;
+     last.image.pixels.reset();
+-    if (last.storage != nullptr && last.storage.use_count() == 1 && scale_ == 1 && last.storage->size() == bytes) {
++    if (last.storage != nullptr && last.storage.use_count() == 1 && Scale() == 1 && last.storage->size() == bytes) {
+         pixels = std::move(last.storage);  // nobody holds the old picture any more: its storage again
+     } else {
+         pixels = std::make_shared<std::vector<u8>>(bytes);
+@@ -502,10 +507,10 @@
+     case 3: DecodeFramebuffer<3, 2>(data, stride, columns, pixels->data()); break;
+     default: DecodeFramebuffer<4, 2>(data, stride, columns, pixels->data()); break;
+     }
+-    if (scale_ > 1) {
+-        pixels = Enlarge(*pixels, result.width, result.height, scale_);
+-        result.width *= scale_;
+-        result.height *= scale_;
++    if (const u32 scale = Scale(); scale > 1) {
++        pixels = Enlarge(*pixels, result.width, result.height, scale);
++        result.width *= scale;
++        result.height *= scale;
+     }
+     last.storage = pixels;
+     result.pixels = std::move(pixels);
+--- a/native/runner/switch_entry.cpp
++++ b/native/runner/switch_entry.cpp
+@@ -79,6 +79,7 @@
+ #include "mh4n/host_thread_name.h"
+ #include "mh4n/pipeline_fallback_default.h"
+ #include "mh4n/menu_state.h"
++#include "mh4n/sd_log.h"
+ #include "mh4n/settings.h"
+ #include "mh4n/thread_shutdown.h"
+ 
+@@ -503,7 +504,19 @@
+     // (S7-06, 0078) Every way out of main from here on ends the socket service as the normal exit does (flush, then socketExit): the
+     // early returns below used to skip it. Nothing here closes nxlink's duplicated descriptors (fatal 2168-0002: closing stdio after
+     // socketExit()); the normal exit never did either.
+-    mh4n::OnceCleanup close_socket([have_socket] {
++    // (S7-06w, 0099) With no nxlink the output used to be lost. Now stdout and the runtime's log lines go to switch/mh4g/native/logs/stdout.txt (overwritten
++    // on each start) and stray stderr output to stderr.txt, buffered and flushed about once a second by a thread that is stopped and joined before the
++    // entry returns (S7-06v, 0098: no thread may outlive main), and at the end.
++    std::atomic<bool> sd_flusher_stop{false};
++    std::thread sd_flusher;
++    const auto stop_sd_flusher = [&] {
++        sd_flusher_stop.store(true);
++        if (sd_flusher.joinable()) {
++            sd_flusher.join();
++        }
++    };
++    mh4n::OnceCleanup close_socket([have_socket, &stop_sd_flusher] {
++        stop_sd_flusher();
+         std::fflush(stdout);
+         std::fflush(stderr);
+         if (have_socket) {
+@@ -511,8 +524,29 @@
+         }
+     });
+     std::setvbuf(stdout, nullptr, _IOLBF, 1 << 14);
++    bool sd_log = false;
++    if (nxlink_fd < 0 && std::freopen(mh4n::kSdStdoutFile, "w", stdout) != nullptr) {
++        sd_log = true;
++        std::setvbuf(stdout, nullptr, _IOFBF, 1 << 16);
++        if (std::freopen(mh4n::kSdStderrFile, "w", stderr) != nullptr) {
++            std::setvbuf(stderr, nullptr, _IOLBF, 1 << 12);
++        }
++        mh4n::SetLogSink([](const mh4n::LogRecord& record) {
++            const std::string line = mh4n::SdLogLine(record);
++            std::fwrite(line.data(), 1, line.size(), stdout);
++        });
++        sd_flusher = std::thread([&sd_flusher_stop] {
++            while (!sd_flusher_stop.load()) {
++                for (int i = 0; i < 10 && !sd_flusher_stop.load(); ++i) {
++                    std::this_thread::sleep_for(std::chrono::milliseconds(100));
++                }
++                std::fflush(stdout);
++                std::fflush(stderr);
++            }
++        });
++    }
+     PrintCredits();
+-    Say("mh4n-switch: S6-09 entry; nxlink stdio %s\n", nxlink_fd >= 0 ? "connected" : "NOT connected (output is lost)");
++    Say("mh4n-switch: S6-09 entry; nxlink stdio %s\n", nxlink_fd >= 0 ? "connected" : sd_log ? "NOT connected: stdout and the log go to the SD card (switch/mh4g/native/logs/stdout.txt)" : "NOT connected (output is lost)");
+     const u64 total = InfoOf(InfoType_TotalMemorySize);
+     Say("mh4n-switch: applet type %d (0 = application), memory total %llu MiB, used %llu MiB\n",
+                 static_cast<int>(appletGetAppletType()), static_cast<unsigned long long>(total >> 20),
+@@ -676,6 +710,7 @@
+     // (S7-06v, 0098) Every thread of the program ends before main returns: the runtime's own are joined by what owns them (it has returned); the
+     // pools that were never destroyed (the texture decoder's) are told to stop, and the detached threads are waited for and joined.
+     mh4n::thread_shutdown::Run();
++    stop_sd_flusher();  // (a thread of ours: it must be gone before the line below counts what is left)
+     const std::size_t detached_left = StopDetachedThreads(5000);
+     u64 ticks_after = 0;  // before the hashes below, which are CPU of this thread too
+     const bool have_ticks_after = R_SUCCEEDED(svcGetInfo(&ticks_after, InfoType_ThreadTickCount, envGetMainThreadHandle(), TickCountInfo_Total));
+--- /dev/null
++++ b/native/tests/sd_log_test.cpp
+@@ -0,0 +1,22 @@
++// mh4n/sd_log.h: the runtime's log lines when the console has no nxlink: the same text as the default sink (MH4 Genesis S7-06w, 0099). Pure; synthetic data.
++#include <doctest/doctest.h>
++
++#include <string>
++
++#include "mh4n/sd_log.h"
++
++using namespace mh4n;
++
++TEST_CASE("sd_log: a log line is the default sink's: [Level] Category: message, with the place for an error") {
++    LogRecord info{LogLevel::Info, "Present", "present.cpp", 12, "hello"};
++    CHECK(SdLogLine(info) == "[Info] Present: hello\n");
++    LogRecord error{LogLevel::Error, "Kernel", "kernel.cpp", 34, "broke"};
++    CHECK(SdLogLine(error) == "[Error] Kernel: broke (kernel.cpp:34)\n");
++    LogRecord no_file{LogLevel::Error, "Kernel", "", 0, "broke"};
++    CHECK(SdLogLine(no_file) == "[Error] Kernel: broke\n");
++}
++
++TEST_CASE("sd_log: the files are under the logs folder of the program's SD folder") {
++    CHECK(std::string(kSdStdoutFile) == "switch/mh4g/native/logs/stdout.txt");
++    CHECK(std::string(kSdStderrFile) == "switch/mh4g/native/logs/stderr.txt");
++}

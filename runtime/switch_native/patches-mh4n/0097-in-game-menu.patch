@@ -1,13 +1,13 @@
-S7-06t / 0097 (new in this folder; applies after 0096): an in-game menu, opened with L3, to choose the internal resolution (2x or 3x), FSR 1 (on or off, and its sharpness) and the edge smoothing. Phase 1 of ADR-007 (option C): the choice is saved to switch/mh4g/native/settings.ini and applied on the next start; the live change is phase 2. With it the NRO also starts with NO arguments (from the Switch's own menu, without nxlink): it builds the command line from the settings file and a default one.
-What. (1) include/mh4n/settings.h (new, pure): Settings {scale 2 or 3, default 2; fsr OFF by default (session 14: at 2x in the field the game made 34 frames a second and the screen 60 presents a second without FSR, against ~40 presents with it and about 6 ms of GPU a frame for FSR); fsr_sharpness 0.0 to 1.0 in tenths, default 0.8; aa on}; Parse (tolerant: unknown keys, lines that are not key=value, comments, CRLF and values that are not understood are ignored, the scale is clamped to 2..3, the sharpness to 0..1 and to the tenth), Serialize, ToArguments (`--scale N` and the three variables ALWAYS, with explicit values: MH4N_FSR=0|1, MH4N_FSR_SHARPNESS=x.x, MH4N_AA=0|1, so the start with no arguments never depends on the renderer's own defaults, which stay what they are for the runs that give none: RendererDefaults, 1x, FSR on, smoothing on), MergeArguments, Effective (what will run: the file, replaced by the command line's last --scale and by the variables), DescribeEffective, DefaultCommandLine, RestartArguments and NextLoadString. (2) include/mh4n/menu_model.h (new, pure): the list (Resolución 2x/3x, FSR Sí/No, Nitidez de FSR 0.0 to 1.0 in steps of 0.1 and greyed out while FSR is No, Suavizado de bordes Sí/No; the actions Guardar y reiniciar, Guardar, Cancelar), its navigation (up/down wrap and skip the greyed row, left/right change, A flips or accepts, B and L3 close and throw the changes away), the lines with "ahora 2x, al reiniciar 3x" next to what changed (Latin-1 characters only, kept in UTF-8), and the Repeater that turns held buttons into edges and repeats (400 ms, then every 100 ms, directions only). (3) include/mh4n/menu_state.h (new, pure): the InputGate in front of the game's controls and the flags between the menu and the entry. (4) include/mh4n/font8x8.h (new): the glyphs of Basic Latin and of Latin-1 (accents, n with a tilde, the inverted marks) of font8x8 by Daniel Hepper, PUBLIC DOMAIN (THIRD-PARTY-FONT8X8), and a UTF-8 decoder. (5) src/horizon_menu/ (new module): menu_scene.h (pure: the panel, the selected line's bar and one glyph quad per visible character, 3x on 1280x720, 2x or 1x on smaller targets, the scale from the target's size only), menu_layer.{h,cpp} (a present::UiLayer through rhi only: one pipeline for each target format, one vertex ring, no texture and no descriptor; each glyph quad carries its 8 bytes and the fragment shader tests the pixel's bit and discards the rest; the panel is blended over the compositor's picture), menu_controller.{h,cpp} (model, layer, the game's clock, the gate and the file; Install), menu_pad.{h,cpp} (Horizon only: the menu's own PadState on a thread of its own, about every 16 ms, L3 edge, d-pad and left stick). (6) present.h and compositor.cpp: UiLayer gains RecordFor(recorder, w, h, format) whose default calls Record, and the compositor calls it with the target's format (a layer that makes its own pipeline needs the format, which is RGBA or BGRA by the device). (7) horizon_input.cpp: while the menu is open the game's next reading is empty (no buttons, sticks or touch), and after it closes what is still held stays hidden until it is let go (InputGate::Hides, asked once for each game frame read). (8) horizon_display.cpp (+ CMakeLists): horizon_menu::Install at the end of the presenter's boot step, so that the menu's finisher runs before the presenter is stopped. (9) switch_entry.cpp: reads the settings file ONLY when the program starts with no runner arguments (or only --env; settings::PlanStart): with arguments (nxlink, a measurement run) the file is not read at all and only the command line counts; in that case it prints "mh4n-switch: settings: command line only, settings.ini not read: ..." and otherwise "mh4n-switch: settings: settings.ini (started without arguments, file found|not found): ...". With no arguments it uses DefaultCommandLine, which is the game folder, --code static, --frames 4294967295 (the runtime stops after 10 s of game time with neither --frames nor --ms, kDefaultStopMs; with --frames and no --ms it has no time limit: the first console run of the default line ended after 10 s), --user, the console's audio, input and display (the expansion of --play and --view), --pipeline-dir, --layout single and --set 0:single_screen=on, plus MH4N_TEXTURE_PACKS when switch/mh4g/native/hdpack exists, and copies switch/mh4g/native/playbase to the user folder the first time if the user folder does not exist; puts the file's options BEFORE the command line's and sets the file's variables with setenv(..., 0) after every --env; prints one line "mh4n-switch: settings: ..." with what runs and where it came from; tells the menu whether envHasNextLoad() is true; after the run, when "Guardar y reiniciar" asked for it and the run ended with status 0, calls envSetNextLoad(argv[0], ...): started with no arguments, with none again (it reads the file); started with arguments, with the arguments it got minus `--fresh-user SRC DST`, with `--scale` and the three variables the menu manages (MH4N_FSR, MH4N_FSR_SHARPNESS, MH4N_AA, as `--env` with explicit values 1/0 and tenths) replaced or added for the new choices (settings::RestartArgumentsWith; the menu writes the file in both cases). The menu's texts: after "Guardar" in a run started with arguments «Guardado: se usa al abrir desde el menú HOME»; with no arguments «Guardado. Se aplica al abrir el juego de nuevo.»; when the relaunch is not possible «Guardado. Vuelve a abrir el juego para aplicar.» (in a run started with arguments the HOME text, which is the true one there). (10) runner/CMakeLists.txt: the module joins the NRO's list apart from the cached one.
-Why this way. ADR-007 (docs/decisions/ADR-007-menu-dentro-del-juego.md): the renderer fixes `scale_` when it is made, so phase 1 applies the choice on restart, as `--scale` always did, and the menu, the button and the file stay the same for phase 2. The compositor already has the hook (UiLayer, Presenter::SetUiLayer) that nobody used; the layer goes to the presenter only while the menu is open, so a closed menu costs nothing and changes no picture. No Dear ImGui (about 43 thousand foreign lines and a change of vulkan_access.h, which is frozen, for the render pass): one pipeline, one ring, glyphs as bits in the vertices. The pad is read by the menu's own thread because the game's source reads it once for each game frame and no frame passes while the game is paused (GameClock::Pause, which does not make the time up). The file's options go before the command line's because the runner keeps the last value of an option; the file's variables are set without overwriting so that `--env` wins; only what differs from the defaults is turned into an argument, so a file with the defaults changes nothing. The file is read only without arguments (the director's decision), so a measurement run never depends on what is on the SD card; the line "mh4n-switch: settings: ..." says where the settings came from and what runs.
-How to turn off. MH4N_MENU=0 (`--env MH4N_MENU=0`): no menu, no pad thread, nothing installed. No settings file: the menu's defaults (2x, FSR off, smoothing on). MH4N_MENU_SHOW=1 opens the menu at the start without stopping the game and MH4N_MENU_FILE=<path> reads and writes another file, MH4N_MENU_WITH_ARGS=1 makes the menu behave as in a run started with arguments (the PC runner always has some) and MH4N_MENU_PRESS="right,down,accept" presses those buttons once it is open (PC aids: a run with --display --display-dump shows the menu in the dumps). The nxlink command line the previous sessions used still works as it did (the file only adds --scale and the variables when they are not given).
-Verified (PC, doctest, clang 19 + libc++, lavapipe): written first against stubs and seen failing: settings_test 15 cases of which 13 failed (136 assertions of 256), menu_model_test 13 cases of which 13 failed (46 of 73), horizon_menu_test 5 cases of which 4 failed (15 of 76866; the stub layer drew nothing); settings_test with the default command line written in the runner's own words was seen failing again (1 case, 8 assertions) before it was fixed. The director's third round (session 14: the menu's default is FSR off, ToArguments always explicit, the default line's --frames) was written first against stubs and seen failing too (settings_test 19 cases of which 5 failed, 11 assertions); settings_test 19/19 (24119). The director's second round (the file only without arguments, the restart with arguments, the three texts) was written first against stubs and seen failing too: settings_test 17 cases of which 3 failed (PlanStart, DescribeEffective, RestartArgumentsWith), menu_model_test 1 case failed (the texts) and 1 more for ParseKeys (the PC aid's parser). With the change: settings_test 17/17 (24105 assertions: PlanStart with arguments ignores a file that exists and differs, RestartArgumentsWith replaces or adds --scale and each of the three --env without duplicates, strips --fresh-user with its two operands and keeps every other argument in order; and the defaults, Parse, the tolerance, the clamps, Serialize then Parse for every value, ToArguments, MergeArguments, the precedence of the command line and of the variables over the file, the entry's line, the default command line without any test option and without an identifier, the arguments of the restart without --fresh-user and the string for envSetNextLoad), menu_model_test 14/14 (1815, the three save texts and that every line fits the panel among them: the navigation with the greyed row, the values and their ends, A, every action, the restart that is not available, the text in Latin-1 only with a glyph for every character, the styles, the Repeater's edges and repeats, the InputGate also when the menu opened and closed with no frame in between, the glyphs, the UTF-8 decoder) and horizon_menu_test 6/6 (77462: the scene at 1280x720 and at five other sizes; on lavapipe the layer's pixels, the whole 1280x720 target, are those of the scene within 2 levels on an RGBA and on a BGRA target, with the accents, the n with a tilde and the inverted marks; no lines draws nothing). The rest of the PC suite fails only where it already failed (present_test 23/23 with the new RecordFor): gpu_sampling_test 6 cases/32 assertions, gpu_tev_test 9/83, gpu_compose_test 2/4, gpu_gx_test 2/2, gpu_pipeline_test 1/2, gpu_queue_test 1/2, input_live_test 2/2, platform_test 1 (common_test is a death test run bare, vkprobe_test does not compile; rooms_test passed this time). G1 does not move (svc 083bb72d, ipc 221f8e01, state 3263684a). With the menu closed, the 3x village with the camera turning (frames 2300 to 2351, `--layout single`) gave 52 shots identical byte for byte to S7-06p's. The menu on a run (2x, `--display --display-dump`, MH4N_MENU_SHOW=1): the composed 1280x720 picture shows the panel over the village, the yellow bar on the selected line, the accents of "Resolución" and "Sí", "ahora 2x, al reiniciar 3x" and the greyed "Nitidez de FSR", with the file's pending changes and without a file. The NRO compiles with 0 warnings (the entry, the pad thread and the module are in it).
-NOT verified: the console. L3 opening and closing the menu and the pad thread's reading (and that a second PadState on another thread is fine); that the game pauses and the sound goes quiet and comes back with GameClock::Pause (and that no time is made up); that nothing held leaks into the game when the menu closes; the first open's hitch (the pipeline is made on the presenter's thread, glslang and the driver, the first time); how it reads on the handheld screen; the file written to the SD; "Guardar y reiniciar" (envSetNextLoad with this NRO, the quoting of the arguments in hbloader, whether the relaunched program starts well after the arena is given back) and the nxlink stdio of a relaunched program (it is lost); HOME and the console's suspension with the menu open; the start with no arguments from hbmenu (the default command line, the copy of the user folder, MH4N_TEXTURE_PACKS); the audio quiet on the menu. envSetNextLoad with the arguments of a run started with arguments (the rewritten --scale and --env). The default command line's user folder is switch/mh4g/native/user-play, seeded once from playbase (the director's decision); the layer on the Switch is drawn once for each redraw, not each frame.
-Section 7: include/mh4n/present.h and src/present/compositor.cpp are 4u-native's (khorne-hub): this patch changes them (a virtual with a default in UiLayer and one call in the compositor), as its Section 7 line says. horizon_input.cpp, horizon_display.cpp and its CMakeLists.txt, switch_entry.cpp and the Horizon block of runner/CMakeLists.txt are files of this folder. Everything else is new and ours (settings.h, menu_model.h, menu_state.h, the horizon_menu module and the three tests) except the glyph tables inside font8x8.h: font8x8 by Daniel Hepper, public domain (https://github.com/dhepper/font8x8), based on the public domain VGA fonts of Marcel Sondaar and IBM; its notice is kept in the header of font8x8.h and in THIRD-PARTY-FONT8X8 of this folder. Public domain is compatible with GPL-3.0-or-later. The tree built from this folder is a MODIFIED version of khorne-hub's material, under GPL-3.0-or-later with the additional terms of section 7 (ADDITIONAL-TERMS in this folder): it is not the official version and it is not made or endorsed by khorne-hub. Checklist: README.md.
+S7-06t / 0097 (new in this folder; applies after 0096): an in-game menu, opened with L3, to choose the internal resolution (2x or 3x), FSR 1 (on or off, and its sharpness) and the edge smoothing. Every choice applies LIVE (ADR-007 step B, with 0099 which has the renderer's side): "Aplicar" asks the renderer to change while the game runs and writes switch/mh4g/native/settings.ini for the next start from the Switch's own menu; "Cancelar" closes. There is no restart (the earlier "Guardar y reiniciar", which relaunched with envSetNextLoad, is gone: the relaunched program started but the console closed it later, cause unknown). With it the NRO also starts with NO arguments (from the Switch's own menu, without nxlink): it builds the command line from the settings file and a default one.
+What. (1) include/mh4n/live_graphics.h (new, pure) and tests/live_graphics_test.cpp: LiveGraphics {scale, fsr, sharpness, aa}, the LiveGraphicsControl interface that the renderer implements (Current, Request from any thread, Status), the decision about memory before a bigger scale (ScaleGrowthBytes: the targets' pixels times the difference of the squares, four bytes a pixel; PlanScaleChange: refuses a growth that the free memory does not cover with a reserve, or a scale outside 1..10) and the script of a PC aid (ParseScript, Apply). (2) include/mh4n/settings.h (new, pure): Settings {scale 2 or 3, default 2; fsr OFF by default (session 14: at 2x in the field the game made 34 frames a second and the screen 60 presents a second without FSR, against ~40 presents with it and about 6 ms of GPU a frame for FSR); fsr_sharpness 0.0 to 1.0 in tenths, default 0.8; aa on}; Parse (tolerant: unknown keys, lines that are not key=value, comments, CRLF and values that are not understood are ignored, the scale is clamped to 2..3, the sharpness to 0..1 and to the tenth), Serialize, ToArguments (`--scale N` and the three variables ALWAYS, with explicit values: MH4N_FSR=0|1, MH4N_FSR_SHARPNESS=x.x, MH4N_AA=0|1, so the start with no arguments never depends on the renderer's own defaults, which stay what they are for the runs that give none: RendererDefaults, 1x, FSR on, smoothing on), PlanStart (the file counts ONLY when the program starts with no arguments; with arguments it is not read at all), Effective, DescribeEffective and DefaultCommandLine. (3) include/mh4n/menu_model.h (new, pure): the list (Resolución 2x/3x, FSR Sí/No, Nitidez de FSR 0.0 to 1.0 in steps of 0.1 and greyed out while FSR is No, Suavizado de bordes Sí/No; the actions Aplicar and Cancelar), its navigation (up/down wrap and skip the greyed row, left/right change, A flips or accepts, B and L3 close and throw the changes away), a value that is not what runs shows "actual: 2x" until Aplicar, the status lines («Aplicando...», «Aplicado», «Aplicado. No se pudo guardar el archivo.», «No hay memoria para 3x», «No se pudo aplicar»; every line within 48 columns, Latin-1 characters only, kept in UTF-8), the Repeater that turns held buttons into edges and repeats (400 ms, then every 100 ms, directions only) and ParseKeys (a PC aid). (4) include/mh4n/menu_state.h (new, pure): the InputGate in front of the game's controls. (5) include/mh4n/font8x8.h (new): the glyphs of Basic Latin and of Latin-1 (accents, n with a tilde, the inverted marks) of font8x8 by Daniel Hepper, PUBLIC DOMAIN (THIRD-PARTY-FONT8X8), and a UTF-8 decoder. (6) src/horizon_menu/ (new module): menu_scene.h (pure: the panel, the selected line's bar and one glyph quad per visible character, 3x on 1280x720, 2x or 1x on smaller targets, the scale from the target's size only), menu_layer.{h,cpp} (a present::UiLayer through rhi only: one pipeline for each target format, one vertex ring, no texture and no descriptor; each glyph quad carries its 8 bytes and the fragment shader tests the pixel's bit and discards the rest; the panel is blended over the compositor's picture), menu_controller.{h,cpp} (model, layer, the renderer's control found with gpu::FindGpu, the game's clock, the gate and the file; Install; Aplicar writes settings.ini in place and asks the renderer, the game's clock RUNS while the menu says «Aplicando...» because the renderer takes the change at a frame boundary and no frame comes while the clock is paused, and stops again when the answer comes, which Poll reads; no answer in 5 s is «No se pudo aplicar»), menu_pad.{h,cpp} (Horizon only: the menu's own PadState on a thread of its own, about every 16 ms, L3 edge, d-pad and left stick; it also calls Poll). (7) present.h and compositor.cpp: UiLayer gains RecordFor(recorder, w, h, format) whose default calls Record, and the compositor calls it with the target's format (a layer that makes its own pipeline needs the format, which is RGBA or BGRA by the device). (8) horizon_input.cpp: while the menu is open the game's next reading is empty (no buttons, sticks or touch), and after it closes what is still held stays hidden until it is let go (InputGate::Hides, asked once for each game frame read). (9) horizon_display.cpp (+ CMakeLists): horizon_menu::Install at the end of the presenter's boot step, so that the menu's finisher runs before the presenter is stopped. (10) switch_entry.cpp: reads the settings file ONLY when the program starts with no runner arguments (or only --env; settings::PlanStart): with arguments (nxlink, a measurement run) the file is not read at all and only the command line counts; it prints "mh4n-switch: settings: command line only, settings.ini not read: ..." or "mh4n-switch: settings: settings.ini (started without arguments, file found|not found): ...". With no arguments it uses DefaultCommandLine, which is the game folder, --code static, --frames 4294967295 (the runtime stops after 10 s of game time with neither --frames nor --ms, kDefaultStopMs; with --frames and no --ms it has no time limit), --user switch/mh4g/native/user-play (seeded once from playbase when it does not exist), the console's audio, input and display (the expansion of --play and --view), --pipeline-dir, --layout single and --set 0:single_screen=on, plus MH4N_TEXTURE_PACKS when switch/mh4g/native/hdpack exists; it puts the file's options BEFORE the command line's and sets the file's variables with setenv(..., 0) after every --env. (11) runner/CMakeLists.txt: the module joins the NRO's list apart from the cached one.
+Why this way. ADR-007: the menu, the button and the file are the same for the restart and for the live change; the live change is what the director chose (the restart had to be dropped). The compositor already has the hook (UiLayer, Presenter::SetUiLayer) that nobody used; the layer goes to the presenter only while the menu is open, so a closed menu costs nothing and changes no picture. No Dear ImGui (about 43 thousand foreign lines and a change of vulkan_access.h, which is frozen, for the render pass): one pipeline, one ring, glyphs as bits in the vertices. The pad is read by the menu's own thread because the game's source reads it once for each game frame and no frame passes while the game is paused (GameClock::Pause, which does not make the time up). The file is read only without arguments (the director's decision), so a measurement run never depends on what is on the SD card; writing it from a run with arguments is harmless.
+How to turn off. MH4N_MENU=0 (`--env MH4N_MENU=0`): no menu, no pad thread, nothing installed. No settings file: the menu's defaults (2x, FSR off, smoothing on). PC aids: MH4N_MENU_SHOW=1 opens the menu at the start without stopping the game, MH4N_MENU_FILE=<path> writes another file, MH4N_MENU_PRESS="right,down,accept" presses those buttons once it is open, and MH4N_LIVE_SCRIPT="f2100:scale=3;f2200:fsr=on,sharp=0.4,aa=off" asks the renderer for those changes at those game frames (0099 tests the live changes with it). Without 0099 there is no renderer that takes the change: Aplicar says «No se pudo aplicar».
+Verified (PC, doctest, clang 19 + libc++, lavapipe): the tests were written first against stubs and seen failing: settings_test 15 cases of which 13 failed, menu_model_test 13 of 13, horizon_menu_test 4 of 5 (the first round, with the restart); in the rounds that followed (the file only without arguments, the default line's --frames, FSR off by default, explicit arguments) settings_test failed in 3 and then 5 cases; in this round (live, Aplicar) menu_model_test failed in 7 of 15 cases against stubs and live_graphics_test in 4 of 4 (11 assertions of 29). With the change: settings_test 16/16 (24087 assertions: the defaults, Parse and its tolerance and clamps, Serialize then Parse for every value, ToArguments always explicit, PlanStart with arguments ignoring a file that exists and differs, the entry's line, the default command line without any test option and with a stop frame that no game reaches, parsed by the schedule's own ParseFrames), menu_model_test 15/15 (1518: the navigation with the greyed row, the values and their ends, A, Aplicar and Cancelar, the status lines within 48 columns, the "actual:" hints, Latin-1 only with a glyph for every character, the styles, ParseKeys, the Repeater's edges and repeats, the InputGate also when the menu opened and closed with no frame in between, the glyphs, the UTF-8 decoder), live_graphics_test 4/4 (29) and horizon_menu_test 6/6 (77393: the scene at 1280x720 and at five other sizes; on lavapipe the layer's pixels, the whole 1280x720 target, are those of the scene within 2 levels on an RGBA and on a BGRA target, with accents, n with a tilde and the inverted marks; no lines draws nothing). present_test 23/23 with RecordFor. The NRO compiles with 0 warnings.
+NOT verified: the console. L3 opening and closing the menu and the pad thread's reading (and that a second PadState on another thread is fine); that the game pauses and the sound goes quiet and comes back with GameClock::Pause (and that no time is made up), and runs again while «Aplicando...»; that nothing held leaks into the game when the menu closes; the first open's hitch (the pipeline is made on the presenter's thread, glslang and the driver, the first time); how it reads on the handheld screen; the file written to the SD; HOME with the menu open; the start with no arguments from hbmenu (the default command line, the copy of the user folder, MH4N_TEXTURE_PACKS).
+Section 7: include/mh4n/present.h and src/present/compositor.cpp are 4u-native's (khorne-hub): this patch changes them (a virtual with a default in UiLayer and one call in the compositor), as its Section 7 line says. horizon_input.cpp, horizon_display.cpp and its CMakeLists.txt, switch_entry.cpp and the Horizon block of runner/CMakeLists.txt are files of this folder. Everything else is new and ours (settings.h, live_graphics.h, menu_model.h, menu_state.h, the horizon_menu module and the tests) except the glyph tables inside font8x8.h: font8x8 by Daniel Hepper, public domain (https://github.com/dhepper/font8x8), based on the public domain VGA fonts of Marcel Sondaar and IBM; its notice is kept in the header of font8x8.h and in THIRD-PARTY-FONT8X8 of this folder. Public domain is compatible with GPL-3.0-or-later. The tree built from this folder is a MODIFIED version of khorne-hub's material, under GPL-3.0-or-later with the additional terms of section 7 (ADDITIONAL-TERMS in this folder): it is not the official version and it is not made or endorsed by khorne-hub. Checklist: README.md.
 --- /dev/null
 +++ b/native/include/mh4n/settings.h
-@@ -0,0 +1,352 @@
+@@ -0,0 +1,290 @@
 +// (MH4 Genesis S7-06t, 0097; ADR-007) The settings of the picture that the in-game menu saves, and how the Horizon entry takes them.
 +//
 +// The file is switch/mh4g/native/settings.ini (key=value, one per line), written in place by the menu and read when the program starts:
@@ -280,42 +280,8 @@ Section 7: include/mh4n/present.h and src/present/compositor.cpp are 4u-native's
 +    return line;
 +}
 +
-+// The arguments of the next start of a program that was started WITH arguments ("Guardar y reiniciar"): the ones it got, in their order, without
-+// the options that must run once (`--fresh-user SRC DST`), without any `--scale N` and any `--env` of the three variables the menu manages
-+// (MH4N_FSR, MH4N_FSR_SHARPNESS, MH4N_AA), and then `--scale N` and those three `--env`s with explicit values for the new choices (1 and 0 for
-+// the switches, so that the new choice wins over whatever the old line said).
-+inline std::vector<std::string> RestartArgumentsWith(const std::vector<std::string>& argv, const Settings& s) {
-+    const auto managed = [](const std::string& assignment) {
-+        for (const char* name : {"MH4N_FSR=", "MH4N_FSR_SHARPNESS=", "MH4N_AA="}) {
-+            if (assignment.rfind(name, 0) == 0) return true;
-+        }
-+        return false;
-+    };
-+    std::vector<std::string> out;
-+    for (std::size_t i = 0; i < argv.size(); ++i) {
-+        if (i > 0 && argv[i] == "--fresh-user") {
-+            i += 2;
-+            continue;
-+        }
-+        if (i > 0 && argv[i] == "--scale" && i + 1 < argv.size()) {
-+            ++i;
-+            continue;
-+        }
-+        if (i > 0 && argv[i] == "--env" && i + 1 < argv.size() && managed(argv[i + 1])) {
-+            ++i;
-+            continue;
-+        }
-+        out.push_back(argv[i]);
-+    }
-+    char sharpness[16];
-+    std::snprintf(sharpness, sizeof sharpness, "%.1f", static_cast<double>(s.sharpness));
-+    out.insert(out.end(), {"--scale", std::to_string(s.scale), "--env", std::string("MH4N_FSR=") + (s.fsr ? "1" : "0"), "--env",
-+                           std::string("MH4N_FSR_SHARPNESS=") + sharpness, "--env", std::string("MH4N_AA=") + (s.aa ? "1" : "0")});
-+    return out;
-+}
-+
 +// The command line of the program opened from the Switch's menu, with no arguments (after the program's name). The folders are those of the
-+// project's play sessions under switch/mh4g/native/; the user folder is the save and is a decision of the director (ADR-007's hand-off).
++// project's play sessions under switch/mh4g/native/; the user folder is the save (the director chose user-play, seeded once from playbase).
 +// `have_hdpack`: the folder of the HD textures exists (the entry looks), and then MH4N_TEXTURE_PACKS points to it.
 +inline Arguments DefaultCommandLine(bool have_hdpack) {
 +    Arguments out;
@@ -331,48 +297,22 @@ Section 7: include/mh4n/present.h and src/present/compositor.cpp are 4u-native's
 +    return out;
 +}
 +
-+// The command line for the next start, from the one this run got: without the options that must happen once (`--fresh-user SRC DST` copies
-+// the user folder over the save; the other one-shot work is not asked for in play).
-+inline std::vector<std::string> RestartArguments(const std::vector<std::string>& argv) {
-+    std::vector<std::string> out;
-+    for (std::size_t i = 0; i < argv.size(); ++i) {
-+        if (i > 0 && argv[i] == "--fresh-user") {
-+            i += 2;  // its two values (the loop's own ++i takes the third step)
-+            continue;
-+        }
-+        out.push_back(argv[i]);
-+    }
-+    return out;
-+}
-+
-+// The one string that libnx's envSetNextLoad takes: the program's path and its arguments, blank separated; one with a blank (or an empty one)
-+// in double quotes, as hbloader reads them.
-+inline std::string NextLoadString(const std::vector<std::string>& argv) {
-+    std::string out;
-+    for (std::size_t i = 0; i < argv.size(); ++i) {
-+        if (i > 0) out += ' ';
-+        const bool quote = argv[i].empty() || argv[i].find_first_of(" \t") != std::string::npos;
-+        if (quote) out += '"';
-+        out += argv[i];
-+        if (quote) out += '"';
-+    }
-+    return out;
-+}
-+
 +}  // namespace mh4n::settings
 --- /dev/null
 +++ b/native/include/mh4n/menu_model.h
-@@ -0,0 +1,279 @@
+@@ -0,0 +1,273 @@
 +// (MH4 Genesis S7-06t, 0097; ADR-007) The in-game menu's decisions: the list, its navigation and the text of its lines, and the edges and
 +// repeats of the buttons that drive it. Pure (no libnx, no Vulkan, no clock of its own), so the PC tests it (tests/menu_model_test.cpp).
 +//
 +// The list: Resolución (2x or 3x), FSR (Sí or No), Nitidez de FSR (0.0 to 1.0 in steps of 0.1, greyed out while FSR is No), Suavizado de bordes
-+// (Sí or No), and the actions Guardar y reiniciar, Guardar and Cancelar. Up and down walk the rows (skipping a greyed one, wrapping), left and
-+// right change a value, A accepts (it flips a yes/no and the resolution), B and L3 close without saving. Each changed value shows what runs now
-+// next to what will run after the restart ("ahora 2x, al reiniciar 3x"). The text is Latin-1 only (the font's range), kept in UTF-8: no
-+// multiplication sign, arrow or em dash.
++// (Sí or No), and the actions Aplicar and Cancelar. Every choice applies LIVE (S7-06w, 0099): Aplicar asks the renderer to change while the game runs
++// and writes settings.ini for the next start from the Switch's menu. Up and down walk the rows (skipping a greyed one, wrapping), left and right
++// change a value, A flips a yes/no or the resolution, or accepts an action, B and L3 close without applying. A value that is not what runs shows the
++// one that runs ("actual: 2x") until Aplicar. The text is Latin-1 only (the font's range), kept in UTF-8: no multiplication sign, arrow or em dash,
++// and no line longer than kMaxColumns (the panel's width at 3x).
 +//
-+// What the menu does with an action (write the file, end the run) is the caller's (horizon_menu/menu_controller.cpp): Press returns it.
++// What the menu does with an action (ask the renderer, write the file) is the caller's (horizon_menu/menu_controller.cpp): Press returns it, and
++// the caller tells the model how it went (NoteApplying, NoteApplied, NoteRefused, NoteTimedOut).
 +#pragma once
 +
 +#include <algorithm>
@@ -380,6 +320,7 @@ Section 7: include/mh4n/present.h and src/present/compositor.cpp are 4u-native's
 +#include <string>
 +#include <vector>
 +
++#include "mh4n/live_graphics.h"
 +#include "mh4n/settings.h"
 +#include "mh4n/types.h"
 +
@@ -397,10 +338,11 @@ Section 7: include/mh4n/present.h and src/present/compositor.cpp are 4u-native's
 +};
 +inline constexpr u32 kDirections = kUp | kDown | kLeft | kRight;
 +
-+enum class Row : u8 { Resolution, Fsr, Sharpness, Aa, SaveAndRestart, Save, Cancel };
-+inline constexpr int kRowCount = 7;
++enum class Row : u8 { Resolution, Fsr, Sharpness, Aa, Apply, Cancel };
++inline constexpr int kRowCount = 6;
++inline constexpr std::size_t kMaxColumns = 48;
 +
-+enum class Action : u8 { None, Close, Save, SaveAndRestart };
++enum class Action : u8 { None, Close, Apply };
 +
 +enum class Style : u8 { Title, Normal, Selected, Disabled, Hint, Status, Footer };
 +struct Line {
@@ -410,17 +352,15 @@ Section 7: include/mh4n/present.h and src/present/compositor.cpp are 4u-native's
 +
 +class Menu {
 +public:
-+    // `running`: what runs now. `pending`: what the file says (what will run after a restart); the menu starts from it.
-+    // `can_restart`: the console can start the program again (libnx's envHasNextLoad).
-+    Menu(const settings::Settings& running, const settings::Settings& pending, bool can_restart, bool started_with_arguments = false)
-+        : running_(running), initial_(pending), pending_(pending), can_restart_(can_restart), with_arguments_(started_with_arguments) {}
++    // `running`: what runs now; the menu starts from it.
++    explicit Menu(const settings::Settings& running) : running_(running), pending_(running) {}
 +
-+    // Back to how it opens: the file's values, the first row, no message.
++    // Back to how it opens: what runs, the first row, no message.
 +    void Reset() {
-+        pending_ = initial_;
++        pending_ = running_;
 +        selected_ = 0;
 +        status_.clear();
-+        wanted_restart_ = false;
++        applying_ = false;
 +    }
 +
 +    // `pressed`: the buttons pressed since the last call (edges and repeats, see Repeater). The first one that makes an action ends the call.
@@ -433,31 +373,32 @@ Section 7: include/mh4n/present.h and src/present/compositor.cpp are 4u-native's
 +        return Action::None;
 +    }
 +
-+    // The caller's answer to Save and SaveAndRestart: the file was written (or not), and the run ends now (`restarting`) or not.
-+    void NoteSaved(bool ok, bool restarting) {
-+        if (!ok) {
-+            status_ = "No se pudo guardar en la tarjeta SD.";
-+            return;
-+        }
-+        initial_ = pending_;
-+        if (restarting) {
-+            status_ = "Guardado. Reiniciando...";
-+        } else if (with_arguments_) {
-+            // started with arguments (nxlink): the file only counts when the game is opened with none, from the HOME menu
-+            status_ = "Guardado: se usa al abrir desde el menú HOME";
-+        } else if (wanted_restart_) {
-+            status_ = "Guardado. Vuelve a abrir el juego para aplicar.";
-+        } else {
-+            status_ = "Guardado. Se aplica al abrir el juego de nuevo.";
-+        }
++    // The caller's side of Aplicar.
++    void NoteApplying() {
++        applying_ = true;
++        status_ = "Aplicando...";
++    }
++    // `saved`: settings.ini was written too.
++    void NoteApplied(bool saved) {
++        applying_ = false;
++        running_ = pending_;
++        status_ = saved ? "Aplicado" : "Aplicado. No se pudo guardar el archivo.";
++    }
++    void NoteRefused(live::Refusal why, u32 scale) {
++        applying_ = false;
++        status_ = why == live::Refusal::Memory ? "No hay memoria para " + std::to_string(scale) + "x" : "Resolución no válida";
++    }
++    void NoteTimedOut() {
++        applying_ = false;
++        status_ = "No se pudo aplicar";
 +    }
 +
 +    const settings::Settings& Pending() const { return pending_; }
 +    const settings::Settings& Running() const { return running_; }
 +    Row Selected() const { return static_cast<Row>(selected_); }
 +    bool Dirty() const { return !(pending_ == running_); }
++    bool Applying() const { return applying_; }
 +    const std::string& Status() const { return status_; }
-+    bool CanRestart() const { return can_restart_; }
 +
 +    bool Enabled(Row row) const { return row != Row::Sharpness || pending_.fsr; }
 +
@@ -469,20 +410,18 @@ Section 7: include/mh4n/present.h and src/present/compositor.cpp are 4u-native's
 +        const auto row_style = [&](Row r) { return !Enabled(r) ? Style::Disabled : (sel(r) ? Style::Selected : Style::Normal); };
 +        const auto value_row = [&](Row r, const char* label, const std::string& value, const std::string& hint) {
 +            lines.push_back({Pad(label, 24) + (sel(r) ? "< " + value + " >" : value), row_style(r)});
-+            if (!hint.empty()) lines.push_back({"  " + hint, Style::Hint});
++            if (!hint.empty()) lines.push_back({"  actual: " + hint, Style::Hint});
 +        };
-+        const auto changed = [](const std::string& now, const std::string& next) { return "ahora " + now + ", al reiniciar " + next; };
 +
-+        value_row(Row::Resolution, "Resolución", Scale(pending_), pending_.scale != running_.scale ? changed(Scale(running_), Scale(pending_)) : "");
-+        value_row(Row::Fsr, "FSR", YesNo(pending_.fsr), pending_.fsr != running_.fsr ? changed(YesNo(running_.fsr), YesNo(pending_.fsr)) : "");
++        value_row(Row::Resolution, "Resolución", Scale(pending_), pending_.scale != running_.scale ? Scale(running_) : "");
++        value_row(Row::Fsr, "FSR", YesNo(pending_.fsr), pending_.fsr != running_.fsr ? YesNo(running_.fsr) : "");
 +        value_row(Row::Sharpness, "Nitidez de FSR", Tenths(pending_.sharpness),
 +                  pending_.fsr && settings::SharpnessTenths(pending_.sharpness) != settings::SharpnessTenths(running_.sharpness)
-+                      ? changed(Tenths(running_.sharpness), Tenths(pending_.sharpness))
++                      ? Tenths(running_.sharpness)
 +                      : "");
-+        value_row(Row::Aa, "Suavizado de bordes", YesNo(pending_.aa), pending_.aa != running_.aa ? changed(YesNo(running_.aa), YesNo(pending_.aa)) : "");
++        value_row(Row::Aa, "Suavizado de bordes", YesNo(pending_.aa), pending_.aa != running_.aa ? YesNo(running_.aa) : "");
 +        lines.push_back({"", Style::Normal});
-+        lines.push_back({"Guardar y reiniciar", sel(Row::SaveAndRestart) ? Style::Selected : Style::Normal});
-+        lines.push_back({"Guardar", sel(Row::Save) ? Style::Selected : Style::Normal});
++        lines.push_back({"Aplicar", sel(Row::Apply) ? Style::Selected : Style::Normal});
 +        lines.push_back({"Cancelar", sel(Row::Cancel) ? Style::Selected : Style::Normal});
 +        lines.push_back({"", Style::Normal});
 +        if (!status_.empty()) lines.push_back({status_, Style::Status});
@@ -553,12 +492,8 @@ Section 7: include/mh4n/present.h and src/present/compositor.cpp are 4u-native's
 +            break;
 +        case kAccept:
 +            switch (Selected()) {
-+            case Row::SaveAndRestart:
-+                wanted_restart_ = true;
-+                return can_restart_ ? Action::SaveAndRestart : Action::Save;
-+            case Row::Save:
-+                wanted_restart_ = false;
-+                return Action::Save;
++            case Row::Apply:
++                return Action::Apply;
 +            case Row::Cancel:
 +                Reset();
 +                return Action::Close;
@@ -578,11 +513,8 @@ Section 7: include/mh4n/present.h and src/present/compositor.cpp are 4u-native's
 +    }
 +
 +    settings::Settings running_;
-+    settings::Settings initial_;
 +    settings::Settings pending_;
-+    bool can_restart_;
-+    bool with_arguments_;
-+    bool wanted_restart_ = false;
++    bool applying_ = false;
 +    int selected_ = 0;
 +    std::string status_;
 +};
@@ -644,15 +576,12 @@ Section 7: include/mh4n/present.h and src/present/compositor.cpp are 4u-native's
 +}  // namespace mh4n::menu
 --- /dev/null
 +++ b/native/include/mh4n/menu_state.h
-@@ -0,0 +1,76 @@
+@@ -0,0 +1,57 @@
 +// (MH4 Genesis S7-06t, 0097; ADR-007) What the in-game menu shares with the rest of the program, in one header with no libnx and no Vulkan:
 +//   - the gate in front of the game's controls: the Horizon input source (horizon_devices/horizon_input.cpp) asks it, once for each game
 +//     frame it reads, whether the game may see the buttons, sticks and touches. It must not while the menu is open, and after the menu
 +//     closes it must not see a button that is still down (the B that closed it, the A of "Cancelar") until everything has been let go;
-+//   - the flags between the menu and the entry (runner/switch_entry.cpp): whether this console can start the program again
-+//     (`envHasNextLoad`), whether "Guardar y reiniciar" was chosen, and the request to end the run, which the scheduler's own thread carries out
-+//     at its next game frame (Runtime::RequestExit is not for other threads).
-+// Everything is an atomic: the menu's pad thread writes, the scheduler's thread and the entry read.
++// Everything is an atomic: the menu's pad thread writes, the scheduler's thread reads.
 +#pragma once
 +
 +#include <atomic>
@@ -700,22 +629,6 @@ Section 7: include/mh4n/present.h and src/present/compositor.cpp are 4u-native's
 +
 +// Set by the entry before the run: libnx's envHasNextLoad() (the console can start the program again with new arguments).
 +inline std::atomic<bool>& RestartAvailable() {
-+    static std::atomic<bool>* flag = new std::atomic<bool>(false);
-+    return *flag;
-+}
-+// Set by the entry before the run: the program was started WITH arguments (nxlink, a measurement run), so settings.ini was not read and "Guardar"
-+// does not change this run's next start unless the game is opened from the HOME menu.
-+inline std::atomic<bool>& StartedWithArguments() {
-+    static std::atomic<bool>* flag = new std::atomic<bool>(false);
-+    return *flag;
-+}
-+// Set by the menu: "Guardar y reiniciar" was chosen and the file is written. The entry reads it after the run.
-+inline std::atomic<bool>& RestartRequested() {
-+    static std::atomic<bool>* flag = new std::atomic<bool>(false);
-+    return *flag;
-+}
-+// Set by the menu: end the run (status 0) at the next game frame.
-+inline std::atomic<bool>& ExitRequested() {
 +    static std::atomic<bool>* flag = new std::atomic<bool>(false);
 +    return *flag;
 +}
@@ -1431,32 +1344,35 @@ Section 7: include/mh4n/present.h and src/present/compositor.cpp are 4u-native's
 +}  // namespace mh4n::horizon_menu
 --- /dev/null
 +++ b/native/src/horizon_menu/menu_controller.h
-@@ -0,0 +1,78 @@
-+// (MH4 Genesis S7-06t, 0097; ADR-007) The in-game menu's glue: the model (mh4n/menu_model.h), the layer that draws it (menu_layer.h), the game's clock,
-+// the gate in front of the game's controls (mh4n/menu_state.h) and the settings file (mh4n/settings.h).
+@@ -0,0 +1,87 @@
++// (MH4 Genesis S7-06t, 0097; ADR-007; live in S7-06w, 0099) The in-game menu's glue: the model (mh4n/menu_model.h), the layer that draws it
++// (menu_layer.h), the renderer's live control (mh4n/live_graphics.h), the game's clock, the gate in front of the game's controls
++// (mh4n/menu_state.h) and the settings file (mh4n/settings.h).
 +//
 +//   open  (L3):   the gate hides the controls, the game's clock stops (GameClock::Pause: no frames, no sound), the layer goes to the presenter's
-+//                 SetUiLayer and the presenter redraws the last picture with the menu over it;
-+//   keys:         the pad thread (menu_pad.cpp, Horizon) feeds Press with the edges and repeats of the buttons; every change redraws;
-+//   Guardar:      Settings written in place to the file (fopen "wb"), the menu stays open and says so;
-+//   Guardar y reiniciar: the same, then the run ends at the scheduler's next game frame (ExitRequested, which the entry turns into
-+//                 envSetNextLoad) after the clock runs again; the entry reads RestartRequested;
++//                 SetUiLayer and the presenter redraws the last picture with the menu over it; the menu starts from what runs now (the renderer's);
++//   keys:         the pad thread (menu_pad.cpp, Horizon) feeds Press with the edges and repeats of the buttons and calls Poll; every change redraws;
++//   Aplicar:      settings.ini is written in place (fopen "wb"; read only by a start with no arguments) and the renderer is asked to change. It
++//                 changes at a frame boundary, on its thread, so the game must RUN: the clock goes on while the menu says "Aplicando..." and stops
++//                 again when the answer comes (Poll), which the menu shows ("Aplicado", or why not); no answer in 5 s is "No se pudo aplicar";
 +//   close (B, L3, Cancelar): the layer goes away, the gate keeps hiding what is still held until it is let go, the clock runs again.
 +// Nothing of this exists in the run until the menu is opened: the layer is given to the presenter only while it is open.
 +//
-+// Options of the program, all optional: MH4N_MENU=0 (environment) leaves the menu out of the run; MH4N_MENU_SHOW=1 opens it at the start without
-+// stopping the game (a PC aid: a run with --display --display-dump shows the menu in the dumps); MH4N_MENU_FILE=<path> reads and writes another
-+// settings file than switch/mh4g/native/settings.ini (a PC aid); MH4N_MENU_WITH_ARGS=1 behaves as a run started with arguments (the file is not read:
-+// a PC aid, as the PC runner always has arguments); MH4N_MENU_PRESS="down,accept,..." presses those buttons once the menu is open (with
-+// MH4N_MENU_SHOW=1; a PC aid).
++// Options of the program, all optional: MH4N_MENU=0 leaves the menu out of the run; MH4N_MENU_SHOW=1 opens it at the start without stopping the game
++// (a PC aid: a run with --display --display-dump shows the menu in the dumps); MH4N_MENU_FILE=<path> writes another settings file than
++// switch/mh4g/native/settings.ini (a PC aid); MH4N_MENU_PRESS="down,accept,..." presses those buttons once the menu is open (with MH4N_MENU_SHOW=1; a
++// PC aid); MH4N_LIVE_SCRIPT="f2100:scale=3;f2200:fsr=on,sharp=0.4,aa=off" asks the renderer for those changes at those game frames (a PC aid, and
++// the way the live changes are compared with runs that started that way: tests of the renderer).
 +#pragma once
 +
++#include <chrono>
 +#include <memory>
 +#include <mutex>
 +#include <string>
 +
 +#include "gpu/backend/rhi.h"
 +#include "horizon_menu/menu_layer.h"
++#include "mh4n/live_graphics.h"
 +#include "mh4n/menu_model.h"
 +#include "mh4n/runtime.h"
 +#include "mh4n/settings.h"
@@ -1467,12 +1383,9 @@ Section 7: include/mh4n/present.h and src/present/compositor.cpp are 4u-native's
 +class Controller {
 +public:
 +    struct Options {
-+        settings::Settings running;  // what runs now
-+        settings::Settings saved;    // what the file says
-+        bool can_restart = false;
 +        bool pause_game = true;
-+        bool started_with_arguments = false;  // settings.ini was not read: the menu starts from what runs
-+        std::string file;            // the settings file
++        std::string file;  // the settings file
++        live::LiveGraphicsControl* control = nullptr;
 +    };
 +    Controller(Runtime& runtime, swapchain::Presenter& presenter, std::shared_ptr<gpu::rhi::Backend> backend, Options options);
 +    ~Controller();
@@ -1484,6 +1397,8 @@ Section 7: include/mh4n/present.h and src/present/compositor.cpp are 4u-native's
 +    void Close();
 +    // The buttons pressed since the last call (menu::Button bits). Any thread. Closed: only L3 does something (it opens the menu).
 +    void Press(u32 pressed);
++    // Looks at the renderer's answer to Aplicar (any thread, about every 16 ms; cheap when nothing is being applied).
++    void Poll();
 +    // The run is over: the layer goes away and the clock is left alone. Before the presenter is stopped.
 +    void Shutdown();
 +
@@ -1491,7 +1406,8 @@ Section 7: include/mh4n/present.h and src/present/compositor.cpp are 4u-native's
 +    void OpenLocked();
 +    void CloseLocked();
 +    void Refresh();
-+    void Save(bool restart);
++    void StartApply();
++    void FinishApply(bool timed_out);
 +
 +    Runtime& runtime_;
 +    swapchain::Presenter& presenter_;
@@ -1503,27 +1419,32 @@ Section 7: include/mh4n/present.h and src/present/compositor.cpp are 4u-native's
 +    bool open_ = false;
 +    bool we_paused_ = false;
 +    bool dead_ = false;
++    // Aplicar in progress
++    bool applying_ = false;
++    bool resumed_for_apply_ = false;
++    bool saved_ = false;
++    u64 apply_serial_ = 0;
++    std::chrono::steady_clock::time_point apply_started_;
 +};
 +
-+// Reads the settings file and the program's options, makes the controller, and (Horizon) starts the pad thread. Called by the display module
-+// once the presenter exists, at the end of its boot step, so that this module's finisher runs before the presenter is stopped.
++// Makes the controller (and the PC aids), and (Horizon) starts the pad thread. Called by the display module once the presenter exists, at the end of
++// its boot step, so that this module's finisher runs before the presenter is stopped.
 +void Install(Runtime& runtime, swapchain::Presenter& presenter, std::shared_ptr<gpu::rhi::Backend> backend);
 +
 +}  // namespace mh4n::horizon_menu
 --- /dev/null
 +++ b/native/src/horizon_menu/menu_controller.cpp
-@@ -0,0 +1,232 @@
-+// (MH4 Genesis S7-06t, 0097) See menu_controller.h. Written for this port.
+@@ -0,0 +1,279 @@
++// (MH4 Genesis S7-06t, 0097; S7-06w, 0099) See menu_controller.h. Written for this port.
 +#include "horizon_menu/menu_controller.h"
 +
 +#include <cstdio>
 +#include <cstdlib>
 +#include <cstring>
-+#include <fstream>
 +#include <optional>
-+#include <sstream>
 +
 +#include "horizon_menu/menu_pad.h"
++#include "mh4n/gpu.h"
 +#include "mh4n/log.h"
 +#include "mh4n/menu_state.h"
 +#include "mh4n/registry.h"
@@ -1533,6 +1454,7 @@ Section 7: include/mh4n/present.h and src/present/compositor.cpp are 4u-native's
 +namespace {
 +
 +constexpr const char* kLog = "HorizonMenu";
++constexpr auto kApplyTimeout = std::chrono::seconds(5);
 +
 +// In place (the SD card's files are overwritten, never renamed over: the rule of every file of this port that the console keeps).
 +bool WriteFile(const std::string& path, const std::string& text) {
@@ -1544,20 +1466,27 @@ Section 7: include/mh4n/present.h and src/present/compositor.cpp are 4u-native's
 +    return std::fclose(file) == 0 && wrote;
 +}
 +
-+bool ReadFile(const std::string& path, std::string* text) {
-+    std::ifstream in(path, std::ios::binary);
-+    if (!in) {
-+        return false;
-+    }
-+    std::ostringstream all;
-+    all << in.rdbuf();
-+    *text = all.str();
-+    return true;
-+}
-+
 +bool EnvIs(const char* name, const char* value) {
 +    const char* v = std::getenv(name);
 +    return v != nullptr && std::strcmp(v, value) == 0;
++}
++
++settings::Settings SettingsOf(const live::LiveGraphics& g) {
++    settings::Settings s;
++    s.scale = g.scale;
++    s.fsr = g.fsr;
++    s.sharpness = g.sharpness;
++    s.aa = g.aa;
++    return s;
++}
++
++live::LiveGraphics LiveOf(const settings::Settings& s) {
++    live::LiveGraphics g;
++    g.scale = s.scale;
++    g.fsr = s.fsr;
++    g.sharpness = s.sharpness;
++    g.aa = s.aa;
++    return g;
 +}
 +
 +}  // namespace
@@ -1568,7 +1497,7 @@ Section 7: include/mh4n/present.h and src/present/compositor.cpp are 4u-native's
 +      backend_(std::move(backend)),
 +      options_(std::move(options)),
 +      layer_(std::make_unique<MenuLayer>(backend_)),
-+      menu_(options_.running, options_.saved, options_.can_restart, options_.started_with_arguments) {}
++      menu_(settings::Settings{}) {}
 +
 +Controller::~Controller() {
 +    Shutdown();
@@ -1588,7 +1517,9 @@ Section 7: include/mh4n/present.h and src/present/compositor.cpp are 4u-native's
 +    if (open_ || dead_) {
 +        return;
 +    }
-+    menu_.Reset();
++    // what runs now is the renderer's: it read the environment when it started and the menu may have changed it since
++    menu_ = menu::Menu(options_.control != nullptr ? SettingsOf(options_.control->Current()) : settings::Settings{});
++    applying_ = false;
 +    menu::Gate().Opened();  // first: from here the game's next reading is empty
 +    if (options_.pause_game && !runtime_.Clock().Paused()) {
 +        runtime_.Clock().Pause();
@@ -1608,10 +1539,14 @@ Section 7: include/mh4n/present.h and src/present/compositor.cpp are 4u-native's
 +    presenter_.SetUiLayer(nullptr);  // waits for a composition in progress: after it the layer is not called again
 +    layer_->SetLines({});
 +    menu::Gate().Closed();  // what is still held stays hidden from the game until it is let go
-+    if (we_paused_) {
-+        runtime_.Clock().Resume();
++    if (we_paused_ || resumed_for_apply_) {
++        if (we_paused_) {
++            runtime_.Clock().Resume();
++        }
 +        we_paused_ = false;
++        resumed_for_apply_ = false;
 +    }
++    applying_ = false;
 +    open_ = false;
 +    presenter_.RequestRedraw();  // the last picture again, without the menu
 +    MH4N_LOG(Info, kLog, "menu closed");
@@ -1627,19 +1562,56 @@ Section 7: include/mh4n/present.h and src/present/compositor.cpp are 4u-native's
 +    CloseLocked();
 +}
 +
-+void Controller::Save(bool restart) {
-+    const bool ok = WriteFile(options_.file, settings::Serialize(menu_.Pending()));
-+    MH4N_LOG(Info, kLog, "settings {} {}: {}", options_.file, ok ? "written" : "NOT written", settings::Serialize(menu_.Pending()).size());
-+    menu_.NoteSaved(ok, ok && restart);
-+    if (ok && restart) {
-+        menu::RestartRequested().store(true);
-+        menu::ExitRequested().store(true);
-+        // the game must run again to reach the frame where the exit is carried out; the menu stays up and the gate shut until the process ends
-+        if (we_paused_) {
-+            runtime_.Clock().Resume();
-+            we_paused_ = false;
-+        }
++void Controller::StartApply() {
++    const settings::Settings pending = menu_.Pending();
++    saved_ = WriteFile(options_.file, settings::Serialize(pending));  // (read only by a start with no arguments: harmless in any other run)
++    MH4N_LOG(Info, kLog, "settings {} {}", options_.file, saved_ ? "written" : "NOT written");
++    if (options_.control == nullptr) {
++        menu_.NoteTimedOut();
++        return;
 +    }
++    apply_serial_ = options_.control->Request(LiveOf(pending));
++    apply_started_ = std::chrono::steady_clock::now();
++    applying_ = true;
++    menu_.NoteApplying();
++    // the renderer takes the change at a frame boundary: the game must run until it has
++    if (we_paused_) {
++        runtime_.Clock().Resume();
++        we_paused_ = false;
++        resumed_for_apply_ = true;
++    }
++}
++
++void Controller::FinishApply(bool timed_out) {
++    applying_ = false;
++    if (resumed_for_apply_) {
++        runtime_.Clock().Pause();  // (the menu is still open: the game waits behind it again)
++        we_paused_ = true;
++        resumed_for_apply_ = false;
++    }
++    if (timed_out) {
++        menu_.NoteTimedOut();
++    }
++}
++
++void Controller::Poll() {
++    std::lock_guard lock(mutex_);
++    if (dead_ || !open_ || !applying_ || options_.control == nullptr) {
++        return;
++    }
++    const live::LiveStatus status = options_.control->Status();
++    if (status.serial == apply_serial_ && status.state == live::LiveStatus::State::Applied) {
++        FinishApply(false);
++        menu_.NoteApplied(saved_);
++    } else if (status.serial == apply_serial_ && status.state == live::LiveStatus::State::Refused) {
++        FinishApply(false);
++        menu_.NoteRefused(status.refusal, menu_.Pending().scale);
++    } else if (std::chrono::steady_clock::now() - apply_started_ > kApplyTimeout) {
++        FinishApply(true);
++    } else {
++        return;
++    }
++    Refresh();
 +}
 +
 +void Controller::Press(u32 pressed) {
@@ -1653,18 +1625,19 @@ Section 7: include/mh4n/present.h and src/present/compositor.cpp are 4u-native's
 +        }
 +        return;
 +    }
-+    if (menu::ExitRequested().load()) {
-+        return;  // restarting: nothing else to choose
++    if (applying_) {
++        // the renderer is changing: only closing is taken (the answer comes by itself)
++        if ((pressed & (menu::kBack | menu::kToggle)) != 0) {
++            CloseLocked();
++        }
++        return;
 +    }
 +    switch (menu_.Press(pressed)) {
 +    case menu::Action::Close:
 +        CloseLocked();
 +        return;
-+    case menu::Action::Save:
-+        Save(false);
-+        break;
-+    case menu::Action::SaveAndRestart:
-+        Save(true);
++    case menu::Action::Apply:
++        StartApply();
 +        break;
 +    case menu::Action::None:
 +        break;
@@ -1690,6 +1663,22 @@ Section 7: include/mh4n/present.h and src/present/compositor.cpp are 4u-native's
 +}
 +
 +void Install(Runtime& runtime, swapchain::Presenter& presenter, std::shared_ptr<gpu::rhi::Backend> backend) {
++    live::LiveGraphicsControl* control = gpu::FindGpu<live::LiveGraphicsControl>(runtime.Interfaces().gpu);
++    // (a PC aid, and what the tests of the renderer's live changes run) the changes of MH4N_LIVE_SCRIPT, at their game frames
++    if (const char* script = std::getenv("MH4N_LIVE_SCRIPT"); script != nullptr && control != nullptr) {
++        auto steps = std::make_shared<std::vector<live::ScriptStep>>(live::ParseScript(script));
++        auto next = std::make_shared<std::size_t>(0);
++        MH4N_LOG(Info, kLog, "MH4N_LIVE_SCRIPT: {} step(s)", steps->size());
++        runtime.OnFrame([control, steps, next](u32 frame, u64) {
++            while (*next < steps->size() && (*steps)[*next].frame <= frame) {
++                const live::LiveGraphics want = live::Apply((*steps)[*next], control->Current());
++                MH4N_LOG(Info, kLog, "MH4N_LIVE_SCRIPT at game frame {}: scale {} fsr {} sharpness {:.1f} aa {}", frame, want.scale, want.fsr ? "on" : "off",
++                         want.sharpness, want.aa ? "on" : "off");
++                control->Request(want);
++                ++*next;
++            }
++        });
++    }
 +    if (EnvIs("MH4N_MENU", "0")) {
 +        MH4N_LOG(Info, kLog, "the menu is left out (MH4N_MENU=0)");
 +        return;
@@ -1697,34 +1686,14 @@ Section 7: include/mh4n/present.h and src/present/compositor.cpp are 4u-native's
 +    const char* file_override = std::getenv("MH4N_MENU_FILE");
 +    Controller::Options options;
 +    options.file = file_override != nullptr && *file_override != '\0' ? file_override : settings::kFile;
-+    // (0097) with arguments the file is not read at all: only the command line counts, and the menu starts from what runs
-+    const bool with_arguments = menu::StartedWithArguments().load() || EnvIs("MH4N_MENU_WITH_ARGS", "1");  // (the second: a PC aid)
-+    options.started_with_arguments = with_arguments;
-+    std::string text;
-+    const bool found = !with_arguments && ReadFile(options.file, &text);
-+    options.saved = settings::Parse(text);
-+    // What runs is what the renderer was given: --scale (on Horizon the entry always gives one: the file's or the command line's; with none the
-+    // renderer runs at 1x) and the variables (the entry set the file's own with setenv(..., 0), and ToArguments sets only what differs from the
-+    // defaults), over the renderer's defaults. The file is what will run NEXT time, not what runs now.
-+    const std::optional<std::string> scale = runtime.GetOptions().Get("--scale");
-+    options.running = settings::Effective(settings::RendererDefaults(), {"--scale", scale ? *scale : "1"}, std::getenv("MH4N_FSR"),
-+                                          std::getenv("MH4N_FSR_SHARPNESS"), std::getenv("MH4N_AA"));
-+    if (with_arguments) {
-+        options.saved = options.running;
-+    }
-+    options.can_restart = menu::RestartAvailable().load();
++    options.control = control;
 +    const bool show = EnvIs("MH4N_MENU_SHOW", "1");
 +    options.pause_game = !show;
-+    MH4N_LOG(Info, kLog, "menu ready (L3 opens it): settings file {} {}, restart {}", options.file,
-+             with_arguments ? "not read (started with arguments)" : (found ? "found" : "not found"),
-+             options.can_restart ? "available" : "not available");
++    MH4N_LOG(Info, kLog, "menu ready (L3 opens it), settings file {} (written by Aplicar), live changes {}", options.file,
++             control != nullptr ? "available" : "NOT available (no renderer that takes them)");
 +
 +    auto controller = std::make_shared<Controller>(runtime, presenter, std::move(backend), std::move(options));
-+    runtime.OnFrame([&runtime](u32, u64) {
-+        if (menu::ExitRequested().load()) {
-+            runtime.RequestExit(0, "menu: save and restart");  // on the scheduler's thread, as the quit combo's
-+        }
-+    });
++    runtime.OnFrame([controller](u32, u64) { controller->Poll(); });  // (the answer is looked at here too, where there is no pad thread)
 +#if defined(__SWITCH__)
 +    auto stop_pad = std::make_shared<std::function<void()>>(StartPadThread(*controller));
 +    runtime.OnFinish([controller, stop_pad] {
@@ -1736,10 +1705,10 @@ Section 7: include/mh4n/present.h and src/present/compositor.cpp are 4u-native's
 +#endif
 +    if (show) {
 +        controller->Open();
-+    }
-+    if (const char* keys = std::getenv("MH4N_MENU_PRESS"); show && keys != nullptr) {
-+        for (const u32 key : menu::ParseKeys(keys)) {
-+            controller->Press(key);  // (a PC aid: the buttons a player would press, in a run with no pad)
++        if (const char* keys = std::getenv("MH4N_MENU_PRESS")) {
++            for (const u32 key : menu::ParseKeys(keys)) {
++                controller->Press(key);  // (a PC aid: the buttons a player would press, in a run with no pad)
++            }
 +        }
 +    }
 +}
@@ -1770,7 +1739,7 @@ Section 7: include/mh4n/present.h and src/present/compositor.cpp are 4u-native's
 +#endif
 --- /dev/null
 +++ b/native/src/horizon_menu/menu_pad.cpp
-@@ -0,0 +1,63 @@
+@@ -0,0 +1,64 @@
 +// (MH4 Genesis S7-06t, 0097) See menu_pad.h. Horizon only (libnx).
 +#if defined(__SWITCH__)
 +
@@ -1820,6 +1789,7 @@ Section 7: include/mh4n/present.h and src/present/compositor.cpp are 4u-native's
 +            if (pressed != 0) {
 +                controller.Press(pressed);
 +            }
++            controller.Poll();
 +            std::this_thread::sleep_for(std::chrono::milliseconds(16));
 +        }
 +    });
@@ -1960,15 +1930,7 @@ Section 7: include/mh4n/present.h and src/present/compositor.cpp are 4u-native's
  // The credits that section 7 of 4u-native's ADDITIONAL-TERMS (a: attribution, b: origin) asks for when the program starts. They
  // go over stdout and run.txt, like every line of the entry. This is a modified version of khorne-hub's work: it says so, it does not
  // call itself by the original's name, and it names the author and the official page. Keep these lines as they are
-@@ -376,6 +399,7 @@
- #if defined(MH4N_NXVK)
-     ::setenv("NVK_I_WANT_A_BROKEN_VULKAN_DRIVER", "1", 1);  // NVK refuses to make a device without it (NXVK's smoke programs do the same)
- #endif
-+    const std::vector<std::string> original_argv(argv, argv + argc);  // (for the restart from the menu: 0097)
-     ::chdir("sdmc:/");
-     MakeDirs(kLogDir);
-     g_run_log = std::fopen(kRunLog, "w");
-@@ -449,10 +473,60 @@
+@@ -449,10 +472,57 @@
          }
          args.push_back(argv[i]);
      }
@@ -1987,7 +1949,6 @@ Section 7: include/mh4n/present.h and src/present/compositor.cpp are 4u-native's
 +    std::string settings_text;
 +    const bool settings_found = default_mode && ReadTextFile(mh4n::settings::kFile, settings_text);
 +    const mh4n::settings::StartPlan plan = mh4n::settings::PlanStart(default_mode, settings_found, settings_text);
-+    mh4n::menu::StartedWithArguments().store(!default_mode);
 +    static std::deque<std::string> owned;  // (the strings that args points to and that are not argv's)
 +    const auto own = [](const std::string& text) -> char* {
 +        owned.push_back(text);
@@ -2028,12 +1989,10 @@ Section 7: include/mh4n/present.h and src/present/compositor.cpp are 4u-native's
 +        const mh4n::settings::Settings effective = mh4n::settings::Effective(plan.applied, command_line, std::getenv("MH4N_FSR"),
 +                                                                             std::getenv("MH4N_FSR_SHARPNESS"), std::getenv("MH4N_AA"));
 +        Say("%s\n", mh4n::settings::DescribeEffective(effective, plan.source, settings_found).c_str());
-+        mh4n::menu::RestartAvailable().store(envHasNextLoad());
-+        Say("mh4n-switch: restart from the menu: %s\n", envHasNextLoad() ? "available (envSetNextLoad)" : "NOT available (the menu says to open the game again)");
      }
      {
          // S7-06f (0084): after every --env (the user's choice wins) and before the runtime installs the hooks, which read these once
-@@ -545,7 +619,7 @@
+@@ -545,7 +615,7 @@
          const u64 ticks = ticks_after - ticks_before;  // the run only: not the timer probe, the copy of the user folder or the hashes
          const double cpu_ms = static_cast<double>(armTicksToNs(ticks)) / 1e6;
          Say("mh4n-switch: scheduler thread CPU %.1f ms, wall %.1f ms", cpu_ms, wall_ms);
@@ -2042,36 +2001,6 @@ Section 7: include/mh4n/present.h and src/present/compositor.cpp are 4u-native's
              Say(", per frame (%.0f frames): CPU %.3f ms, wall %.3f ms", frames, cpu_ms / frames, wall_ms / frames);
          }
          Say("\n");
-@@ -553,6 +627,29 @@
-         Say("mh4n-switch: wall %.1f ms (thread tick count unavailable)\n", wall_ms);
-     }
-     Say("mh4n-switch: arena backing returned: %s\n", mh4n_horizon_arena_shutdown() ? "yes" : "NO");
-+    if (mh4n::menu::RestartRequested().load() && status == 0) {
-+        // (MH4 Genesis S7-06t, 0097) "Guardar y reiniciar" (the menu has written the file). Started with no arguments: the same NRO with none, which
-+        // reads the file again. Started with arguments: the arguments it got, minus the options that must run once (`--fresh-user SRC DST`), with
-+        // `--scale` and the menu's three variables replaced or added with the new choices (the file is not read in such a run).
-+        std::vector<std::string> next;
-+        if (default_mode) {
-+            if (!original_argv.empty()) {
-+                next.push_back(original_argv[0]);
-+            }
-+        } else {
-+            std::string saved_text;
-+            ReadTextFile(mh4n::settings::kFile, saved_text);
-+            next = mh4n::settings::RestartArgumentsWith(original_argv, mh4n::settings::Parse(saved_text));
-+        }
-+        if (next.empty() || !envHasNextLoad()) {
-+            Say("mh4n-switch: restart asked but the console cannot start the program again: open it again by hand\n");
-+        } else {
-+            const std::string line = mh4n::settings::NextLoadString(next);
-+            const Result rc = envSetNextLoad(next[0].c_str(), line.c_str());
-+            Say("mh4n-switch: restart: envSetNextLoad(%s, %s): %s (0x%x)\n", next[0].c_str(), line.c_str(), R_SUCCEEDED(rc) ? "ok" : "FAILED",
-+                        static_cast<unsigned>(rc));
-+        }
-+    }
-     Say("EXIT status=%d\n", status);
-     return status;  // close_socket: flush, socketExit (as every early return above)
- }
 --- a/native/runner/CMakeLists.txt
 +++ b/native/runner/CMakeLists.txt
 @@ -34,6 +34,8 @@
@@ -2085,7 +2014,7 @@ Section 7: include/mh4n/present.h and src/present/compositor.cpp are 4u-native's
          set(nxvk_support
 --- /dev/null
 +++ b/native/tests/settings_test.cpp
-@@ -0,0 +1,361 @@
+@@ -0,0 +1,287 @@
 +// mh4n/settings.h: the file of the in-game menu (switch/mh4g/native/settings.ini), what it turns into, and who wins when the command line
 +// and the file disagree (MH4 Genesis S7-06t, 0097; ADR-007). Pure functions; synthetic data only.
 +#include <doctest/doctest.h>
@@ -2324,64 +2253,6 @@ Section 7: include/mh4n/present.h and src/present/compositor.cpp are 4u-native's
 +    }
 +}
 +
-+TEST_CASE("settings: RestartArgumentsWith replaces or adds --scale and the three variables, and strips what runs once") {
-+    Settings s;
-+    s.scale = 3;
-+    s.fsr = false;
-+    s.sharpness = 0.5f;
-+    s.aa = true;
-+    auto count = [](const std::vector<std::string>& v, const std::string& x) { return std::count(v.begin(), v.end(), x); };
-+
-+    SUBCASE("adds what is missing") {
-+        const auto out = RestartArgumentsWith({"p.nro", "game", "--code", "static"}, s);
-+        CHECK(std::vector<std::string>(out.begin(), out.begin() + 4) == std::vector<std::string>{"p.nro", "game", "--code", "static"});
-+        CHECK(count(out, "--scale") == 1);
-+        CHECK(count(out, "3") == 1);
-+        CHECK(count(out, "MH4N_FSR=0") == 1);
-+        CHECK(count(out, "MH4N_FSR_SHARPNESS=0.5") == 1);
-+        CHECK(count(out, "MH4N_AA=1") == 1);
-+        CHECK(count(out, "--env") == 3);
-+    }
-+    SUBCASE("replaces what is there, without duplicates, and keeps the rest in order") {
-+        const std::vector<std::string> argv = {"p.nro",  "--fresh-user", "a", "b",           "game",           "--scale",       "2",
-+                                               "--env",  "MH4N_FSR=1",   "--env", "MH4N_GPU_COUNTERS=60", "--code", "static",
-+                                               "--env",  "MH4N_AA=0",    "--env", "MH4N_FSR_SHARPNESS=0.9", "--scale", "5", "--play"};
-+        const auto out = RestartArgumentsWith(argv, s);
-+        CHECK(count(out, "--fresh-user") == 0);
-+        CHECK(count(out, "a") == 0);
-+        CHECK(count(out, "b") == 0);
-+        CHECK(count(out, "--scale") == 1);
-+        CHECK(count(out, "MH4N_FSR=1") == 0);
-+        CHECK(count(out, "MH4N_FSR=0") == 1);
-+        CHECK(count(out, "MH4N_AA=0") == 0);
-+        CHECK(count(out, "MH4N_AA=1") == 1);
-+        CHECK(count(out, "MH4N_FSR_SHARPNESS=0.9") == 0);
-+        CHECK(count(out, "MH4N_FSR_SHARPNESS=0.5") == 1);
-+        CHECK(count(out, "--env") == 4);  // the three, and MH4N_GPU_COUNTERS that is not the menu's
-+        CHECK(count(out, "MH4N_GPU_COUNTERS=60") == 1);
-+        // the others, in their order, at the front
-+        const std::vector<std::string> kept = {"p.nro", "game", "MH4N_GPU_COUNTERS=60", "--code", "static", "--play"};
-+        std::vector<std::string> seen;
-+        for (const std::string& x : out) {
-+            if (std::find(kept.begin(), kept.end(), x) != kept.end()) seen.push_back(x);
-+        }
-+        CHECK(seen == kept);
-+        // the scale that is there is the last in the line: what is asked now
-+        const auto at = std::find(out.begin(), out.end(), "--scale");
-+        REQUIRE(at != out.end());
-+        CHECK(*(at + 1) == "3");
-+    }
-+    SUBCASE("FSR on and the smoothing off give explicit 1 and 0") {
-+        s.fsr = true;
-+        s.aa = false;
-+        s.sharpness = 0.8f;
-+        const auto out = RestartArgumentsWith({"p"}, s);
-+        CHECK(count(out, "MH4N_FSR=1") == 1);
-+        CHECK(count(out, "MH4N_AA=0") == 1);
-+        CHECK(count(out, "MH4N_FSR_SHARPNESS=0.8") == 1);
-+    }
-+}
-+
 +TEST_CASE("settings: the default command line is the game with the console's devices and layout, no test options") {
 +    const Arguments d = DefaultCommandLine(false);
 +    REQUIRE_FALSE(d.args.empty());
@@ -2414,22 +2285,6 @@ Section 7: include/mh4n/present.h and src/present/compositor.cpp are 4u-native's
 +    }
 +}
 +
-+TEST_CASE("settings: RestartArguments takes out the options that must run once") {
-+    const std::vector<std::string> argv = {"sdmc:/switch/game.nro", "--fresh-user", "a/base", "a/user", "a/game", "--code", "static",
-+                                           "--play", "--scale", "3"};
-+    const std::vector<std::string> out = RestartArguments(argv);
-+    CHECK(out == std::vector<std::string>{"sdmc:/switch/game.nro", "a/game", "--code", "static", "--play", "--scale", "3"});
-+    CHECK(RestartArguments({"p"}) == std::vector<std::string>{"p"});
-+    CHECK(RestartArguments({"p", "--fresh-user", "a"}) == std::vector<std::string>{"p"});  // its two values missing: the rest goes too
-+}
-+
-+TEST_CASE("settings: NextLoadString quotes what has a blank or nothing in it") {
-+    CHECK(NextLoadString({"sdmc:/switch/a.nro"}) == "sdmc:/switch/a.nro");
-+    CHECK(NextLoadString({"sdmc:/switch/a.nro", "--scale", "3"}) == "sdmc:/switch/a.nro --scale 3");
-+    CHECK(NextLoadString({"sdmc:/switch/my game.nro", "x y", ""}) == "\"sdmc:/switch/my game.nro\" \"x y\" \"\"");
-+    CHECK(NextLoadString({}) == "");
-+}
-+
 +#if defined(MH4N_TEST_HAVE_SCHEDULE)
 +TEST_CASE("settings: the default command line parses, has no time limit and a stop frame that no game reaches") {
 +    // Without --frames and --ms the runtime stops after 10 s of game time (kDefaultStopMs): the first console run of the default line ended so.
@@ -2449,7 +2304,7 @@ Section 7: include/mh4n/present.h and src/present/compositor.cpp are 4u-native's
 +#endif
 --- /dev/null
 +++ b/native/tests/menu_model_test.cpp
-@@ -0,0 +1,369 @@
+@@ -0,0 +1,360 @@
 +// mh4n/menu_model.h, menu_state.h and font8x8.h: the in-game menu's decisions, without a screen or a console (MH4 Genesis S7-06t, 0097;
 +// ADR-007): the list and its navigation, the edges and repeats of the buttons, the gate that keeps the game from seeing them, and the
 +// glyphs of the text. Synthetic data only.
@@ -2460,6 +2315,7 @@ Section 7: include/mh4n/present.h and src/present/compositor.cpp are 4u-native's
 +
 +#include "mh4n/font8x8.h"
 +#include "mh4n/menu_model.h"
++#include "mh4n/live_graphics.h"
 +#include "mh4n/menu_state.h"
 +#include "mh4n/settings.h"
 +
@@ -2500,19 +2356,20 @@ Section 7: include/mh4n/present.h and src/present/compositor.cpp are 4u-native's
 +
 +// ---- the list -------------------------------------------------------------------------------------------------------
 +
-+TEST_CASE("menu: it opens on the resolution with the pending values of the file") {
-+    Menu m(With(2, true, 0.8f, true), With(3, true, 0.8f, true), true);
++TEST_CASE("menu: it opens on the resolution, with what runs as the values to change") {
++    Menu m(With(2, true, 0.8f, true));
 +    CHECK(m.Selected() == Row::Resolution);
++    CHECK(m.Pending() == m.Running());
++    CHECK_FALSE(m.Dirty());
++    m.Press(kRight);
 +    CHECK(m.Pending().scale == 3);
 +    CHECK(m.Running().scale == 2);
 +    CHECK(m.Dirty());
-+    Menu same(Base(), Base(), true);
-+    CHECK_FALSE(same.Dirty());
 +}
 +
 +TEST_CASE("menu: down and up walk the rows, wrapping, and skip the sharpness while FSR is off") {
-+    Menu m(Base(), Base(), true);
-+    const Row order[] = {Row::Fsr, Row::Sharpness, Row::Aa, Row::SaveAndRestart, Row::Save, Row::Cancel, Row::Resolution};
++    Menu m(Base());
++    const Row order[] = {Row::Fsr, Row::Sharpness, Row::Aa, Row::Apply, Row::Cancel, Row::Resolution};
 +    for (Row r : order) {
 +        m.Press(kDown);
 +        CHECK(m.Selected() == r);
@@ -2520,7 +2377,7 @@ Section 7: include/mh4n/present.h and src/present/compositor.cpp are 4u-native's
 +    m.Press(kUp);
 +    CHECK(m.Selected() == Row::Cancel);
 +
-+    Menu off(With(2, false, 0.8f, true), With(2, false, 0.8f, true), true);
++    Menu off(With(2, false, 0.8f, true));
 +    off.Press(kDown);
 +    CHECK(off.Selected() == Row::Fsr);
 +    off.Press(kDown);
@@ -2530,7 +2387,7 @@ Section 7: include/mh4n/present.h and src/present/compositor.cpp are 4u-native's
 +}
 +
 +TEST_CASE("menu: left and right change the value of the row, and stop at the ends") {
-+    Menu m(Base(), Base(), true);
++    Menu m(Base());
 +    m.Press(kRight);
 +    CHECK(m.Pending().scale == 3);
 +    m.Press(kRight);
@@ -2561,7 +2418,7 @@ Section 7: include/mh4n/present.h and src/present/compositor.cpp are 4u-native's
 +}
 +
 +TEST_CASE("menu: A flips a yes/no and the resolution; on the sharpness it does nothing") {
-+    Menu m(Base(), Base(), true);
++    Menu m(Base());
 +    CHECK(m.Press(kAccept) == Action::None);
 +    CHECK(m.Pending().scale == 3);
 +    CHECK(m.Press(kAccept) == Action::None);
@@ -2576,90 +2433,33 @@ Section 7: include/mh4n/present.h and src/present/compositor.cpp are 4u-native's
 +    CHECK(m.Pending().sharpness == doctest::Approx(0.8f));
 +}
 +
-+TEST_CASE("menu: the actions") {
++TEST_CASE("menu: the actions are Aplicar and Cancelar, and there is no restart and no separate save") {
 +    auto go_to = [](Menu& m, Row row) {
 +        for (int i = 0; i < 8 && m.Selected() != row; ++i) m.Press(kDown);
 +        REQUIRE(m.Selected() == row);
 +    };
-+    SUBCASE("save and restart") {
-+        Menu m(Base(), Base(), true);
-+        go_to(m, Row::SaveAndRestart);
-+        CHECK(m.Press(kAccept) == Action::SaveAndRestart);
-+    }
-+    SUBCASE("without a way to restart, that row only saves, and the status says to open the game again") {
-+        Menu m(Base(), With(3, true, 0.8f, true), false);
-+        go_to(m, Row::SaveAndRestart);
-+        CHECK(m.Press(kAccept) == Action::Save);
-+        m.NoteSaved(true, false);
-+        CHECK(m.Status().find("Vuelve a abrir el juego para aplicar") != std::string::npos);
-+    }
-+    SUBCASE("a run started with arguments: Guardar says the file is for the HOME menu's start, and so does a restart that cannot be") {
-+        auto texts_fit = [](const Menu& menu) {
-+            for (const Line& l : menu.Lines()) {
-+                std::size_t chars = 0;
-+                for (std::size_t at = 0; at < l.text.size();) {
-+                    at += mh4n::font8x8::DecodeUtf8(l.text, at).length;
-+                    ++chars;
-+                }
-+                CHECK(chars <= 48);  // the panel's widest line at 3x
-+            }
-+        };
-+        Menu m(Base(), With(3, true, 0.8f, true), true, true);
-+        go_to(m, Row::Save);
-+        CHECK(m.Press(kAccept) == Action::Save);
-+        m.NoteSaved(true, false);
-+        CHECK(m.Status().find("Guardado: se usa al abrir desde el menú HOME") != std::string::npos);
-+        CHECK(m.Status().find("reiniciar") == std::string::npos);
-+        CHECK(m.Status().find("se aplica") == std::string::npos);
-+        texts_fit(m);
-+        Menu cannot(Base(), With(3, true, 0.8f, true), false, true);
-+        go_to(cannot, Row::SaveAndRestart);
-+        CHECK(cannot.Press(kAccept) == Action::Save);
-+        cannot.NoteSaved(true, false);
-+        CHECK(cannot.Status().find("menú HOME") != std::string::npos);
-+        texts_fit(cannot);
-+        // started without arguments: Guardar applies to the next start, and the no-restart text fits as well
-+        Menu plain(Base(), With(3, true, 0.8f, true), true, false);
-+        go_to(plain, Row::Save);
-+        plain.Press(kAccept);
-+        plain.NoteSaved(true, false);
-+        CHECK(plain.Status().find("Se aplica al abrir el juego de nuevo") != std::string::npos);
-+        texts_fit(plain);
-+        Menu none(Base(), With(3, true, 0.8f, true), false, false);
-+        go_to(none, Row::SaveAndRestart);
-+        none.Press(kAccept);
-+        none.NoteSaved(true, false);
-+        texts_fit(none);
-+        // and a restart that does happen
-+        Menu go(Base(), With(3, true, 0.8f, true), true, true);
-+        go_to(go, Row::SaveAndRestart);
-+        CHECK(go.Press(kAccept) == Action::SaveAndRestart);
-+        go.NoteSaved(true, true);
-+        CHECK(go.Status().find("Reiniciando") != std::string::npos);
-+    }
-+    SUBCASE("save only") {
-+        Menu m(Base(), Base(), true);
-+        go_to(m, Row::Save);
-+        CHECK(m.Press(kAccept) == Action::Save);
-+        m.NoteSaved(true, false);
-+        CHECK(m.Status().find("Guardado") != std::string::npos);
-+    }
-+    SUBCASE("a failed save says so") {
-+        Menu m(Base(), Base(), true);
-+        go_to(m, Row::Save);
-+        m.Press(kAccept);
-+        m.NoteSaved(false, false);
-+        CHECK(m.Status().find("No se pudo guardar") != std::string::npos);
++    Menu m(Base());
++    const std::string all = Joined(m);
++    CHECK(all.find("Aplicar") != std::string::npos);
++    CHECK(all.find("Cancelar") != std::string::npos);
++    CHECK(all.find("reiniciar") == std::string::npos);
++    CHECK(all.find("Guardar") == std::string::npos);
++    CHECK(all.find("ahora") == std::string::npos);
++
++    SUBCASE("A on Aplicar asks to apply, and what was chosen stays until the answer") {
++        m.Press(kRight);
++        go_to(m, Row::Apply);
++        CHECK(m.Press(kAccept) == Action::Apply);
++        CHECK(m.Pending().scale == 3);
 +    }
 +    SUBCASE("cancel, B and L3 close, and what was changed is thrown away") {
 +        for (u32 button : {kBack, kToggle}) {
-+            Menu m(Base(), With(2, true, 0.8f, true), true);
-+            m.Press(kRight);
-+            CHECK(m.Pending().scale == 3);
-+            CHECK(m.Press(button) == Action::Close);
-+            CHECK(m.Pending().scale == 2);
++            Menu c(Base());
++            c.Press(kRight);
++            CHECK(c.Pending().scale == 3);
++            CHECK(c.Press(button) == Action::Close);
++            CHECK(c.Pending().scale == 2);
 +        }
-+        Menu m(Base(), Base(), true);
 +        m.Press(kRight);
 +        go_to(m, Row::Cancel);
 +        CHECK(m.Press(kAccept) == Action::Close);
@@ -2667,28 +2467,74 @@ Section 7: include/mh4n/present.h and src/present/compositor.cpp are 4u-native's
 +        CHECK(m.Selected() == Row::Resolution);  // it opens on the first row again
 +    }
 +    SUBCASE("nothing pressed does nothing") {
-+        Menu m(Base(), Base(), true);
 +        CHECK(m.Press(0) == Action::None);
 +    }
 +}
 +
-+TEST_CASE("menu: the text shows what runs now against what will run, in Latin-1 characters only") {
-+    Menu m(With(2, true, 0.8f, true), With(3, false, 0.5f, false), true);
++TEST_CASE("menu: the status lines while applying, after it and when a change is refused, all within 48 columns") {
++    auto columns = [](const std::string& text) {
++        std::size_t chars = 0;
++        for (std::size_t at = 0; at < text.size();) {
++            at += mh4n::font8x8::DecodeUtf8(text, at).length;
++            ++chars;
++        }
++        return chars;
++    };
++    Menu m(Base());
++    m.Press(kRight);
++    m.NoteApplying();
++    CHECK(m.Status() == "Aplicando...");
++    CHECK(m.Applying());
++    m.NoteApplied(true);
++    CHECK(m.Status() == "Aplicado");
++    CHECK_FALSE(m.Applying());
++    CHECK(m.Running().scale == 3);  // what runs now is what was applied
++    CHECK_FALSE(m.Dirty());
++    m.Press(kLeft);
++    m.NoteApplying();
++    m.NoteApplied(false);  // applied, but the file could not be written
++    CHECK(m.Status().find("Aplicado") == 0);
++    CHECK(m.Status().find("archivo") != std::string::npos);
++    CHECK(columns(m.Status()) <= 48);
++    m.Press(kRight);
++    m.NoteApplying();
++    m.NoteRefused(mh4n::live::Refusal::Memory, 3);
++    CHECK(m.Status() == "No hay memoria para 3x");
++    CHECK(m.Pending().scale == 3);  // what was asked stays on the screen
++    CHECK_FALSE(m.Applying());
++    m.NoteRefused(mh4n::live::Refusal::Scale, 12);
++    CHECK(columns(m.Status()) <= 48);
++    m.NoteTimedOut();
++    CHECK(m.Status() == "No se pudo aplicar");
++    for (const Line& l : m.Lines()) {
++        CHECK(columns(l.text) <= 48);
++    }
++}
++
++TEST_CASE("menu: a value that is not what runs shows the one that runs, in Latin-1 characters only") {
++    Menu m(With(2, true, 0.8f, true));
++    m.Press(kRight);                 // 3x
++    m.Press(kDown);
++    m.Press(kLeft);                  // FSR No
++    m.Press(kDown);                  // the sharpness is greyed out now
++    m.Press(kDown);
++    m.Press(kLeft);                  // smoothing No
 +    const std::string all = Joined(m);
-+    CHECK(all.find("ahora 2x, al reiniciar 3x") != std::string::npos);
-+    CHECK(all.find("ahora Sí, al reiniciar No") != std::string::npos);
-+    CHECK(all.find("ahora 0.8") == std::string::npos);  // the sharpness is greyed out with FSR off: no hint
-+    CHECK(Joined(Menu(With(2, true, 0.8f, true), With(2, true, 0.5f, true), true)).find("ahora 0.8, al reiniciar 0.5") != std::string::npos);
++    CHECK(all.find("actual: 2x") != std::string::npos);
++    CHECK(all.find("actual: Sí") != std::string::npos);
++    CHECK(all.find("actual 0.8") == std::string::npos);  // the sharpness is greyed out with FSR off: no hint
++    CHECK(Joined(Menu(With(2, true, 0.8f, true))).find("actual") == std::string::npos);  // nothing changed: no hint
++    Menu s(With(2, true, 0.8f, true));
++    s.Press(kDown);
++    s.Press(kDown);
++    s.Press(kRight);
++    CHECK(Joined(s).find("actual: 0.8") != std::string::npos);
 +    CHECK(all.find("Resolución") != std::string::npos);
 +    CHECK(all.find("Suavizado de bordes") != std::string::npos);
 +    CHECK(all.find("Nitidez de FSR") != std::string::npos);
-+    CHECK(all.find("Guardar y reiniciar") != std::string::npos);
-+
-+    Menu none(Base(), Base(), true);
-+    CHECK(Joined(none).find("ahora") == std::string::npos);  // nothing changes: no hint
 +
 +    // every character is one the font has (Latin-1: no multiplication sign, arrow or em dash)
-+    for (const Menu* menu : {&m, &none}) {
++    for (const Menu* menu : {&m, &s}) {
 +        for (const Line& line : menu->Lines()) {
 +            std::size_t at = 0;
 +            while (at < line.text.size()) {
@@ -2703,7 +2549,7 @@ Section 7: include/mh4n/present.h and src/present/compositor.cpp are 4u-native's
 +}
 +
 +TEST_CASE("menu: styles say which line is selected and which is greyed out") {
-+    Menu m(With(2, false, 0.8f, true), With(2, false, 0.8f, true), true);
++    Menu m(With(2, false, 0.8f, true));
 +    int selected = 0;
 +    for (const Line& l : m.Lines()) {
 +        selected += l.style == Style::Selected;
@@ -2821,7 +2667,7 @@ Section 7: include/mh4n/present.h and src/present/compositor.cpp are 4u-native's
 +}
 --- /dev/null
 +++ b/native/tests/horizon_menu_test.cpp
-@@ -0,0 +1,251 @@
+@@ -0,0 +1,252 @@
 +// horizon_menu: where the in-game menu's text goes on the 1280x720 screen (menu_scene.h), and that the layer draws it over the screens through
 +// rhi (menu_layer.cpp, on a software Vulkan driver) exactly as the scene says: the panel blended over what is under it, the selected line's
 +// bar, and the glyphs of the font, accents and the n with a tilde included (MH4 Genesis S7-06t, 0097; ADR-007). Synthetic data only.
@@ -2855,10 +2701,11 @@ Section 7: include/mh4n/present.h and src/present/compositor.cpp are 4u-native's
 +std::vector<mh4n::menu::Line> SampleLines() {
 +    mh4n::settings::Settings running;
 +    running.fsr = true;
-+    mh4n::settings::Settings pending;
-+    pending.scale = 3;
-+    pending.fsr = false;
-+    mh4n::menu::Menu menu(running, pending, true);
++    mh4n::menu::Menu menu(running);
++    menu.Press(mh4n::menu::kRight);                              // 3x
++    menu.Press(mh4n::menu::kDown);
++    menu.Press(mh4n::menu::kLeft);                               // FSR No
++    menu.NoteRefused(mh4n::live::Refusal::Memory, 3);            // a status line too
 +    return menu.Lines();
 +}
 +
@@ -3073,3 +2920,253 @@ Section 7: include/mh4n/present.h and src/present/compositor.cpp are 4u-native's
 +}
 +
 +#endif
+--- /dev/null
++++ b/native/include/mh4n/live_graphics.h
+@@ -0,0 +1,176 @@
++// (MH4 Genesis S7-06w, 0099; ADR-007 step B) What the in-game menu asks the renderer to change WHILE THE GAME RUNS: the internal resolution, FSR 1 (on or
++// off, its sharpness) and the edge smoothing.
++//
++// The renderer (gpu/native/native_gpu.cpp) implements LiveGraphicsControl. Request may be called from any thread (the menu's); the renderer takes it at
++// a frame boundary, on its own thread (the first GX command after a display transfer), waits for what it must, remakes what depends on the scale and
++// says what happened in Status. The game must be running for that to happen (no GX command comes while the clock is paused): the menu lets it run
++// while it applies.
++//
++// Pure parts (tests/live_graphics_test.cpp): the decision about memory before a bigger scale and the script of a PC aid (MH4N_LIVE_SCRIPT, "f2100:scale=3;
++// f2200:fsr=on,sharp=0.4"), which changes the settings at game frames so that a run can be compared with runs that started that way.
++#pragma once
++
++#include <cstdlib>
++#include <optional>
++#include <string>
++#include <utility>
++#include <vector>
++
++#include "mh4n/types.h"
++
++namespace mh4n::live {
++
++struct LiveGraphics {
++    u32 scale = 2;
++    bool fsr = false;
++    float sharpness = 0.8f;
++    bool aa = true;
++    friend bool operator==(const LiveGraphics&, const LiveGraphics&) = default;
++};
++
++enum class Refusal : u8 { None, Memory, Scale };
++
++struct LiveStatus {
++    enum class State : u8 { Idle, Pending, Applied, Refused };
++    State state = State::Idle;
++    u64 serial = 0;  // of the request this is about (Request returns it)
++    Refusal refusal = Refusal::None;
++    double ms = 0.0;  // how long the change took on the renderer's thread
++};
++
++class LiveGraphicsControl {
++public:
++    virtual ~LiveGraphicsControl() = default;
++    // What runs now (as of the last change that was applied).
++    virtual LiveGraphics Current() const = 0;
++    // Asks for `wanted`; returns the serial the answer will carry. Any thread; returns at once.
++    virtual u64 Request(const LiveGraphics& wanted) = 0;
++    virtual LiveStatus Status() const = 0;
++};
++
++// The renderer's scales: 1 to 10 (native_gpu.h kMaxScale).
++inline constexpr u32 kMinScale = 1;
++inline constexpr u32 kMaxScale = 10;
++inline constexpr u64 kUnknownMemory = ~u64{0};
++
++// The bytes a growth from `from` to `to` adds to targets whose sizes at 1x are `sizes` (width, height): RGBA8 or a 32-bit depth, four bytes a pixel, the
++// area growing with the square of the scale. A scale that does not grow adds nothing.
++inline u64 ScaleGrowthBytes(const std::vector<std::pair<u32, u32>>& sizes, u32 from, u32 to) {
++    if (to <= from) {
++        return 0;
++    }
++    u64 pixels = 0;
++    for (const auto& [w, h] : sizes) {
++        pixels += u64{w} * h;
++    }
++    return pixels * 4 * (u64{to} * to - u64{from} * from);
++}
++
++struct ScalePlan {
++    bool ok = true;
++    Refusal refusal = Refusal::None;
++};
++
++// Whether the renderer may go from `from` to `to`: the scale is the renderer's; a bigger one needs the free memory to cover `growth_bytes` and a
++// reserve (`free_bytes`: kUnknownMemory when the host cannot say, which does not refuse).
++inline ScalePlan PlanScaleChange(u32 from, u32 to, u64 growth_bytes, u64 free_bytes, u64 reserve_bytes) {
++    ScalePlan plan;
++    if (to < kMinScale || to > kMaxScale) {
++        plan.ok = false;
++        plan.refusal = Refusal::Scale;
++        return plan;
++    }
++    if (to > from && free_bytes != kUnknownMemory && free_bytes < growth_bytes + reserve_bytes) {
++        plan.ok = false;
++        plan.refusal = Refusal::Memory;
++    }
++    return plan;
++}
++
++// ---- the PC aid's script -------------------------------------------------------------------------------------------
++
++struct ScriptStep {
++    u32 frame = 0;
++    std::optional<u32> scale;
++    std::optional<bool> fsr;
++    std::optional<float> sharpness;
++    std::optional<bool> aa;
++};
++
++inline LiveGraphics Apply(const ScriptStep& step, const LiveGraphics& now) {
++    LiveGraphics out = now;
++    if (step.scale) out.scale = *step.scale;
++    if (step.fsr) out.fsr = *step.fsr;
++    if (step.sharpness) out.sharpness = *step.sharpness;
++    if (step.aa) out.aa = *step.aa;
++    return out;
++}
++
++namespace detail {
++inline std::string Trim(const std::string& s) {
++    std::size_t a = 0, b = s.size();
++    while (a < b && (s[a] == ' ' || s[a] == '\t')) ++a;
++    while (b > a && (s[b - 1] == ' ' || s[b - 1] == '\t')) --b;
++    return s.substr(a, b - a);
++}
++inline bool Word(const std::string& v, bool* out) {
++    if (v == "on" || v == "1" || v == "yes") return *out = true, true;
++    if (v == "off" || v == "0" || v == "no") return *out = false, true;
++    return false;
++}
++inline bool Digits(const std::string& v, u32* out) {
++    if (v.empty() || v.size() > 9) return false;
++    u32 n = 0;
++    for (const char c : v) {
++        if (c < '0' || c > '9') return false;
++        n = n * 10 + static_cast<u32>(c - '0');
++    }
++    *out = n;
++    return true;
++}
++}  // namespace detail
++
++// "f2100:scale=3; f2200:fsr=on,sharp=0.4;f2300:aa=off": steps separated by ';', each "f<frame>:" and the changes separated by ','. A step that is not
++// understood (no frame, no change it knows) is left out.
++inline std::vector<ScriptStep> ParseScript(const std::string& text) {
++    std::vector<ScriptStep> steps;
++    std::size_t at = 0;
++    while (at <= text.size()) {
++        const std::size_t end = text.find(';', at);
++        const std::string item = detail::Trim(text.substr(at, end == std::string::npos ? std::string::npos : end - at));
++        at = end == std::string::npos ? text.size() + 1 : end + 1;
++        const std::size_t colon = item.find(':');
++        if (colon == std::string::npos || item.empty() || item[0] != 'f') continue;
++        ScriptStep step;
++        if (!detail::Digits(item.substr(1, colon - 1), &step.frame)) continue;
++        bool any = false;
++        std::string rest = item.substr(colon + 1);
++        std::size_t p = 0;
++        while (p <= rest.size()) {
++            const std::size_t comma = rest.find(',', p);
++            const std::string change = detail::Trim(rest.substr(p, comma == std::string::npos ? std::string::npos : comma - p));
++            p = comma == std::string::npos ? rest.size() + 1 : comma + 1;
++            const std::size_t eq = change.find('=');
++            if (eq == std::string::npos) continue;
++            const std::string key = detail::Trim(change.substr(0, eq)), value = detail::Trim(change.substr(eq + 1));
++            if (key == "scale") {
++                u32 n = 0;
++                if (detail::Digits(value, &n)) step.scale = n, any = true;
++            } else if (key == "fsr") {
++                bool b = false;
++                if (detail::Word(value, &b)) step.fsr = b, any = true;
++            } else if (key == "aa") {
++                bool b = false;
++                if (detail::Word(value, &b)) step.aa = b, any = true;
++            } else if (key == "sharp") {
++                char* stop = nullptr;
++                const double d = std::strtod(value.c_str(), &stop);
++                if (stop != value.c_str() && *stop == '\0') step.sharpness = static_cast<float>(d < 0 ? 0 : (d > 1 ? 1 : d)), any = true;
++            }
++        }
++        if (any) steps.push_back(step);
++    }
++    return steps;
++}
++
++}  // namespace mh4n::live
+--- /dev/null
++++ b/native/tests/live_graphics_test.cpp
+@@ -0,0 +1,68 @@
++// mh4n/live_graphics.h: what the in-game menu asks the renderer to change while the game runs (MH4 Genesis S7-06w, 0099): the request, the decision
++// about memory before a bigger scale, and the PC aid's script. Pure; synthetic data only.
++#include <doctest/doctest.h>
++
++#include <string>
++#include <vector>
++
++#include "mh4n/live_graphics.h"
++
++using namespace mh4n::live;
++using mh4n::u32;
++using mh4n::u64;
++
++TEST_CASE("live: a growth of the scale costs the targets' pixels times the difference of the squares") {
++    const std::vector<std::pair<u32, u32>> targets = {{400, 240}, {320, 240}};  // two colour targets at 1x
++    // 2x to 3x: (9 - 4) x pixels x 4 bytes
++    CHECK(ScaleGrowthBytes(targets, 2, 3) == u64{5} * (400 * 240 + 320 * 240) * 4);
++    CHECK(ScaleGrowthBytes(targets, 3, 2) == 0);  // a smaller scale frees memory
++    CHECK(ScaleGrowthBytes(targets, 2, 2) == 0);
++    CHECK(ScaleGrowthBytes({}, 2, 3) == 0);
++}
++
++TEST_CASE("live: PlanScaleChange refuses a bigger scale when the free memory does not cover the growth and a reserve") {
++    const u64 mb = 1024 * 1024;
++    CHECK(PlanScaleChange(2, 3, 40 * mb, 2000 * mb, 256 * mb).ok);
++    const ScalePlan no = PlanScaleChange(2, 3, 40 * mb, 290 * mb, 256 * mb);
++    CHECK_FALSE(no.ok);
++    CHECK(no.refusal == Refusal::Memory);
++    CHECK(PlanScaleChange(2, 3, 40 * mb, 296 * mb, 256 * mb).ok);  // exactly the growth and the reserve
++    CHECK(PlanScaleChange(3, 2, 0, 1 * mb, 256 * mb).ok);          // a smaller scale never needs memory
++    CHECK(PlanScaleChange(2, 2, 0, 0, 256 * mb).ok);
++    CHECK(PlanScaleChange(2, 3, 40 * mb, -1, 256 * mb).ok);        // free memory unknown (negative as u64 max is not used: -1 means unknown)
++    CHECK(PlanScaleChange(2, 99, 0, 1000 * mb, 0).ok == false);    // outside the renderer's 1..10
++    CHECK(PlanScaleChange(2, 0, 0, 1000 * mb, 0).ok == false);
++}
++
++TEST_CASE("live: ParseScript reads steps at frames: scale, fsr, sharpness and aa") {
++    const std::vector<ScriptStep> steps = ParseScript("f2100:scale=3; f2200:scale=2,fsr=on ;f2300:aa=off,sharp=0.4,fsr=0;bad;f9:nonsense=1;fx:scale=2");
++    REQUIRE(steps.size() == 3);
++    CHECK(steps[0].frame == 2100);
++    CHECK(steps[0].scale == 3u);
++    CHECK_FALSE(steps[0].fsr.has_value());
++    CHECK(steps[1].frame == 2200);
++    CHECK(steps[1].scale == 2u);
++    CHECK(steps[1].fsr.value() == true);
++    CHECK(steps[2].frame == 2300);
++    CHECK(steps[2].aa.value() == false);
++    CHECK(steps[2].fsr.value() == false);
++    CHECK(steps[2].sharpness.value() == doctest::Approx(0.4f));
++    CHECK(ParseScript("").empty());
++}
++
++TEST_CASE("live: Apply puts a step over the settings that run") {
++    LiveGraphics now;
++    now.scale = 2;
++    now.fsr = true;
++    now.sharpness = 0.8f;
++    now.aa = true;
++    ScriptStep step;
++    step.frame = 1;
++    step.scale = 3;
++    step.fsr = false;
++    const LiveGraphics next = Apply(step, now);
++    CHECK(next.scale == 3);
++    CHECK_FALSE(next.fsr);
++    CHECK(next.sharpness == doctest::Approx(0.8f));
++    CHECK(next.aa);
++}

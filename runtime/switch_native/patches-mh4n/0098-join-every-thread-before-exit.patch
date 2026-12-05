@@ -318,7 +318,7 @@ Section 7: gpu/texture/decode.cpp is derived from Azahar's texture_decode.cpp an
          pthread_attr_destroy(&attr);
          if (made != 0) {
              return made;
-@@ -581,6 +677,10 @@
+@@ -577,6 +673,10 @@
      args.push_back(nullptr);
      const int status = mh4u_runner_main(static_cast<int>(args.size()) - 1, args.data());
      const double wall_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
@@ -329,7 +329,7 @@ Section 7: gpu/texture/decode.cpp is derived from Azahar's texture_decode.cpp an
      u64 ticks_after = 0;  // before the hashes below, which are CPU of this thread too
      const bool have_ticks_after = R_SUCCEEDED(svcGetInfo(&ticks_after, InfoType_ThreadTickCount, envGetMainThreadHandle(), TickCountInfo_Total));
      std::fflush(stdout);
-@@ -627,6 +727,28 @@
+@@ -623,6 +723,28 @@
          Say("mh4n-switch: wall %.1f ms (thread tick count unavailable)\n", wall_ms);
      }
      Say("mh4n-switch: arena backing returned: %s\n", mh4n_horizon_arena_shutdown() ? "yes" : "NO");
@@ -355,9 +355,9 @@ Section 7: gpu/texture/decode.cpp is derived from Azahar's texture_decode.cpp an
 +                        live + 1, live, detached_left, routines.c_str());
 +        }
 +    }
-     if (mh4n::menu::RestartRequested().load() && status == 0) {
-         // (MH4 Genesis S7-06t, 0097) "Guardar y reiniciar" (the menu has written the file). Started with no arguments: the same NRO with none, which
-         // reads the file again. Started with arguments: the arguments it got, minus the options that must run once (`--fresh-user SRC DST`), with
+     Say("EXIT status=%d\n", status);
+     return status;  // close_socket: flush, socketExit (as every early return above)
+ }
 --- /dev/null
 +++ b/native/tests/thread_exit_test.cpp
 @@ -0,0 +1,75 @@
