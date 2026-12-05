@@ -1,6 +1,6 @@
 # S7-07, sesión de consola 1: dónde gasta el *renderer* y cuánto ahorran `0101` y `0102`
 
-Estado: **guía**, del 5 de diciembre. Es la única sesión del primer bloque de la opción 1 ([E166](../EXPERIMENTOS.md)).
+Estado: **hecha** (5 de diciembre; [E167](../EXPERIMENTOS.md)). `0101` baja `render_cpu` 2,4 ms en el campo (de 33,4 a 36,3 cuadros/s) y 1,3 ms en la aldea; `0102`, ~0,6 ms en la aldea y nada medible en el campo. C1 da 0 diferencias en los dos `check`. El desglose dice que el hilo no espera: trabaja, y el *driver* se lleva ~5,7 ms por cuadro. A 3× manda la GPU. HOME con el menú abierto no se probó. Guía del 5 de diciembre: era la única sesión del primer bloque de la opción 1 ([E166](../EXPERIMENTOS.md)).
 
 La sesión tiene cuatro preguntas:
 

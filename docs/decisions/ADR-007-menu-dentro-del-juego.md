@@ -7,7 +7,7 @@
   - la resolución (2× ↔ 3×) y el suavizado cambian en plena partida, con un tirón de 62–153 ms y sin ningún error;
   - funciona con `nxlink` y desde la lista del cargador;
   - al volver a abrir, `settings.ini` trae lo último aplicado.
-- **Visto sólo en la PC** ([E164](../EXPERIMENTOS.md)): FSR y su nitidez en caliente.
+- **FSR y su nitidez en caliente**, vistos primero en la PC ([E164](../EXPERIMENTOS.md)), también funcionan en la consola ([E167](../EXPERIMENTOS.md)): se encienden en 0,0 ms y la nitidez cambia en 2,3 ms. Más nitidez es más nítido. B apretado al cerrar no se cuela.
 - **Lo que sigue abierto, fuera de este ADR:** la falla del programa relanzado (E163), que el menú ya no usa.
 
 **Cambio del 4 de diciembre, tras la [sesión 15](../testing/s7-06-consola-15.md) ([E163](../EXPERIMENTOS.md)).**
