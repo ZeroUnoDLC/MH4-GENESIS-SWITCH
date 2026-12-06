@@ -1,6 +1,6 @@
 # S7-07, sesión de consola 2: las preguntas a la GPU, el *flush* y el costo de cada pase a 3×
 
-Estado: **guía**, del 5 de diciembre. Es la única sesión del segundo bloque de S7-07 ([E168](../EXPERIMENTOS.md)).
+Estado: **hecha** (5 de diciembre; [E169](../EXPERIMENTOS.md)). `0104` y `0105` bajan `render_cpu` 0,9–1,3 ms, y la memoria de la consola es coherente. A 3×, la GPU se reparte en 23 ms de escena, 4,0 de enderezar y 4,0 de suavizado. El suavizado liviano ahorra sólo 0,7 ms. Sin suavizado, 3× va a ~28 cuadros/s, y el director lo ve bien y más fluido. El *renderer* espera a la GPU 9–14 ms por cuadro a 3×. Guía del 5 de diciembre: era la única sesión del segundo bloque de S7-07 ([E168](../EXPERIMENTOS.md)).
 
 La sesión tiene tres preguntas:
 
