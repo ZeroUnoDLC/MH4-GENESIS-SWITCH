@@ -86,6 +86,10 @@ Las recetas son la de la [compilación nativa](docs/platform/native-switch-build
   Adjunta el registro que la compilación escribe en la SD (`run.txt` o `stdout.txt`).
 - **Nunca adjuntes ni enlaces archivos del juego, claves, volcados ni compilaciones con código del juego.** Los reportes que lo hagan se cierran.
 
+## Apoyar
+
+Si te gustaría apoyarme, también puedes escuchar mi música: además de la ingeniería de software, me dedico al canto. 🎵 [ZeroDLC en YouTube](https://www.youtube.com/@ZeroDLC/videos)
+
 ## Créditos
 
 - [MH4UltimateDC](https://github.com/CompaLarios18/MH4UltimateDC), de CompaLarios18 y sus colaboradores: el recompilador y el *runtime* nativo.

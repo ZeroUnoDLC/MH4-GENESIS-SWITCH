@@ -83,6 +83,10 @@ The technical documentation is in Spanish.
   Attach the log the build writes to the SD card (`run.txt` or `stdout.txt`).
 - **Never attach or link game files, keys, dumps, or builds that contain game code.** Issues that do will be closed.
 
+## Support
+
+If you'd like to support me, you can also listen to my music: I'm a singer as well as a software engineer. 🎵 [ZeroDLC on YouTube](https://www.youtube.com/@ZeroDLC/videos)
+
 ## Credits
 
 - [MH4UltimateDC](https://github.com/CompaLarios18/MH4UltimateDC), by CompaLarios18 and its contributors: the recompiler and the native runtime.
