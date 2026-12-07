@@ -1,6 +1,6 @@
 # S7-07, sesión de consola 4: por qué se turnan la CPU y la GPU en la aldea
 
-Estado: **pendiente**. Guía del 6 de diciembre para la única sesión del cuarto bloque de S7-07 ([E172](../EXPERIMENTOS.md)).
+Estado: **hecha** (6 de diciembre; [E173](../EXPERIMENTOS.md)). No es A ni D: todas las esperas de la aldea son `gated`, con la CPU muy adelantada y el *renderer* despierto a tiempo. Con la memoria a 1600 MHz, el hueco de la GPU baja un 12 % (14,7 → 12,9 ms) y lo medido por los pases un 2 %: los ~15 ms por cuadro son trabajo de la GPU que no se mide, limitado sobre todo por la memoria (C). `gated` no separa B de C, y la tabla de abajo lo daba como B. El plan cambió durante la sesión: R2 no estaba en la guía y fue la de R1 con la memoria a 1600, elegida por el director. Guía del 6 de diciembre para la única sesión del cuarto bloque de S7-07 ([E172](../EXPERIMENTOS.md)).
 
 En E171, en la aldea a 3×, cada cuadro duraba ~40 ms. El *renderer* trabajaba 26,5 ms y pasaba **12 ms bloqueado**, mientras la GPU trabajaba 25,9 ms y pasaba **14 ms ociosa**. Un tercer cuadro en vuelo no cambiaba nada.
 
