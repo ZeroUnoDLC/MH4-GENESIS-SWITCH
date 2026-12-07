@@ -1,6 +1,6 @@
 # S7-07, sesión de consola 5: dónde se van los ~15 ms de la GPU en la aldea
 
-Estado: **pendiente**. Guía del 6 de diciembre para la única sesión del quinto bloque de S7-07 ([E174](../EXPERIMENTOS.md)).
+Estado: **hecha** (6 de diciembre; [E175](../EXPERIMENTOS.md)). Los ~15 ms son el cómputo: ~13 ms por cuadro en la aldea a 1331, en 13–17 despachos, limitados sobre todo por la memoria (cada despacho baja un 10–13 % con la memoria a 1600). La GPU no descansa: entre envíos quedan 0,7 ms por cuadro. El orden cambió durante la sesión. R1 corrió con la memoria a 1600, porque sys-clk había quedado así desde la sesión 4, y se comparó con R2 de E173. R2 corrió con la memoria a 1331, para tener la referencia y ver cuánto depende de ella. Guía del 6 de diciembre para la única sesión del quinto bloque de S7-07 ([E174](../EXPERIMENTOS.md)).
 
 En E173, en la aldea a 3×, cada cuadro duraba ~40 ms:
 - los cinco pases de `0106` medían 25,9 ms de GPU;
