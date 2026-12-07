@@ -61,7 +61,7 @@ if [ -z "${INSIDE:-}" ]; then
         -e MH4N_CPU_BREAKDOWN="${MH4N_CPU_BREAKDOWN:-}" -e MH4N_VS_MEMO="${MH4N_VS_MEMO:-}" \
         -e MH4N_POLL_CACHE="${MH4N_POLL_CACHE:-}" -e MH4N_FLUSH_SKIP="${MH4N_FLUSH_SKIP:-}" \
         -e MH4N_GPU_PASSES="${MH4N_GPU_PASSES:-}" -e MH4N_AA_QUALITY="${MH4N_AA_QUALITY:-}" \
-        -e MH4N_GPU_FRAMES="${MH4N_GPU_FRAMES:-}" -e MH4N_AA="${MH4N_AA:-}"         -e MH4N_PACE_LATE="${MH4N_PACE_LATE:-}" -e MH4N_PACE_SPIN_US="${MH4N_PACE_SPIN_US:-}" -e MH4N_PACE_ROWS="${MH4N_PACE_ROWS:-}" \
+        -e MH4N_GPU_FRAMES="${MH4N_GPU_FRAMES:-}" -e MH4N_AA="${MH4N_AA:-}"         -e MH4N_PACE_LATE="${MH4N_PACE_LATE:-}" -e MH4N_PACE_SPIN_US="${MH4N_PACE_SPIN_US:-}" -e MH4N_PACE_ROWS="${MH4N_PACE_ROWS:-}" -e MH4N_GPU_WORK="${MH4N_GPU_WORK:-}" \
         -e MH4U_SINGLE_SCREEN="${MH4U_SINGLE_SCREEN:-}" -e MH4N_ONESCREEN_TRACE="${MH4N_ONESCREEN_TRACE:-}" \
         -e MH4N_ONESCREEN_NO_CUT="${MH4N_ONESCREEN_NO_CUT:-}" -e MH4U_WIDESCREEN="${MH4U_WIDESCREEN:-}" \
         -e MH4U_WIDE_RENDER="${MH4U_WIDE_RENDER:-}" -e MH4U_HUD_EDGES="${MH4U_HUD_EDGES:-}" \
@@ -139,6 +139,8 @@ stage_run() {
     [ -n "${MH4N_PACE_LATE:-}" ] || unset MH4N_PACE_LATE
     [ -n "${MH4N_PACE_SPIN_US:-}" ] || unset MH4N_PACE_SPIN_US
     [ -n "${MH4N_PACE_ROWS:-}" ] || unset MH4N_PACE_ROWS
+    # S7-07 (0115): MH4N_GPU_WORK=<transfers> (the GPU's work by kind over every submission, one line a window); not asked for: not set inside
+    [ -n "${MH4N_GPU_WORK:-}" ] || unset MH4N_GPU_WORK
     # S7-06a: the port's one-screen mode (4u-native's single_screen; MH4U_SINGLE_SCREEN=1|on|off) and its two debug switches
     # (MH4N_ONESCREEN_TRACE=1, MH4N_ONESCREEN_NO_CUT=1); not asked for: not set inside, so the port's own default (off) stands
     [ -n "${MH4U_SINGLE_SCREEN:-}" ] || unset MH4U_SINGLE_SCREEN

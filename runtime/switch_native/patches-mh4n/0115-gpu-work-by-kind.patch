@@ -1,0 +1,1369 @@
+S7-07 / 0115 (new in this folder; applies after 0114): the GPU's work by kind over EVERY submission to the queue, with the bytes the copies move, the time between submissions and what does not add up. Measurement only. Off unless MH4N_GPU_WORK=<VBlanks> is set.
+What. (1) include/mh4n/gpu_work.h (ours, pure): the categories (draw, upload, mips, copy_buffer, copy_image, blit, clear, readback, compute, feedback, barrier, the five passes of 0106: upright, aa, fsr, snapshot, present; and compose, the presenter's), SplitSubmission (a submission's time shared out by its marks, in the order the GPU runs them: the prelude's, then the main list's), Totals (the gap between one submission's end and the next one's start is `between`; the wall time is how far each submission moves the clock's frontier) and the line "gpu work: vblanks=N submissions= marks= dropped= wall_ms= busy_ms= between_ms= unaccounted_ms= <cat>_ms= <cat>_n= [<cat>_rd_mb= <cat>_wr_mb=]". (2) core: with Backend::SetWorkTimes(true) every recorder keeps a WorkRec; every Recorder operation (CopyImage(s), Blit, GenerateMips, ClearImage, CopyBufferToImage, CopyImageToBuffer, FeedbackCopy, CopyBuffer, Dispatch, Barrier) counts itself with the bytes it reads and writes and, when no role holds the time, writes a BOTTOM_OF_PIPE timestamp before its commands (after the pass it ends); a draw, a pass, the end of the prelude and the submission put the time back to the role (Draw by default). Recorder::MarkWork(cat) sets a role (MarkSection of 0106 does it for the screen transfer's passes; Compositor::Compose for the composition): operations inside a role count under their own kind but do not take the role's time. At most kMaxMarks = 48 marks a submission (`dropped` counts the ones that did not fit). SubmitRecorder brackets every submission with the span lists of 0069 (a TOP_OF_PIPE `seen`, a BOTTOM_OF_PIPE `start` before its commands, a BOTTOM_OF_PIPE `end` after), now also without the pacing trace, and resets the marks' queries in the first one; SpanSubmitted registers the marks with the slot; HarvestSubmitSpans (no wait, once the value has passed) reads them and gives the probe the submission in ns (ticks times the timestamp period of the backend, the console's correction included). (3) native_gpu.cpp: the switch, a line at start, and the line every N screen transfers (the cadence of `gpu passes:`).
+Why. E173: ~15 ms a frame lie outside every pass and outside the screens' frames (gap_ms of 0109), they move with the memory's clock (-12% with +20%) and not like a wait, and nothing names them. This puts every command of the queue between timestamps on the clock of 0106.
+What each delta is (E118/E120). A BOTTOM_OF_PIPE write happens once every command before it has completed, so the delta between two marks is the time that work and its barriers took to drain: work, not a wait (a submission's waits are before its `start`, so they are `between`, and a wait inside a command list does not exist but for barriers, which are the work). It is NOT assumed that NVK implements it so: the console's run says (compare fps with the switch on and off). `between` can not be named by this probe: the GPU idle, a semaphore, or work with no bracket (the presenter's signalling submission, the queue present's own work). `unaccounted` = wall - busy - between closes to 0 by construction of the brackets unless two submissions overlap on the clock (negative) or a pause over 500 ms is dropped: it checks the bracketing, not the console.
+Cost. With the switch on: 2 timestamps and a reset per submission (as 0069), and one BOTTOM_OF_PIPE timestamp per change of kind: on the PC village at 3x 4.1 submissions and 10.5 marks per game frame (about 19 timestamps), each one a drain of the pipe on the GPU. Off: a null pointer test per recorder operation, nothing recorded, nothing read.
+How to turn off. Off by default.
+Verified (PC). Tests first, against stubs: gpu_work_test 0 of 9 cases passed (179 of 191 assertions failed), 9 of 9 pass (191 assertions: the switch, the names, the split by marks, the prelude before the main list, marks out of range, between/wall/unaccounted with a gap, an overlap and a pause, the counts and bytes, the line); gpu_backend_sync_test with the API stubbed: 5 of 33 cases failed (39 assertions), 33 of 33 pass (520): off by default counts nothing, the bytes of each operation, the marks (7 for six operations and the way back), a role holds the time, the prelude, the mark limit, the gap between submissions. G2 at 3x, lavapipe, render thread on: the line every window with unaccounted_ms 0.00 in 39 of 39 windows.
+NOT verified: the console (the real shares, whether a BOTTOM_OF_PIPE write on NVK serializes more than it should, the probe's cost on the frame rate).
+Section 7: src/gpu/backend/{rhi.h,core/{impl.h,recorder.cpp,submit.cpp,submit_spans.h,submit_spans.cpp},sync/{impl.h,timestamps.cpp},targets/ops.cpp}, src/gpu/native/native_gpu.cpp and src/present/compositor.cpp are 4u-native's (khorne-hub; derived from Azahar in places): this patch changes them (GPL-3.0-or-later with the additional terms of section 7, as the rest of those files). include/mh4n/gpu_work.h and tests/gpu_work_test.cpp are new and ours; tests/gpu_backend_sync_test.cpp is khorne-hub's. The tree built from this folder is a MODIFIED version of khorne-hub's material, under GPL-3.0-or-later with the additional terms of section 7 (ADDITIONAL-TERMS in this folder): it is not the official version and it is not made or endorsed by khorne-hub. Checklist: README.md.
+--- /dev/null
++++ b/native/include/mh4n/gpu_work.h
+@@ -0,0 +1,227 @@
++// (MH4 Genesis S7-07, 0115) The GPU's work by kind, over every submission to the queue, off unless MH4N_GPU_WORK=<VBlanks> is set.
++//
++// 0106 splits a screen's frame (the first recording after the last screen up to the screen's transfer) by pass. E173 found ~15 ms a frame
++// OUTSIDE those frames and outside the passes (`gap_ms` of 0109), moving with the memory's clock, so work and not a wait. This measures the
++// whole queue: every submission (the renderer's lists, the presenter's composition, the readbacks) is bracketed by two BOTTOM_OF_PIPE
++// timestamps (core/submit_spans.h: `start` once everything before it has finished and its waits have passed, `end` after its last command),
++// and inside it a BOTTOM_OF_PIPE timestamp is written where the kind of work changes (Recorder::MarkWork, and the recorder's own operations:
++// the copies, the clears, the blits, the mip chains, the compute dispatches). The time from one mark to the next belongs to the category the
++// first names; the time from `start` to the first mark, and from the last mark to `end`, to the category in force there (Draw before any).
++// A BOTTOM_OF_PIPE write is the point where every command before it has completed, so the delta is the time that work and its barriers took
++// to drain, and nothing the GPU waited for before the submission (the E118/E120 trap: a wait is in `between`, outside every bracket).
++//
++// What the line says, per window of N screen transfers (the cadence of `gpu passes:`):
++//   submissions, marks written, marks dropped (a submission has at most kMaxMarks; an operation after that still counts, and its time is the
++//               category in force's)
++//   busy_ms     the sum of the categories: the time inside the brackets
++//   between_ms  the time between one submission's `end` and the next one's `start`: the GPU idle, waiting for a semaphore, or running what
++//               has no bracket (the presenter's signalling submission, the queue present's own work). It can not be named by this probe.
++//   wall_ms     the GPU's clock from the end of the submission before the window to the last `end` in it
++//   unaccounted_ms  wall - busy - between: it closes (0) unless two submissions overlap on the clock (negative) or the window drops a gap
++//               over 500 ms (a pause, a load)
++//   per category: _ms, _n (operations; draws for Draw; marks for the roles) and, for the operations that move memory, _rd_mb and _wr_mb
++//
++// This file is pure: tests/gpu_work_test.cpp drives it with synthetic timestamps.
++#pragma once
++
++#include <algorithm>
++#include <array>
++#include <cstddef>
++#include <cstdlib>
++#include <string>
++#include <vector>
++
++#include <fmt/format.h>
++
++#include "mh4n/types.h"
++
++namespace mh4n::gpu_work {
++
++// The kind of work a segment of a submission is. Draw is the default (the passes, their draws and everything not named); Upload..Barrier are
++// the recorder's operations (named by the operation, when nothing more specific is in force); Upright..Present are the screen transfer's
++// passes (0106's sections) and Compose the presenter's composition: a role the caller sets, which the operations inside it do not override
++// (their counts and bytes still count under their own kind).
++enum class Cat : u32 {
++    Draw,
++    Upload,      // CopyBufferToImage: texture uploads (the game's, the HD pack's), from the staging ring
++    Mips,        // GenerateMips
++    CopyBuffer,  // CopyBuffer
++    CopyImage,   // CopyImage and CopyImages: the display transfers, the texture copies, the hand-over
++    Blit,        // Blit
++    Clear,       // ClearImage
++    Readback,    // CopyImageToBuffer
++    Compute,     // Dispatch: the vertex fix-up passes
++    Feedback,    // FeedbackCopy: a whole target and every mip of it, into its twin
++    Barrier,     // an explicit Barrier
++    Upright,
++    Aa,
++    Fsr,
++    Snapshot,
++    Present,
++    Compose,
++    Count
++};
++inline constexpr size_t kCats = static_cast<size_t>(Cat::Count);
++inline constexpr u64 kMaxMarks = 48;           // marks of one submission; the operations after are counted, not timed
++inline constexpr u64 kMaxGapNs = 500'000'000;  // a gap longer than this is a pause or a load, not the GPU between its submissions
++
++inline const char* CatName(Cat cat) {
++    switch (cat) {
++    case Cat::Draw: return "draw";
++    case Cat::Upload: return "upload";
++    case Cat::Mips: return "mips";
++    case Cat::CopyBuffer: return "copy_buffer";
++    case Cat::CopyImage: return "copy_image";
++    case Cat::Blit: return "blit";
++    case Cat::Clear: return "clear";
++    case Cat::Readback: return "readback";
++    case Cat::Compute: return "compute";
++    case Cat::Feedback: return "feedback";
++    case Cat::Barrier: return "barrier";
++    case Cat::Upright: return "upright";
++    case Cat::Aa: return "aa";
++    case Cat::Fsr: return "fsr";
++    case Cat::Snapshot: return "snapshot";
++    case Cat::Present: return "present";
++    case Cat::Compose: return "compose";
++    default: return "?";
++    }
++}
++// The categories that move memory: their lines carry bytes read and written.
++inline bool MovesMemory(size_t cat) {
++    return cat >= static_cast<size_t>(Cat::Upload) && cat <= static_cast<size_t>(Cat::Feedback) && cat != static_cast<size_t>(Cat::Compute);
++}
++
++// MH4N_GPU_WORK=<VBlanks>: the window (0 or anything that is not a positive number: off)
++inline u32 ParseWindow(const char* text) {
++    if (text == nullptr || *text == '\0') {
++        return 0;
++    }
++    char* end = nullptr;
++    const long long value = std::strtoll(text, &end, 10);
++    if (end == text || *end != '\0' || value <= 0 || value > 100000) {
++        return 0;
++    }
++    return static_cast<u32>(value);
++}
++inline u32 WindowVBlanks() {
++    static const u32 window = ParseWindow(std::getenv("MH4N_GPU_WORK"));
++    return window;
++}
++inline bool Enabled() {
++    return WindowVBlanks() != 0;
++}
++
++struct Mark {
++    u32 cat = 0;   // a Cat; anything else counts as Draw
++    u32 list = 1;  // 0: the prelude's (it runs first); 1: the main list's
++    u64 ns = 0;    // the GPU's clock
++};
++struct OpCount {
++    u64 n = 0, read = 0, written = 0;  // operations, bytes they read, bytes they wrote
++};
++// One submission as it was read back: its two brackets, its marks in the order they were recorded, and what its operations were.
++struct Submission {
++    u64 start_ns = 0, end_ns = 0;
++    std::vector<Mark> marks;
++    std::array<OpCount, kCats> ops{};
++    u32 dropped = 0;  // marks that did not fit (the operations are counted all the same)
++};
++
++// The submission's time by category: the sections between its marks in the order the GPU ran them (the prelude's, then the main list's, each in
++// the order recorded), up to `end`. A mark outside [the one before it, end] is taken as the nearest one (a mark can not give time back). The
++// parts add up to end - start; a submission whose end is not after its start has nothing.
++inline std::array<u64, kCats> SplitSubmission(const Submission& s) {
++    std::array<u64, kCats> out{};
++    if (s.end_ns <= s.start_ns) {
++        return out;
++    }
++    std::vector<Mark> ordered = s.marks;
++    std::stable_sort(ordered.begin(), ordered.end(), [](const Mark& a, const Mark& b) { return a.list < b.list; });
++    u64 at = s.start_ns;
++    size_t current = static_cast<size_t>(Cat::Draw);
++    for (const Mark& m : ordered) {
++        const u64 ns = std::clamp(m.ns, at, s.end_ns);
++        out[current] += ns - at;
++        at = ns;
++        current = m.cat < kCats ? m.cat : static_cast<size_t>(Cat::Draw);
++    }
++    out[current] += s.end_ns - at;
++    return out;
++}
++
++struct Window {
++    u64 submissions = 0, marks = 0, dropped = 0;
++    u64 wall_ns = 0, between_ns = 0;
++    std::array<u64, kCats> ns{};
++    std::array<OpCount, kCats> ops{};
++    u64 BusyNs() const {
++        u64 sum = 0;
++        for (u64 v : ns) {
++            sum += v;
++        }
++        return sum;
++    }
++    s64 UnaccountedNs() const { return static_cast<s64>(wall_ns) - static_cast<s64>(BusyNs()) - static_cast<s64>(between_ns); }
++};
++
++class Totals {
++public:
++    // A submission read back (they come in the order of their timeline values). The time from the end of the one before to this start is
++    // `between`, unless it is negative (an overlap on the clock) or over kMaxGapNs (a pause); the wall time starts there too, or at this start.
++    void Add(const Submission& s) {
++        if (s.end_ns <= s.start_ns) {
++            return;
++        }
++        // the clock's frontier is the latest end seen: the wall time is how far each submission moves it (the gap before it, when counted, and its span)
++        u64 advance = s.end_ns - s.start_ns;
++        if (have_previous_ && s.start_ns >= previous_end_ns_ && s.start_ns - previous_end_ns_ <= kMaxGapNs) {
++            window_.between_ns += s.start_ns - previous_end_ns_;
++            advance = s.end_ns - previous_end_ns_;
++        } else if (have_previous_ && s.start_ns < previous_end_ns_) {
++            advance = s.end_ns > previous_end_ns_ ? s.end_ns - previous_end_ns_ : 0;  // an overlap: only what is beyond the frontier
++        }
++        window_.wall_ns += advance;
++        have_previous_ = true;
++        previous_end_ns_ = std::max(previous_end_ns_, s.end_ns);
++        ++window_.submissions;
++        window_.marks += s.marks.size();
++        window_.dropped += s.dropped;
++        const std::array<u64, kCats> split = SplitSubmission(s);
++        for (size_t c = 0; c < kCats; ++c) {
++            window_.ns[c] += split[c];
++            window_.ops[c].n += s.ops[c].n;
++            window_.ops[c].read += s.ops[c].read;
++            window_.ops[c].written += s.ops[c].written;
++        }
++    }
++    Window Take() {
++        const Window out = window_;
++        window_ = Window{};
++        return out;
++    }
++
++private:
++    Window window_;
++    bool have_previous_ = false;
++    u64 previous_end_ns_ = 0;
++};
++
++inline std::string FormatLine(const Window& w, u32 vblanks) {
++    constexpr double kMs = 1e6, kMb = 1024.0 * 1024.0;
++    std::string line = fmt::format(
++        "gpu work: vblanks={} submissions={} marks={} dropped={} wall_ms={:.2f} busy_ms={:.2f} between_ms={:.2f} unaccounted_ms={:.2f}", vblanks,
++        w.submissions, w.marks, w.dropped, static_cast<double>(w.wall_ns) / kMs, static_cast<double>(w.BusyNs()) / kMs,
++        static_cast<double>(w.between_ns) / kMs, static_cast<double>(w.UnaccountedNs()) / kMs);
++    for (size_t c = 0; c < kCats; ++c) {
++        const char* name = CatName(static_cast<Cat>(c));
++        line += fmt::format(" {}_ms={:.2f} {}_n={}", name, static_cast<double>(w.ns[c]) / kMs, name, w.ops[c].n);
++        if (MovesMemory(c)) {
++            line += fmt::format(" {}_rd_mb={:.2f} {}_wr_mb={:.2f}", name, static_cast<double>(w.ops[c].read) / kMb, name,
++                                static_cast<double>(w.ops[c].written) / kMb);
++        }
++    }
++    return line;
++}
++
++}  // namespace mh4n::gpu_work
+--- a/native/src/gpu/backend/core/impl.h
++++ b/native/src/gpu/backend/core/impl.h
+@@ -18,6 +18,7 @@
+ #include "gpu/backend/rhi.h"
+ #include "gpu/backend/vulkan_access.h"
+ #include "mh4n/cpu_breakdown.h"
++#include "mh4n/gpu_work.h"
+ #include "plume_vulkan.h"
+ 
+ #ifndef MH4N_RHI_CHECKS
+@@ -72,9 +73,27 @@ struct InFlightList {
+     std::unique_ptr<::plume::RenderCommandList> list;
+ };
+ 
++// (S7-07, 0115) What a recorder keeps for the GPU-work probe (mh4n/gpu_work.h): the timestamps' query pool, the category each mark names, and the
++// operations counted. Made with the recorder when Backend::SetWorkTimes(true) was called; its submission carries it to the harvest.
++struct WorkRec {
++    struct Written {
++        u32 cat = 0;
++        u32 list = 1;  // 0: the prelude's, 1: the main list's
++    };
++    std::unique_ptr<::plume::RenderQueryPool> pool;  // gpu_work::kMaxMarks queries, taken at the first mark; reset by the submission's first list
++    std::vector<Written> marks;                      // in the order recorded: mark i is query i
++    std::array<gpu_work::OpCount, gpu_work::kCats> ops{};
++    u32 dropped = 0;                                 // operations after the last mark that fit
++    // by list (0 the prelude, 1 the main list): the role in force (a screen pass, the composition: Draw when none) and the category the time is in now
++    std::array<u32, 2> base{static_cast<u32>(gpu_work::Cat::Draw), static_cast<u32>(gpu_work::Cat::Draw)};
++    std::array<u32, 2> cur{static_cast<u32>(gpu_work::Cat::Draw), static_cast<u32>(gpu_work::Cat::Draw)};
++};
++
+ struct Backend::Impl : std::enable_shared_from_this<Backend::Impl> {
+     ~Impl();
+ 
++    std::atomic<bool> work_on{false};  // (S7-07, 0115) Backend::SetWorkTimes
++
+     std::shared_ptr<Instance> instance;
+     Capabilities caps;
+     std::vector<std::string> enabled_extensions;
+@@ -268,6 +287,14 @@ struct Recorder::Impl {
+     }
+ 
+     ::plume::VulkanCommandList* vulkan_list() const { return static_cast<::plume::VulkanCommandList*>(list.get()); }
++
++    // (S7-07, 0115) the GPU-work probe's marks (null unless the backend's work times are on): a timestamp where the kind of work changes
++    std::unique_ptr<WorkRec> work;
++    bool WorkWrite(u32 cat);                                   // a mark naming `cat` in the list being recorded; false when it did not fit
++    void WorkRole(u32 cat);                                    // a role (a screen pass, the composition) for the rest of the list
++    void WorkOp(gpu_work::Cat kind, u64 read, u64 written);    // an operation of a kind: counted, and timed under its own kind unless a role holds the time
++    void WorkDraw();                                           // a draw: counted, and the time goes back to the role
++    void WorkResume();                                         // the time goes back to the role (before a pass, the end of the prelude, the submission)
+ };
+ 
+ // ---- Resources -----------------------------------------------------------------------------------
+--- a/native/src/gpu/backend/core/recorder.cpp
++++ b/native/src/gpu/backend/core/recorder.cpp
+@@ -6,6 +6,7 @@
+ #include <fmt/format.h>
+ 
+ #include "gpu/backend/core/impl.h"
++#include "gpu/backend/core/submit_spans.h"
+ #include "mh4n/cpu_breakdown.h"
+ #include "mh4n/assert.h"
+ 
+@@ -172,6 +173,78 @@ Recorder::Impl::~Impl() {
+     }
+ }
+ 
++// ---- The GPU-work probe's marks (S7-07, 0115; mh4n/gpu_work.h) ----------------------------------------------------------------------
++
++bool Recorder::Impl::WorkWrite(u32 cat) {
++    WorkRec& w = *work;
++    if (w.marks.size() >= gpu_work::kMaxMarks) {
++        return false;
++    }
++    if (w.pool == nullptr) {
++        w.pool = core::TakeWorkPool(*backend);
++        if (w.pool == nullptr) {
++            return false;
++        }
++    }
++    // BOTTOM_OF_PIPE: written once every command before it has completed (the submission's first list resets the pool, core/submit.cpp)
++    vkCmdWriteTimestamp(vulkan_list()->vk, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, static_cast<::plume::VulkanQueryPool*>(w.pool.get())->vk,
++                        static_cast<u32>(w.marks.size()));
++    w.marks.push_back(WorkRec::Written{cat, in_prelude ? 0u : 1u});
++    return true;
++}
++
++void Recorder::Impl::WorkRole(u32 cat) {
++    WorkRec& w = *work;
++    const size_t l = in_prelude ? 0 : 1;
++    w.base[l] = cat;
++    if (cat != static_cast<u32>(gpu_work::Cat::Draw)) {
++        ++w.ops[cat].n;
++    }
++    if (w.cur[l] != cat) {
++        if (WorkWrite(cat)) {
++            w.cur[l] = cat;
++        } else {
++            ++w.dropped;
++        }
++    }
++}
++
++void Recorder::Impl::WorkOp(gpu_work::Cat kind, u64 read, u64 written) {
++    WorkRec& w = *work;
++    const size_t l = in_prelude ? 0 : 1;
++    const u32 k = static_cast<u32>(kind);
++    gpu_work::OpCount& c = w.ops[k];
++    ++c.n;
++    c.read += read;
++    c.written += written;
++    if (w.base[l] == static_cast<u32>(gpu_work::Cat::Draw) && w.cur[l] != k) {
++        if (WorkWrite(k)) {
++            w.cur[l] = k;
++        } else {
++            ++w.dropped;
++        }
++    }
++}
++
++void Recorder::Impl::WorkResume() {
++    WorkRec& w = *work;
++    const size_t l = in_prelude ? 0 : 1;
++    if (w.cur[l] != w.base[l] && WorkWrite(w.base[l])) {
++        w.cur[l] = w.base[l];
++    }
++}
++
++void Recorder::Impl::WorkDraw() {
++    ++work->ops[static_cast<size_t>(gpu_work::Cat::Draw)].n;
++    WorkResume();
++}
++
++void Recorder::MarkWork(u32 cat) {
++    if (impl_->work != nullptr && cat < gpu_work::kCats) {
++        impl_->WorkRole(cat);
++    }
++}
++
+ void Recorder::BeginPrelude() {
+     Impl& r = *impl_;
+     MH4N_ASSERT(!r.in_prelude, "BeginPrelude inside the prelude");
+@@ -188,6 +261,9 @@ void Recorder::EndPrelude() {
+     Impl& r = *impl_;
+     MH4N_ASSERT(r.in_prelude, "EndPrelude without BeginPrelude");
+     MH4N_ASSERT(!r.in_pass, "a pass in the prelude");
++    if (r.work != nullptr) {
++        r.WorkResume();  // (0115) the prelude's last operation does not own the barrier the submission ends it with
++    }
+     r.SwapLists();
+     r.in_prelude = false;
+ }
+@@ -417,6 +493,7 @@ void Recorder::Draw(u32 vertex_count, u32 instance_count, u32 first_vertex, u32
+     RHI_REQUIRE(impl_->in_pass, "Draw outside a pass");
+     if (impl_->vulkan_list()->activeRenderPass == VK_NULL_HANDLE) Tally().render_passes.fetch_add(1, std::memory_order_relaxed);
+     cpu_breakdown::NoteCmd(cpu_breakdown::Cmd::Draw, true);
++    if (impl_->work != nullptr) impl_->WorkDraw();  // (S7-07, 0115)
+     const u32 query = BeginDrawQuery(*impl_->vulkan_list());
+     impl_->vulkan_list()->drawInstanced(vertex_count, instance_count, first_vertex, first_instance);
+     EndDrawQuery(*impl_->vulkan_list(), query);
+@@ -428,6 +505,7 @@ void Recorder::DrawIndexed(u32 index_count, u32 instance_count, u32 first_index,
+     RHI_REQUIRE(impl_->in_pass, "DrawIndexed outside a pass");
+     if (impl_->vulkan_list()->activeRenderPass == VK_NULL_HANDLE) Tally().render_passes.fetch_add(1, std::memory_order_relaxed);
+     cpu_breakdown::NoteCmd(cpu_breakdown::Cmd::Draw, true);
++    if (impl_->work != nullptr) impl_->WorkDraw();  // (S7-07, 0115)
+     const u32 query = BeginDrawQuery(*impl_->vulkan_list());
+     impl_->vulkan_list()->drawIndexedInstanced(index_count, instance_count, first_index, vertex_offset, first_instance);
+     EndDrawQuery(*impl_->vulkan_list(), query);
+@@ -436,6 +514,7 @@ void Recorder::DrawIndexed(u32 index_count, u32 instance_count, u32 first_index,
+ void Recorder::Dispatch(u32 x, u32 y, u32 z) {
+     MH4N_DRIVER(Record);
+     RHI_REQUIRE(!impl_->in_pass, "Dispatch inside a pass");
++    if (impl_->work != nullptr) impl_->WorkOp(gpu_work::Cat::Compute, 0, 0);  // (S7-07, 0115)
+     impl_->vulkan_list()->dispatch(x, y, z);
+ }
+ 
+@@ -447,12 +526,14 @@ void Recorder::CopyBuffer(const Buffer& dst, u64 dst_offset, const Buffer& src,
+     RHI_REQUIRE(dst.GetHeap() != Heap::Upload && src.GetHeap() != Heap::Readback,
+                 "a copy cannot write the Upload heap or read the Readback heap");
+     RHI_REQUIRE(dst_offset + size <= dst.Size() && src_offset + size <= src.Size(), "CopyBuffer out of range");
++    if (impl_->work != nullptr) impl_->WorkOp(gpu_work::Cat::CopyBuffer, size, size);  // (S7-07, 0115)
+     impl_->vulkan_list()->copyBufferRegion(dst.impl().buffer->at(dst_offset), src.impl().buffer->at(src_offset), size);
+ }
+ 
+ void Recorder::Barrier(Stage from, Stage to) {
+     MH4N_DRIVER(Record);
+     RHI_REQUIRE(!impl_->in_pass, "Barrier inside a pass");
++    if (impl_->work != nullptr) impl_->WorkOp(gpu_work::Cat::Barrier, 0, 0);  // (S7-07, 0115)
+     const StageMasks source = MasksOf(from);
+     const StageMasks target = MasksOf(to);
+     VkMemoryBarrier barrier = {};
+@@ -467,6 +548,7 @@ void Recorder::BeginPass(const PassDesc& pass) {
+     MH4N_DRIVER(Record);
+     Impl& r = *impl_;
+     RHI_REQUIRE(!r.in_pass, "BeginPass inside a pass");
++    if (r.work != nullptr) r.WorkResume();  // (S7-07, 0115)
+     RHI_REQUIRE(pass.width > 0 && pass.height > 0, "a pass needs a size");
+     ::plume::RenderFramebuffer* framebuffer = core::ZeroAttachmentFramebuffer(*r.backend, pass.width, pass.height);
+     MH4N_ASSERT(framebuffer != nullptr, "the framebuffer of a {}x{} pass with no attachments could not be made",
+--- a/native/src/gpu/backend/core/submit.cpp
++++ b/native/src/gpu/backend/core/submit.cpp
+@@ -262,6 +262,9 @@ Recorder MakeRecorder(const std::shared_ptr<Backend::Impl>& backend, bool intern
+     impl->thread = std::this_thread::get_id();
+     impl->internal = internal;
+     impl->list = TakeCommandList(*backend);
++    if (backend->work_on.load(std::memory_order_relaxed)) {
++        impl->work = std::make_unique<WorkRec>();  // (S7-07, 0115) the GPU-work probe's marks
++    }
+ 
+     bool second_open = false;
+     if (!internal) {
+@@ -324,6 +327,9 @@ TimelineValue SubmitRecorder(Backend::Impl& backend, Recorder&& recorder, std::s
+ #endif
+ 
+     MH4N_ASSERT(!r.in_prelude, "a recorder was submitted between BeginPrelude and EndPrelude");
++    if (r.work != nullptr) {
++        r.WorkResume();  // (S7-07, 0115) what is left of the list after its last operation is the role's, not that operation's
++    }
+     {
+         MH4N_DRIVER(Cmd);
+         r.vulkan_list()->end();
+@@ -356,8 +362,9 @@ TimelineValue SubmitRecorder(Backend::Impl& backend, Recorder&& recorder, std::s
+     // S7-05 (0069): with the trace on, every submission is wrapped in two little command lists that write its timestamps (before its
+     // commands, and after them), so that it has a span of its own on the GPU's timeline (submit_spans.h). Off: nothing here runs.
+     SpanRecording span;
+-    if (traced) {
+-        span = BeginSpan(backend);
++    if (traced || r.work != nullptr) {  // (S7-07, 0115) the GPU-work probe brackets every submission too
++        span = BeginSpan(backend, r.work != nullptr && r.work->pool != nullptr ? static_cast<::plume::VulkanQueryPool*>(r.work->pool.get())->vk : VK_NULL_HANDLE,
++                         r.work != nullptr ? static_cast<u32>(r.work->marks.size()) : 0);
+         if (span.before != nullptr) {
+             // [before] [the prelude] [the commands] [after]
+             for (u32 i = list_count; i > 0; --i) lists[i] = lists[i - 1];
+@@ -424,7 +431,7 @@ TimelineValue SubmitRecorder(Backend::Impl& backend, Recorder&& recorder, std::s
+         pace_probe::Probe::Get().NoteSubmit(
+             pace_probe::SubmitNote{value, pacing::NowNs(), cpu_breakdown::CountingHere(), static_cast<u32>(waits.size())});
+     }
+-    SpanSubmitted(backend, span.slot, value, submit_begin_ns);  // (0069: no-op without a span)
++    SpanSubmitted(backend, span.slot, value, submit_begin_ns, std::move(r.work));  // (0069: no-op without a span; 0115: with the marks)
+     {
+         std::lock_guard lock(backend.list_mutex);
+         if (span.before != nullptr) {
+--- a/native/src/gpu/backend/core/submit_spans.cpp
++++ b/native/src/gpu/backend/core/submit_spans.cpp
+@@ -1,6 +1,7 @@
+ // A GPU time span for every submission to the shared queue (MH4 Genesis S7-05, 0069): see submit_spans.h and span_book.h.
+ #include "gpu/backend/core/submit_spans.h"
+ 
++#include <unordered_map>
+ #include <vector>
+ 
+ #include "mh4n/log.h"
+@@ -15,6 +16,9 @@ struct SubmitSpansData {
+     bool warned_full = false;
+     std::unique_ptr<::plume::RenderQueryPool> pool;
+     std::unique_ptr<core::SpanBook> book;
++    // (S7-07, 0115) the GPU-work probe: the marks of the submissions not yet read, by timeline value, and the pools to reuse
++    std::unordered_map<TimelineValue, std::unique_ptr<WorkRec>> work_pending;
++    std::vector<std::unique_ptr<::plume::RenderQueryPool>> work_spare;
+ };
+ 
+ namespace core {
+@@ -61,7 +65,7 @@ VkQueryPool PoolOf(SubmitSpansData& data) {
+ 
+ }  // namespace
+ 
+-SpanRecording BeginSpan(Backend::Impl& backend) {
++SpanRecording BeginSpan(Backend::Impl& backend, VkQueryPool work_pool, u32 work_marks) {
+     SpanRecording out;
+     SubmitSpansData& data = DataOf(backend);
+     VkQueryPool pool = VK_NULL_HANDLE;
+@@ -90,6 +94,9 @@ SpanRecording BeginSpan(Backend::Impl& backend) {
+     out.before = TakeCommandList(backend);
+     VkCommandBuffer first = static_cast<::plume::VulkanCommandList*>(out.before.get())->vk;
+     vkCmdResetQueryPool(first, pool, q_seen, kSpanTicks);
++    if (work_pool != VK_NULL_HANDLE && work_marks > 0) {
++        vkCmdResetQueryPool(first, work_pool, 0, work_marks);  // (S7-07, 0115) the recorder's marks
++    }
+     vkCmdWriteTimestamp(first, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, pool, q_seen);
+     vkCmdWriteTimestamp(first, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, pool, q_start);
+     static_cast<::plume::VulkanCommandList*>(out.before.get())->end();
+@@ -102,12 +109,19 @@ SpanRecording BeginSpan(Backend::Impl& backend) {
+     return out;
+ }
+ 
+-void SpanSubmitted(Backend::Impl& backend, int slot, TimelineValue value, u64 submit_begin_ns) {
+-    if (slot == SpanBook::kNone) {
++void SpanSubmitted(Backend::Impl& backend, int slot, TimelineValue value, u64 submit_begin_ns, std::unique_ptr<WorkRec> work) {
++    const bool has_work = work != nullptr && work->pool != nullptr && value != 0;  // (no mark written: nothing to read)
++    if (slot == SpanBook::kNone && !has_work) {
+         return;
+     }
+     SubmitSpansData& data = DataOf(backend);
+     std::lock_guard lock(data.mutex);
++    if (has_work) {
++        data.work_pending[value] = std::move(work);
++    }
++    if (slot == SpanBook::kNone) {
++        return;
++    }
+     if (value == 0) {
+         data.book->Abandon(slot);
+     } else {
+@@ -115,9 +129,32 @@ void SpanSubmitted(Backend::Impl& backend, int slot, TimelineValue value, u64 su
+     }
+ }
+ 
+-u32 HarvestSubmitSpans(Backend::Impl& backend, const std::function<void(const SpanTicks&)>& emit) {
++std::unique_ptr<::plume::RenderQueryPool> TakeWorkPool(Backend::Impl& backend) {
+     SubmitSpansData& data = DataOf(backend);
+-    std::vector<SpanTicks> spans;
++    {
++        std::lock_guard lock(data.mutex);
++        if (!data.work_spare.empty()) {
++            std::unique_ptr<::plume::RenderQueryPool> pool = std::move(data.work_spare.back());
++            data.work_spare.pop_back();
++            return pool;
++        }
++    }
++    std::unique_ptr<::plume::RenderQueryPool> pool = backend.device_owner->createQueryPool(static_cast<uint32_t>(gpu_work::kMaxMarks));
++    if (pool == nullptr || static_cast<::plume::VulkanQueryPool*>(pool.get())->vk == VK_NULL_HANDLE) {
++        return nullptr;
++    }
++    return pool;
++}
++
++u32 HarvestSubmitSpans(Backend::Impl& backend, const std::function<void(const SpanTicks&)>& emit,
++                       const std::function<void(const gpu_work::Submission&)>& emit_work) {
++    SubmitSpansData& data = DataOf(backend);
++    struct Done {
++        SpanTicks span;
++        std::unique_ptr<WorkRec> work;
++    };
++    std::vector<Done> spans;
++    std::vector<std::unique_ptr<WorkRec>> unread;  // the marks of submissions that gave no span (never run, a slot was not free)
+     {
+         std::lock_guard lock(data.mutex);
+         if (!data.usable) {
+@@ -133,10 +170,63 @@ u32 HarvestSubmitSpans(Backend::Impl& backend, const std::function<void(const Sp
+                                                          sizeof(u64) * kSpanTicks, ticks.data(), sizeof(u64), VK_QUERY_RESULT_64_BIT);
+                 return r == VK_SUCCESS ? SpanRead::Ok : SpanRead::NotReady;
+             },
+-            [&](const SpanTicks& span) { spans.push_back(span); });
++            [&](const SpanTicks& span) {
++                Done done{span, nullptr};
++                const auto it = data.work_pending.find(span.value);
++                if (it != data.work_pending.end()) {
++                    done.work = std::move(it->second);
++                    data.work_pending.erase(it);
++                }
++                spans.push_back(std::move(done));
++            });
++        for (auto it = data.work_pending.begin(); it != data.work_pending.end();) {  // what the GPU has passed and gave no span
++            if (it->first <= completed) {
++                unread.push_back(std::move(it->second));
++                it = data.work_pending.erase(it);
++            } else {
++                ++it;
++            }
++        }
++    }
++    const double period = backend.caps.timestamp_period;
++    const auto to_ns = [period](u64 tick) { return static_cast<u64>(static_cast<double>(tick) * static_cast<double>(period)); };
++    std::vector<std::unique_ptr<::plume::RenderQueryPool>> recycled;
++    for (Done& done : spans) {
++        if (emit) {
++            emit(done.span);
++        }
++        if (done.work != nullptr) {
++            if (emit_work) {
++                gpu_work::Submission sub;
++                sub.start_ns = to_ns(done.span.start);
++                sub.end_ns = to_ns(done.span.end);
++                sub.ops = done.work->ops;
++                sub.dropped = done.work->dropped;
++                const size_t n = done.work->marks.size();
++                std::array<u64, gpu_work::kMaxMarks> raw{};
++                if (n > 0 && n <= raw.size() &&
++                    vkGetQueryPoolResults(backend.device->vk, static_cast<::plume::VulkanQueryPool*>(done.work->pool.get())->vk, 0,
++                                          static_cast<uint32_t>(n), sizeof(u64) * n, raw.data(), sizeof(u64),
++                                          VK_QUERY_RESULT_64_BIT) == VK_SUCCESS) {
++                    for (size_t i = 0; i < n; ++i) {
++                        sub.marks.push_back(gpu_work::Mark{done.work->marks[i].cat, done.work->marks[i].list, to_ns(raw[i])});
++                    }
++                }  // (not written: the submission counts as all Draw)
++                emit_work(sub);
++            }
++            recycled.push_back(std::move(done.work->pool));
++        }
++    }
++    for (std::unique_ptr<WorkRec>& w : unread) {
++        recycled.push_back(std::move(w->pool));
+     }
+-    for (const SpanTicks& span : spans) {
+-        emit(span);
++    if (!recycled.empty()) {
++        std::lock_guard lock(data.mutex);
++        for (auto& pool : recycled) {
++            if (pool != nullptr && data.work_spare.size() < 16) {
++                data.work_spare.push_back(std::move(pool));
++            }
++        }
+     }
+     return static_cast<u32>(spans.size());
+ }
+--- a/native/src/gpu/backend/core/submit_spans.h
++++ b/native/src/gpu/backend/core/submit_spans.h
+@@ -37,14 +37,23 @@ struct SpanRecording {
+     std::unique_ptr<::plume::RenderCommandList> after;
+ };
+ 
+-// Takes a slot and records its two lists (core::TakeCommandList). Any thread; the pacing trace must be on.
+-SpanRecording BeginSpan(Backend::Impl& backend);
++// Takes a slot and records its two lists (core::TakeCommandList). Any thread; the pacing trace or the GPU-work probe must be on.
++// (S7-07, 0115) `work_pool`, when the submission's recorder wrote marks (`work_marks` of them): the first list resets those queries too.
++SpanRecording BeginSpan(Backend::Impl& backend, VkQueryPool work_pool = VK_NULL_HANDLE, u32 work_marks = 0);
++// (S7-07, 0115) The GPU-work probe: a pool of gpu_work::kMaxMarks queries for a recorder's marks (a recycled one, or a new one), and the
++// recorder's marks. The pool stays alive until the GPU has passed the submission's value (SpanSubmitted holds it).
++std::unique_ptr<::plume::RenderQueryPool> TakeWorkPool(Backend::Impl& backend);
+ // The slot's submission was made with this value, its call beginning at `submit_begin_ns`; or was not (value 0).
+-void SpanSubmitted(Backend::Impl& backend, int slot, TimelineValue value, u64 submit_begin_ns);
++// (S7-07, 0115) `work`: the recorder's marks, registered in the same step as the slot (a harvest can not see one without the other); with no
++// slot (every one in use) they are kept until the GPU has passed the value, for their pool's sake, and then dropped.
++void SpanSubmitted(Backend::Impl& backend, int slot, TimelineValue value, u64 submit_begin_ns, std::unique_ptr<WorkRec> work = nullptr);
+ 
+ // Reads, without waiting, the spans whose submission has completed and gives each to `emit` (called with no lock held). Returns how
+ // many. Any thread.
+-u32 HarvestSubmitSpans(Backend::Impl& backend, const std::function<void(const SpanTicks&)>& emit);
++// (S7-07, 0115) `emit_work`, when it is set, is given each of those submissions as the GPU-work probe sees it (its two brackets and its marks, in
++// ns on the GPU's clock: ticks times the timestamp period the backend uses); `emit` may be empty when only the probe reads.
++u32 HarvestSubmitSpans(Backend::Impl& backend, const std::function<void(const SpanTicks&)>& emit,
++                       const std::function<void(const gpu_work::Submission&)>& emit_work = {});
+ // The book's counts, to say at the end how many submissions went without a span.
+ SpanBook::Counts SubmitSpanCounts(Backend::Impl& backend);
+ 
+--- a/native/src/gpu/backend/rhi.h
++++ b/native/src/gpu/backend/rhi.h
+@@ -46,6 +46,10 @@
+ namespace mh4n::gpu_passes {
+ struct Window;
+ }
++// (S7-07, 0115) ... and of Backend::TakeWorkTimes(): mh4n/gpu_work.h, the same way
++namespace mh4n::gpu_work {
++struct Window;
++}
+ 
+ namespace mh4n::gpu::rhi {
+ 
+@@ -1036,6 +1040,11 @@ public:
+     // `section` (a number of the caller's: mh4n/gpu_passes.h names the renderer's). Written outside a pass, between the frame's marks; nothing
+     // without a frame open or with the times off. The sums come out of Backend::TakeSectionTimes().
+     void MarkSection(u32 section);
++    // (S7-07, 0115) With Backend::SetWorkTimes(true): from here to the next MarkWork (or the end of this list, or the next operation of a kind) the GPU's
++    // time of this recorder's submission belongs to `cat` (a mh4n/gpu_work.h Cat); a role, as the screen transfer's passes and the presenter's
++    // composition are: the operations inside it do not take the time from it (they are counted under their own kind). Written in the list being
++    // recorded (the prelude's or the main one's), inside a pass or not. Nothing with the times off.
++    void MarkWork(u32 cat);
+ 
+     // The thread that began this recorder.
+     std::thread::id Thread() const;
+@@ -1147,6 +1156,11 @@ public:
+     // the sections add up to the frames' time. Nothing, and no mark is written, unless SetSectionTimes(true) was called before the frame began.
+     void SetSectionTimes(bool on);
+     gpu_passes::Window TakeSectionTimes();
++    // (S7-07, 0115) The GPU's work by kind over every submission (mh4n/gpu_work.h): with it on, each submission is bracketed by two timestamps
++    // and the recorder's operations write marks between them; the submissions read since the last call are summed and taken. Nothing is
++    // written, and nothing read, unless SetWorkTimes(true) was called before the recorder began.
++    void SetWorkTimes(bool on);
++    gpu_work::Window TakeWorkTimes();
+     // The sum of that time over every frame whose submission has passed so far (it does not wait for the GPU).
+     u64 FrameGpuTimeTotalNs() const;
+     // The device memory the allocator holds, over every heap: its blocks (what the driver gave it) and the
+--- a/native/src/gpu/backend/sync/impl.h
++++ b/native/src/gpu/backend/sync/impl.h
+@@ -9,6 +9,7 @@
+ #include "gpu/backend/core/impl.h"
+ #include "gpu/backend/sync/sync.h"
+ #include "mh4n/gpu_passes.h"
++#include "mh4n/gpu_work.h"
+ 
+ namespace mh4n::gpu::rhi {
+ 
+@@ -60,6 +61,9 @@ struct SyncData {
+     // (S7-07, 0106) the time by section (Recorder::MarkSection), when asked for
+     bool sections_on = false;
+     gpu_passes::Totals section_totals;
++    // (S7-07, 0115) the GPU-work probe: the submissions read, summed (Backend::SetWorkTimes, TakeWorkTimes)
++    bool work_on = false;
++    gpu_work::Totals work_totals;
+     std::vector<std::unique_ptr<::plume::RenderQueryPool>> spare_section_pools;
+     sync::TickRate tick_rate;  // made with the queue's timestampValidBits when the timestamps are checked (S7-05)
+     sync::GpuClock gpu_clock;  // the same ticks on the CPU's clock, for the pacing trace only (S7-05, 0067)
+--- a/native/src/gpu/backend/sync/timestamps.cpp
++++ b/native/src/gpu/backend/sync/timestamps.cpp
+@@ -16,6 +16,8 @@
+ // frames already: nothing else is read, and nothing waits.
+ #include <algorithm>
+ #include <chrono>
++#include <functional>
++#include <iterator>
+ 
+ #include <fmt/format.h>
+ 
+@@ -166,14 +168,22 @@ void HarvestFrames(Backend::Impl& backend, SyncData& data, bool fresh) {
+ 
+ void HarvestSpans(Backend::Impl& backend, SyncData& data) {
+     // (not before the clock has a sample: a tick cannot be put on the CPU's clock without one; the spans wait in their slots)
+-    if (!pacing::Trace::Get().On() || !data.gpu_clock.Get().valid) {
++    const bool trace = pacing::Trace::Get().On();
++    if ((trace && !data.gpu_clock.Get().valid) || (!trace && !data.work_on)) {
+         return;
+     }
+-    core::HarvestSubmitSpans(backend, [&](const core::SpanTicks& span) {
+-        for (const SpanMark& m : SpanMarks(span, data.gpu_clock)) {
+-            pacing::MarkAt(static_cast<pacing::Kind>(m.kind), m.value, m.ns);
+-        }
+-    });
++    core::HarvestSubmitSpans(
++        backend,
++        [&](const core::SpanTicks& span) {
++            if (!trace) {
++                return;
++            }
++            for (const SpanMark& m : SpanMarks(span, data.gpu_clock)) {
++                pacing::MarkAt(static_cast<pacing::Kind>(m.kind), m.value, m.ns);
++            }
++        },
++        data.work_on ? std::function<void(const gpu_work::Submission&)>([&](const gpu_work::Submission& s) { data.work_totals.Add(s); })
++                     : std::function<void(const gpu_work::Submission&)>());  // (S7-07, 0115)
+ }
+ 
+ FrameTimestamps LastFrameTimestamps(Backend& backend) {
+@@ -319,6 +329,11 @@ void Recorder::MarkFrame(FrameMark mark) {
+ // (S7-07, 0106) a timestamp where the kind of GPU work changes: the time up to the next one is `section`'s
+ void Recorder::MarkSection(u32 section) {
+     Recorder::Impl& r = *impl_;
++    if (r.work != nullptr) {  // (S7-07, 0115) the screen transfer's passes are the GPU-work probe's roles, whether or not the frames' sections are on
++        static constexpr gpu_work::Cat kOf[] = {gpu_work::Cat::Draw,     gpu_work::Cat::Upright, gpu_work::Cat::Aa,
++                                                gpu_work::Cat::Fsr,      gpu_work::Cat::Snapshot, gpu_work::Cat::Present};
++        r.WorkRole(static_cast<u32>(section < std::size(kOf) ? kOf[section] : gpu_work::Cat::Draw));
++    }
+     SyncData& data = SyncState(*r.backend);
+     std::lock_guard lock(data.frame_mutex);
+     if (!data.sections_on) {
+@@ -332,6 +347,24 @@ void Recorder::MarkSection(u32 section) {
+     frame->marks.push_back(section);
+ }
+ 
++// (S7-07, 0115)
++void Backend::SetWorkTimes(bool on) {
++    SyncData& data = SyncState(*impl_);
++    std::lock_guard lock(data.frame_mutex);
++    data.work_on = on;
++    impl_->work_on.store(on, std::memory_order_relaxed);
++}
++
++gpu_work::Window Backend::TakeWorkTimes() {
++    Backend::Impl& backend = *impl_;
++    SyncData& data = SyncState(backend);
++    std::lock_guard lock(data.frame_mutex);
++    if (TimestampsUsable(backend, data)) {
++        sync::HarvestFrames(backend, data);
++    }
++    return data.work_totals.Take();
++}
++
+ void Backend::SetSectionTimes(bool on) {
+     SyncData& data = SyncState(*impl_);
+     std::lock_guard lock(data.frame_mutex);
+--- a/native/src/gpu/backend/targets/ops.cpp
++++ b/native/src/gpu/backend/targets/ops.cpp
+@@ -6,6 +6,7 @@
+ 
+ #include <fmt/format.h>
+ 
++#include "gpu/backend/targets/formats.h"
+ #include "gpu/backend/targets/impl.h"
+ #include "mh4n/cpu_breakdown.h"
+ #include "gpu/backend/targets/upload.h"
+@@ -35,6 +36,21 @@ bool IsIntegerFormat(Format f) {
+     }
+ }
+ 
++// (S7-07, 0115) The bytes an operation moves, for the GPU-work probe (mh4n/gpu_work.h): twice the bytes of a pixel (the block formats have half
++// bytes), so that the arithmetic stays whole; the depth formats by their storage.
++u64 PixelBytes2(Format f) {
++    if (const u32 texel = TexelBytes(f)) return 2ull * texel;
++    switch (f) {
++    case Format::Bc1Unorm: return 1;
++    case Format::Bc3Unorm: case Format::Bc5Unorm: case Format::Bc7Unorm: return 2;
++    case Format::D16Unorm: return 4;
++    default: return 8;  // D24S8, D32Float: 4 bytes a pixel; D32S8 is 5 and counted as 4
++    }
++}
++u64 AreaBytes(Format f, u64 width, u64 height, u64 layers = 1) {
++    return width * height * layers * PixelBytes2(f) / 2;
++}
++
+ void CheckMip(const Image::Impl& image, u32 mip, u32 layer) {
+     RHI_TARGETS_REQUIRE(mip < image.mip_levels && layer < image.layers, "mip {} / layer {} outside the image", mip, layer);
+     (void)image; (void)mip; (void)layer;
+@@ -50,6 +66,11 @@ void Recorder::CopyImage(const Image& src, Image& dst, std::span<const ImageCopy
+     Image::Impl& s = src.impl();
+     Image::Impl& d = dst.impl();
+     Settle(r);
++    if (r.work != nullptr) {  // (S7-07, 0115)
++        u64 bytes = 0;
++        for (const ImageCopyRegion& region : regions) bytes += AreaBytes(s.format, region.width, region.height);
++        r.WorkOp(gpu_work::Cat::CopyImage, bytes, bytes);
++    }
+     Acquire(r, s);
+     if (&s != &d) Acquire(r, d);
+     RHI_TARGETS_REQUIRE(s.format == d.format, "CopyImage needs two images of one format");
+@@ -85,6 +106,13 @@ void Recorder::CopyImages(std::span<const ImageCopyJob> jobs) {
+     MH4N_DRIVER(Record);
+     Impl& r = *impl_;
+     Settle(r);
++    if (r.work != nullptr) {  // (S7-07, 0115)
++        u64 bytes = 0;
++        for (const ImageCopyJob& job : jobs) {
++            for (const ImageCopyRegion& region : job.regions) bytes += AreaBytes(job.src->impl().format, region.width, region.height);
++        }
++        r.WorkOp(gpu_work::Cat::CopyImage, bytes, bytes);
++    }
+     std::vector<Image::Impl*> images;
+     for (const ImageCopyJob& job : jobs) {
+         Image::Impl& s = job.src->impl();
+@@ -129,6 +157,14 @@ void Recorder::Blit(const Image& src, Image& dst, std::span<const ImageBlitRegio
+     Image::Impl& s = src.impl();
+     Image::Impl& d = dst.impl();
+     Settle(r);
++    if (r.work != nullptr) {  // (S7-07, 0115)
++        u64 read = 0, written = 0;
++        for (const ImageBlitRegion& region : regions) {
++            read += AreaBytes(s.format, region.src.width, region.src.height);
++            written += AreaBytes(d.format, region.dst.width, region.dst.height);
++        }
++        r.WorkOp(gpu_work::Cat::Blit, read, written);
++    }
+     Acquire(r, s);
+     if (&s != &d) Acquire(r, d);
+     const bool same = &s == &d;
+@@ -169,6 +205,14 @@ void Recorder::GenerateMips(Image& image) {
+     Image::Impl& img = image.impl();
+     if (img.mip_levels < 2) return;
+     Settle(r);
++    if (r.work != nullptr) {  // (S7-07, 0115) every level reads the one above it and writes its own
++        u64 read = 0, written = 0;
++        for (u32 level = 1; level < img.mip_levels; ++level) {
++            read += AreaBytes(img.format, std::max(img.width >> (level - 1), 1u), std::max(img.height >> (level - 1), 1u), img.layers);
++            written += AreaBytes(img.format, std::max(img.width >> level, 1u), std::max(img.height >> level, 1u), img.layers);
++        }
++        r.WorkOp(gpu_work::Cat::Mips, read, written);
++    }
+     Acquire(r, img);
+     RHI_TARGETS_REQUIRE(!IsDepth(img), "GenerateMips needs a colour image");
+     // Level 0 (and whatever else was written) visible to the first blit, the image in GENERAL, where a blit may read one level and write
+@@ -209,6 +253,9 @@ void Recorder::ClearImage(Image& image, const ClearValue& value, u32 mip_level,
+     Impl& r = *impl_;
+     Image::Impl& img = image.impl();
+     Settle(r);
++    if (r.work != nullptr) {  // (S7-07, 0115)
++        r.WorkOp(gpu_work::Cat::Clear, 0, AreaBytes(img.format, std::max(img.width >> mip_level, 1u), std::max(img.height >> mip_level, 1u)));
++    }
+     Acquire(r, img);
+     CheckMip(img, mip_level, layer);
+     Transition(r, img, RenderTextureLayout::COPY_DEST);
+@@ -234,6 +281,11 @@ void Recorder::CopyBufferToImage(const Buffer& src, Image& dst, std::span<const
+     Impl& r = *impl_;
+     Image::Impl& img = dst.impl();
+     Settle(r);
++    if (r.work != nullptr) {  // (S7-07, 0115)
++        u64 bytes = 0;
++        for (const BufferImageRegion& region : regions) bytes += AreaBytes(img.format, region.image_rect.width, region.image_rect.height);
++        r.WorkOp(gpu_work::Cat::Upload, bytes, bytes);
++    }
+     Acquire(r, img);
+     RHI_TARGETS_REQUIRE(HasUsage(src.Usage(), BufferUsage::Transfer), "CopyBufferToImage needs a buffer with Transfer usage");
+     Transition(r, img, RenderTextureLayout::COPY_DEST);
+@@ -259,6 +311,11 @@ void Recorder::CopyImageToBuffer(const Image& src, Buffer& dst, std::span<const
+     Impl& r = *impl_;
+     Image::Impl& img = src.impl();
+     Settle(r);
++    if (r.work != nullptr) {  // (S7-07, 0115)
++        u64 bytes = 0;
++        for (const BufferImageRegion& region : regions) bytes += AreaBytes(img.format, region.image_rect.width, region.image_rect.height);
++        r.WorkOp(gpu_work::Cat::Readback, bytes, bytes);
++    }
+     Acquire(r, img);
+     RHI_TARGETS_REQUIRE(HasUsage(dst.Usage(), BufferUsage::Transfer) && dst.GetHeap() != Heap::Upload,
+                         "CopyImageToBuffer needs a Transfer buffer that is not in the Upload heap");
+@@ -328,6 +385,7 @@ void Recorder::BeginTargetPass(const TargetPassDesc& desc) {
+     RHI_TARGETS_REQUIRE((color == nullptr || (color->mip_levels == 1 && color->layers == 1)) &&
+                             (depth == nullptr || (depth->mip_levels == 1 && depth->layers == 1)),
+                         "an attachment has one level and one layer (a framebuffer view has a single level)");
++    if (r.work != nullptr) r.WorkResume();  // (S7-07, 0115) a pass is the role's work (draws), not the operation's before it
+     const Image::Impl& first = color != nullptr ? *color : *depth;
+     TargetPass pass;
+     pass.color = color;
+@@ -405,6 +463,13 @@ Image& Recorder::FeedbackCopy(Image& target) {
+     const bool resume = data.pass_open && (data.pass.color == &t || data.pass.depth == &t);
+     const TargetPass resumed = data.pass;
+     Settle(r);
++    if (r.work != nullptr) {  // (S7-07, 0115) the whole image, every level, into its twin
++        u64 bytes = 0;
++        for (u32 mip = 0; mip < t.mip_levels; ++mip) {
++            bytes += AreaBytes(t.format, std::max(t.width >> mip, 1u), std::max(t.height >> mip, 1u), t.layers);
++        }
++        r.WorkOp(gpu_work::Cat::Feedback, bytes, bytes);
++    }
+     Acquire(r, t);
+     if (t.feedback_twin == nullptr) {
+         ImageDesc twin;
+--- a/native/src/gpu/native/native_gpu.cpp
++++ b/native/src/gpu/native/native_gpu.cpp
+@@ -52,6 +52,7 @@
+ #include "mh4n/ab_switches.h"
+ #include "mh4n/cpu_breakdown.h"
+ #include "mh4n/gpu_passes.h"
++#include "mh4n/gpu_work.h"
+ #include "mh4n/pace_policy.h"
+ #include "mh4n/pace_probe.h"
+ #include "gpu/cpuvertex/primitive_assembly.h"
+@@ -2381,6 +2382,12 @@ private:
+             if (PaceSpinUs() != 0) {
+                 MH4N_LOG(Info, kLog, "pacing: MH4N_PACE_SPIN_US={}, the renderer asks the device for the GPU's progress for up to that long before it blocks", PaceSpinUs());
+             }
++            // (S7-07, 0115) MH4N_GPU_WORK=<n>: the GPU's work by kind over every submission, one line every n screen transfers (gpu_work.h)
++            if (gpu_work::Enabled()) {
++                backend_->SetWorkTimes(true);
++                MH4N_LOG(Info, kLog, "GPU work: MH4N_GPU_WORK={}, one line every {} screen transfers with the GPU's time of every submission by kind of work (the passes, the uploads, the mips, the copies, the blits, the clears, the readbacks, the compute passes, the feedback copies, the presenter's composition), the bytes the copies move, the time between submissions and what does not add up; each submission is bracketed by two timestamps and the operations write marks between them",
++                         gpu_work::WindowVBlanks(), gpu_work::WindowVBlanks());
++            }
+             // (S7-07, 0106) MH4N_GPU_PASSES=<n>: the GPU's time by pass, one line every n screen transfers (gpu_passes.h)
+             if (gpu_passes::Enabled()) {
+                 backend_->SetSectionTimes(true);
+@@ -4793,6 +4800,15 @@ private:
+         return us;
+     }
+ 
++    // (S7-07, 0115) every MH4N_GPU_WORK screen transfers: the GPU's work by kind of the submissions read since the last line
++    void WorkLine() {
++        if (!gpu_work::Enabled() || ++work_transfers_ < gpu_work::WindowVBlanks()) {
++            return;
++        }
++        work_transfers_ = 0;
++        MH4N_LOG(Info, kLog, "{}", gpu_work::FormatLine(backend_->TakeWorkTimes(), gpu_work::WindowVBlanks()));
++    }
++
+     void PaceGpu(u64 ready) {
+         texture_spent_us_ = 0;  // (a screen's frame ends here: the texture budget starts again)
+         ReserveTextureMemory();
+@@ -5586,6 +5602,7 @@ private:
+         }
+         FlushRecording();
+         PassesLine();  // (S7-07, 0106)
++        WorkLine();    // (S7-07, 0115)
+         entry->ready = last_submit_;
+         entry->valid = picture;
+         if (owed_check_entry_ == entry) {
+@@ -9511,6 +9528,7 @@ private:
+     // MH4N_OWED_CHECK: the snapshots taken, the old way's copy of the one being checked, its entry, the totals
+     u64 owed_checks_ = 0, owed_compared_ = 0, owed_differ_ = 0;
+     u32 passes_transfers_ = 0;  // (S7-07, 0106) screen transfers since the last "gpu passes:" line
++    u32 work_transfers_ = 0;    // (S7-07, 0115) ... and since the last "gpu work:" line
+     u32 owed_logs_ = 0;  // (TakeOwed's lines: the first 32)
+     std::shared_ptr<rhi::Image> owed_check_;
+     const ScaledScreen* owed_check_entry_ = nullptr;
+--- a/native/src/present/compositor.cpp
++++ b/native/src/present/compositor.cpp
+@@ -6,6 +6,7 @@
+ #include <cstring>
+ 
+ #include "gpu/backend/targets/upload.h"
++#include "mh4n/gpu_work.h"
+ #include "mh4n/log.h"
+ #include "mh4n/pacing_trace.h"
+ #include "present/shader_compile.h"
+@@ -281,6 +282,7 @@ ComposeResult Compositor::Compose(rhi::Recorder& recorder, rhi::Image& target, c
+                                   const screen_layout::Layout& layout, const ComposeOptions& options) {
+     State& s = *state_;
+     ComposeResult result;
++    recorder.MarkWork(static_cast<u32>(gpu_work::Cat::Compose));  // (S7-07, 0115) the presenter's composition is a category of the GPU-work probe
+     rhi::Pipeline* pipeline = s.PipelineFor(target.GetFormat());
+     if (pipeline == nullptr) {
+         return result;
+--- a/native/tests/gpu_backend_sync_test.cpp
++++ b/native/tests/gpu_backend_sync_test.cpp
+@@ -32,6 +32,7 @@
+ #include "gpu/backend/sync/sync.h"
+ #include "gpu/backend/targets/impl.h"
+ #include "mh4n/gpu_passes.h"
++#include "mh4n/gpu_work.h"
+ #include "mh4n/log.h"
+ #include "support/vulkan_device.h"
+ 
+@@ -1209,6 +1210,171 @@ TEST_CASE("sections/off_by_default_a_frame_is_not_counted_and_a_frame_with_no_ma
+     CHECK(w.ns[static_cast<size_t>(gp::Section::Other)] == w.total_ns);
+ }
+ 
++// ---- the GPU's work by kind (S7-07, 0115) ----------------------------------------------------------------------------------------------
++
++namespace {
++constexpr size_t WIdx(mh4n::gpu_work::Cat c) { return static_cast<size_t>(c); }
++std::shared_ptr<Image> MakeMipImage(Backend& backend, u32 size, u32 mips) {
++    ImageDesc desc;
++    desc.format = Format::Rgba8Unorm;
++    desc.width = size;
++    desc.height = size;
++    desc.mip_levels = mips;
++    desc.name = "test mip image";
++    Result<std::shared_ptr<Image>> image = backend.CreateImage(desc);
++    REQUIRE_MESSAGE(image.ok(), image.error());
++    return *image;
++}
++}  // namespace
++
++TEST_CASE("work/off_by_default_nothing_is_counted_and_no_mark_is_written") {
++    std::shared_ptr<Backend> backend = MakeBackend();
++    if (!backend) return;
++    std::shared_ptr<Image> image = MakeImage(*backend, Format::Rgba8Unorm, 64, 64);
++    Recorder rec = backend->BeginRecording();
++    rec.MarkWork(static_cast<u32>(mh4n::gpu_work::Cat::Compose));
++    rec.ClearImage(*image, ClearValue{});
++    backend->WaitIdle(backend->Submit(std::move(rec)));
++    const mh4n::gpu_work::Window w = backend->TakeWorkTimes();
++    CHECK(w.submissions == 0);
++    CHECK(w.marks == 0);
++    CHECK(w.ops[WIdx(mh4n::gpu_work::Cat::Clear)].n == 0);
++}
++
++TEST_CASE("work/each_operation_is_counted_with_its_bytes_and_marked_where_the_kind_of_work_changes") {
++    for (const bool masked : kLegs) {
++        std::shared_ptr<Backend> backend = LegBackend(masked);
++        if (!backend) return;
++        namespace gw = mh4n::gpu_work;
++        backend->SetWorkTimes(true);
++        std::shared_ptr<Image> a = MakeImage(*backend, Format::Rgba8Unorm, 64, 64);
++        std::shared_ptr<Image> b = MakeImage(*backend, Format::Rgba8Unorm, 64, 64);
++        std::shared_ptr<Image> mips = MakeMipImage(*backend, 64, 7);
++        std::shared_ptr<Buffer> x = MakeBuffer(*backend, 4096, Heap::Device, BufferUsage::Transfer);
++        std::shared_ptr<Buffer> y = MakeBuffer(*backend, 4096, Heap::Device, BufferUsage::Transfer);
++        Recorder rec = backend->BeginRecording();
++        rec.ClearImage(*a, ClearValue{});                                                   // 64 x 64 x 4 written
++        const ImageCopyRegion copy{0, 0, 0, 0, 0, 0, 0, 0, 32, 16};
++        rec.CopyImage(*a, *b, std::span<const ImageCopyRegion>(&copy, 1));                  // 32 x 16 x 4 read and written
++        rec.CopyBuffer(*y, 0, *x, 0, 1024);                                                 // 1024 read and written
++        ImageBlitRegion blit;
++        blit.src = Rect{0, 0, 16, 16};
++        blit.dst = Rect{0, 0, 32, 32};
++        rec.Blit(*a, *b, std::span<const ImageBlitRegion>(&blit, 1), true);                 // 16 x 16 x 4 read, 32 x 32 x 4 written
++        rec.Barrier(Stage::Transfer, Stage::Transfer);
++        rec.GenerateMips(*mips);                                                            // the levels 1..6
++        backend->WaitIdle(backend->Submit(std::move(rec)));
++        const gw::Window w = backend->TakeWorkTimes();
++        CHECK(w.submissions == 1);
++        CHECK(w.marks == 7);  // clear, copy_image, copy_buffer, blit, barrier, mips, and the one back to draw at the submission
++        CHECK(w.dropped == 0);
++        CHECK(w.ops[WIdx(gw::Cat::Clear)].n == 1);
++        CHECK(w.ops[WIdx(gw::Cat::Clear)].written == 64 * 64 * 4);
++        CHECK(w.ops[WIdx(gw::Cat::CopyImage)].read == 32 * 16 * 4);
++        CHECK(w.ops[WIdx(gw::Cat::CopyImage)].written == 32 * 16 * 4);
++        CHECK(w.ops[WIdx(gw::Cat::CopyBuffer)].written == 1024);
++        CHECK(w.ops[WIdx(gw::Cat::Blit)].read == 16 * 16 * 4);
++        CHECK(w.ops[WIdx(gw::Cat::Blit)].written == 32 * 32 * 4);
++        CHECK(w.ops[WIdx(gw::Cat::Barrier)].n == 1);
++        u64 read = 0, written = 0;
++        for (u32 level = 1; level < 7; ++level) {
++            read += (64u >> (level - 1)) * (64u >> (level - 1)) * 4;
++            written += (64u >> level) * (64u >> level) * 4;
++        }
++        CHECK(w.ops[WIdx(gw::Cat::Mips)].read == read);
++        CHECK(w.ops[WIdx(gw::Cat::Mips)].written == written);
++        CHECK(w.BusyNs() > 0);
++        CHECK(w.wall_ns == w.BusyNs());  // one submission: its span is the window, and the categories add up to it
++        CHECK(w.UnaccountedNs() == 0);
++        CHECK(backend->TakeWorkTimes().submissions == 0);  // taken
++    }
++}
++
++TEST_CASE("work/a_role_holds_the_time_and_the_operations_inside_it_are_counted_under_their_own_kind") {
++    std::shared_ptr<Backend> backend = MakeBackend();
++    if (!backend) return;
++    namespace gw = mh4n::gpu_work;
++    backend->SetWorkTimes(true);
++    std::shared_ptr<Image> a = MakeImage(*backend, Format::Rgba8Unorm, 64, 64);
++    std::shared_ptr<Image> b = MakeImage(*backend, Format::Rgba8Unorm, 64, 64);
++    Recorder rec = backend->BeginRecording();
++    rec.MarkWork(static_cast<u32>(gw::Cat::Compose));
++    rec.ClearImage(*a, ClearValue{});
++    const ImageCopyRegion copy{0, 0, 0, 0, 0, 0, 0, 0, 8, 8};
++    rec.CopyImage(*a, *b, std::span<const ImageCopyRegion>(&copy, 1));
++    backend->WaitIdle(backend->Submit(std::move(rec)));
++    const gw::Window w = backend->TakeWorkTimes();
++    CHECK(w.marks == 1);  // the role's; the operations wrote none
++    CHECK(w.ops[WIdx(gw::Cat::Compose)].n == 1);
++    CHECK(w.ops[WIdx(gw::Cat::Clear)].n == 1);
++    CHECK(w.ops[WIdx(gw::Cat::CopyImage)].n == 1);
++    CHECK(w.ns[WIdx(gw::Cat::Clear)] == 0);
++    CHECK(w.ns[WIdx(gw::Cat::CopyImage)] == 0);
++    CHECK(w.ns[WIdx(gw::Cat::Compose)] + w.ns[WIdx(gw::Cat::Draw)] == w.BusyNs());
++}
++
++TEST_CASE("work/the_prelude_is_timed_before_the_main_list_and_each_list_goes_back_to_draw") {
++    std::shared_ptr<Backend> backend = MakeBackend();
++    if (!backend) return;
++    namespace gw = mh4n::gpu_work;
++    backend->SetWorkTimes(true);
++    std::shared_ptr<Image> a = MakeImage(*backend, Format::Rgba8Unorm, 64, 64);
++    std::shared_ptr<Image> b = MakeImage(*backend, Format::Rgba8Unorm, 64, 64);
++    Recorder rec = backend->BeginRecording();
++    rec.BeginPrelude();
++    rec.ClearImage(*a, ClearValue{});  // mark (list 0), and one back at the end of the prelude
++    rec.EndPrelude();
++    rec.ClearImage(*b, ClearValue{});  // mark (list 1), and one back at the submission
++    backend->WaitIdle(backend->Submit(std::move(rec)));
++    const gw::Window w = backend->TakeWorkTimes();
++    CHECK(w.submissions == 1);
++    CHECK(w.marks == 4);
++    CHECK(w.ops[WIdx(gw::Cat::Clear)].n == 2);
++    CHECK(w.UnaccountedNs() == 0);
++}
++
++TEST_CASE("work/a_submission_has_at_most_kMaxMarks_marks_and_the_marks_after_are_not_written_and_the_operations_are_counted") {
++    std::shared_ptr<Backend> backend = MakeBackend();
++    if (!backend) return;
++    namespace gw = mh4n::gpu_work;
++    backend->SetWorkTimes(true);
++    std::shared_ptr<Image> a = MakeImage(*backend, Format::Rgba8Unorm, 16, 16);
++    std::shared_ptr<Image> b = MakeImage(*backend, Format::Rgba8Unorm, 16, 16);
++    Recorder rec = backend->BeginRecording();
++    const ImageCopyRegion copy{0, 0, 0, 0, 0, 0, 0, 0, 4, 4};
++    for (int i = 0; i < 50; ++i) {  // each one a change of kind
++        rec.ClearImage(*a, ClearValue{});
++        rec.CopyImage(*a, *b, std::span<const ImageCopyRegion>(&copy, 1));
++    }
++    backend->WaitIdle(backend->Submit(std::move(rec)));
++    const gw::Window w = backend->TakeWorkTimes();
++    CHECK(w.marks == gw::kMaxMarks);
++    CHECK(w.dropped > 0);  // (the marks that did not fit: an operation of the kind in force asks for none)
++    CHECK(w.ops[WIdx(gw::Cat::Clear)].n == 50);
++    CHECK(w.ops[WIdx(gw::Cat::CopyImage)].n == 50);
++}
++
++TEST_CASE("work/the_gap_between_two_submissions_is_between_and_the_window_closes") {
++    std::shared_ptr<Backend> backend = MakeBackend();
++    if (!backend) return;
++    namespace gw = mh4n::gpu_work;
++    backend->SetWorkTimes(true);
++    std::shared_ptr<Image> a = MakeImage(*backend, Format::Rgba8Unorm, 64, 64);
++    TimelineValue last = 0;
++    for (int i = 0; i < 3; ++i) {
++        Recorder rec = backend->BeginRecording();
++        rec.ClearImage(*a, ClearValue{});
++        last = backend->Submit(std::move(rec));
++        std::this_thread::sleep_for(std::chrono::milliseconds(3));  // the GPU idle between them
++    }
++    backend->WaitIdle(last);
++    const gw::Window w = backend->TakeWorkTimes();
++    CHECK(w.submissions == 3);
++    CHECK(w.between_ns > 0);  // two gaps while the GPU had nothing (the sleeps)
++    CHECK(w.UnaccountedNs() == 0);
++    CHECK(w.wall_ns == w.BusyNs() + w.between_ns);
++}
++
+ TEST_CASE("poll_cache/the_public_hint_never_exceeds_the_device_and_catches_up_with_every_wait_and_every_query") {
+     for (const bool masked : kLegs) {
+         std::shared_ptr<Backend> backend = LegBackend(masked);
+--- /dev/null
++++ b/native/tests/gpu_work_test.cpp
+@@ -0,0 +1,159 @@
++// mh4n/gpu_work.h: the GPU's work by kind over every submission (MH4 Genesis S7-07, 0115). Pure; synthetic timestamps.
++#include <doctest/doctest.h>
++
++#include "mh4n/gpu_work.h"
++
++using namespace mh4n;
++namespace gw = mh4n::gpu_work;
++
++namespace {
++constexpr size_t Idx(gw::Cat c) { return static_cast<size_t>(c); }
++constexpr u32 U(gw::Cat c) { return static_cast<u32>(c); }
++u64 Sum(const std::array<u64, gw::kCats>& a) {
++    u64 s = 0;
++    for (u64 v : a) s += v;
++    return s;
++}
++}  // namespace
++
++TEST_CASE("gpu_work: the switch is a positive number of VBlanks and nothing else") {
++    CHECK(gw::ParseWindow(nullptr) == 0);
++    CHECK(gw::ParseWindow("") == 0);
++    CHECK(gw::ParseWindow("0") == 0);
++    CHECK(gw::ParseWindow("-3") == 0);
++    CHECK(gw::ParseWindow("12x") == 0);
++    CHECK(gw::ParseWindow("120") == 120);
++    CHECK(gw::ParseWindow("100001") == 0);
++}
++
++TEST_CASE("gpu_work: every category has its own name") {
++    for (size_t i = 0; i < gw::kCats; ++i) {
++        const std::string name = gw::CatName(static_cast<gw::Cat>(i));
++        CHECK(name != "?");
++        for (size_t j = 0; j < i; ++j) CHECK(name != gw::CatName(static_cast<gw::Cat>(j)));
++    }
++}
++
++TEST_CASE("gpu_work: a submission's time goes to the category of the last mark, and the categories add up to it") {
++    gw::Submission s;
++    s.start_ns = 1000;
++    s.end_ns = 2000;
++    s.marks = {{U(gw::Cat::Upload), 1, 1200}, {U(gw::Cat::Draw), 1, 1500}};
++    const auto split = gw::SplitSubmission(s);
++    CHECK(split[Idx(gw::Cat::Draw)] == 200 + 500);  // the start up to the first mark, and the end after the last
++    CHECK(split[Idx(gw::Cat::Upload)] == 300);
++    CHECK(Sum(split) == 1000);
++}
++
++TEST_CASE("gpu_work: the prelude's marks come before the main list's whatever order they were recorded in") {
++    gw::Submission s;
++    s.start_ns = 0;
++    s.end_ns = 1000;
++    // recorded: main (blit), prelude (upload), main (draw): on the GPU the prelude runs first
++    s.marks = {{U(gw::Cat::Blit), 1, 600}, {U(gw::Cat::Upload), 0, 100}, {U(gw::Cat::Draw), 1, 800}};
++    // time order: upload @100, blit @600, draw @800 -> but the list says upload first (list 0), then the blit and the draw
++    const auto split = gw::SplitSubmission(s);
++    CHECK(split[Idx(gw::Cat::Upload)] == 500);
++    CHECK(split[Idx(gw::Cat::Blit)] == 200);
++    CHECK(split[Idx(gw::Cat::Draw)] == 100 + 200);
++    CHECK(Sum(split) == 1000);
++}
++
++TEST_CASE("gpu_work: marks outside the submission or out of order, and a category that does not exist, give nothing odd") {
++    gw::Submission s;
++    s.start_ns = 1000;
++    s.end_ns = 2000;
++    s.marks = {{U(gw::Cat::Aa), 1, 5000}, {U(gw::Cat::Fsr), 1, 1400}, {99, 1, 1600}};  // after the end; before the one before; not a category
++    const auto split = gw::SplitSubmission(s);
++    CHECK(Sum(split) == 1000);
++    CHECK(split[Idx(gw::Cat::Fsr)] == 0);  // (a mark can not give time back: it opens an empty span)
++    gw::Submission none;
++    none.start_ns = 10;
++    none.end_ns = 5;  // the end before the start
++    CHECK(Sum(gw::SplitSubmission(none)) == 0);
++}
++
++TEST_CASE("gpu_work: the gap between submissions is `between`, and the window's wall time closes on the categories plus it") {
++    gw::Totals totals;
++    gw::Submission a;
++    a.start_ns = 1'000'000'000;
++    a.end_ns = 1'010'000'000;
++    a.marks = {{U(gw::Cat::Upload), 1, 1'004'000'000}};
++    totals.Add(a);  // the first: no submission before it, no gap
++    gw::Submission b;
++    b.start_ns = 1'016'000'000;  // 6 ms after a
++    b.end_ns = 1'020'000'000;
++    totals.Add(b);
++    const gw::Window w = totals.Take();
++    CHECK(w.submissions == 2);
++    CHECK(w.between_ns == 6'000'000);
++    CHECK(w.wall_ns == 20'000'000);  // 1.000 to 1.020 s
++    CHECK(w.ns[Idx(gw::Cat::Upload)] == 6'000'000);
++    CHECK(w.BusyNs() == 14'000'000);
++    CHECK(w.UnaccountedNs() == 0);
++}
++
++TEST_CASE("gpu_work: an overlap shows as negative unaccounted time, a gap over 500 ms (a pause) is left out, and the next window starts from the last end") {
++    gw::Totals totals;
++    gw::Submission a;
++    a.start_ns = 0;
++    a.end_ns = 10'000'000;
++    totals.Add(a);
++    gw::Submission overlap;
++    overlap.start_ns = 8'000'000;  // begins before a ended: no gap, and 2 ms counted twice
++    overlap.end_ns = 18'000'000;
++    totals.Add(overlap);
++    gw::Window w = totals.Take();
++    CHECK(w.between_ns == 0);
++    CHECK(w.UnaccountedNs() == -2'000'000);
++    gw::Submission next;
++    next.start_ns = 21'000'000;  // 3 ms after the last end, in the next window: counted there
++    next.end_ns = 25'000'000;
++    totals.Add(next);
++    gw::Submission pause;
++    pause.start_ns = 25'000'000 + 1'500'000'000;
++    pause.end_ns = pause.start_ns + 1'000'000;
++    totals.Add(pause);
++    w = totals.Take();
++    CHECK(w.between_ns == 3'000'000);
++    CHECK(w.submissions == 2);
++    CHECK(w.UnaccountedNs() == 0);  // (the pause is neither in the wall nor in between)
++}
++
++TEST_CASE("gpu_work: the counts and the bytes of the operations add over the submissions, and the marks and the ones dropped") {
++    gw::Totals totals;
++    gw::Submission a;
++    a.start_ns = 0;
++    a.end_ns = 1000;
++    a.ops[Idx(gw::Cat::Upload)] = {2, 100, 300};
++    a.dropped = 1;
++    a.marks = {{U(gw::Cat::Upload), 1, 10}, {U(gw::Cat::Draw), 1, 20}};
++    totals.Add(a);
++    gw::Submission b = a;
++    b.start_ns = 1000;
++    b.end_ns = 2000;
++    b.dropped = 0;
++    totals.Add(b);
++    const gw::Window w = totals.Take();
++    CHECK(w.ops[Idx(gw::Cat::Upload)].n == 4);
++    CHECK(w.ops[Idx(gw::Cat::Upload)].read == 200);
++    CHECK(w.ops[Idx(gw::Cat::Upload)].written == 600);
++    CHECK(w.marks == 4);
++    CHECK(w.dropped == 1);
++    CHECK(totals.Take().submissions == 0);  // taken
++}
++
++TEST_CASE("gpu_work: the line names what it sums") {
++    gw::Totals totals;
++    gw::Submission a;
++    a.start_ns = 0;
++    a.end_ns = 10'000'000;
++    a.marks = {{U(gw::Cat::Upload), 1, 2'000'000}, {U(gw::Cat::Draw), 1, 6'000'000}};
++    a.ops[Idx(gw::Cat::Upload)] = {3, 4 * 1024 * 1024, 8 * 1024 * 1024};
++    totals.Add(a);
++    const std::string line = gw::FormatLine(totals.Take(), 120);
++    CHECK(line.find("gpu work: vblanks=120 submissions=1 marks=2 dropped=0 wall_ms=10.00 busy_ms=10.00 between_ms=0.00 unaccounted_ms=0.00") == 0);
++    CHECK(line.find(" upload_ms=4.00 upload_n=3 upload_rd_mb=4.00 upload_wr_mb=8.00") != std::string::npos);
++    CHECK(line.find(" draw_ms=6.00 draw_n=0") != std::string::npos);
++    CHECK(line.find(" compose_ms=0.00 compose_n=0") != std::string::npos);
++}
