@@ -1,0 +1,50 @@
+S7-07 / 0112 (new in this folder; applies after 0110; 0111 was withdrawn and its number is not reused): the link check of pipeline_key.h builds again (broken since 0106).
+What. gpu/backend/rhi.h no longer includes mh4n/gpu_passes.h: Backend::TakeSectionTimes() only needs the name of its return type, so the header declares `namespace mh4n::gpu_passes { struct Window; }` instead. gpu/backend/sync/impl.h (which holds a gpu_passes::Totals) and tests/gpu_backend_sync_test.cpp include gpu_passes.h themselves; native_gpu.cpp, the only other user, already did. No behaviour changes.
+Why. 0106 made rhi.h include gpu_passes.h, which includes fmt/format.h. The ctest program mh4n_pipeline_key_link_check (native/src/gpu/native/CMakeLists.txt) includes pipeline_key.h, hence rhi.h, and is linked against nothing but the header-only target mh4n_gpu_pipeline_key (that is its whole point: it proves that target is header-only), which has no fmt: "fmt/format.h file not found", the target did not build.
+How to turn off. Nothing to turn off: a header change.
+Verified (PC). Before: building mh4n_pipeline_key_link_check failed with "fatal error: 'fmt/format.h' file not found" (include chain gpu_passes.h from rhi.h). After: it builds and prints "pipeline_key link check: ok"; gpu_backend_sync_test 27 of 27 cases (446 assertions) and gpu_passes_test 6 of 6 (36) as before.
+NOT verified: the console (nothing runs there that this changes).
+Section 7: src/gpu/backend/rhi.h, src/gpu/backend/sync/impl.h and tests/gpu_backend_sync_test.cpp are 4u-native's (khorne-hub): this patch changes them (GPL-3.0-or-later with the additional terms of section 7, as the rest of those files). The tree built from this folder is a MODIFIED version of khorne-hub's material, under GPL-3.0-or-later with the additional terms of section 7 (ADDITIONAL-TERMS in this folder): it is not the official version and it is not made or endorsed by khorne-hub. Checklist: README.md.
+--- a/native/src/gpu/backend/rhi.h
++++ b/native/src/gpu/backend/rhi.h
+@@ -23,7 +23,6 @@
+ // submission that used it (Backend::Retire hands that job to the backend).
+ #pragma once
+ 
+-#include "mh4n/gpu_passes.h"
+ #include <atomic>
+ 
+ #include <array>
+@@ -42,6 +41,12 @@
+ 
+ #include "mh4n/types.h"
+ 
++// (S7-07, 0112) the sums of Backend::TakeSectionTimes(): mh4n/gpu_passes.h, which needs fmt; this header does not (the link check of
++// pipeline_key.h includes it and is linked against nothing else)
++namespace mh4n::gpu_passes {
++struct Window;
++}
++
+ namespace mh4n::gpu::rhi {
+ 
+ // What the recorders did, process-wide (a debugging aid, MH4N_GPU_COUNTERS): render passes the driver began (a
+--- a/native/src/gpu/backend/sync/impl.h
++++ b/native/src/gpu/backend/sync/impl.h
+@@ -8,6 +8,7 @@
+ 
+ #include "gpu/backend/core/impl.h"
+ #include "gpu/backend/sync/sync.h"
++#include "mh4n/gpu_passes.h"
+ 
+ namespace mh4n::gpu::rhi {
+ 
+--- a/native/tests/gpu_backend_sync_test.cpp
++++ b/native/tests/gpu_backend_sync_test.cpp
+@@ -31,6 +31,7 @@
+ 
+ #include "gpu/backend/sync/sync.h"
+ #include "gpu/backend/targets/impl.h"
++#include "mh4n/gpu_passes.h"
+ #include "mh4n/log.h"
+ #include "support/vulkan_device.h"
+ 

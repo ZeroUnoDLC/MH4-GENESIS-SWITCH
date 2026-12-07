@@ -1,0 +1,356 @@
+S7-07 / 0114 (new in this folder; applies after 0113): two switches, both off by default, to take the renderer's wait for the GPU out of the turn it takes with the GPU: MH4N_PACE_LATE=1 and MH4N_PACE_SPIN_US=<n>.
+What. include/mh4n/pace_policy.h (new, ours; pure): ParseLate, ParseSpinUs, InFlight (the values of the screen transfers still on the GPU, oldest first, each with its game frame) and WaitSpinning. native_gpu.cpp: PaceGpu keeps its values in pace::InFlight and calls TrimGpuFrames, the loop that was in it, unchanged. MH4N_PACE_LATE=1: PaceGpu only pushes; TrimGpuFrames runs in FlushRecording, before the submission, so the wait for the oldest screen in flight (more than 2 a frame) is made at the renderer's NEXT submission, not at the screen transfer. The bound is the same at every submission (no work goes to the queue while more than the allowed screens are unfinished), but the transfer returns at once, the guest gets its interrupt, and the renderer records the next frame's first draws (~19 ms to the first submission in the village, E169) while the GPU finishes the old one. MH4N_PACE_SPIN_US=<n>: before the blocking vkWaitSemaphores the renderer asks the device for the GPU's progress, a poll with the CPU busy, for up to n microseconds (at most 100000), and blocks only if the value has not passed by then: the answer to a driver whose blocking wait wakes late (the `woke_late` of 0113's line). Each logs one line at the start saying it is on.
+Why. E171 (the console, the village at 3x): the renderer thread is blocked ~12 ms a frame in PaceGpu while the GPU idles ~14 ms a frame and a third frame in flight changes nothing. If the 0113 line says the CPU was late (idle_cpu large, starved), the wait should come after the next frame's first draws; if it says the wake-up is late (woke_late large), the poll answers that. Neither is turned on: they are for one console session to A/B against that line.
+How to turn off. Unset (the default): PaceGpu waits at the transfer, with the blocking wait, as before. MH4N_PACE_LATE has to be exactly 1; MH4N_PACE_SPIN_US 0, unset or not a positive number is off.
+Verified (PC). Tests first, against a stub: pace_policy_test 4 of 4 cases failed (14 of 32 assertions); 4 of 4 pass (42 assertions): the two switches' parsing, the in-flight list trimming from the oldest with each game frame, and the wait that polls until the value passes (or the time is out) and blocks once. The image is the same: G2 at 1x, render thread off, MH4N_SCREEN_WAIT=1, shots f2300..f2351: 52 of 52 byte-identical (ppm) between a run with neither switch and one with MH4N_PACE_LATE=1 MH4N_PACE_SPIN_US=500 (both with MH4N_CPU_BREAKDOWN). NOT shown on the PC: the late wait moving out of the transfer: lavapipe's renderer records a frame in ~2 ms, so the first submission of the next frame is as early as the transfer's own (pace_ms stays in the transfer scope); the console's ~19 ms to the first submission is what makes the difference.
+NOT verified: the console (whether the turn-taking goes away, and what the latency does: the guest gets its interrupt earlier, so the game's next frame starts earlier; the memory is the same).
+Section 7: src/gpu/native/native_gpu.cpp is 4u-native's (khorne-hub): this patch changes it (GPL-3.0-or-later with the additional terms of section 7, as the rest of that file). include/mh4n/pace_policy.h and tests/pace_policy_test.cpp are ours. The tree built from this folder is a MODIFIED version of khorne-hub's material, under GPL-3.0-or-later with the additional terms of section 7 (ADDITIONAL-TERMS in this folder): it is not the official version and it is not made or endorsed by khorne-hub. Checklist: README.md.
+--- /dev/null
++++ b/native/include/mh4n/pace_policy.h
+@@ -0,0 +1,87 @@
++// (MH4 Genesis S7-07, 0114) The renderer's pacing against the GPU (native_gpu.cpp, PaceGpu), as two switches and the bookkeeping behind them. Both
++// are off by default: with neither set, PaceGpu does what it did before. Pure: tests/pace_policy_test.cpp drives it with fake clocks and lists.
++//
++// A screen transfer is the end of a game frame, and when more screens than the frames in flight allow (2 a frame) are still on the GPU the renderer
++// waits for the oldest. E171 (the console, the village at 3x) measured that wait at ~12 ms a frame with the GPU idle ~14 ms a frame; the two switches
++// move or soften the wait so that one console session can say which of them the turn-taking is.
++//   MH4N_PACE_LATE=1      the wait is made at the renderer's NEXT submission instead of at the transfer. The bound is the same (no submission goes to
++//                         the queue while more than the allowed screens are unfinished), but the transfer returns at once, the guest gets its
++//                         interrupt, and the renderer records the next frame's first draws while the GPU finishes the old one.
++//   MH4N_PACE_SPIN_US=<n> before blocking in the device's wait, the renderer asks the device for the GPU's progress for up to n microseconds (a poll,
++//                         the CPU busy): the answer to a driver whose blocking wait wakes late.
++#pragma once
++
++#include <algorithm>
++#include <cstddef>
++#include <cstdlib>
++#include <deque>
++
++#include "mh4n/types.h"
++
++namespace mh4n::pace {
++
++inline bool ParseLate(const char* text) {
++    return text != nullptr && text[0] == '1' && text[1] == '\0';
++}
++
++// 0 (off) for nothing, junk, a negative number or zero; at most 100 ms
++inline u32 ParseSpinUs(const char* text) {
++    if (text == nullptr || *text == '\0') {
++        return 0;
++    }
++    char* end = nullptr;
++    const long long value = std::strtoll(text, &end, 10);
++    if (end == text || *end != '\0' || value <= 0) {
++        return 0;
++    }
++    return static_cast<u32>(std::min<long long>(value, 100000));
++}
++
++// The timeline values of the screen transfers still on the GPU, oldest first, each with the game frame it was made in.
++class InFlight {
++public:
++    void Push(u64 value, u32 game_frame) {
++        values_.push_back(value);
++        frames_.push_back(game_frame);
++    }
++    size_t Size() const { return values_.size(); }
++    // While more than `limit` are in: the oldest goes out and f(value, game_frame) is called with it. Returns how many went.
++    template <class F>
++    size_t Trim(size_t limit, F&& f) {
++        size_t popped = 0;
++        while (values_.size() > limit) {
++            const u64 value = values_.front();
++            const u32 frame = frames_.front();
++            values_.pop_front();
++            frames_.pop_front();
++            f(value, frame);
++            ++popped;
++        }
++        return popped;
++    }
++
++private:
++    std::deque<u64> values_;
++    std::deque<u32> frames_;
++};
++
++// Waits for `value` on the GPU. With spin_us > 0 the device is asked (completed(): the GPU's progress) until it has passed the value or spin_us have
++// gone by on now() (ns); the wait that blocks (block()) is made only if it has not. Returns true when the asking alone saw the value pass.
++template <class Completed, class Block, class Now>
++bool WaitSpinning(u64 value, u32 spin_us, Completed&& completed, Block&& block, Now&& now) {
++    if (spin_us > 0) {
++        const u64 deadline = now() + u64{spin_us} * 1000;
++        for (;;) {
++            if (completed() >= value) {
++                return true;
++            }
++            if (now() >= deadline) {
++                break;
++            }
++        }
++    }
++    block();
++    return false;
++}
++
++}  // namespace mh4n::pace
+--- a/native/src/gpu/native/native_gpu.cpp
++++ b/native/src/gpu/native/native_gpu.cpp
+@@ -52,6 +52,7 @@
+ #include "mh4n/ab_switches.h"
+ #include "mh4n/cpu_breakdown.h"
+ #include "mh4n/gpu_passes.h"
++#include "mh4n/pace_policy.h"
+ #include "mh4n/pace_probe.h"
+ #include "gpu/cpuvertex/primitive_assembly.h"
+ #include "gpu/cpuvertex/shader_interpreter.h"
+@@ -2374,6 +2375,12 @@ private:
+             if (game_mips_ && !game_mips_blit_) {
+                 MH4N_LOG(Info, kLog, "Game textures: the device cannot blit RGBA8 with a linear filter, the game's images have level 0 alone (no mipmaps)");
+             }
++            if (PaceLate()) {  // (S7-07, 0114)
++                MH4N_LOG(Info, kLog, "pacing: MH4N_PACE_LATE=1, the wait for the frames in flight is made before the next submission, not at the screen transfer");
++            }
++            if (PaceSpinUs() != 0) {
++                MH4N_LOG(Info, kLog, "pacing: MH4N_PACE_SPIN_US={}, the renderer asks the device for the GPU's progress for up to that long before it blocks", PaceSpinUs());
++            }
+             // (S7-07, 0106) MH4N_GPU_PASSES=<n>: the GPU's time by pass, one line every n screen transfers (gpu_passes.h)
+             if (gpu_passes::Enabled()) {
+                 backend_->SetSectionTimes(true);
+@@ -2642,6 +2649,9 @@ private:
+         RecordFixupPasses();
+         RecordScreenReleases();
+         ++frame_.submits;
++        if (PaceLate()) {
++            TrimGpuFrames();  // (S7-07, 0114) MH4N_PACE_LATE=1: the transfers' waits, made before this submission and not at the transfers
++        }
+         last_submit_ = backend_->Submit(std::move(*rec_));
+         rec_.reset();
+         composer_->Submitted(last_submit_ > 0);
+@@ -4760,34 +4770,56 @@ private:
+         MH4N_LOG(Info, kLog, "{}", gpu_passes::FormatLine(backend_->TakeSectionTimes(), gpu_passes::WindowVBlanks()));
+     }
+ 
++    // MH4N_GPU_FRAMES=<n>: that many; =auto: 2, or 3 while the GPU is the limit (AdaptGpuFrames); otherwise 2. (3 was
++    // tried as the default: on the Anbernic at 3x one pair of Arena hunts said better, the next no better, and the Galaxy
++    // at its 222 MHz cap was worse with it: 1% low 47.7 -> 39.5 FPS, intervals over 1.5 vsyncs 14.8 -> 19.1 %)
++    // 0: auto.
++    static u32 FixedGpuFrames() {
++        static const u32 fixed = [] {
++            const char* v = std::getenv("MH4N_GPU_FRAMES");
++            if (v != nullptr && std::string_view(v) == "auto") return 0u;
++            return v != nullptr ? static_cast<u32>(std::clamp(std::atoi(v), 1, 16)) : 2u;
++        }();
++        return fixed;
++    }
++    // (S7-07, 0114) MH4N_PACE_LATE=1: the wait is made at the next submission (TrimGpuFrames, FlushRecording); MH4N_PACE_SPIN_US=<n>: asks
++    // the device for the GPU's progress for up to n us before the blocking wait (mh4n/pace_policy.h)
++    static bool PaceLate() {
++        static const bool late = pace::ParseLate(std::getenv("MH4N_PACE_LATE"));
++        return late;
++    }
++    static u32 PaceSpinUs() {
++        static const u32 us = pace::ParseSpinUs(std::getenv("MH4N_PACE_SPIN_US"));
++        return us;
++    }
++
+     void PaceGpu(u64 ready) {
+         texture_spent_us_ = 0;  // (a screen's frame ends here: the texture budget starts again)
+         ReserveTextureMemory();
+         if (GpuSpans()) {
+             pacing::g_gpu_total_ns.store(backend_->FrameGpuTimeTotalNs(), std::memory_order_relaxed);
+         }
+-        // MH4N_GPU_FRAMES=<n>: that many; =auto: 2, or 3 while the GPU is the limit (AdaptGpuFrames); otherwise 2. (3 was
+-        // tried as the default: on the Anbernic at 3x one pair of Arena hunts said better, the next no better, and the Galaxy
+-        // at its 222 MHz cap was worse with it: 1% low 47.7 -> 39.5 FPS, intervals over 1.5 vsyncs 14.8 -> 19.1 %)
+-        static const u32 fixed = [] {
+-            const char* v = std::getenv("MH4N_GPU_FRAMES");
+-            if (v != nullptr && std::string_view(v) == "auto") return 0u;
+-            return v != nullptr ? static_cast<u32>(std::clamp(std::atoi(v), 1, 16)) : 2u;
+-        }();
+-        const u32 frames = fixed != 0 ? fixed : gpu_frames_now_;
+-        const bool probing = pace_probe::Enabled();  // (S7-07, 0113) MH4N_CPU_BREAKDOWN: the `breakdown pacing:` line
+         const u32 game_frame = pacing::g_game_frame.load(std::memory_order_relaxed);
+-        gpu_frames_.push_back(ready);
+-        gpu_frame_game_.push_back(game_frame);
+-        if (probing) {
++        in_flight_.Push(ready, game_frame);
++        if (pace_probe::Enabled()) {  // (S7-07, 0113) MH4N_CPU_BREAKDOWN: the `breakdown pacing:` line
+             pace_probe::Probe::Get().NotePush(game_frame);
+         }
+-        bool waited = false;
+-        while (gpu_frames_.size() > 2u * frames) {
+-            const u64 oldest = gpu_frames_.front();
+-            const u32 oldest_frame = gpu_frame_game_.front();
+-            gpu_frames_.pop_front();
+-            gpu_frame_game_.pop_front();
++        if (!PaceLate()) {
++            TrimGpuFrames();
++        }
++        if (FixedGpuFrames() == 0) {
++            AdaptGpuFrames(std::exchange(pace_waited_, false));
++        }
++    }
++
++    // When more screens than the frames in flight allow (2 a frame) are still on the GPU, the renderer waits for the oldest: at the screen transfer
++    // (PaceGpu) or, with MH4N_PACE_LATE=1, before its next submission to the queue (FlushRecording).
++    void TrimGpuFrames() {
++        const u32 fixed = FixedGpuFrames();
++        const u32 frames = fixed != 0 ? fixed : gpu_frames_now_;
++        const bool probing = pace_probe::Enabled();
++        const u32 game_frame = pacing::g_game_frame.load(std::memory_order_relaxed);
++        in_flight_.Trim(2u * frames, [&](u64 oldest, u32 oldest_frame) {
+             const u64 completed = backend_->CompletedValue();
+             pace_probe::WaitNote note;
+             if (probing) {
+@@ -4803,13 +4835,16 @@ private:
+                 const u64 start = NowUs();
+                 const auto wait_start = std::chrono::steady_clock::now();
+                 pacing::Mark(pacing::kPaceIn, static_cast<u32>(oldest));  // (S7-05, 0067: what the renderer waits for)
+-                {
+-                    const cpu_breakdown::WaitPlace place(cpu_breakdown::WaitSite::Pacing);  // (S7-07, 0108)
+-                    backend_->WaitIdle(oldest);
+-                }
++                pace::WaitSpinning(
++                    oldest, PaceSpinUs(), [&] { return backend_->CompletedValue(); },
++                    [&] {
++                        const cpu_breakdown::WaitPlace place(cpu_breakdown::WaitSite::Pacing);  // (S7-07, 0108)
++                        backend_->WaitIdle(oldest);
++                    },
++                    [] { return pacing::NowNs(); });
+                 pacing::Mark(pacing::kPaceOut, static_cast<u32>(oldest));
+                 frame_.pace_us += NowUs() - start;
+-                waited |= std::chrono::steady_clock::now() - wait_start > std::chrono::microseconds(500);
++                pace_waited_ |= std::chrono::steady_clock::now() - wait_start > std::chrono::microseconds(500);
+                 if (probing) {
+                     note.out_ns = pacing::NowNs();
+                 }
+@@ -4817,10 +4852,7 @@ private:
+             if (probing) {
+                 pace_probe::Probe::Get().NoteWait(note);
+             }
+-        }
+-        if (fixed == 0) {
+-            AdaptGpuFrames(waited);
+-        }
++        });
+     }
+ 
+     // MH4N_GPU_FRAMES=auto: the frames the GPU may have in flight (PaceGpu): 2, or 3 while the GPU is the limit. With 3
+@@ -9598,8 +9630,8 @@ private:
+     }();
+     enum class FixupMode : u8 { Off, Gs, Vs };
+     FixupMode fixup_mode_ = FixupMode::Gs;  // EnsureRenderer
+-    std::deque<u64> gpu_frames_;  // PaceGpu: the timeline values of the screen transfers still on the GPU
+-    std::deque<u32> gpu_frame_game_;  // (S7-07, 0113) the game frame of each of them
++    pace::InFlight in_flight_;  // PaceGpu: the timeline values of the screen transfers still on the GPU, with the game frame of each
++    bool pace_waited_ = false;  // a wait of TrimGpuFrames blocked for more than 0.5 ms since the last transfer (AdaptGpuFrames)
+     // Frames with big draws left out (BigDraw; no pipeline built for them yet: the provider's never-wait mode) are not
+     // shown: the screen's last whole picture stands in for them, for at most kMaxHoldUs (50 ms) in a row (then the
+     // incomplete ones are shown, so that a cold area is not frozen), and their keys go before the others in the build
+--- /dev/null
++++ b/native/tests/pace_policy_test.cpp
+@@ -0,0 +1,102 @@
++// mh4n/pace_policy.h: the two switches of the renderer's pacing and the bookkeeping behind them (MH4 Genesis S7-07, 0114). Pure.
++#include <doctest/doctest.h>
++
++#include <vector>
++
++#include "mh4n/pace_policy.h"
++
++using namespace mh4n;
++namespace pace = mh4n::pace;
++
++TEST_CASE("pace_policy: MH4N_PACE_LATE is on for 1 and for nothing else") {
++    CHECK_FALSE(pace::ParseLate(nullptr));
++    CHECK_FALSE(pace::ParseLate(""));
++    CHECK_FALSE(pace::ParseLate("0"));
++    CHECK_FALSE(pace::ParseLate("2"));
++    CHECK_FALSE(pace::ParseLate("on"));
++    CHECK_FALSE(pace::ParseLate("11"));
++    CHECK(pace::ParseLate("1"));
++}
++
++TEST_CASE("pace_policy: MH4N_PACE_SPIN_US is a number of microseconds, off for anything else, and no more than 100 ms") {
++    CHECK(pace::ParseSpinUs(nullptr) == 0);
++    CHECK(pace::ParseSpinUs("") == 0);
++    CHECK(pace::ParseSpinUs("0") == 0);
++    CHECK(pace::ParseSpinUs("-5") == 0);
++    CHECK(pace::ParseSpinUs("abc") == 0);
++    CHECK(pace::ParseSpinUs("250x") == 0);
++    CHECK(pace::ParseSpinUs("250") == 250);
++    CHECK(pace::ParseSpinUs("20000") == 20000);
++    CHECK(pace::ParseSpinUs("5000000") == 100000);
++}
++
++TEST_CASE("pace_policy: the frames in flight trim from the oldest, down to the limit, each with its game frame") {
++    pace::InFlight in_flight;
++    for (u32 i = 1; i <= 5; ++i) {
++        in_flight.Push(100 + i, 10 + i);
++    }
++    CHECK(in_flight.Size() == 5);
++    std::vector<std::pair<u64, u32>> popped;
++    const size_t n = in_flight.Trim(4, [&](u64 value, u32 frame) { popped.emplace_back(value, frame); });
++    CHECK(n == 1);
++    REQUIRE(popped.size() == 1);
++    CHECK(popped[0].first == 101);
++    CHECK(popped[0].second == 11);
++    CHECK(in_flight.Size() == 4);
++    // at the limit: nothing
++    CHECK(in_flight.Trim(4, [&](u64, u32) { FAIL("nothing to pop"); }) == 0);
++    // two more in, two out, oldest first
++    in_flight.Push(106, 16);
++    in_flight.Push(107, 17);
++    popped.clear();
++    CHECK(in_flight.Trim(4, [&](u64 value, u32 frame) { popped.emplace_back(value, frame); }) == 2);
++    REQUIRE(popped.size() == 2);
++    CHECK(popped[0].first == 102);
++    CHECK(popped[1].first == 103);
++    // a limit of 0 empties it
++    CHECK(in_flight.Trim(0, [&](u64, u32) {}) == 4);
++    CHECK(in_flight.Size() == 0);
++}
++
++TEST_CASE("pace_policy: a wait that spins asks the device until it passes, and blocks only when the time is out") {
++    u64 now = 0;
++    const auto clock = [&] { return now; };
++    // the value passes at the third look: no block
++    {
++        int looks = 0, blocks = 0;
++        now = 0;
++        const bool spun = pace::WaitSpinning(
++            7, 100, [&] { now += 10'000; return ++looks >= 3 ? u64{7} : u64{6}; }, [&] { ++blocks; }, clock);
++        CHECK(spun);
++        CHECK(looks == 3);
++        CHECK(blocks == 0);
++    }
++    // it never passes: 100 us of looks (10 us each), then one block
++    {
++        int looks = 0, blocks = 0;
++        now = 0;
++        const bool spun = pace::WaitSpinning(
++            7, 100, [&] { now += 10'000; ++looks; return u64{6}; }, [&] { ++blocks; }, clock);
++        CHECK_FALSE(spun);
++        CHECK(blocks == 1);
++        CHECK(looks >= 9);
++        CHECK(looks <= 11);
++    }
++    // no spin: no look at all, the block at once
++    {
++        int looks = 0, blocks = 0;
++        const bool spun = pace::WaitSpinning(
++            7, 0, [&] { ++looks; return u64{9}; }, [&] { ++blocks; }, clock);
++        CHECK_FALSE(spun);
++        CHECK(looks == 0);
++        CHECK(blocks == 1);
++    }
++    // already passed at the first look
++    {
++        int looks = 0, blocks = 0;
++        now = 0;
++        CHECK(pace::WaitSpinning(7, 50, [&] { ++looks; return u64{8}; }, [&] { ++blocks; }, clock));
++        CHECK(looks == 1);
++        CHECK(blocks == 0);
++    }
++}

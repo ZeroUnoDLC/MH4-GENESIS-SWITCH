@@ -1,0 +1,853 @@
+S7-07 / 0113 (new in this folder; applies after 0112): why the renderer blocks while the GPU is idle: a `breakdown pacing:` line (and `breakdown pacing wait:` rows) inside MH4N_CPU_BREAKDOWN. Measurement only.
+What. include/mh4n/pace_probe.h (new, ours; pure): every blocking wait of PaceGpu (the renderer's wait for the oldest screen in flight) is placed on one clock, in ms from the wait's start: when the awaited value was submitted (its frame's last submission, and the first one), when the GPU began and ended that frame (its two timestamps on the CPU's clock, GpuClock), when the renderer woke and how late after the GPU's end; how far behind the value was (game frames, submitted values, submissions not yet passed); the GPU's idle time before that frame (`gap`), split into `idle_cpu` (from the end of the GPU's previous frame to the frame's first submission: nothing was submitted, the CPU was late) and `idle_queue` (from that submission to the GPU beginning the frame: submitted and not started, whatever the queue or the driver was doing), and what the queue held then: `starved` (the frame's first submission was made AFTER the GPU went idle), `gated` (it was made BEFORE: the work was queued and the GPU did not start it), `busy` (no gap), `presenter_in_gap` (the presenter's submissions in the gap), `done_before` (the GPU's frame had ended before the wait began and it still blocked: the device reports the end late). Also pushes/waits per game frame, the submissions per frame of the renderer and of the presenter and the queue waits each carried (the renderer's carry none), and the presenter's visit to the shared queue (lock wait and hold of vkQueueSubmit + vkQueuePresentKHR). One line per window (the cadence of `breakdown:`), then the first MH4N_PACE_ROWS (6 unless set; 0: none) waits of the window one by one, because the medians hide a mix of the top screen's and the bottom screen's waits. core/submit.cpp notes every submission (value, time, renderer or presenter, waits) and stamps the submit's begin time for the timestamps' bracket; sync/timestamps.cpp feeds GpuClock and notes each frame read, on the CPU's clock, when the probe is on (before, only with MH4N_PACING_TRACE); swapchain/vk_swapchain.cpp notes the presenter's queue visit; native_gpu.cpp PaceGpu notes each push and each trimming (and keeps the game frame of each value); display_mem.cpp prints the lines.
+Why. E171 (the console, the village at 3x): the renderer thread waits ~12 ms a frame in PaceGpu while the GPU sits idle ~14 ms a frame, and a third frame in flight changes nothing. The two cannot both hold unless the awaited value is held up by something that is neither GPU work nor the renderer's: submitted late, not started, behind the presenter's work in the queue, or reported late. One console run with this line says which.
+How to turn off. Part of MH4N_CPU_BREAKDOWN=<VBlanks>, off by default; MH4N_PACE_ROWS=0 leaves out the rows.
+Verified (PC). Tests first, against a stub (the API with no accounting): pace_probe_test 10 of 10 cases failed (45 of 55 assertions); 14 of 14 pass (93 assertions) with the cases added afterwards (the rows, the end reported late and the split of the idle time each failed once before their code; the submissions/presents counts and the clock's width were added with it): medians against the wait's start, starved/gated/busy, presenter submissions in the gap, a wait matched in the next window and counted once, bounded notes, the line's keys and the 0 per frame with no frames. G2 on lavapipe at 3x and at 1x (render thread on): the line appears every window with pushes/frame 2.00 and lag_frames 2-3 (game frames elapsed between the push and the wait: on lavapipe the renderer's CPU is ~4 ms a frame, so those frames are ~8 ms apart); the age of the awaited value's submission (submit_last, -4.6 .. -5.7 ms) is the one the pacing trace gives for the same waits (kGpuSubmit against kPaceIn: 4.7 .. 5.8 ms before, 7 .. 9 values behind the newest, blocked 61 .. 81 ms). Lavapipe is GPU-bound there (64 ms a frame), so its readings say nothing about the console's.
+NOT verified: the console.
+Section 7: src/gpu/backend/core/submit.cpp, src/gpu/backend/sync/timestamps.cpp, src/swapchain/vk_swapchain.cpp, src/display_mem/display_mem.cpp and src/gpu/native/native_gpu.cpp are 4u-native's (khorne-hub): this patch changes them (GPL-3.0-or-later with the additional terms of section 7, as the rest of those files). include/mh4n/pace_probe.h and tests/pace_probe_test.cpp are ours. The tree built from this folder is a MODIFIED version of khorne-hub's material, under GPL-3.0-or-later with the additional terms of section 7 (ADDITIONAL-TERMS in this folder): it is not the official version and it is not made or endorsed by khorne-hub. Checklist: README.md.
+--- /dev/null
++++ b/native/include/mh4n/pace_probe.h
+@@ -0,0 +1,345 @@
++// (MH4 Genesis S7-07, 0113) Why the renderer blocks while the GPU is idle: a measurement, part of MH4N_CPU_BREAKDOWN=<VBlanks> (off without it).
++//
++// E171 (the console, the village at 3x): the renderer thread waits ~12 ms a frame in PaceGpu (the wait for the oldest frame in flight) while the
++// GPU sits idle ~14 ms a frame between its frames, and a third frame in flight changes nothing. That cannot both be true unless the value the
++// renderer waits for is gated by something that is neither the GPU's work nor the renderer's: submitted late, started late, behind the presenter's
++// work in the queue, or woken late. With the switch on, every blocking wait of PaceGpu is placed on one clock against the facts that decide:
++//   - when the value it waited for was submitted (the last submission of its frame, and the first one), relative to the wait's start;
++//   - when the GPU began and ended that frame (its timestamps on the CPU's clock, GpuClock) and when the renderer woke;
++//   - how far behind it was: game frames, submitted values, and the submissions not yet passed when the wait began;
++//   - for the GPU's idle time before that frame: was its first submission made AFTER the GPU went idle (starved: the CPU was late), or BEFORE
++//     (gated: the work was in the queue and the GPU did not start it), and how many of the presenter's submissions lay in that gap.
++// One line per window (display_mem.cpp, the cadence of `breakdown:`):
++//   breakdown pacing: ...
++// This file is pure: tests/pace_probe_test.cpp drives the Book with synthetic times; the Probe is the process-wide Book behind a mutex.
++#pragma once
++
++#include <algorithm>
++#include <cstdlib>
++#include <deque>
++#include <mutex>
++#include <string>
++#include <unordered_map>
++#include <vector>
++
++#include <fmt/format.h>
++
++#include "mh4n/cpu_breakdown.h"
++#include "mh4n/types.h"
++
++namespace mh4n::pace_probe {
++
++inline bool Enabled() {
++    return cpu_breakdown::Enabled();
++}
++
++// One submission to the queue, when the call that handed it over returned (CLOCK_MONOTONIC, ns), by whom, and how many waits it carried.
++struct SubmitNote {
++    u64 value = 0;
++    u64 end_ns = 0;
++    bool renderer = true;
++    u32 waits = 0;
++};
++// One screen's frame as the GPU ran it: the first and the last submission it held, its two timestamps on the CPU's clock, and how well that
++// clock is known (the half width of GpuClock's bracket, ns).
++struct GpuFrameNote {
++    u64 begin_value = 0, end_value = 0;
++    u64 begin_ns = 0, end_ns = 0;
++    u64 clock_pm_ns = 0;
++};
++// One trimming of PaceGpu: the value it waited for (or found passed), which game frame it was of, the wait's two times, and the values
++// submitted after it / not yet passed when the wait began.
++struct WaitNote {
++    u64 value = 0;
++    u32 game_frame = 0, value_frame = 0;
++    u64 in_ns = 0, out_ns = 0;
++    u32 behind_values = 0, queued = 0;
++};
++// The presenter's visit to the shared queue (vkQueueSubmit + vkQueuePresentKHR under the queue's lock).
++struct PresentNote {
++    u64 in_ns = 0, held_ns = 0, out_ns = 0;
++};
++
++enum class Kind { Unknown, Busy, Starved, Gated };
++struct Row {
++    u64 value = 0;
++    u32 lag_frames = 0;
++    double sub_last = 0, sub_first = 0, gpu_begin = 0, gpu_end = 0, woke = 0, woke_late = 0, gap = 0;
++    double idle_cpu = 0, idle_queue = 0;  // the two parts of the idle time: before the first submission, and after it (submitted, not started)
++    Kind kind = Kind::Unknown;
++};
++
++struct Window {
++    std::vector<Row> rows;
++    u64 game_frames = 0, pushes = 0, waits = 0, blocked = 0, matched = 0;
++    double lag_frames = 0, lag_values = 0, queued = 0;
++    // ms from the wait's start, medians over the matched blocking waits
++    double sub_last = 0, sub_first = 0, gpu_begin = 0, gpu_end = 0, woke = 0, woke_late = 0;
++    double gap = 0, presenter_in_gap = 0;
++    double idle_cpu = 0, idle_queue = 0;  // medians of those two parts: nothing submitted yet (the CPU late), submitted and not started (the queue)
++    u64 starved = 0, gated = 0, busy = 0;
++    u64 done_before = 0;  // blocking waits whose GPU frame had ended before the wait began: the device reported its end late
++    u64 renderer_submits = 0, renderer_waits = 0, presenter_submits = 0, presenter_waits = 0;
++    u64 presents = 0;
++    double present_lock_wait = 0, present_hold = 0;  // ms, medians
++    double clock_pm = 0;                             // ms
++};
++
++namespace detail {
++inline double Median(std::vector<double> v) {
++    if (v.empty()) {
++        return 0.0;
++    }
++    std::sort(v.begin(), v.end());
++    const size_t n = v.size();
++    return n % 2 == 1 ? v[n / 2] : (v[n / 2 - 1] + v[n / 2]) / 2.0;
++}
++inline double MsSigned(u64 a, u64 b) {  // a - b
++    return a >= b ? static_cast<double>(a - b) / 1e6 : -static_cast<double>(b - a) / 1e6;
++}
++inline constexpr u64 kBlockNs = 50'000;      // a wait that takes this much blocked (cpu_breakdown's own limit)
++inline constexpr u64 kGapNs = 500'000;       // a gap shorter than this is no gap
++inline constexpr size_t kMaxSubmits = 8192;
++inline constexpr size_t kMaxFrames = 4096;
++inline constexpr size_t kMaxPending = 256;
++}  // namespace detail
++
++class Book {
++public:
++    void NotePush(u32 /*game_frame*/) { ++pushes_; }
++
++    void NoteSubmit(const SubmitNote& s) {
++        if (submits_.find(s.value) == submits_.end()) {
++            submit_order_.push_back(s.value);
++            while (submit_order_.size() > detail::kMaxSubmits) {
++                submits_.erase(submit_order_.front());
++                submit_order_.pop_front();
++            }
++        }
++        submits_[s.value] = s;
++        if (s.renderer) {
++            ++renderer_submits_;
++            renderer_waits_ += s.waits;
++        } else {
++            ++presenter_submits_;
++            presenter_waits_ += s.waits;
++        }
++    }
++
++    void NoteGpuFrame(const GpuFrameNote& f) {
++        frames_.push_back(f);
++        while (frames_.size() > detail::kMaxFrames) {
++            frames_.pop_front();
++        }
++        clock_pm_ns_ = f.clock_pm_ns;
++    }
++
++    void NoteWait(const WaitNote& w) {
++        ++waits_;
++        if (w.out_ns < w.in_ns || w.out_ns - w.in_ns < detail::kBlockNs) {
++            return;
++        }
++        ++blocked_;
++        pending_.push_back(w);
++        if (pending_.size() > detail::kMaxPending) {
++            pending_.erase(pending_.begin());
++        }
++    }
++
++    void NotePresent(const PresentNote& p) {
++        ++presents_;
++        present_lock_wait_.push_back(detail::MsSigned(p.held_ns, p.in_ns));
++        present_hold_.push_back(detail::MsSigned(p.out_ns, p.held_ns));
++    }
++
++    // Closes the window: `game_frames` is the game frames it spans. Waits whose GPU frame has not been read yet stay for the next window.
++    Window Take(u64 game_frames, size_t max_rows = 0) {
++        Window out;
++        out.game_frames = game_frames;
++        out.pushes = pushes_;
++        out.waits = waits_;
++        out.blocked = blocked_;
++        out.renderer_submits = renderer_submits_;
++        out.renderer_waits = renderer_waits_;
++        out.presenter_submits = presenter_submits_;
++        out.presenter_waits = presenter_waits_;
++        out.presents = presents_;
++        out.present_lock_wait = detail::Median(present_lock_wait_);
++        out.present_hold = detail::Median(present_hold_);
++        out.clock_pm = static_cast<double>(clock_pm_ns_) / 1e6;
++
++        std::vector<double> lag_frames, lag_values, queued, sub_last, sub_first, gpu_begin, gpu_end, woke, woke_late, gap, presenter, idle_cpu, idle_queue;
++        std::vector<WaitNote> still;
++        for (const WaitNote& w : pending_) {
++            const size_t at = FindFrame(w.value);
++            if (at == kNone) {
++                still.push_back(w);
++                continue;
++            }
++            ++out.matched;
++            const GpuFrameNote& f = frames_[at];
++            lag_frames.push_back(w.game_frame >= w.value_frame ? static_cast<double>(w.game_frame - w.value_frame) : 0.0);
++            lag_values.push_back(w.behind_values);
++            queued.push_back(w.queued);
++            const auto last = submits_.find(w.value);
++            if (last != submits_.end()) {
++                sub_last.push_back(detail::MsSigned(last->second.end_ns, w.in_ns));
++            }
++            const auto first = submits_.find(f.begin_value);
++            if (first != submits_.end()) {
++                sub_first.push_back(detail::MsSigned(first->second.end_ns, w.in_ns));
++            }
++            gpu_begin.push_back(detail::MsSigned(f.begin_ns, w.in_ns));
++            gpu_end.push_back(detail::MsSigned(f.end_ns, w.in_ns));
++            out.done_before += f.end_ns <= w.in_ns;
++            woke.push_back(detail::MsSigned(w.out_ns, w.in_ns));
++            woke_late.push_back(detail::MsSigned(w.out_ns, f.end_ns));
++            // the GPU's idle time before this frame, and what the queue held then
++            Kind kind = Kind::Unknown;
++            double idle_ms = 0.0, cpu_ms = 0.0, queue_ms = 0.0;
++            if (at > 0 && f.begin_ns >= frames_[at - 1].end_ns) {
++                const u64 prev_end = frames_[at - 1].end_ns;
++                const u64 idle = f.begin_ns - prev_end;
++                idle_ms = static_cast<double>(idle) / 1e6;
++                gap.push_back(idle_ms);
++                u32 in_gap = 0;
++                for (const u64 v : submit_order_) {
++                    const SubmitNote& s = submits_[v];
++                    in_gap += !s.renderer && s.end_ns >= prev_end && s.end_ns <= f.begin_ns;
++                }
++                presenter.push_back(in_gap);
++                if (first != submits_.end()) {
++                    const u64 cpu = std::min(idle, first->second.end_ns > prev_end ? first->second.end_ns - prev_end : u64{0});
++                    cpu_ms = static_cast<double>(cpu) / 1e6;
++                    queue_ms = static_cast<double>(idle - cpu) / 1e6;
++                    idle_cpu.push_back(cpu_ms);
++                    idle_queue.push_back(queue_ms);
++                }
++                if (idle <= detail::kGapNs) {
++                    ++out.busy;
++                    kind = Kind::Busy;
++                } else if (first != submits_.end()) {
++                    kind = first->second.end_ns > prev_end ? Kind::Starved : Kind::Gated;
++                    ++(kind == Kind::Starved ? out.starved : out.gated);
++                }
++            }
++            if (out.rows.size() < max_rows) {
++                Row row;
++                row.value = w.value;
++                row.lag_frames = w.game_frame >= w.value_frame ? w.game_frame - w.value_frame : 0;
++                row.sub_last = last != submits_.end() ? detail::MsSigned(last->second.end_ns, w.in_ns) : 0.0;
++                row.sub_first = first != submits_.end() ? detail::MsSigned(first->second.end_ns, w.in_ns) : 0.0;
++                row.gpu_begin = detail::MsSigned(f.begin_ns, w.in_ns);
++                row.gpu_end = detail::MsSigned(f.end_ns, w.in_ns);
++                row.woke = detail::MsSigned(w.out_ns, w.in_ns);
++                row.woke_late = detail::MsSigned(w.out_ns, f.end_ns);
++                row.gap = idle_ms;
++                row.idle_cpu = cpu_ms;
++                row.idle_queue = queue_ms;
++                row.kind = kind;
++                out.rows.push_back(row);
++            }
++        }
++        pending_ = std::move(still);
++        out.lag_frames = detail::Median(lag_frames);
++        out.lag_values = detail::Median(lag_values);
++        out.queued = detail::Median(queued);
++        out.sub_last = detail::Median(sub_last);
++        out.sub_first = detail::Median(sub_first);
++        out.gpu_begin = detail::Median(gpu_begin);
++        out.gpu_end = detail::Median(gpu_end);
++        out.woke = detail::Median(woke);
++        out.woke_late = detail::Median(woke_late);
++        out.gap = detail::Median(gap);
++        out.presenter_in_gap = detail::Median(presenter);
++        out.idle_cpu = detail::Median(idle_cpu);
++        out.idle_queue = detail::Median(idle_queue);
++
++        pushes_ = waits_ = blocked_ = 0;
++        renderer_submits_ = renderer_waits_ = presenter_submits_ = presenter_waits_ = presents_ = 0;
++        present_lock_wait_.clear();
++        present_hold_.clear();
++        return out;
++    }
++
++private:
++    static constexpr size_t kNone = static_cast<size_t>(-1);
++    size_t FindFrame(u64 end_value) const {
++        for (size_t i = frames_.size(); i > 0; --i) {
++            if (frames_[i - 1].end_value == end_value) {
++                return i - 1;
++            }
++        }
++        return kNone;
++    }
++
++    std::unordered_map<u64, SubmitNote> submits_;
++    std::deque<u64> submit_order_;
++    std::deque<GpuFrameNote> frames_;
++    std::vector<WaitNote> pending_;
++    u64 pushes_ = 0, waits_ = 0, blocked_ = 0;
++    u64 renderer_submits_ = 0, renderer_waits_ = 0, presenter_submits_ = 0, presenter_waits_ = 0, presents_ = 0;
++    std::vector<double> present_lock_wait_, present_hold_;
++    u64 clock_pm_ns_ = 0;
++};
++
++// The process-wide Book. Notes come from the renderer thread, the presenter's and whoever reads the GPU's frames.
++class Probe {
++public:
++    static Probe& Get() {
++        static Probe probe;
++        return probe;
++    }
++    void NotePush(u32 game_frame) { With([&](Book& b) { b.NotePush(game_frame); }); }
++    void NoteSubmit(const SubmitNote& s) { With([&](Book& b) { b.NoteSubmit(s); }); }
++    void NoteGpuFrame(const GpuFrameNote& f) { With([&](Book& b) { b.NoteGpuFrame(f); }); }
++    void NoteWait(const WaitNote& w) { With([&](Book& b) { b.NoteWait(w); }); }
++    void NotePresent(const PresentNote& p) { With([&](Book& b) { b.NotePresent(p); }); }
++    Window Take(u64 game_frames, size_t max_rows = 0) {
++        std::lock_guard lock(mutex_);
++        return book_.Take(game_frames, max_rows);
++    }
++
++private:
++    template <class F>
++    void With(F&& f) {
++        std::lock_guard lock(mutex_);
++        f(book_);
++    }
++    std::mutex mutex_;
++    Book book_;
++};
++
++inline const char* KindName(Kind kind) {
++    switch (kind) {
++    case Kind::Busy: return "busy";
++    case Kind::Starved: return "starved";
++    case Kind::Gated: return "gated";
++    default: return "?";
++    }
++}
++
++// One wait, as it was (the medians of the window's line hide a mix of two kinds: the top screen's waits and the bottom screen's)
++inline std::string FormatRow(const Row& r) {
++    return fmt::format(
++        "breakdown pacing wait: value={} lag_frames={} ms from the wait's start: submit_first={:.2f} submit_last={:.2f} gpu_begin={:.2f} gpu_end={:.2f} "
++        "woke={:.2f} woke_late={:.2f} | gpu idle before it {:.2f}: idle_cpu={:.2f} idle_queue={:.2f} ({})",
++        r.value, r.lag_frames, r.sub_first, r.sub_last, r.gpu_begin, r.gpu_end, r.woke, r.woke_late, r.gap, r.idle_cpu, r.idle_queue,
++        KindName(r.kind));
++}
++
++
++inline std::string FormatLine(const Window& w) {
++    const double frames = static_cast<double>(w.game_frames);
++    const auto per = [&](u64 n) { return frames > 0.0 ? static_cast<double>(n) / frames : 0.0; };
++    return fmt::format(
++        "breakdown pacing: pushes/frame={:.2f} waits/frame={:.2f} blocked/frame={:.2f} matched={} | lag_frames={:.1f} lag_values={:.1f} queued={:.1f} | "
++        "ms from the wait's start (medians): submit_last={:.2f} submit_first={:.2f} gpu_begin={:.2f} gpu_end={:.2f} woke={:.2f} woke_late={:.2f} | "
++        "gpu gap={:.2f} idle_cpu={:.2f} idle_queue={:.2f} presenter_in_gap={:.1f} starved={} gated={} busy={} done_before={} | submits/frame renderer={:.2f} presenter={:.2f} "
++        "queue_waits renderer={} presenter={} | presents/frame={:.2f} present_lock_wait={:.2f} present_hold={:.2f} | clock_pm={:.2f}",
++        per(w.pushes), per(w.waits), per(w.blocked), w.matched, w.lag_frames, w.lag_values, w.queued, w.sub_last, w.sub_first, w.gpu_begin,
++        w.gpu_end, w.woke, w.woke_late, w.gap, w.idle_cpu, w.idle_queue, w.presenter_in_gap, w.starved, w.gated, w.busy, w.done_before, per(w.renderer_submits),
++        per(w.presenter_submits), w.renderer_waits, w.presenter_waits, per(w.presents), w.present_lock_wait, w.present_hold, w.clock_pm);
++}
++
++}  // namespace mh4n::pace_probe
+--- a/native/src/display_mem/display_mem.cpp
++++ b/native/src/display_mem/display_mem.cpp
+@@ -16,6 +16,7 @@
+ #include <xxhash.h>
+ #include "gpu/queue/queue_gpu.h"
+ #include "mh4n/options.h"
++#include "mh4n/pace_probe.h"
+ #include "mh4n/pacing_trace.h"
+ #include "mh4n/gpu_debug.h"
+ #include "mh4n/log.h"
+@@ -221,6 +222,17 @@ void DisplayMemGpu::BreakdownEnd() {
+     const cpu_breakdown::Detail detail = cpu_breakdown::DetailTally::Get().Take();
+     MH4N_LOG(Info, kLog, "{}", cpu_breakdown::FormatCommands(detail, window.vblanks));
+     MH4N_LOG(Info, kLog, "{}", cpu_breakdown::FormatPolls(detail, window.vblanks));
++    {  // (S7-07, 0113) the pacing line, and the first waits of the window one by one (MH4N_PACE_ROWS=<n>, 6 unless set; 0: none)
++        static const size_t rows = [] {
++            const char* v = std::getenv("MH4N_PACE_ROWS");
++            return v != nullptr ? static_cast<size_t>(std::clamp(std::atoi(v), 0, 64)) : size_t{6};
++        }();
++        const pace_probe::Window pace = pace_probe::Probe::Get().Take(frames, rows);
++        MH4N_LOG(Info, kLog, "{}", pace_probe::FormatLine(pace));
++        for (const pace_probe::Row& row : pace.rows) {
++            MH4N_LOG(Info, kLog, "{}", pace_probe::FormatRow(row));
++        }
++    }
+     size_t seen = 0;
+     const std::vector<cpu_breakdown::ProgramEntry> top = cpu_breakdown::ProgramStats::Get().Take(8, &seen);
+     MH4N_LOG(Info, kLog, "{}", cpu_breakdown::FormatPrograms(top, seen));
+--- a/native/src/gpu/backend/core/submit.cpp
++++ b/native/src/gpu/backend/core/submit.cpp
+@@ -11,6 +11,7 @@
+ #include "mh4n/cpu_breakdown.h"
+ #include "mh4n/assert.h"
+ #include "mh4n/log.h"
++#include "mh4n/pace_probe.h"
+ #include "mh4n/pacing_trace.h"
+ 
+ namespace mh4n::gpu::rhi {
+@@ -351,6 +352,7 @@ TimelineValue SubmitRecorder(Backend::Impl& backend, Recorder&& recorder, std::s
+     // S7-05 (0067): the pacing trace's kGpuSubmit, when the call that hands the work to the queue returned, and how long it took with
+     // the wait for the lock in it (every submission to the shared queue, the presenter's composition's included, passes here)
+     const bool traced = pacing::Trace::Get().On();
++    const bool probing = pace_probe::Enabled();  // (S7-07, 0113) MH4N_CPU_BREAKDOWN: when each value was submitted, and by whom
+     // S7-05 (0069): with the trace on, every submission is wrapped in two little command lists that write its timestamps (before its
+     // commands, and after them), so that it has a span of its own on the GPU's timeline (submit_spans.h). Off: nothing here runs.
+     SpanRecording span;
+@@ -367,7 +369,7 @@ TimelineValue SubmitRecorder(Backend::Impl& backend, Recorder&& recorder, std::s
+     const ::plume::RenderCommandList** list = lists;
+ 
+     TimelineValue value = 0;
+-    const u64 submit_begin_ns = traced ? pacing::NowNs() : 0;
++    const u64 submit_begin_ns = traced || probing ? pacing::NowNs() : 0;  // (0113: the GPU's timestamps need it for the probe too)
+     pacing::g_submit_begin_ns = submit_begin_ns;  // (for the hooks below: the GPU timestamps' bracket)
+     {
+         MH4N_DRIVER(Submit);
+@@ -418,6 +420,10 @@ TimelineValue SubmitRecorder(Backend::Impl& backend, Recorder&& recorder, std::s
+         pacing::MarkAt(pacing::kGpuSubmit, static_cast<u32>(value), submit_end_ns);
+         pacing::MarkAt(pacing::kGpuSubmitUs, static_cast<u32>((submit_end_ns - submit_begin_ns) / 1000), submit_end_ns);
+     }
++    if (probing) {  // (S7-07, 0113) the renderer's thread is the one the breakdown attached; the presenter's is not
++        pace_probe::Probe::Get().NoteSubmit(
++            pace_probe::SubmitNote{value, pacing::NowNs(), cpu_breakdown::CountingHere(), static_cast<u32>(waits.size())});
++    }
+     SpanSubmitted(backend, span.slot, value, submit_begin_ns);  // (0069: no-op without a span)
+     {
+         std::lock_guard lock(backend.list_mutex);
+--- a/native/src/gpu/backend/sync/timestamps.cpp
++++ b/native/src/gpu/backend/sync/timestamps.cpp
+@@ -24,6 +24,7 @@
+ #include "mh4n/cpu_breakdown.h"
+ #include "gpu/backend/sync/span_marks.h"
+ #include "mh4n/log.h"
++#include "mh4n/pace_probe.h"
+ #include "mh4n/pacing_trace.h"
+ 
+ namespace mh4n::gpu::rhi {
+@@ -93,7 +94,8 @@ void HarvestFrames(Backend::Impl& backend, SyncData& data, bool fresh) {
+             if (r == VK_SUCCESS) {
+                 const u64 seen_ns = CpuNs();  // (after `completed` was read: the Begin had run)
+                 data.tick_rate.Add(written[0], frame.recorded_ns, seen_ns);
+-                if (pacing::Trace::Get().On()) {
++                const bool probing = pace_probe::Enabled();  // (S7-07, 0113) the same two ticks on the CPU's clock for the pacing line
++                if (pacing::Trace::Get().On() || probing) {
+                     // The frame's two ticks on the CPU's clock, marked at those times (0067). Each lies after the call that submitted
+                     // the work that writes it began (or, with no such time, after the Begin was recorded) and before now. The
+                     // bracket gets the Begin and the End before either is converted.
+@@ -107,6 +109,12 @@ void HarvestFrames(Backend::Impl& backend, SyncData& data, bool fresh) {
+                         data.gpu_clock_logged = true;
+                         MH4N_LOG(Info, "RHI", "{}", sync::GpuTimelineLine(data.gpu_clock.Get()));
+                     }
++                    if (probing && data.gpu_clock.Get().valid) {
++                        pace_probe::Probe::Get().NoteGpuFrame(
++                            pace_probe::GpuFrameNote{frame.begin_value, frame.end_value, data.gpu_clock.ToMonoNs(written[0]),
++                                                     data.gpu_clock.ToMonoNs(written[1]),
++                                                     static_cast<u64>(data.gpu_clock.Get().half_width_ns)});
++                    }
+                 }
+                 frame.pool->queryResults();
+                 const u64* ticks = frame.pool->getResults();
+--- a/native/src/gpu/native/native_gpu.cpp
++++ b/native/src/gpu/native/native_gpu.cpp
+@@ -52,6 +52,7 @@
+ #include "mh4n/ab_switches.h"
+ #include "mh4n/cpu_breakdown.h"
+ #include "mh4n/gpu_passes.h"
++#include "mh4n/pace_probe.h"
+ #include "gpu/cpuvertex/primitive_assembly.h"
+ #include "gpu/cpuvertex/shader_interpreter.h"
+ #include "gpu/cpuvertex/triangle_batch.h"
+@@ -4774,12 +4775,31 @@ private:
+             return v != nullptr ? static_cast<u32>(std::clamp(std::atoi(v), 1, 16)) : 2u;
+         }();
+         const u32 frames = fixed != 0 ? fixed : gpu_frames_now_;
++        const bool probing = pace_probe::Enabled();  // (S7-07, 0113) MH4N_CPU_BREAKDOWN: the `breakdown pacing:` line
++        const u32 game_frame = pacing::g_game_frame.load(std::memory_order_relaxed);
+         gpu_frames_.push_back(ready);
++        gpu_frame_game_.push_back(game_frame);
++        if (probing) {
++            pace_probe::Probe::Get().NotePush(game_frame);
++        }
+         bool waited = false;
+         while (gpu_frames_.size() > 2u * frames) {
+             const u64 oldest = gpu_frames_.front();
++            const u32 oldest_frame = gpu_frame_game_.front();
+             gpu_frames_.pop_front();
+-            if (backend_->CompletedValue() < oldest) {
++            gpu_frame_game_.pop_front();
++            const u64 completed = backend_->CompletedValue();
++            pace_probe::WaitNote note;
++            if (probing) {
++                const u64 submitted = backend_->LastSubmittedValue();
++                note.value = oldest;
++                note.game_frame = game_frame;
++                note.value_frame = oldest_frame;
++                note.in_ns = note.out_ns = pacing::NowNs();
++                note.behind_values = static_cast<u32>(submitted > oldest ? submitted - oldest : 0);
++                note.queued = static_cast<u32>(submitted > completed ? submitted - completed : 0);
++            }
++            if (completed < oldest) {
+                 const u64 start = NowUs();
+                 const auto wait_start = std::chrono::steady_clock::now();
+                 pacing::Mark(pacing::kPaceIn, static_cast<u32>(oldest));  // (S7-05, 0067: what the renderer waits for)
+@@ -4790,6 +4810,12 @@ private:
+                 pacing::Mark(pacing::kPaceOut, static_cast<u32>(oldest));
+                 frame_.pace_us += NowUs() - start;
+                 waited |= std::chrono::steady_clock::now() - wait_start > std::chrono::microseconds(500);
++                if (probing) {
++                    note.out_ns = pacing::NowNs();
++                }
++            }
++            if (probing) {
++                pace_probe::Probe::Get().NoteWait(note);
+             }
+         }
+         if (fixed == 0) {
+@@ -9573,6 +9599,7 @@ private:
+     enum class FixupMode : u8 { Off, Gs, Vs };
+     FixupMode fixup_mode_ = FixupMode::Gs;  // EnsureRenderer
+     std::deque<u64> gpu_frames_;  // PaceGpu: the timeline values of the screen transfers still on the GPU
++    std::deque<u32> gpu_frame_game_;  // (S7-07, 0113) the game frame of each of them
+     // Frames with big draws left out (BigDraw; no pipeline built for them yet: the provider's never-wait mode) are not
+     // shown: the screen's last whole picture stands in for them, for at most kMaxHoldUs (50 ms) in a row (then the
+     // incomplete ones are shown, so that a cold area is not frozen), and their keys go before the others in the build
+--- a/native/src/swapchain/vk_swapchain.cpp
++++ b/native/src/swapchain/vk_swapchain.cpp
+@@ -13,6 +13,7 @@
+ #include <fmt/format.h>
+ 
+ #include "mh4n/log.h"
++#include "mh4n/pace_probe.h"
+ #include "mh4n/pacing_trace.h"
+ #include "swapchain/policy.h"
+ 
+@@ -324,6 +325,9 @@ PresentStatus VkSwapchain::SubmitAndPresent(const PresentParams& params) {
+     }
+ 
+     VkResult result;
++    const bool probing = pace_probe::Enabled();  // (S7-07, 0113) how long the presenter waits for the shared queue's lock and holds it
++    const u64 probe_in_ns = probing ? pacing::NowNs() : 0;
++    u64 probe_held_ns = 0, probe_out_ns = 0;
+     {
+         // The queue is shared with the renderer thread: both calls under the backend's submit lock. Nothing in this
+         // scope submits through the backend (Backend::Submit takes the same lock).
+@@ -331,6 +335,7 @@ PresentStatus VkSwapchain::SubmitAndPresent(const PresentParams& params) {
+         pacing::Mark(pacing::kPresentQueueIn, static_cast<u32>(params.present_id));
+         rhi::QueueLock lock(*backend_);
+         pacing::Mark(pacing::kPresentQueueHeld, static_cast<u32>(params.present_id));
++        probe_held_ns = probing ? pacing::NowNs() : 0;
+         struct Out {
+             u32 id;
+             ~Out() { pacing::Mark(pacing::kPresentQueueOut, id); }
+@@ -344,6 +349,10 @@ PresentStatus VkSwapchain::SubmitAndPresent(const PresentParams& params) {
+             (*params.queue_locked)();
+         }
+         result = vkQueuePresentKHR(handles_.queue, &present);
++        probe_out_ns = probing ? pacing::NowNs() : 0;
++    }
++    if (probing) {
++        pace_probe::Probe::Get().NotePresent(pace_probe::PresentNote{probe_in_ns, probe_held_ns, probe_out_ns});
+     }
+     if (params.forced == VK_ERROR_OUT_OF_DATE_KHR || params.forced == VK_SUBOPTIMAL_KHR) {
+         if (result == VK_SUCCESS || result == VK_SUBOPTIMAL_KHR) {
+--- /dev/null
++++ b/native/tests/pace_probe_test.cpp
+@@ -0,0 +1,293 @@
++// mh4n/pace_probe.h: why the renderer blocks while the GPU idles (MH4 Genesis S7-07, 0113). Pure; synthetic times.
++#include <doctest/doctest.h>
++
++#include "mh4n/pace_probe.h"
++
++using namespace mh4n;
++namespace pp = mh4n::pace_probe;
++
++namespace {
++constexpr u64 Ms(double ms) { return static_cast<u64>(ms * 1e6); }
++
++// One game frame's story, times in ms on one clock. The GPU's previous frame ended at `prev_end`; the awaited frame's first submission
++// (value first) left at `first_at`, its last (value last) at `last_at`; the GPU began it at `begin`, ended it at `end`; the renderer asked
++// at `in` and woke at `out`.
++struct Story {
++    double prev_end = 100, first_at = 110, begin = 112, last_at = 120, end = 140, in = 125, out = 141;
++    u64 first = 10, last = 12;
++    u32 frame = 10, value_frame = 8;
++};
++
++void Tell(pp::Book& book, const Story& s, u64 base_value = 0) {
++    book.NoteGpuFrame({base_value + 3, base_value + 5, Ms(s.prev_end - 30), Ms(s.prev_end)});  // the frame before: begins 30 ms earlier
++    book.NoteSubmit({base_value + s.first, Ms(s.first_at), true, 0});
++    book.NoteSubmit({base_value + s.last, Ms(s.last_at), true, 0});
++    book.NoteGpuFrame({base_value + s.first, base_value + s.last, Ms(s.begin), Ms(s.end)});
++    pp::WaitNote w;
++    w.value = base_value + s.last;
++    w.game_frame = s.frame;
++    w.value_frame = s.value_frame;
++    w.in_ns = Ms(s.in);
++    w.out_ns = Ms(s.out);
++    w.behind_values = 3;
++    w.queued = 2;
++    book.NoteWait(w);
++}
++}  // namespace
++
++TEST_CASE("pace_probe: a wait for a frame the GPU began late is placed against the wait's start, and the CPU is told to have been late") {
++    pp::Book book;
++    Tell(book, Story{});
++    const pp::Window w = book.Take(1);
++    CHECK(w.waits == 1);
++    CHECK(w.blocked == 1);
++    CHECK(w.matched == 1);
++    CHECK(w.sub_last == doctest::Approx(-5.0));
++    CHECK(w.sub_first == doctest::Approx(-15.0));
++    CHECK(w.gpu_begin == doctest::Approx(-13.0));
++    CHECK(w.gpu_end == doctest::Approx(15.0));
++    CHECK(w.woke == doctest::Approx(16.0));
++    CHECK(w.woke_late == doctest::Approx(1.0));
++    CHECK(w.gap == doctest::Approx(12.0));  // 112 - 100
++    CHECK(w.lag_frames == doctest::Approx(2.0));
++    CHECK(w.lag_values == doctest::Approx(3.0));
++    CHECK(w.queued == doctest::Approx(2.0));
++    CHECK(w.starved == 1);  // the first submission (110) left after the GPU went idle (100)
++    CHECK(w.gated == 0);
++    CHECK(w.busy == 0);
++}
++
++TEST_CASE("pace_probe: work submitted before the GPU went idle that still waited is gated, and the presenter's submissions in the gap are counted") {
++    pp::Book book;
++    Story s;
++    s.first_at = 95;  // in the queue five ms before the previous frame ended
++    book.NoteSubmit({11, Ms(105), false, 1});  // the presenter's composition, in the gap
++    book.NoteSubmit({13, Ms(130), false, 1});  // another, after the frame began: not in the gap
++    Tell(book, s);
++    const pp::Window w = book.Take(1);
++    CHECK(w.matched == 1);
++    CHECK(w.gated == 1);
++    CHECK(w.starved == 0);
++    CHECK(w.presenter_in_gap == doctest::Approx(1.0));
++}
++
++TEST_CASE("pace_probe: a frame that began right after the previous one is neither starved nor gated") {
++    pp::Book book;
++    Story s;
++    s.begin = 100.2;  // 0.2 ms after the previous ended
++    Tell(book, s);
++    const pp::Window w = book.Take(1);
++    CHECK(w.busy == 1);
++    CHECK(w.starved == 0);
++    CHECK(w.gated == 0);
++}
++
++TEST_CASE("pace_probe: medians over the window's waits, not means") {
++    pp::Book book;
++    const double ins[3] = {125, 135, 400};  // the third wait is an outlier: 400 - 120 = +280 ms
++    for (int i = 0; i < 3; ++i) {
++        Story s;
++        s.last_at = 120;
++        s.in = ins[i];
++        s.out = ins[i] + 16;
++        Tell(book, s, static_cast<u64>(i) * 100);
++    }
++    const pp::Window w = book.Take(3);
++    CHECK(w.matched == 3);
++    CHECK(w.sub_last == doctest::Approx(-15.0));  // 120 - 135: the middle one
++}
++
++TEST_CASE("pace_probe: a wait whose GPU frame is read later is matched in the next window, and counted once") {
++    pp::Book book;
++    Story s;
++    book.NoteSubmit({s.first, Ms(s.first_at), true, 0});
++    book.NoteSubmit({s.last, Ms(s.last_at), true, 0});
++    pp::WaitNote n;
++    n.value = s.last;
++    n.game_frame = 10;
++    n.value_frame = 8;
++    n.in_ns = Ms(s.in);
++    n.out_ns = Ms(s.out);
++    book.NoteWait(n);
++    pp::Window first = book.Take(2);
++    CHECK(first.waits == 1);
++    CHECK(first.matched == 0);
++    book.NoteGpuFrame({s.first, s.last, Ms(s.begin), Ms(s.end)});
++    pp::Window second = book.Take(2);
++    CHECK(second.waits == 0);  // it was counted in the window it was made in
++    CHECK(second.matched == 1);
++    CHECK(second.sub_last == doctest::Approx(-5.0));
++}
++
++TEST_CASE("pace_probe: pushes and waits per game frame come from the window's own counts and the window starts again") {
++    pp::Book book;
++    for (u32 f = 1; f <= 4; ++f) {
++        book.NotePush(f);
++        book.NotePush(f);
++    }
++    const pp::Window w = book.Take(4);
++    CHECK(w.pushes == 8);
++    CHECK(w.game_frames == 4);
++    CHECK(book.Take(4).pushes == 0);
++}
++
++TEST_CASE("pace_probe: a wait that did not block is counted and not placed") {
++    pp::Book book;
++    pp::WaitNote n;
++    n.value = 9;
++    n.in_ns = Ms(10);
++    n.out_ns = Ms(10) + 20'000;  // 20 us: under the 50 us a blocking wait takes
++    book.NoteWait(n);
++    const pp::Window w = book.Take(1);
++    CHECK(w.waits == 1);
++    CHECK(w.blocked == 0);
++    CHECK(w.matched == 0);
++}
++
++TEST_CASE("pace_probe: the book keeps its notes bounded") {
++    pp::Book book;
++    for (u64 v = 1; v <= 50000; ++v) {
++        book.NoteSubmit({v, v * 1000, v % 3 == 0, 0});
++        book.NoteGpuFrame({v, v, v * 1000, v * 1000 + 500});
++    }
++    Story s;
++    Tell(book, s, 100000);  // the newest still match
++    CHECK(book.Take(1).matched == 1);
++}
++
++TEST_CASE("pace_probe: the line names every reading, in ms and per game frame") {
++    pp::Window w;
++    w.game_frames = 50;
++    w.pushes = 100;
++    w.waits = 50;
++    w.blocked = 49;
++    w.matched = 48;
++    w.lag_frames = 2;
++    w.lag_values = 9;
++    w.queued = 7;
++    w.sub_last = -31.25;
++    w.sub_first = -48.5;
++    w.gpu_begin = -12;
++    w.gpu_end = 11.8;
++    w.woke = 12;
++    w.woke_late = 0.2;
++    w.gap = 14.04;
++    w.presenter_in_gap = 1;
++    w.starved = 40;
++    w.gated = 2;
++    w.busy = 6;
++    const std::string line = pp::FormatLine(w);
++    CHECK(line.rfind("breakdown pacing:", 0) == 0);
++    CHECK(line.find("pushes/frame=2.00") != std::string::npos);
++    CHECK(line.find("waits/frame=1.00") != std::string::npos);
++    CHECK(line.find("blocked/frame=0.98") != std::string::npos);
++    CHECK(line.find("matched=48") != std::string::npos);
++    CHECK(line.find("lag_frames=2.0") != std::string::npos);
++    CHECK(line.find("queued=7.0") != std::string::npos);
++    CHECK(line.find("submit_last=-31.25") != std::string::npos);
++    CHECK(line.find("submit_first=-48.50") != std::string::npos);
++    CHECK(line.find("gpu_begin=-12.00") != std::string::npos);
++    CHECK(line.find("gpu_end=11.80") != std::string::npos);
++    CHECK(line.find("woke=12.00") != std::string::npos);
++    CHECK(line.find("woke_late=0.20") != std::string::npos);
++    CHECK(line.find("gap=14.04") != std::string::npos);
++    CHECK(line.find("starved=40") != std::string::npos);
++    CHECK(line.find("gated=2") != std::string::npos);
++    CHECK(line.find("busy=6") != std::string::npos);
++}
++
++TEST_CASE("pace_probe: with no game frames in the window the per-frame figures are 0, not a division by zero") {
++    pp::Window w;
++    w.pushes = 4;
++    const std::string line = pp::FormatLine(w);
++    CHECK(line.find("pushes/frame=0.00") != std::string::npos);
++}
++
++TEST_CASE("pace_probe: submissions are counted by who made them and by the waits they carried, presents by the lock and the hold") {
++    pp::Book book;
++    book.NoteSubmit({1, Ms(1), true, 0});
++    book.NoteSubmit({2, Ms(2), true, 0});
++    book.NoteSubmit({3, Ms(3), false, 1});
++    book.NoteSubmit({4, Ms(3), false, 1});
++    book.NotePresent({Ms(10), Ms(12), Ms(15)});  // waited 2 ms for the lock, held it 3 ms
++    book.NotePresent({Ms(20), Ms(24), Ms(25)});  // 4 and 1
++    book.NotePresent({Ms(30), Ms(36), Ms(40)});  // 6 and 4
++    book.NoteGpuFrame({1, 1, Ms(1), Ms(2), 120'000});
++    const pp::Window w = book.Take(2);
++    CHECK(w.renderer_submits == 2);
++    CHECK(w.renderer_waits == 0);
++    CHECK(w.presenter_submits == 2);
++    CHECK(w.presenter_waits == 2);
++    CHECK(w.presents == 3);
++    CHECK(w.present_lock_wait == doctest::Approx(4.0));  // the median of 2, 4, 6
++    CHECK(w.present_hold == doctest::Approx(3.0));       // the median of 3, 1, 4
++    CHECK(w.clock_pm == doctest::Approx(0.12));
++    CHECK(pp::FormatLine(w).find("clock_pm=0.12") != std::string::npos);
++}
++
++TEST_CASE("pace_probe: the first matched waits of a window come out one by one, with what the medians would hide") {
++    pp::Book book;
++    for (int i = 0; i < 5; ++i) {
++        Story s;
++        s.in = 125 + 100.0 * i;
++        s.out = s.in + 16;
++        s.last_at = s.in - 5;
++        s.first_at = s.in - 15;
++        s.begin = s.in - 13;
++        s.prev_end = s.in - 25;
++        s.end = s.in + 15;
++        Tell(book, s, static_cast<u64>(i) * 100);
++    }
++    const pp::Window w = book.Take(5, 3);
++    REQUIRE(w.rows.size() == 3);  // 5 waits, 3 asked for: the first three
++    CHECK(w.rows[0].value == 12);
++    CHECK(w.rows[1].value == 112);
++    CHECK(w.rows[0].lag_frames == 2);
++    CHECK(w.rows[0].sub_last == doctest::Approx(-5.0));
++    CHECK(w.rows[0].gpu_end == doctest::Approx(15.0));
++    CHECK(w.rows[0].woke == doctest::Approx(16.0));
++    CHECK(w.rows[0].gap == doctest::Approx(12.0));
++    CHECK(w.rows[0].kind == pp::Kind::Starved);
++    const std::string line = pp::FormatRow(w.rows[0]);
++    CHECK(line.rfind("breakdown pacing wait:", 0) == 0);
++    CHECK(line.find("value=12") != std::string::npos);
++    CHECK(line.find("lag_frames=2") != std::string::npos);
++    CHECK(line.find("gpu_end=15.00") != std::string::npos);
++    CHECK(line.find("starved") != std::string::npos);
++    CHECK(book.Take(5, 3).rows.empty());  // taken
++}
++
++TEST_CASE("pace_probe: a blocking wait whose GPU frame had already ended when the wait began is counted (the device reported the end late)") {
++    pp::Book book;
++    Story late;
++    late.end = 120;  // the GPU ended it at 120, the renderer asked at 125 and was still blocked for 16 ms
++    Tell(book, late, 0);
++    Story normal;
++    Tell(book, normal, 100);
++    const pp::Window w = book.Take(2);
++    CHECK(w.matched == 2);
++    CHECK(w.done_before == 1);
++    CHECK(pp::FormatLine(w).find("done_before=1") != std::string::npos);
++}
++
++TEST_CASE("pace_probe: the GPU's idle time before the frame is split into what the CPU had not yet submitted and what was submitted and not started") {
++    pp::Book book;
++    Tell(book, Story{});  // the previous frame ended at 100, the first submission left at 110, the GPU began at 112
++    Story gated;
++    gated.first_at = 95;  // queued before the GPU went idle at 100: all 12 ms of the gap are the queue's
++    Tell(book, gated, 100);
++    const pp::Window w = book.Take(2, 2);
++    REQUIRE(w.rows.size() == 2);
++    CHECK(w.rows[0].idle_cpu == doctest::Approx(10.0));
++    CHECK(w.rows[0].idle_queue == doctest::Approx(2.0));
++    CHECK(w.rows[1].idle_cpu == doctest::Approx(0.0));
++    CHECK(w.rows[1].idle_queue == doctest::Approx(12.0));
++    CHECK(w.idle_cpu == doctest::Approx(5.0));    // the median of 10 and 0
++    CHECK(w.idle_queue == doctest::Approx(7.0));  // the median of 2 and 12
++    const std::string line = pp::FormatLine(w);
++    CHECK(line.find("idle_cpu=5.00") != std::string::npos);
++    CHECK(line.find("idle_queue=7.00") != std::string::npos);
++    const std::string row = pp::FormatRow(w.rows[0]);
++    CHECK(row.find("idle_cpu=10.00") != std::string::npos);
++    CHECK(row.find("idle_queue=2.00") != std::string::npos);
++}
