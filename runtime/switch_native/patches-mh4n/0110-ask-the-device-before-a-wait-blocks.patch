@@ -1,0 +1,115 @@
+S7-07 / 0110 (new in this folder; applies after 0109): a wait for the GPU asks the device once before it blocks (the poll cache's last rough edge, from E169's village: ~0.44 blocking waits a frame with 0104 that the run without it did not have).
+What. gpu/backend/core/submit.cpp, Backend::Impl::WaitFor (timeline semaphores): with the poll cache on, the value the backend has seen pass answers first (no call at all); if that does not say yes, the device is asked once (a vkGetSemaphoreCounterValue, counted in the polls line as the new place `wait`); only when that says no does vkWaitSemaphores run. A wait that finds its value passed is neither counted as a blocking wait nor makes a call. The hint is a lower bound, so "not passed" by the hint was never proof. include/mh4n/cpu_breakdown.h: Poll::Wait. (The fence fallback already asks before it waits.)
+Why. Where the hint is behind the device, a code path that waits on the hint's word blocks (or pays a wait call) for work that is done. I could not find a place that waits on the hint's word alone (PaceGpu, Ring::Map and the snapshot read ask the device or wait with the device's answer), so this is made at the one function every wait goes through, and the console's `blocked_by_place` line (0108) says if anything is left.
+How to turn off. MH4N_POLL_CACHE=0 (0104's switch): the wait is vkWaitSemaphores as before.
+Verified (PC). Tests first, against the old WaitFor: gpu_backend_sync_test 3 of 27 cases failed (5 assertions); 27 of 27 pass (446 assertions): a value the device passed unseen is found with one query and no wait call; a value the backend saw pass asks nothing and does not block; a value the device has not passed asks once and then blocks (the wait counted: 1 blocked, >= 100 ms with the gate open after 200 ms). G2 3x: blocked waits and their place unchanged (all pacing; the polls line has the new `wait[queries= served=]`).
+NOT verified: the console (whether the village's 0.44 waits go away).
+Section 7: src/gpu/backend/core/submit.cpp and tests/gpu_backend_sync_test.cpp are 4u-native's (khorne-hub): this patch changes them (GPL-3.0-or-later with the additional terms of section 7, as the rest of those files). include/mh4n/cpu_breakdown.h is ours. The tree built from this folder is a MODIFIED version of khorne-hub's material, under GPL-3.0-or-later with the additional terms of section 7 (ADDITIONAL-TERMS in this folder): it is not the official version and it is not made or endorsed by khorne-hub. Checklist: README.md.
+--- a/native/include/mh4n/cpu_breakdown.h
++++ b/native/include/mh4n/cpu_breakdown.h
+@@ -386,7 +386,7 @@ struct CmdTotals {
+ };
+ 
+ // Who asked for the GPU's progress.
+-enum class Poll : u32 { RingMap, Recorder, Arena, Retire, Submit, Frame, Spans, Public, Other, Count };
++enum class Poll : u32 { RingMap, Recorder, Arena, Retire, Submit, Frame, Spans, Public, Wait, Other, Count };
+ inline constexpr size_t kPolls = static_cast<size_t>(Poll::Count);
+ inline const char* PollName(Poll poll) {
+     switch (poll) {
+@@ -398,6 +398,7 @@ inline const char* PollName(Poll poll) {
+     case Poll::Frame: return "frame";        // the frame timestamps' harvest
+     case Poll::Spans: return "spans";        // the submission spans' harvest (the pacing trace)
+     case Poll::Public: return "public";      // Backend::CompletedValue(): the renderer's own questions (screens, uploads)
++    case Poll::Wait: return "wait";          // the one question before a wait: it blocks only when the device says the value has not passed (S7-07, 0108)
+     case Poll::Other: return "other";
+     default: return "?";
+     }
+--- a/native/src/gpu/backend/core/submit.cpp
++++ b/native/src/gpu/backend/core/submit.cpp
+@@ -154,6 +154,17 @@ void Backend::Impl::WaitFor(TimelineValue value) {
+         return;
+     }
+     if (timeline != VK_NULL_HANDLE) {
++        // (S7-07, 0108) The wait blocks only when the device says the value has not passed. The value the backend has seen pass answers for free;
++        // when it does not say yes, the device is asked once (a query is cheaper than a wait that finds the value passed, and it is not counted
++        // as a blocking wait): the hint is a lower bound, so "not passed" by the hint was never proof.
++        if (poll_cache) {
++            if (value <= CompletedHint(cpu_breakdown::Poll::Wait)) {
++                return;
++            }
++            if (value <= Completed(cpu_breakdown::Poll::Wait)) {
++                return;
++            }
++        }
+         VkSemaphoreWaitInfo info = {};
+         info.sType = VK_STRUCTURE_TYPE_SEMAPHORE_WAIT_INFO;
+         info.semaphoreCount = 1;
+--- a/native/tests/gpu_backend_sync_test.cpp
++++ b/native/tests/gpu_backend_sync_test.cpp
+@@ -1273,3 +1273,66 @@ TEST_CASE("poll_cache/a_frames_begin_drains_with_the_hint_and_does_not_ask_the_d
+     sync::DrainRetired(*backend);
+     CHECK(gone.load());
+ }
++
++// ---- a wait asks the device once before it blocks (S7-07, 0108) -----------------------------------------------------------------------------
++
++TEST_CASE("poll_cache/a_wait_for_a_value_the_device_passed_unseen_asks_once_and_does_not_block") {
++    std::shared_ptr<Backend> backend = MakeBackend();
++    if (!backend) return;
++    if (backend->impl().timeline == VK_NULL_HANDLE) return;
++    const TimelineValue v = backend->Submit(backend->BeginRecording());
++    // the GPU passes v, and the backend is not told: it waits on the semaphore itself
++    VkSemaphoreWaitInfo info = {};
++    info.sType = VK_STRUCTURE_TYPE_SEMAPHORE_WAIT_INFO;
++    info.semaphoreCount = 1;
++    info.pSemaphores = &backend->impl().timeline;
++    TimelineValue value = v;
++    info.pValues = &value;
++    REQUIRE(vkWaitSemaphores(Handles(*backend).device, &info, UINT64_MAX) == VK_SUCCESS);
++    REQUIRE(backend->CompletedValueHint() < v);  // (nobody asked the device since)
++    PollCount counts;
++    backend->WaitIdle(v);
++    const cb::Detail d = counts.Take();
++    CHECK(d.polls[static_cast<size_t>(cb::Poll::Wait)].queries == 1);  // one question: the hint said "not yet", the device says passed
++    CHECK(d.wait.blocked == 0);
++    CHECK(d.wait.calls == 0);  // (vkWaitSemaphores was not called)
++    CHECK(backend->CompletedValueHint() >= v);
++}
++
++TEST_CASE("poll_cache/a_wait_for_a_value_the_backend_saw_pass_asks_nothing_and_does_not_block") {
++    std::shared_ptr<Backend> backend = MakeBackend();
++    if (!backend) return;
++    if (backend->impl().timeline == VK_NULL_HANDLE) return;
++    const TimelineValue v = backend->Submit(backend->BeginRecording());
++    backend->WaitIdle(v);
++    PollCount counts;
++    backend->WaitIdle(v);
++    const cb::Detail d = counts.Take();
++    CHECK(PollCount::Queries(d) == 0);
++    CHECK(PollCount::Served(d) >= 1);
++    CHECK(d.wait.blocked == 0);
++    CHECK(d.wait.calls == 0);
++}
++
++TEST_CASE("poll_cache/a_wait_for_a_value_the_device_has_not_passed_asks_once_then_blocks") {
++    std::shared_ptr<Backend> backend = MakeBackend();
++    if (!backend) return;
++    if (backend->impl().timeline == VK_NULL_HANDLE) return;
++    Gate gate(*backend);
++    Recorder rec = backend->BeginRecording();
++    gate.Close(rec);
++    const TimelineValue v = backend->Submit(std::move(rec));
++    std::thread opener([&] {
++        std::this_thread::sleep_for(200ms);
++        gate.Open();
++    });
++    PollCount counts;
++    backend->WaitIdle(v);
++    const cb::Detail d = counts.Take();
++    opener.join();
++    CHECK(d.polls[static_cast<size_t>(cb::Poll::Wait)].queries == 1);  // the question was asked and the answer was no
++    CHECK(d.wait.calls == 1);
++    CHECK(d.wait.blocked == 1);
++    CHECK(d.wait.blocked_ns >= 100'000'000);
++    CHECK(backend->CompletedValueHint() >= v);
++}

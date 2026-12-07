@@ -1,0 +1,95 @@
+S7-07 / 0109 (new in this folder; applies after 0108): the `gpu passes:` line of 0106 gets `gap_ms`, the GPU's time between one frame and the next. Measurement only.
+What. include/mh4n/gpu_passes.h: Totals::AddSpan(begin_ns, end_ns) is called with each frame read (its two timestamps, converted); the time from the end of the frame read before to this begin is added to Window::gap_ns (a begin before that end, a frame read out of order, adds nothing; a gap over 500 ms, a load or a pause, is left out). FormatLine ends with ` gap_ms=`. The sections still add up to total_ms: the gap is outside them. gpu/backend/sync/timestamps.cpp passes the span.
+Why. E169 at 3x: the renderer waits 9-14 ms a frame for the GPU while the passes add up to less than the frame time. A GPU that is idle between frames (or busy with work that is not a frame's: the presenter's compositions, uploads) says so in gap_ms; a GPU that is busy all the time has none, and the wait is the GPU being the limit. tools/pacing_report.py (MH4N_PACING_TRACE) gives the same per wait (kGpuEnd of the awaited value against kPaceOut).
+How to turn off. Part of MH4N_GPU_PASSES=<VBlanks>, off by default.
+Verified (PC). Tests first, against a stub: gpu_passes_test 1 of 6 cases failed (4 assertions); 6 of 6 pass (36 assertions): the first frame has no gap, 6 ms and 2.5 ms gaps add, a begin before the previous end and a gap of 1.5 s add nothing, the next window starts from the last frame read. G2 3x on lavapipe: gap_ms 0.2-0.5 s a window of 120 transfers (4-8 ms a game frame).
+NOT verified: the console.
+Section 7: src/gpu/backend/sync/timestamps.cpp is 4u-native's (khorne-hub): this patch changes it (GPL-3.0-or-later with the additional terms of section 7, as the rest of that file). include/mh4n/gpu_passes.h and tests/gpu_passes_test.cpp are ours. The tree built from this folder is a MODIFIED version of khorne-hub's material, under GPL-3.0-or-later with the additional terms of section 7 (ADDITIONAL-TERMS in this folder): it is not the official version and it is not made or endorsed by khorne-hub. Checklist: README.md.
+--- a/native/include/mh4n/gpu_passes.h
++++ b/native/include/mh4n/gpu_passes.h
+@@ -98,6 +98,7 @@ inline std::array<u64, kSections> SplitFrame(u64 begin_tick, u64 end_tick, u64 f
+ struct Window {
+     u64 frames = 0, total_ns = 0;
+     std::array<u64, kSections> ns{};
++    u64 gap_ns = 0;  // (S7-07, 0108) the GPU's time between a frame's end and the next frame's begin: idle, or work that is not a frame's (the presenter's compositions, uploads)
+ };
+ 
+ class Totals {
+@@ -109,6 +110,16 @@ public:
+             window_.ns[s] += split[s];
+         }
+     }
++    // (S7-07, 0108) the frame just added began at `begin_ns` and ended at `end_ns` (the GPU's clock, converted). The time from the end of the frame
++    // read before to this begin is the gap; a begin before that end (frames read out of order) has none, and neither has a gap over kMaxGapNs (a load,
++    // a pause: the GPU was not waiting for the renderer's frames).
++    void AddSpan(u64 begin_ns, u64 end_ns) {
++        if (have_previous_ && begin_ns >= previous_end_ns_ && begin_ns - previous_end_ns_ <= kMaxGapNs) {
++            window_.gap_ns += begin_ns - previous_end_ns_;
++        }
++        have_previous_ = true;
++        previous_end_ns_ = end_ns;
++    }
+     Window Take() {
+         const Window out = window_;
+         window_ = Window{};
+@@ -116,7 +127,10 @@ public:
+     }
+ 
+ private:
++    static constexpr u64 kMaxGapNs = 500'000'000;
+     Window window_;
++    bool have_previous_ = false;
++    u64 previous_end_ns_ = 0;
+ };
+ 
+ inline std::string FormatLine(const Window& w, u32 vblanks) {
+@@ -124,6 +138,7 @@ inline std::string FormatLine(const Window& w, u32 vblanks) {
+     for (size_t s = 0; s < kSections; ++s) {
+         line += fmt::format(" {}_ms={:.2f}", SectionName(static_cast<Section>(s)), static_cast<double>(w.ns[s]) / 1e6);
+     }
++    line += fmt::format(" gap_ms={:.2f}", static_cast<double>(w.gap_ns) / 1e6);  // (S7-07, 0108) between the frames, not in the sum above
+     return line;
+ }
+ 
+--- a/native/src/gpu/backend/sync/timestamps.cpp
++++ b/native/src/gpu/backend/sync/timestamps.cpp
+@@ -128,6 +128,7 @@ void HarvestFrames(Backend::Impl& backend, SyncData& data, bool fresh) {
+                     }
+                     const u64 frame_ns = ticks[1] > ticks[0] ? ticks[1] - ticks[0] : 0;
+                     data.section_totals.Add(gpu_passes::SplitFrame(written[0], written[1], frame_ns, marks.data(), n), frame_ns);
++                    data.section_totals.AddSpan(ticks[0], ticks[1]);  // (S7-07, 0108) the gap between the frames: this one's begin after the last one's end
+                 }
+             } else if (++data.unrun_frames <= 3) {
+                 MH4N_LOG(Error, "RHI",
+--- a/native/tests/gpu_passes_test.cpp
++++ b/native/tests/gpu_passes_test.cpp
+@@ -85,3 +85,29 @@ TEST_CASE("gpu_passes: the window adds the frames and the line names what it sum
+     CHECK(line.find("fsr_ms=0.00") != std::string::npos);
+     CHECK(totals.Take().frames == 0);
+ }
++
++TEST_CASE("gpu_passes: the time between a frame's end and the next frame's begin is the gap (S7-07, 0108)") {
++    gp::Totals totals;
++    std::array<u64, gp::kSections> one{};
++    one[Idx(gp::Section::Other)] = 20'000'000;
++    totals.Add(one, 20'000'000);
++    totals.AddSpan(1'000'000'000, 1'020'000'000);  // the first frame read: no frame before it, no gap
++    totals.Add(one, 20'000'000);
++    totals.AddSpan(1'026'000'000, 1'046'000'000);  // 6 ms after the end of the first
++    totals.Add(one, 20'000'000);
++    totals.AddSpan(1'040'000'000, 1'060'000'000);  // begins before the previous one ended (a read out of order): no gap, no negative
++    totals.Add(one, 20'000'000);
++    totals.AddSpan(1'062'500'000, 1'082'000'000);  // 2.5 ms after the end of the one before
++    totals.Add(one, 20'000'000);
++    totals.AddSpan(2'582'000'000, 2'602'000'000);  // 1.5 s later (a load, a pause): not a gap of the GPU between frames, left out
++    const gp::Window w = totals.Take();
++    CHECK(w.frames == 5);
++    CHECK(w.gap_ns == 8'500'000);
++    const std::string line = gp::FormatLine(w, 120);
++    CHECK(line.find(" gap_ms=8.50") != std::string::npos);
++    CHECK(line.find("present_ms=0.00 gap_ms=8.50") != std::string::npos);  // (after the sections: they still add up to the total)
++    // the next window starts from the last frame read (its gap with the first of the next window counts)
++    totals.Add(one, 20'000'000);
++    totals.AddSpan(2'604'000'000, 2'624'000'000);
++    CHECK(totals.Take().gap_ns == 2'000'000);
++}

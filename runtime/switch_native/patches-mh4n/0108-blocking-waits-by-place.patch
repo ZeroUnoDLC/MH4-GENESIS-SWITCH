@@ -1,0 +1,280 @@
+S7-07 / 0108 (new in this folder; applies after 0107): the renderer thread's blocking waits for the GPU are reported by the place that asked. Measurement only: nothing waits differently.
+What. (1) include/mh4n/cpu_breakdown.h: WaitSite (pacing, ring, snapshot, readback, retire, submit, drain, other) and WaitPlace, a thread-local scope the caller puts around a wait; the wait counted by NoteWait takes the innermost place (none named: other). The `breakdown polls:` line of 0103 keeps its `blocking_waits[calls= blocked= blocked_ms=]` and adds ` blocked_by_place pacing[calls= blocked= blocked_ms=] ring[...] snapshot[...] readback[...] retire[...] submit[...] drain[...] other[...]`; the places sum to the total. (2) The places: PaceGpu (the frames in flight: pacing), Ring::Map and VcReset (ring), ScreenRead's wait for a screen's picture (snapshot), ReadBuffer and the readback's hand-over waits (readback), the fence fallback's wait in Submit (submit), Backend::WaitIdle() with no value (drain: a resize, a reset, a settings change).
+Why. E169: the renderer waits 9-14 ms a frame for the GPU at 3x and the breakdown said only how long, not for what.
+How to turn off. It is part of MH4N_CPU_BREAKDOWN=<VBlanks> (the line only exists with it); nothing else changed.
+Verified (PC). Tests first, against a stub (same API, no behaviour): cpu_breakdown_test 2 of 12 cases failed (16 assertions); 12 of 12 pass (118 assertions). G2 (the village at 3x, GPU-bound on lavapipe, 1500 frames, render thread on), per game frame, medians of 23 windows: ALL the blocking waits are `pacing` (0.39 a game frame, 1.9 ms); ring, snapshot, readback, retire, submit, drain and other: 0 in the typical window (a window where lavapipe was ~100 ms a frame behind showed `ring` waits of 12 s). The run with the code of 0107 gave the same counts (0.385 a frame, 1.87 ms).
+NOT verified: the console (lavapipe's GPU is not Tegra's: it says which place can block, not how much it does there).
+Section 7: src/gpu/backend/{core/{buffers.cpp,submit.cpp},sync/submit.cpp,readback/readback.cpp}, src/gpu/native/native_gpu.cpp are 4u-native's (khorne-hub; derived from Azahar in places): this patch changes them (GPL-3.0-or-later with the additional terms of section 7, as the rest of those files). include/mh4n/cpu_breakdown.h and tests/cpu_breakdown_test.cpp are ours. The tree built from this folder is a MODIFIED version of khorne-hub's material, under GPL-3.0-or-later with the additional terms of section 7 (ADDITIONAL-TERMS in this folder): it is not the official version and it is not made or endorsed by khorne-hub. Checklist: README.md.
+--- a/native/include/mh4n/cpu_breakdown.h
++++ b/native/include/mh4n/cpu_breakdown.h
+@@ -409,10 +409,44 @@ struct BlockTotals {
+     u64 calls = 0, blocked = 0, blocked_ns = 0;
+ };
+ 
++// (S7-07, 0108) Where a blocking wait of the renderer thread was asked from: the place names itself (a WaitPlace on the stack around the
++// call) and the wait takes the innermost one; a wait nobody named is `other`.
++enum class WaitSite : u32 { Pacing, Ring, Snapshot, Readback, Retire, Submit, Drain, Other, Count };
++inline constexpr size_t kWaitSites = static_cast<size_t>(WaitSite::Count);
++inline const char* WaitSiteName(WaitSite site) {
++    switch (site) {
++    case WaitSite::Pacing: return "pacing";      // the frames in flight: the renderer waits for the oldest frame's GPU work
++    case WaitSite::Ring: return "ring";          // a ring (vertices, uniforms, uploads) with no room until the GPU frees some
++    case WaitSite::Snapshot: return "snapshot";  // a screen's picture read for the guest's memory (the transfer's snapshot)
++    case WaitSite::Readback: return "readback";  // a buffer read by the CPU (ReadBuffer, a readback of a texture or a target)
++    case WaitSite::Retire: return "retire";      // the release of retired objects that waits for the GPU
++    case WaitSite::Submit: return "submit";      // a submission that waits on the CPU (the fence fallback)
++    case WaitSite::Drain: return "drain";        // the whole queue waited for (a resize, a reset, a settings change)
++    case WaitSite::Other: return "other";
++    default: return "?";
++    }
++}
++inline WaitSite& WaitPlaceSlot() {
++    thread_local WaitSite place = WaitSite::Other;
++    return place;
++}
++class WaitPlace {
++public:
++    explicit WaitPlace(WaitSite site) : before_(WaitPlaceSlot()) { WaitPlaceSlot() = site; }
++    ~WaitPlace() { WaitPlaceSlot() = before_; }
++    WaitPlace(const WaitPlace&) = delete;
++    WaitPlace& operator=(const WaitPlace&) = delete;
++
++private:
++    WaitSite before_;
++};
++inline WaitSite CurrentWaitPlace() { return WaitPlaceSlot(); }
++
+ struct Detail {
+     std::array<CmdTotals, kCmds> cmds{};
+     std::array<PollTotals, kPolls> polls{};
+     BlockTotals wait{};
++    std::array<BlockTotals, kWaitSites> wait_by_place{};
+ };
+ 
+ class DetailTally {
+@@ -429,9 +463,13 @@ public:
+     }
+     void Wait(bool blocked, u64 ns) {
+         wait_calls_.fetch_add(1, std::memory_order_relaxed);
++        const size_t place = static_cast<size_t>(CurrentWaitPlace());
++        place_calls_[place].fetch_add(1, std::memory_order_relaxed);
+         if (blocked) {
+             wait_blocked_.fetch_add(1, std::memory_order_relaxed);
+             wait_ns_.fetch_add(ns, std::memory_order_relaxed);
++            place_blocked_[place].fetch_add(1, std::memory_order_relaxed);
++            place_ns_[place].fetch_add(ns, std::memory_order_relaxed);
+         }
+     }
+     // The totals since the last Take, and back to zero.
+@@ -445,6 +483,11 @@ public:
+         }
+         out.wait = BlockTotals{wait_calls_.exchange(0, std::memory_order_relaxed), wait_blocked_.exchange(0, std::memory_order_relaxed),
+                                wait_ns_.exchange(0, std::memory_order_relaxed)};
++        for (size_t i = 0; i < kWaitSites; ++i) {
++            out.wait_by_place[i] = BlockTotals{place_calls_[i].exchange(0, std::memory_order_relaxed),
++                                               place_blocked_[i].exchange(0, std::memory_order_relaxed),
++                                               place_ns_[i].exchange(0, std::memory_order_relaxed)};
++        }
+         return out;
+     }
+ 
+@@ -452,6 +495,7 @@ private:
+     std::array<std::atomic<u64>, kCmds> cmds_issued_{}, cmds_skipped_{};
+     std::array<std::atomic<u64>, kPolls> polls_queries_{}, polls_served_{};
+     std::atomic<u64> wait_calls_{0}, wait_blocked_{0}, wait_ns_{0};
++    std::array<std::atomic<u64>, kWaitSites> place_calls_{}, place_blocked_{}, place_ns_{};
+ };
+ 
+ // (the three notes are for the renderer thread's call sites: a branch on two flags when off)
+@@ -637,6 +681,11 @@ inline std::string FormatPolls(const Detail& d, u32 vblanks) {
+     }
+     line += fmt::format(" total_queries={} total_served={} blocking_waits[calls={} blocked={} blocked_ms={}]", queries, served, d.wait.calls,
+                         d.wait.blocked, Ms(d.wait.blocked_ns));
++    line += " blocked_by_place";  // (S7-07, 0108)
++    for (size_t i = 0; i < kWaitSites; ++i) {
++        line += fmt::format(" {}[calls={} blocked={} blocked_ms={}]", WaitSiteName(static_cast<WaitSite>(i)), d.wait_by_place[i].calls,
++                            d.wait_by_place[i].blocked, Ms(d.wait_by_place[i].blocked_ns));
++    }
+     return line;
+ }
+ 
+--- a/native/src/gpu/backend/core/buffers.cpp
++++ b/native/src/gpu/backend/core/buffers.cpp
+@@ -313,7 +313,10 @@ Result<RingAllocation> Ring::Map(u64 size, u64 alignment) {
+         }
+         lock.unlock();
+         const auto wait_start = std::chrono::steady_clock::now();
+-        state.backend->WaitFor(r.wait_for);
++        {
++            const cpu_breakdown::WaitPlace place(cpu_breakdown::WaitSite::Ring);  // (S7-07, 0108)
++            state.backend->WaitFor(r.wait_for);
++        }
+         Tally().ring_waits.fetch_add(1, std::memory_order_relaxed);
+         Tally().ring_wait_us.fetch_add(static_cast<u64>(std::chrono::duration_cast<std::chrono::microseconds>(
+                                            std::chrono::steady_clock::now() - wait_start).count()),
+--- a/native/src/gpu/backend/core/submit.cpp
++++ b/native/src/gpu/backend/core/submit.cpp
+@@ -201,6 +201,7 @@ void Backend::WaitIdle(TimelineValue value) {
+     impl_->WaitFor(value);
+ }
+ void Backend::WaitIdle() {
++    const cpu_breakdown::WaitPlace place(cpu_breakdown::WaitSite::Drain);  // (S7-07, 0108)
+     impl_->WaitFor(impl_->last_submitted.load());
+ }
+ 
+@@ -454,7 +455,10 @@ Result<void> Backend::ReadBuffer(const Buffer& buffer, u64 offset, std::span<u8>
+     if (out.empty()) {
+         return Result<void>{};
+     }
+-    impl_->WaitFor(after);
++    {
++        const cpu_breakdown::WaitPlace place(cpu_breakdown::WaitSite::Readback);  // (S7-07, 0108)
++        impl_->WaitFor(after);
++    }
+ 
+     if (buffer.GetHeap() != Heap::Device) {
+         buffer.Invalidate(offset, out.size());
+@@ -494,7 +498,10 @@ Result<void> Backend::ReadBuffer(const Buffer& buffer, u64 offset, std::span<u8>
+     vkCmdPipelineBarrier(commands, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_HOST_BIT, 0, 1, &after_copy, 0,
+                          nullptr, 0, nullptr);
+     const TimelineValue value = core::SubmitRecorder(*impl_, std::move(recorder), {});
+-    impl_->WaitFor(value);
++    {
++        const cpu_breakdown::WaitPlace place(cpu_breakdown::WaitSite::Readback);  // (S7-07, 0108)
++        impl_->WaitFor(value);
++    }
+     (*staging)->Invalidate(0, out.size());
+     std::memcpy(out.data(), (*staging)->Mapped().data(), out.size());
+     return Result<void>{};
+--- a/native/src/gpu/backend/readback/readback.cpp
++++ b/native/src/gpu/backend/readback/readback.cpp
+@@ -201,6 +201,7 @@ void SubmitAndWait(Backend& backend, Recorder&& recorder) {
+     }
+     // The hand-over's value has to have passed before the readback runs, whatever the stage; the wait is on the CPU
+     // as well (Submit does it without the `timeline` bit), because the caller blocks on the result anyway.
++    const cpu_breakdown::WaitPlace place(cpu_breakdown::WaitSite::Readback);  // (S7-07, 0108)
+     for (const Wait& wait : waits) {
+         backend.WaitIdle(wait.value);
+     }
+--- a/native/src/gpu/backend/sync/submit.cpp
++++ b/native/src/gpu/backend/sync/submit.cpp
+@@ -15,6 +15,7 @@
+ #include <fmt/format.h>
+ 
+ #include "gpu/backend/sync/impl.h"
++#include "mh4n/cpu_breakdown.h"
+ #include "mh4n/log.h"
+ 
+ namespace mh4n::gpu::rhi {
+@@ -102,6 +103,7 @@ TimelineValue Backend::Submit(Recorder&& recorder, std::span<const Wait> waits)
+     if (backend.timeline == VK_NULL_HANDLE && highest > 0) {
+         // The CPU wait of the fence fallback: values complete in order, so the highest covers them all. It runs
+         // before the submit lock is taken, so other threads keep submitting while this one waits.
++        const cpu_breakdown::WaitPlace place(cpu_breakdown::WaitSite::Submit);  // (S7-07, 0108)
+         backend.WaitFor(highest);
+     }
+     const TimelineValue value = core::SubmitRecorder(backend, std::move(recorder), kept);
+--- a/native/src/gpu/native/native_gpu.cpp
++++ b/native/src/gpu/native/native_gpu.cpp
+@@ -1514,7 +1514,10 @@ public:
+                 ++frame_.screens_pending;
+                 return ScreenRead::Pending;  // the GPU has not finished it: the caller shows the last one again
+             }
+-            backend_->WaitIdle(s.ready);
++            {
++                const cpu_breakdown::WaitPlace place(cpu_breakdown::WaitSite::Snapshot);  // (S7-07, 0108)
++                backend_->WaitIdle(s.ready);
++            }
+             if (sequence != nullptr) {
+                 *sequence = s.ready;  // (timeline values grow with each submission)
+             }
+@@ -4780,7 +4783,10 @@ private:
+                 const u64 start = NowUs();
+                 const auto wait_start = std::chrono::steady_clock::now();
+                 pacing::Mark(pacing::kPaceIn, static_cast<u32>(oldest));  // (S7-05, 0067: what the renderer waits for)
+-                backend_->WaitIdle(oldest);
++                {
++                    const cpu_breakdown::WaitPlace place(cpu_breakdown::WaitSite::Pacing);  // (S7-07, 0108)
++                    backend_->WaitIdle(oldest);
++                }
+                 pacing::Mark(pacing::kPaceOut, static_cast<u32>(oldest));
+                 frame_.pace_us += NowUs() - start;
+                 waited |= std::chrono::steady_clock::now() - wait_start > std::chrono::microseconds(500);
+@@ -9080,7 +9086,10 @@ private:
+     // The room is full: the recording submitted, the GPU waited for (its draws may read any of it), the table emptied.
+     void VcReset() {
+         FlushRecording();
+-        if (last_submit_ != 0) backend_->WaitIdle(last_submit_);
++        if (last_submit_ != 0) {
++            const cpu_breakdown::WaitPlace place(cpu_breakdown::WaitSite::Ring);  // (S7-07, 0108)
++            backend_->WaitIdle(last_submit_);
++        }
+         vertex_reuse_.Reset();
+         EnsureRecording();
+     }
+--- a/native/tests/cpu_breakdown_test.cpp
++++ b/native/tests/cpu_breakdown_test.cpp
+@@ -300,3 +300,63 @@ TEST_CASE("cpu_breakdown: the commands' and the polls' lines name what they sum
+     CHECK(polls.find("blocking_waits[calls=12 blocked=2 blocked_ms=1.50]") != std::string::npos);
+     CHECK(polls.find("total_queries=11") != std::string::npos);
+ }
++
++TEST_CASE("cpu_breakdown: a blocking wait is counted at the place that asked (S7-07, 0108)") {
++    cb::DriverTally& t = cb::DriverTally::Get();
++    cb::DetailTally& d = cb::DetailTally::Get();
++    d.Take();
++    t.SetOn(true);
++    cb::DriverTally::Attach();
++    CHECK(cb::CurrentWaitPlace() == cb::WaitSite::Other);  // no place named: other
++    cb::NoteWait(true, 700);
++    {
++        cb::WaitPlace pacing(cb::WaitSite::Pacing);
++        CHECK(cb::CurrentWaitPlace() == cb::WaitSite::Pacing);
++        cb::NoteWait(true, 3'000);
++        cb::NoteWait(false, 10);
++        {
++            cb::WaitPlace ring(cb::WaitSite::Ring);  // nested: the inner one, and the outer one again afterwards
++            cb::NoteWait(true, 400);
++        }
++        CHECK(cb::CurrentWaitPlace() == cb::WaitSite::Pacing);
++        cb::NoteWait(true, 2'000);
++    }
++    CHECK(cb::CurrentWaitPlace() == cb::WaitSite::Other);
++    std::thread other([] {  // another thread: its own place (other), and not counted
++        CHECK(cb::CurrentWaitPlace() == cb::WaitSite::Other);
++        cb::WaitPlace snapshot(cb::WaitSite::Snapshot);
++        cb::NoteWait(true, 9'000);
++    });
++    other.join();
++    const cb::Detail got = d.Take();
++    const auto at = [&](cb::WaitSite s) { return got.wait_by_place[static_cast<size_t>(s)]; };
++    CHECK(at(cb::WaitSite::Pacing).calls == 3);
++    CHECK(at(cb::WaitSite::Pacing).blocked == 2);
++    CHECK(at(cb::WaitSite::Pacing).blocked_ns == 5'000);
++    CHECK(at(cb::WaitSite::Ring).calls == 1);
++    CHECK(at(cb::WaitSite::Ring).blocked_ns == 400);
++    CHECK(at(cb::WaitSite::Other).calls == 1);
++    CHECK(at(cb::WaitSite::Other).blocked_ns == 700);
++    CHECK(at(cb::WaitSite::Snapshot).calls == 0);
++    // the total is the sum of the places
++    CHECK(got.wait.calls == 5);
++    CHECK(got.wait.blocked == 4);
++    CHECK(got.wait.blocked_ns == 6'100);
++    t.SetOn(false);
++    cb::DriverTally::Detach();
++}
++
++TEST_CASE("cpu_breakdown: the polls' line gives the blocking waits by place (S7-07, 0108)") {
++    cb::Detail d;
++    d.wait = cb::BlockTotals{12, 3, 4'500'000};
++    d.wait_by_place[static_cast<size_t>(cb::WaitSite::Pacing)] = cb::BlockTotals{9, 2, 4'000'000};
++    d.wait_by_place[static_cast<size_t>(cb::WaitSite::Snapshot)] = cb::BlockTotals{3, 1, 500'000};
++    const std::string polls = cb::FormatPolls(d, 120);
++    CHECK(polls.find("blocking_waits[calls=12 blocked=3 blocked_ms=4.50]") != std::string::npos);  // (the line of 0103 stays)
++    CHECK(polls.find("pacing[calls=9 blocked=2 blocked_ms=4.00]") != std::string::npos);
++    CHECK(polls.find("snapshot[calls=3 blocked=1 blocked_ms=0.50]") != std::string::npos);
++    CHECK(polls.find("ring[calls=0 blocked=0 blocked_ms=0.00]") != std::string::npos);
++    CHECK(polls.find("blocked_by_place") != std::string::npos);
++    CHECK(std::string(cb::WaitSiteName(cb::WaitSite::Readback)) == "readback");
++    CHECK(std::string(cb::WaitSiteName(cb::WaitSite::Other)) == "other");
++}
