@@ -1,6 +1,6 @@
 # S7-07, sesión de consola 3: el pliegue del pase de enderezar y la espera a 3×
 
-Estado: **pendiente**. Guía del 6 de diciembre para la única sesión del tercer bloque de S7-07 ([E170](../EXPERIMENTOS.md)).
+Estado: **hecha** (6 de diciembre; [E171](../EXPERIMENTOS.md)). El pliegue cuesta 15 veces más en la consola: el suavizado plegado se lleva 132 ms por cuadro, contra 8,6 de los dos pases, y se descarta. 3× sin suavizado llega a 30 cuadros/s en el campo. En la aldea, la CPU y la GPU se turnan: el *renderer* pasa 12 ms bloqueado y la GPU 14 ms ociosa por cuadro, y un tercer cuadro en vuelo no lo cambia. El plan cambió durante la sesión: R1 se cortó a los 76 s, su recorrido pasó a R2, y R3 se cortó después de la aldea. Guía del 6 de diciembre para la única sesión del tercer bloque de S7-07 ([E170](../EXPERIMENTOS.md)).
 
 La sesión tiene tres preguntas, todas a 3×:
 
