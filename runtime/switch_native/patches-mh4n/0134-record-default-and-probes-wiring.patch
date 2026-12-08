@@ -1,0 +1,420 @@
+S7-07 / 0134 (new in this folder; applies after 0133): the recording thread ON by default on Horizon, and the probes and switches of block 10 in the renderer.
+What. native_gpu.cpp: MH4N_RECORD_THREAD not set is on on Horizon (0 turns it off; the start line `record thread: ...` says which and why); MH4N_RECORD_SPIN_US (default 0; <us>, or alt:<frames>:<us> = 0 first then <us>, switched at a recording's start with the line `record spin: <us> at game frame N`); MH4N_PREP_PROBE=1 (the waits by section, the drain sites on glibc); MH4N_CPU_PATH_PROBE=1; MH4N_SINK_CACHE and MH4N_SINK_PLAN (on; 0, alt:<frames>); counters cpu_sink_conversions and cpu_sink_copies.
+Why. Block 10: E183 showed the thread meets ADR-008's condition.
+How to turn off. MH4N_RECORD_THREAD=0; the probes are off unless asked. COSTS when on: MH4N_PREP_PROBE=1 adds, per draw, two clock reads (the submission's laps; clocks are 0 without MH4N_GPU_COUNTERS) and five reads and additions of the drain counters, and on glibc a backtrace and dladdr per drain of the recorder cause (~5 a frame): under 1 us a draw (~0.3 ms a frame at 600 draws), and the PC only; MH4N_CPU_PATH_PROBE=1: see 0132 (several us a CPU-path draw); neither is for a run whose render_cpu is read.
+NOT verified: the console.
+Section 7: src/gpu/native/native_gpu.cpp is 4u-native's (khorne-hub): this patch changes it (GPL-3.0-or-later with the additional terms of section 7, as the rest of that file). The tree built from this folder is a MODIFIED version of khorne-hub's material, under GPL-3.0-or-later with the additional terms of section 7 (ADDITIONAL-TERMS in this folder): it is not the official version and it is not made or endorsed by khorne-hub. Checklist: README.md.
+
+diff --git a/native/src/gpu/native/native_gpu.cpp b/native/src/gpu/native/native_gpu.cpp
+index 916aa12..8c5e0b5 100644
+--- a/native/src/gpu/native/native_gpu.cpp
++++ b/native/src/gpu/native/native_gpu.cpp
+@@ -54,6 +54,11 @@
+ #include "mh4n/cpu_breakdown.h"
+ #include "mh4n/gpu_passes.h"
+ #include "mh4n/vtx_probe.h"
++#include "mh4n/cpu_path_probe.h"
++#if defined(__GLIBC__)
++#include <dlfcn.h>
++#include <execinfo.h>
++#endif
+ #include "mh4n/fixup_work.h"
+ #include "mh4n/gpu_work.h"
+ #include "mh4n/pace_policy.h"
+@@ -1931,6 +1936,10 @@ public:
+         if (renderer_ready_) {
+             CountComposer();  // (per frame, not per draw: the composer's and the provider's counters add up until taken)
+         }
++        if (CpuPathProbeOn()) {
++            MH4N_LOG(Info, kLog, "{}", cpu_path_probe::FormatLine(cpu_probe_.Take()));  // (S7-07, 0134)
++        }
++        if (PrepProbeOn()) LogDrainSites();
+         std::vector<Counter> out = PeekCounters();
+         {
+             u64 ranges = 0, copied = 0;
+@@ -1998,6 +2007,8 @@ public:
+         add("cpu_refused", frame_.cpu_refused);
+         add("cpu_untranslated", frame_.cpu_untranslated);
+         add("cpu_vertices", frame_.cpu_vertices);
++        add("cpu_sink_conversions", frame_.cpu_sink_conversions);
++        add("cpu_sink_copies", frame_.cpu_sink_copies);
+         {
+             const cpuvertex::DecodedWork work = cpuvertex::TakeDecodedWork();  // (the interpreter's, since the last frame)
+             add("pica_steps", work.steps);
+@@ -2011,6 +2022,14 @@ public:
+         for (const auto& [name, value] : vtx_probe::Fields(frame_.vtxp)) add(name, value);  // (S7-07, 0124: all 0 without MH4N_VTX_PROBE=1)
+         add("tgt_us", frame_.tgt_us);
+         add("compose_us", frame_.compose_us);
++        add("prep_submit_us", frame_.prep_submit_us);
++        add("prep_drain_us", frame_.prep_drain_us);
++        add("tex_drain_us", frame_.tex_drain_us);
++        add("vtx_drain_us", frame_.vtx_drain_us);
++        add("tgt_drain_us", frame_.tgt_drain_us);
++        add("compose_drain_us", frame_.compose_drain_us);
++        add("flush_drain_us", frame_.flush_drain_us);
++        add("flush_submit_us", frame_.flush_submit_us);
+         add("pass_begins", frame_.pass_begins);
+         add("pace_us", frame_.pace_us);
+         add("vk_render_passes", rhi::Tally().render_passes.load() - tally_passes_);
+@@ -2200,6 +2219,7 @@ private:
+         u64 submits_deferred = 0;  // draws past MaxDrawsPerRecording() that went on in the open pass (SubmitAtPassBreak)
+         // where the time goes (MH4N_GPU_COUNTERS): the CPU vertex path, submits, write-backs (a wait on the GPU) and loads
+         u64 cpu_gs = 0, cpu_immediate = 0, cpu_refused = 0, cpu_untranslated = 0, cpu_vertices = 0, cpu_us = 0;
++        u64 cpu_sink_conversions = 0, cpu_sink_copies = 0;  // (S7-07, 0134) the CPU path's output vertices made, and copied from a vertex made for an earlier primitive
+         u64 pass_begins = 0, pace_us = 0;
+         u64 submits = 0, writebacks = 0, writeback_kb = 0, writeback_us = 0, loads = 0, load_kb = 0;
+         u64 decode_us = 0, upload_us = 0;  // textures: their decode (and hash) by the cache, their uploads
+@@ -2230,6 +2250,9 @@ private:
+         u64 target_box_copied = 0;  // hand-overs that copied the box they would have owed (no owing: OwingAllowed)
+         u64 cpu_held = 0, cpu_joined = 0;        // CPU-path draws held back, and draws that joined them
+         u64 draw_us = 0, prep_us = 0, tex_us = 0, vtx_us = 0, tgt_us = 0, compose_us = 0;
++        // (S7-07, 0134) MH4N_PREP_PROBE=1: of those sections, the time the renderer's thread waited for the recording thread to empty its queue (a drain), the
++        // part of `prep` that is the recording's submission (and its drain), and the submission's own parts
++        u64 prep_submit_us = 0, prep_drain_us = 0, tex_drain_us = 0, vtx_drain_us = 0, tgt_drain_us = 0, compose_drain_us = 0, flush_drain_us = 0, flush_submit_us = 0;
+         vtx_probe::Counts vtxp;  // (S7-07, 0124) MH4N_VTX_PROBE=1: the vtx section's laps and what they work on
+         std::map<std::string, u64, std::less<>> stubbed;
+         std::map<std::string, u64, std::less<>> provider;  // the pipeline provider's other counters (N2-16)
+@@ -2668,19 +2691,31 @@ private:
+     static void SyncFromRecorder(void* self) { static_cast<Impl*>(self)->SyncRecording(record_probe::Cause::Recorder); }
+ 
+     // MH4N_RECORD_THREAD: 1, or <first>-<last> (decimal game frames: the draws go to the thread only while the game's frame is in the window, both ends included,
+-    // switched at a recording's start); unset, empty or 0: off. Refused (one Warning) with MH4N_FRAG_STATS, which tags each draw as the renderer's thread makes it
+-    // and reads the tag as it is recorded.
++    // switched at a recording's start), or alt:<frames>; 0 or empty: off. Not set: ON on Horizon (S7-07, 0134) and off elsewhere (record_probe::DecideMode); the start
++    // line says which and why. Refused (one Warning) with MH4N_FRAG_STATS, which tags each draw as the renderer's thread makes it and reads the tag as it is recorded.
+     void ReadRecordConfig() {
+         record_cfg_read_ = true;
++#if defined(__SWITCH__)
++        constexpr bool kHorizon = true;
++#else
++        constexpr bool kHorizon = false;
++#endif
+         const char* v = std::getenv("MH4N_RECORD_THREAD");
+-        record_cfg_ = record_probe::ParseMode(v);
++        const record_probe::Decision decision = record_probe::DecideMode(v, kHorizon);
++        record_cfg_ = decision.mode;
+         if (record_cfg_.malformed) {
+-            MH4N_LOG(Warning, kLog, "record thread: MH4N_RECORD_THREAD={} is none of 1, <first>-<last> and alt:<frames>: off", v);
++            MH4N_LOG(Warning, kLog, "record thread: MH4N_RECORD_THREAD={} is none of 0, 1, <first>-<last> and alt:<frames>: off", v);
+         }
+         record_batch_ = record_probe::ParseBatch(std::getenv("MH4N_RECORD_BATCH"), kRecordQueueDepth, kRecordBatchDefault);
++        record_spin_ = record_probe::ParseSpinMode(std::getenv("MH4N_RECORD_SPIN_US"), kRecordSpinUsDefault);
++        if (record_spin_.malformed) {
++            MH4N_LOG(Warning, kLog, "record spin: MH4N_RECORD_SPIN_US={} is none of <us> and alt:<frames>:<us>: {} us", std::getenv("MH4N_RECORD_SPIN_US"), record_spin_.us);
++        }
+         if (record_cfg_.on && std::getenv("MH4N_FRAG_STATS") != nullptr) {
+             MH4N_LOG(Warning, kLog, "record thread: off, MH4N_FRAG_STATS tags each draw as it is prepared and reads the tag when it is recorded");
+             record_cfg_ = record_probe::Mode{};
++        } else {
++            MH4N_LOG(Info, kLog, "record thread: {}", decision.text);
+         }
+     }
+ 
+@@ -2694,6 +2729,14 @@ private:
+             return;
+         }
+         const u32 frame = pacing::g_game_frame.load(std::memory_order_relaxed);
++        if (record_ != nullptr) {  // (the spin of the queue's waits, at a recording's start: a frame boundary, with the queue empty)
++            const u64 spin = record_probe::SpinAt(record_spin_, frame);
++            if (spin != record_spin_now_) {
++                record_spin_now_ = spin;
++                record_->SetSpinNs(spin * 1000);
++                MH4N_LOG(Info, kLog, "record spin: {} us at game frame {}", spin, frame);
++            }
++        }
+         const bool want = record_probe::Active(record_cfg_, frame);
+         if (want == record_now_) {
+             return;
+@@ -2718,7 +2761,9 @@ private:
+             record_ = std::make_unique<RecordWorker<RecordEntry>>(
+                 kRecordQueueDepth, [this](RecordEntry& entry) { RunRecordEntry(entry); },
+                 [this, backend, owner] { record_scope_.emplace(*backend, owner); },  // (on its thread, for the life of it)
+-                [this] { record_scope_.reset(); }, cpu_breakdown::Enabled(), 200, record_batch_);
++                [this] { record_scope_.reset(); }, cpu_breakdown::Enabled(), 200, record_batch_,
++                record_probe::SpinAt(record_spin_, pacing::g_game_frame.load(std::memory_order_relaxed)) * 1000);
++            record_spin_now_ = record_probe::SpinAt(record_spin_, pacing::g_game_frame.load(std::memory_order_relaxed));
+             record_probe::Probe::Get().SetSource([this] { return TakeRecordWindow(); });
+         }
+         record_now_ = true;
+@@ -2764,11 +2809,13 @@ private:
+         }
+         const size_t i = static_cast<size_t>(cause);
+         ++drain_n_[i];
++        if (cause == record_probe::Cause::Recorder && PrepProbeOn()) NoteDrainSite();
+         if (cpu_breakdown::Enabled()) {
+             const u64 begin = cpu_breakdown::SteadyNs();
+             record_->Drain();
+             const u64 took = cpu_breakdown::SteadyNs() - begin;
+             drain_ns_[i] += took;
++            drain_total_ns_ += took;
+             drain_blocked_[i] += took >= 50'000 ? 1 : 0;
+         } else {
+             record_->Drain();
+@@ -2875,7 +2922,9 @@ private:
+             return;
+         }
+         FlushHeldCpuDraw();
++        const u64 drained_before = drain_total_ns_;
+         SyncRecording(record_probe::Cause::Submit);  // (S7-07, 0126) the frame's last draws are recorded before its passes and its submission
++        if (PrepProbeOn()) frame_.flush_drain_us += (drain_total_ns_ - drained_before) / 1000;
+         TraceEvent("submit");
+         composer_->EndPass(*rec_);
+         RecordFixupPasses();
+@@ -2884,7 +2933,9 @@ private:
+         if (PaceLate()) {
+             TrimGpuFrames();  // (S7-07, 0114) MH4N_PACE_LATE=1: the transfers' waits, made before this submission and not at the transfers
+         }
++        const u64 flush_submit_begin = PrepProbeOn() ? NowUs() : 0;
+         last_submit_ = backend_->Submit(std::move(*rec_));
++        if (PrepProbeOn()) frame_.flush_submit_us += NowUs() - flush_submit_begin;
+         rec_.reset();
+         composer_->Submitted(last_submit_ > 0);
+         for (std::shared_ptr<rhi::Image>& image : retire_after_submit_) backend_->Retire(std::move(image), last_submit_);
+@@ -4687,6 +4738,89 @@ private:
+         return ComposeDraw(desc);
+     }
+     bool ablate_was_active_ = false;
++    // (S7-07, 0134) MH4N_CPU_PATH_PROBE=1 (cpu_path_probe.h): each CPU-path draw is noted (its reason, its geometry program, its vertices and triangles, its time, and
++    // hashes of its inputs and of its output, to count how often the same ones come again); one line per MH4N_GPU_COUNTERS window
++    static bool CpuPathProbeOn() {
++        static const bool on = cpu_path_probe::SwitchOn(std::getenv("MH4N_CPU_PATH_PROBE"));
++        return on;
++    }
++    cpu_path_probe::Probe cpu_probe_;
++    // (called right after the draw's output was assembled, `triangles` of it; `begin_ns` is the clock at the run's start; the shader runs counted before it)
++    void NoteCpuPath(const pica::DrawCall& draw, cpuvertex::CpuReason reason, bool fallback, u64 begin_ns, u64 vs_before, u64 gs_before, size_t triangles) {
++        const u64 end_ns = cpu_breakdown::SteadyNs();
++        const cpuvertex::Counters& c = runner_.counters();
++        cpu_path_probe::DrawNote n;
++        switch (reason) {
++        case cpuvertex::CpuReason::GeometryShader: n.reason = cpu_path_probe::Reason::GeometryShader; break;
++        case cpuvertex::CpuReason::Immediate: n.reason = cpu_path_probe::Reason::Immediate; break;
++        case cpuvertex::CpuReason::Refused: n.reason = cpu_path_probe::Reason::Refused; break;
++        default: n.reason = cpu_path_probe::Reason::Fallback; break;
++        }
++        if (fallback) n.reason = cpu_path_probe::Reason::Fallback;
++        const cpuvertex::CpuVertexRunner::ProbeInfo info = runner_.ProbeLast(draw);
++        n.program = info.gs_program;
++        n.in_hash = info.inputs;
++        const cpuvertex::OutputStream& out = runner_.output();
++        u64 h = 0xCBF29CE484222325ull;
++        const u8* bytes = reinterpret_cast<const u8*>(out.vertices.data());
++        const size_t count = out.vertices.size() * sizeof(cpuvertex::OutputVertex);
++        for (size_t i = 0; i + 8 <= count; i += 8) {
++            u64 w;
++            std::memcpy(&w, bytes + i, 8);
++            h = (h ^ w) * 0x9E3779B97F4A7C15ull;
++            h ^= h >> 29;
++        }
++        for (const u32 p : out.winding_before) h = (h ^ p) * 0x100000001B3ull;
++        n.out_hash = h;
++        n.vertices_in = draw.kind == pica::DrawKind::Immediate ? 1 : draw.num_vertices;
++        n.vs_runs = static_cast<u32>(c.vs_invocations - vs_before);
++        n.gs_runs = static_cast<u32>(c.gs_invocations - gs_before);
++        n.vertices_out = static_cast<u32>(out.vertices.size());
++        n.triangles = static_cast<u32>(triangles);
++        n.ns = end_ns - begin_ns;
++        cpu_probe_.Note(pacing::g_game_frame.load(std::memory_order_relaxed), n);
++    }
++    // (S7-07, 0134) MH4N_PREP_PROBE=1: where the renderer's thread waits for the recording thread, by section (needs MH4N_GPU_COUNTERS and MH4N_CPU_BREAKDOWN)
++    static bool PrepProbeOn() {
++        static const bool on = [] {
++            const char* v = std::getenv("MH4N_PREP_PROBE");
++            return v != nullptr && v[0] == '1' && v[1] == '\0';
++        }();
++        return on;
++    }
++    u64 drain_total_ns_ = 0, drain_seen_ns_ = 0;  // (the drains' time since the start, and what the section lap has already taken)
++    // (S7-07, 0134, glibc only: the PC) MH4N_PREP_PROBE=1: where the drains of the cause "recorder" come from: the call stack's offsets in the program (addr2line them),
++    // counted, and told in the window's line
++    struct DrainSite {
++        u64 n = 0;
++        std::array<u64, 5> at{};
++    };
++    std::map<u64, DrainSite> drain_sites_;
++    void NoteDrainSite() {
++#if defined(__GLIBC__)
++        void* frames[10];
++        const int count = backtrace(frames, 10);
++        u64 key = 14695981039346656037ull;
++        std::array<u64, 5> at{};
++        for (int k = 3; k < count && k < 8; ++k) {  // (SyncRecording, SyncFromRecorder and RecSlot's are skipped)
++            Dl_info info{};
++            const u64 offset = dladdr(frames[k], &info) != 0 && info.dli_fbase != nullptr
++                                   ? static_cast<u64>(static_cast<const char*>(frames[k]) - static_cast<const char*>(info.dli_fbase))
++                                   : reinterpret_cast<u64>(frames[k]);
++            at[static_cast<size_t>(k - 3)] = offset;
++            key = (key ^ offset) * 1099511628211ull;
++        }
++        DrainSite& site = drain_sites_[key];
++        ++site.n;
++        site.at = at;
++#endif
++    }
++    void LogDrainSites() {
++        for (const auto& [key, site] : drain_sites_) {
++            MH4N_LOG(Info, kLog, "drain site: n={} at {:x} {:x} {:x} {:x} {:x}", site.n, site.at[0], site.at[1], site.at[2], site.at[3], site.at[4]);
++        }
++        drain_sites_.clear();
++    }
+     // (S7-07, 0124) MH4N_VTX_PROBE=1 (vtx_probe.h)
+     static bool VtxProbeOn() {
+         static const bool on = vtx_probe::SwitchOn(std::getenv("MH4N_VTX_PROBE"));
+@@ -7819,10 +7953,16 @@ private:
+ 
+         // The fragment state first, for every draw: the dirty flags the processor clears after this draw are read here.
+         u64 lap = NowUs();
+-        const auto section = [&](u64& into) {
++        const bool prep_probe = PrepProbeOn();
++        if (prep_probe) drain_seen_ns_ = drain_total_ns_;  // (the drains from here on are this draw's)
++        const auto section = [&](u64& into, u64* drain_into = nullptr) {
+             const u64 now = NowUs();
+             into += now - lap;
+             lap = now;
++            if (drain_into != nullptr && prep_probe) {  // (S7-07, 0134) the part of the section that was a wait for the recording thread
++                *drain_into += (drain_total_ns_ - drain_seen_ns_) / 1000;
++                drain_seen_ns_ = drain_total_ns_;
++            }
+         };
+         if (touch_phase_ && color_address == touch_source_) {  // the hidden touch screen's turn (NoteScreenTransfer)
+             // Left out before its fragment state is prepared (a third or more of the draws while the touch screen is hidden):
+@@ -7844,8 +7984,10 @@ private:
+             return rhi::Error{"the touch screen is hidden"};
+         }
+         if (open_late) {
++            const u64 submit_begin = prep_probe ? NowUs() : 0;
+             SubmitAtPassBreak(state);
+             EnsureRoom(0);
++            if (prep_probe) frame_.prep_submit_us += NowUs() - submit_begin;
+         }
+         if (touch_pending_) {
+             // (the draws left out had changed these: the state is the processor's own, which clears them after this draw)
+@@ -7925,11 +8067,11 @@ private:
+ 
+         // ---- the textures the draw reads (before any vertex data is committed: binding one can submit the recording) ----
+         DrawDesc desc;
+-        section(frame_.prep_us);
++        section(frame_.prep_us, &frame_.prep_drain_us);
+         self_draw_ = SelfDraw{&draw, &key, &needs, &ff, &geometry, draw_scale};
+         BindTextures(state, key, desc);
+         self_draw_ = SelfDraw{};
+-        section(frame_.tex_us);
++        section(frame_.tex_us, &frame_.tex_drain_us);
+         if (self_sampled_ && trace_.active && std::getenv("MH4N_SELF_LOG") != nullptr) {
+             LogSelfSampled(draw, state, key, needs, ff, MakeGeometry(state, width, height, flipped, draw_scale));
+         }
+@@ -8046,6 +8188,10 @@ private:
+ 
+         if (use_cpu) {
+             const u64 cpu_start = NowUs();
++            const bool cpu_probe = CpuPathProbeOn();
++            const u64 cpu_probe_begin = cpu_probe ? cpu_breakdown::SteadyNs() : 0;
++            const u64 cpu_vs_before = seen_cpu_.vs_invocations, cpu_gs_before = seen_cpu_.gs_invocations;
++            SetSinkSwitches();
+             const cpuvertex::RunStatus status =
+                 runner_.Run(host_, draw, cpu_fallback ? cpuvertex::RunMode::VertexOnly : cpuvertex::RunMode::Full);
+             frame_.cpu_us += NowUs() - cpu_start;
+@@ -8061,6 +8207,8 @@ private:
+                 frame_.vtxp.run_gs_us += (c.probe_gs_ns - seen_cpu_.probe_gs_ns + 500) / 1000;
+             }
+             frame_.cpu_vertices += c.vertices - seen_cpu_.vertices;
++        frame_.cpu_sink_conversions += c.sink_conversions - seen_cpu_.sink_conversions;
++        frame_.cpu_sink_copies += c.sink_copies - seen_cpu_.sink_copies;
+             frame_.cpu_path_draws += c.draws - seen_cpu_.draws;
+             frame_.cpu_path_unhandled += c.unhandled - seen_cpu_.unhandled;
+             frame_.cpu_path_load_failed += c.load_failed - seen_cpu_.load_failed;
+@@ -8074,6 +8222,7 @@ private:
+             if (cpu_fallback) {
+                 assembler_.Reset();  // the accelerated draw it stands for leaves the assembler as it found it: empty
+             }
++            if (cpu_probe) NoteCpuPath(draw, cpu_reason, cpu_fallback, cpu_probe_begin, cpu_vs_before, cpu_gs_before, batch_.VertexCount() / 3);
+             if (batch_.Empty()) {
+                 return drop("the CPU path made no triangle");
+             }
+@@ -8276,7 +8425,7 @@ private:
+ 
+         // ---- the targets ----
+         vp(frame_.vtxp.finish_us);
+-        section(frame_.vtx_us);
++        section(frame_.vtx_us, &frame_.vtx_drain_us);
+         const std::pair<u32, u32> draw_rows = RowsOf(height, geometry.scissor, draw_scale);  // the rows the draw covers
+         Target* color = color_address == 0 ? nullptr
+                         : into_touch1x     ? UseTouchTarget(false, color_address, color_format, width, height, draw_rows)
+@@ -8314,7 +8463,7 @@ private:
+         if (geometry.empty) {
+             return drop("empty draw rectangle");
+         }
+-        section(frame_.tgt_us);
++        section(frame_.tgt_us, &frame_.tgt_drain_us);
+         EnsureRecording();
+ 
+         rhi::Result<fragment::FragmentUniformRing::Allocation> block = uniform_ring_->Write(fragment_state_->block(), block_unwritten_);
+@@ -8537,7 +8686,7 @@ private:
+             last_draw_target_ = LastDrawTarget{color_address, depth_address, desc.target.color, desc.target.depth, true};
+         }
+         pingpong_ = PingPong{};
+-        section(frame_.compose_us);
++        section(frame_.compose_us, &frame_.compose_drain_us);
+         if (!result.ok()) {
+             MH4N_LOG(Error, kLog, "draw: {}", result.error());
+             ++frame_.dropped;
+@@ -8789,6 +8938,10 @@ private:
+             return false;  // (the held batch is uploaded without EnsureRoom)
+         }
+         const u64 cpu_start = NowUs();
++        const bool cpu_probe = CpuPathProbeOn();
++        const u64 cpu_probe_begin = cpu_probe ? cpu_breakdown::SteadyNs() : 0;
++        const u64 cpu_vs_before = seen_cpu_.vs_invocations, cpu_gs_before = seen_cpu_.gs_invocations;
++        SetSinkSwitches();
+         const cpuvertex::RunStatus status = runner_.Run(host_, draw, cpuvertex::RunMode::Full);
+         frame_.cpu_us += NowUs() - cpu_start;
+         const cpuvertex::Counters& c = runner_.counters();
+@@ -8801,6 +8954,8 @@ private:
+             frame_.vtxp.run_gs_us += (c.probe_gs_ns - seen_cpu_.probe_gs_ns + 500) / 1000;
+         }
+         frame_.cpu_vertices += c.vertices - seen_cpu_.vertices;
++        frame_.cpu_sink_conversions += c.sink_conversions - seen_cpu_.sink_conversions;
++        frame_.cpu_sink_copies += c.sink_copies - seen_cpu_.sink_copies;
+         frame_.cpu_path_draws += c.draws - seen_cpu_.draws;
+         frame_.cpu_path_unhandled += c.unhandled - seen_cpu_.unhandled;
+         frame_.cpu_path_load_failed += c.load_failed - seen_cpu_.load_failed;
+@@ -8816,6 +8971,7 @@ private:
+         assembler_.SubmitStream(runner_.output(), [&](const cpuvertex::OutputVertex& a, const cpuvertex::OutputVertex& b,
+                                                       const cpuvertex::OutputVertex& v) { held_.batch.AddTriangle(a, b, v); });
+         vertex_bytes_in_recording_ += (held_.batch.VertexCount() - before) * cpuvertex::kHardwareVertexStride;
++        if (cpu_probe) NoteCpuPath(draw, reason, false, cpu_probe_begin, cpu_vs_before, cpu_gs_before, (held_.batch.VertexCount() - before) / 3);
+         if (VtxProbeOn()) frame_.vtxp.join_us += NowUs() - cpu_start;
+         ++frame_.cpu_joined;
+         return true;
+@@ -10087,12 +10243,30 @@ private:
+     // the recording
+     RecSlot rec_;
+     bool frame_marked_ = false;
+-    // ---- the recording thread (S7-07, 0126, ADR-008; MH4N_RECORD_THREAD=1 or =<first>-<last>, off by default) ----
++    // ---- the recording thread (S7-07, 0126, ADR-008; MH4N_RECORD_THREAD=1 or =<first>-<last>; on by default on Horizon since 0130, MH4N_RECORD_THREAD=0 turns it off) ----
+     // The draws the renderer's thread prepares go through a queue to a thread that records them in the frame's recorder (composer_->Record, the draws'
+     // sets, binds and vkCmd*); every other use of the recorder waits for the queue to empty first (RecSlot, SyncRecording). It is decided at the start of
+     // each recording whether the draws go that way (record_now_): so a window of game frames switches at a recording's start with the queue empty.
+     static constexpr u32 kRecordQueueDepth = 128;
+     static constexpr u32 kRecordBatchDefault = 16;  // (MH4N_RECORD_BATCH)
++    // (S7-07, 0134) the CPU path's output vertices: MH4N_SINK_CACHE (a buffered vertex of the geometry emitter converted once) and MH4N_SINK_PLAN (the output map's scatter
++    // by a table), each on unless the run says otherwise; 0, or alt:<game frames> (off first) for an A/B in one scene. Set at each CPU-path run, a frame boundary at most.
++    record_probe::Mode sink_cache_mode_ = record_probe::ParseSwitchDefaultOn(std::getenv("MH4N_SINK_CACHE"));
++    record_probe::Mode sink_plan_mode_ = record_probe::ParseSwitchDefaultOn(std::getenv("MH4N_SINK_PLAN"));
++    bool sink_told_ = false;
++    void SetSinkSwitches() {
++        const u32 frame = pacing::g_game_frame.load(std::memory_order_relaxed);
++        runner_.SetSinkCache(record_probe::Active(sink_cache_mode_, frame));
++        runner_.SetSinkPlan(record_probe::Active(sink_plan_mode_, frame));
++        if (!sink_told_) {
++            sink_told_ = true;
++            const auto text = [](const record_probe::Mode& m) { return m.malformed ? "off (malformed)" : m.alternating ? "alternating" : m.windowed ? "in a window" : m.on ? "on" : "off"; };
++            MH4N_LOG(Info, kLog, "cpu path output vertices: cache {}, plan {}", text(sink_cache_mode_), text(sink_plan_mode_));
++        }
++    }
++    static constexpr u64 kRecordSpinUsDefault = 0;  // (MH4N_RECORD_SPIN_US: how long a wait of the queue spins before it parks)
++    record_probe::SpinMode record_spin_;
++    u64 record_spin_now_ = ~0ull;  // the spin in use (microseconds); ~0: not set yet
+     record_probe::Mode record_cfg_;
+     u32 record_batch_ = 1;
+     bool record_cfg_read_ = false;

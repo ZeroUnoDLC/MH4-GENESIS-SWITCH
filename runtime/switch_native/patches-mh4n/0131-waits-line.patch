@@ -1,0 +1,83 @@
+S7-07 / 0131 (new in this folder; applies after 0130): the breakdown line's `waits[...]`.
+What. cpu_breakdown.h: DrawSums takes prep_submit_us, prep_drain_us, tex_drain_us, vtx_drain_us, tgt_drain_us, compose_drain_us, flush_drain_us and flush_submit_us (MH4N_PREP_PROBE=1, 0134) and the `breakdown:` line prints ` waits[...]` only when one is not 0. Test: cpu_breakdown_test.
+Why. Where the renderer's thread waits for the recording thread, by section.
+How to turn off. A run without the probe has the line as before.
+NOT verified: the console.
+Section 7: include/mh4n/cpu_breakdown.h is 4u-native's (ours since 0100 in part): this patch changes it (GPL-3.0-or-later with the additional terms of section 7, as the rest of that file). The tree built from this folder is a MODIFIED version of khorne-hub's material, under GPL-3.0-or-later with the additional terms of section 7 (ADDITIONAL-TERMS in this folder): it is not the official version and it is not made or endorsed by khorne-hub. Checklist: README.md.
+
+diff --git a/native/include/mh4n/cpu_breakdown.h b/native/include/mh4n/cpu_breakdown.h
+ 100644
+--- a/native/include/mh4n/cpu_breakdown.h
++++ b/native/include/mh4n/cpu_breakdown.h
+@@ -93,6 +93,9 @@ struct ScopeTotals {
+ struct DrawSums {
+     u64 draws = 0, draw_us = 0, vtx_us = 0, cpu_us = 0, compose_us = 0, prep_us = 0, tex_us = 0, tgt_us = 0;
+     u64 pace_us = 0, writeback_us = 0, ring_wait_us = 0, pica_steps = 0;
++    // (S7-07, 0131) MH4N_PREP_PROBE=1: the renderer's thread's waits for the recording thread, by section (the draw's own sections), the part of `prep` that is the
++    // submission, and the submission's parts; they are not printed when 0
++    u64 prep_submit_us = 0, prep_drain_us = 0, tex_drain_us = 0, vtx_drain_us = 0, tgt_drain_us = 0, compose_drain_us = 0, flush_drain_us = 0, flush_submit_us = 0;
+     void Add(const std::string& name, u64 value) {
+         if (name == "native_draws") draws += value;
+         else if (name == "draw_us") draw_us += value;
+@@ -106,6 +109,17 @@ struct DrawSums {
+         else if (name == "writeback_us") writeback_us += value;
+         else if (name == "ring_wait_us") ring_wait_us += value;
+         else if (name == "pica_steps") pica_steps += value;
++        else if (name == "prep_submit_us") prep_submit_us += value;
++        else if (name == "prep_drain_us") prep_drain_us += value;
++        else if (name == "tex_drain_us") tex_drain_us += value;
++        else if (name == "vtx_drain_us") vtx_drain_us += value;
++        else if (name == "tgt_drain_us") tgt_drain_us += value;
++        else if (name == "compose_drain_us") compose_drain_us += value;
++        else if (name == "flush_drain_us") flush_drain_us += value;
++        else if (name == "flush_submit_us") flush_submit_us += value;
++    }
++    bool HasWaits() const {
++        return (prep_submit_us | prep_drain_us | tex_drain_us | vtx_drain_us | tgt_drain_us | compose_drain_us | flush_drain_us | flush_submit_us) != 0;
+     }
+     // the draws' time that the sections do not cover (vtx includes cpu): the decoding of registers between them and the held draws' tail
+     u64 GapUs() const {
+@@ -645,6 +659,11 @@ inline std::string FormatWindow(const Window& w, const DrawSums& d, u64 game_fra
+                         MsFromUs(d.tgt_us), MsFromUs(d.GapUs()));
+     line += fmt::format(" list_outside_draws_wall_ms={} pace_ms={} writeback_ms={} ring_wait_ms={} pica_steps={}", MsFromUs(outside_us),
+                         MsFromUs(d.pace_us), MsFromUs(d.writeback_us), MsFromUs(d.ring_wait_us), d.pica_steps);
++    if (d.HasWaits()) {  // (S7-07, 0131)
++        line += fmt::format(" waits[prep_submit_ms={} prep_drain_ms={} tex_drain_ms={} vtx_drain_ms={} tgt_drain_ms={} compose_drain_ms={} flush_drain_ms={} flush_submit_ms={}]",
++                            MsFromUs(d.prep_submit_us), MsFromUs(d.prep_drain_us), MsFromUs(d.tex_drain_us), MsFromUs(d.vtx_drain_us), MsFromUs(d.tgt_drain_us),
++                            MsFromUs(d.compose_drain_us), MsFromUs(d.flush_drain_us), MsFromUs(d.flush_submit_us));
++    }
+     return line;
+ }
+ 
+diff --git a/native/tests/cpu_breakdown_test.cpp b/native/tests/cpu_breakdown_test.cpp
+ 100644
+--- a/native/tests/cpu_breakdown_test.cpp
++++ b/native/tests/cpu_breakdown_test.cpp
+@@ -231,6 +231,27 @@ TEST_CASE("cpu_breakdown: the lines name what they sum") {
+     CHECK(programs.find("gs entry=17 runs=5 steps=99 compiled_runs=0 interpreted:loops") != std::string::npos);
+ }
+ 
++TEST_CASE("cpu_breakdown: the waits for the recording thread add by name, by section, and the line says them only when there were some (S7-07, 0131)") {
++    cb::DrawSums d;
++    d.Add("prep_submit_us", 4000);
++    d.Add("prep_drain_us", 1000);
++    d.Add("tex_drain_us", 2500);
++    d.Add("vtx_drain_us", 300);
++    d.Add("tgt_drain_us", 200);
++    d.Add("compose_drain_us", 700);
++    d.Add("flush_drain_us", 900);
++    d.Add("flush_submit_us", 1500);
++    d.Add("tex_drain_us", 500);  // (it adds up over the window's VBlanks)
++    CHECK(d.prep_submit_us == 4000);
++    CHECK(d.tex_drain_us == 3000);
++    CHECK(d.flush_submit_us == 1500);
++    cb::Window w;
++    w.vblanks = 60;
++    const std::string with = cb::FormatWindow(w, d, 30);
++    CHECK(with.find(" waits[prep_submit_ms=4.00 prep_drain_ms=1.00 tex_drain_ms=3.00 vtx_drain_ms=0.30 tgt_drain_ms=0.20 compose_drain_ms=0.70 flush_drain_ms=0.90 flush_submit_ms=1.50]") != std::string::npos);
++    CHECK(cb::FormatWindow(w, cb::DrawSums{}, 30).find("waits[") == std::string::npos);  // (a run without the probe has the line as before)
++}
++
+ TEST_CASE("cpu_breakdown: the commands count what reached the driver and what the command buffer already had (S7-07, 0103)") {
+     cb::DriverTally& t = cb::DriverTally::Get();
+     cb::DetailTally& d = cb::DetailTally::Get();

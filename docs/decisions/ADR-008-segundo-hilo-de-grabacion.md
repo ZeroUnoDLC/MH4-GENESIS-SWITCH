@@ -4,6 +4,8 @@
 
 **Nota del 7 de diciembre (noveno bloque, [E182](../EXPERIMENTOS.md)).** La primera etapa deja **el envío del cuadro**, con su *flush* y su marca en los anillos, **en el primer hilo**, después de vaciar la fila. El punto 1 de la decisión lo ponía en el segundo. Se aceptó porque el techo de E181 (−27 %) se midió con el envío en el primer hilo, y porque mandarlo desde el segundo pediría *recorders* desatados de su hilo. Si la consola muestra que hace falta, es una segunda etapa. Los anillos no necesitaron una entrega explícita: el que escribe sigue siendo el hilo que abrió el *recorder*. Lo que el segundo hilo usa en su nombre (los conjuntos de descriptores, las imágenes) pasa por `rhi::ActingScope`.
 
+**Nota del 7 de diciembre (décimo bloque, [E183](../EXPERIMENTOS.md) y [E184](../EXPERIMENTOS.md)).** La consola cumplió la condición del punto 6: la imagen es la misma, y a 2× en el campo `render_cpu` baja 5,3 ms. Desde `0130`, el hilo **viene encendido por defecto en Horizon**: `MH4N_RECORD_THREAD=0` lo apaga. En la PC sigue apagado por defecto. El envío del cuadro sigue en el primer hilo.
+
 **Contexto.**
 - La meta de S7-07 es 2× a 60 cuadros/s en portátil, con las frecuencias normales (CPU 1020 MHz). Hoy, a 2×, la GPU casi entra (~16 ms por cuadro) y **frena la CPU del hilo del *renderer***: 26,8 ms por cuadro en el campo, contra los 16,7 que pide 60.
 - Ese hilo hace dos trabajos seguidos para cada dibujo:

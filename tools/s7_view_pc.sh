@@ -67,6 +67,8 @@ if [ -z "${INSIDE:-}" ]; then
         -e MH4N_RING_FLUSH="${MH4N_RING_FLUSH:-}" -e MH4N_RING_FLUSH_CHECK="${MH4N_RING_FLUSH_CHECK:-}" -e MH4N_RING_ISOLATE="${MH4N_RING_ISOLATE:-}" \
         -e MH4N_FIXUP_USED="${MH4N_FIXUP_USED:-}" -e MH4N_UPRIGHT_FAST="${MH4N_UPRIGHT_FAST:-}" \
         -e MH4N_CORE_PROBE="${MH4N_CORE_PROBE:-}" -e MH4N_VTX_PROBE="${MH4N_VTX_PROBE:-}" -e MH4N_DRAW_ABLATE="${MH4N_DRAW_ABLATE:-}" -e MH4N_RECORD_THREAD="${MH4N_RECORD_THREAD:-}" -e MH4N_RECORD_BATCH="${MH4N_RECORD_BATCH:-}" \
+        -e MH4N_RECORD_SPIN_US="${MH4N_RECORD_SPIN_US:-}" -e MH4N_SINK_CACHE="${MH4N_SINK_CACHE:-}" -e MH4N_SINK_PLAN="${MH4N_SINK_PLAN:-}" \
+        -e MH4N_PREP_PROBE="${MH4N_PREP_PROBE:-}" -e MH4N_CPU_PATH_PROBE="${MH4N_CPU_PATH_PROBE:-}" \
         -e MH4U_SINGLE_SCREEN="${MH4U_SINGLE_SCREEN:-}" -e MH4N_ONESCREEN_TRACE="${MH4N_ONESCREEN_TRACE:-}" \
         -e MH4N_ONESCREEN_NO_CUT="${MH4N_ONESCREEN_NO_CUT:-}" -e MH4U_WIDESCREEN="${MH4U_WIDESCREEN:-}" \
         -e MH4U_WIDE_RENDER="${MH4U_WIDE_RENDER:-}" -e MH4U_HUD_EDGES="${MH4U_HUD_EDGES:-}" \
@@ -174,6 +176,15 @@ stage_run() {
     # S7-07 (0126): MH4N_RECORD_THREAD=1 or =<first>-<last> (a second thread records the draws; off by default); not asked for: not set inside
     [ -n "${MH4N_RECORD_THREAD:-}" ] || unset MH4N_RECORD_THREAD
     [ -n "${MH4N_RECORD_BATCH:-}" ] || unset MH4N_RECORD_BATCH
+    # S7-07 (0130-0134): the recording thread is ON by default on the console and OFF on the PC (MH4N_RECORD_THREAD=1 turns it on here, =0 off there);
+    # MH4N_RECORD_SPIN_US (how long its queue spins before it parks); MH4N_SINK_CACHE and MH4N_SINK_PLAN (the CPU path's output vertices, on by default: =0 off,
+    # =alt:<game frames> alternates); MH4N_PREP_PROBE=1 (waits for the recording thread by section) and MH4N_CPU_PATH_PROBE=1 (the CPU path by reason and program):
+    # not asked for: not set inside
+    [ -n "${MH4N_RECORD_SPIN_US:-}" ] || unset MH4N_RECORD_SPIN_US
+    [ -n "${MH4N_SINK_CACHE:-}" ] || unset MH4N_SINK_CACHE
+    [ -n "${MH4N_SINK_PLAN:-}" ] || unset MH4N_SINK_PLAN
+    [ -n "${MH4N_PREP_PROBE:-}" ] || unset MH4N_PREP_PROBE
+    [ -n "${MH4N_CPU_PATH_PROBE:-}" ] || unset MH4N_CPU_PATH_PROBE
     # S7-06a: the port's one-screen mode (4u-native's single_screen; MH4U_SINGLE_SCREEN=1|on|off) and its two debug switches
     # (MH4N_ONESCREEN_TRACE=1, MH4N_ONESCREEN_NO_CUT=1); not asked for: not set inside, so the port's own default (off) stands
     [ -n "${MH4U_SINGLE_SCREEN:-}" ] || unset MH4U_SINGLE_SCREEN

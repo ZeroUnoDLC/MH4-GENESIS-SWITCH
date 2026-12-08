@@ -1,0 +1,713 @@
+S7-07 / 0130 (new in this folder; applies after 0129): the recording thread's queue by writer, a spin that is a time, the composer's counters and pass state on lines of their own, and the decision of the thread's default.
+What. spsc_queue.h: the fields grouped by who writes them, each group on its own cache lines (the producer's counters shared a line with the consumer's park flag), the producer's head and the consumer's tail read through a copy, `spin_ns` (a wait spins for a time before it parks: 200 pauses are ~8 us on the PC and ~0.2 us on an A57), read from an atomic at each wait so it can change between waits (SetSpinNs). record_worker.h passes it. record_probe.h: DecideMode (MH4N_RECORD_THREAD not set: ON on Horizon, off elsewhere; set, even empty: the user's), ParseSpinUs/ParseSpinMode/SpinAt (MH4N_RECORD_SPIN_US=<us> or alt:<frames>:<us>: 0 first), ParseSwitchDefaultOn (MH4N_SINK_*), and the window digits tested without a digit-set literal. compose.h/.cpp: ComposerCounters, PassState and the last draw's key each start on a cache line (Prepare and Record write them from two threads at every draw). Tests: record_queue_test (layout, spin, decisions), gpu_compose_test (alignment).
+Why. Block 10 (E183: the thread wins 5.3 ms at 2x in the field but ~1.5 ms of prep/tex are lost to the hand-over).
+How to turn off. Nothing changes without the switches of 0134. A spin above 0 is OPT-IN (default 0, the pause count E183 proved): on Horizon same-priority threads of one core do not time-slice, so a busy wait may hold a core the renderer or the presenter needs; the PC cannot show that.
+NOT verified: the console.
+Section 7: include/mh4n/{spsc_queue,record_worker,record_probe}.h and tests/record_queue_test.cpp are ours or this patch's; src/gpu/native/compose.{h,cpp} and tests/gpu_compose_test.cpp are 4u-native's (khorne-hub): this patch changes them (GPL-3.0-or-later with the additional terms of section 7, as the rest of those files). The tree built from this folder is a MODIFIED version of khorne-hub's material, under GPL-3.0-or-later with the additional terms of section 7 (ADDITIONAL-TERMS in this folder): it is not the official version and it is not made or endorsed by khorne-hub. Checklist: README.md.
+
+diff --git a/native/include/mh4n/record_probe.h b/native/include/mh4n/record_probe.h
+ 100644
+--- a/native/include/mh4n/record_probe.h
++++ b/native/include/mh4n/record_probe.h
+@@ -73,6 +73,66 @@ inline u32 ParseBatch(const char* text, u32 capacity, u32 fallback) {
+     return static_cast<u32>(std::min<long long>(value, capacity));
+ }
+ 
++// (S7-07, 0130) MH4N_RECORD_SPIN_US: how long a wait of the queue spins before it parks, in microseconds: a decimal number from 0 (park after the pauses, as
++// before) to 10000; unset, empty or anything else: `fallback`.
++inline u64 ParseSpinUs(const char* text, u64 fallback) {
++    if (text == nullptr || *text == '\0') {
++        return fallback;
++    }
++    char* end = nullptr;
++    const long long value = std::strtoll(text, &end, 10);
++    if (end == text || *end != '\0' || value < 0) {
++        return fallback;
++    }
++    return static_cast<u64>(std::min<long long>(value, 10000));
++}
++
++// (S7-07, 0130) MH4N_RECORD_SPIN_US as a mode: "<us>" (plain; 0 is the pause count of before), or "alt:<frames>:<us>": 0 for the first <frames> game frames, then <us> for
++// <frames>, 0 for <frames>, ... so that one run holds many A/B pairs of one scene. Unset, empty or anything else: `fallback` (anything else is also `malformed`).
++struct SpinMode {
++    u64 us = 0;
++    bool alternating = false, malformed = false;
++    u32 period = 0;
++};
++inline SpinMode ParseSpinMode(const char* text, u64 fallback) {
++    SpinMode m;
++    m.us = fallback;
++    if (text == nullptr || !*text) {
++        return m;
++    }
++    const auto bad = [&] {
++        m = SpinMode{};
++        m.us = fallback;
++        m.malformed = true;
++        return m;
++    };
++    if (std::strncmp(text, "alt:", 4) == 0) {
++        const char* p = text + 4;
++        if (*p < '0' || *p > '9') return bad();
++        char* end = nullptr;
++        const long long period = std::strtoll(p, &end, 10);
++        if (end == p || *end != ':' || period <= 0 || period > 0xFFFFFFFFll) return bad();
++        const char* q = end + 1;
++        if (*q < '0' || *q > '9') return bad();
++        const long long us = std::strtoll(q, &end, 10);
++        if (end == q || *end) return bad();
++        m.alternating = true;
++        m.period = static_cast<u32>(period);
++        m.us = static_cast<u64>(std::min<long long>(us, 10000));
++        return m;
++    }
++    constexpr u64 kNone = ~0ull;
++    const u64 v = ParseSpinUs(text, kNone);
++    if (v == kNone) return bad();
++    m.us = v;
++    return m;
++}
++// The spin to use at this game frame: the plain one, or 0 in the off phases and `us` in the on phases of an alternating one
++inline u64 SpinAt(const SpinMode& m, u32 game_frame) {
++    if (m.alternating) return (game_frame / m.period) % 2 == 1 ? m.us : 0;
++    return m.us;
++}
++
+ // MH4N_RECORD_THREAD: "1" (on always), "<first>-<last>" (decimal game frames, first <= last: on while the game's frame is in the window, both ends included) or
+ // "alt:<frames>" (a positive decimal number: off for the first <frames> game frames, then on for <frames>, off for <frames>, ... so that one run holds many A/B
+ // pairs of one scene). Unset, "" or "0": off. Anything else: off and `malformed` (the renderer says so once).
+@@ -92,6 +152,9 @@ inline bool ParseDecimal(const char* text, u32& out) {
+     out = static_cast<u32>(value);
+     return true;
+ }
++inline bool AllDigits(const std::string& text) {
++    return !text.empty() && std::all_of(text.begin(), text.end(), [](char c) { return c >= '0' && c <= '9'; });
++}
+ inline Mode ParseMode(const char* v) {
+     Mode m;
+     if (v == nullptr || v[0] == '\0' || (v[0] == '0' && v[1] == '\0')) {
+@@ -122,14 +185,55 @@ inline Mode ParseMode(const char* v) {
+     if (dash == nullptr || dash == v) return bad();
+     const std::string first_text(v, dash);
+     u32 first = 0, last = 0;
+-    if (!ParseDecimal(first_text.c_str(), first) || first_text.find_first_not_of("0123456789") != std::string::npos) return bad();
++    if (!ParseDecimal(first_text.c_str(), first) || !AllDigits(first_text)) return bad();
+     const std::string last_text(dash + 1);
+-    if (!ParseDecimal(last_text.c_str(), last) || last_text.find_first_not_of("0123456789") != std::string::npos || first > last) return bad();
++    if (!ParseDecimal(last_text.c_str(), last) || !AllDigits(last_text) || first > last) return bad();
+     m.on = m.windowed = true;
+     m.first = first;
+     m.last = last;
+     return m;
+ }
++// (S7-07, 0130) What the renderer does when it reads MH4N_RECORD_THREAD, for the host it runs on: `env` is getenv's answer (null: the name is not in the
++// environment) and `horizon` says the console. Not set: ON on Horizon (the director's choice after E183: it won 5.3 ms of `render_cpu` at 2x in the field
++// and 4.5 ms in the village on the console) and off elsewhere (the PC's lavapipe has nothing to relieve; ask for it with =1). Set, even empty: it is the
++// user's choice and ParseMode reads it ("0" and empty turn it off, "1", a window and alt:<frames> as before, anything else is off and malformed).
++// `text` is the start line's reason: which, and why.
++struct Decision {
++    Mode mode;
++    std::string text;
++};
++inline Decision DecideMode(const char* env, bool horizon) {
++    Decision d;
++    if (env == nullptr) {
++        d.mode.on = horizon;
++        d.text = horizon ? "on (the default on Horizon; MH4N_RECORD_THREAD=0 turns it off)"
++                         : "off (the default off Horizon; MH4N_RECORD_THREAD=1 turns it on)";
++        return d;
++    }
++    d.mode = ParseMode(env);
++    if (d.mode.malformed) {
++        d.text = fmt::format("off (MH4N_RECORD_THREAD={} is none of 0, 1, <first>-<last> and alt:<frames>)", env);
++    } else if (!d.mode.on) {
++        d.text = fmt::format("off (MH4N_RECORD_THREAD={})", env);
++    } else if (d.mode.windowed) {
++        d.text = fmt::format("on in the game frames {} to {} (MH4N_RECORD_THREAD={})", d.mode.first, d.mode.last, env);
++    } else if (d.mode.alternating) {
++        d.text = fmt::format("off and on every {} game frames, off first (MH4N_RECORD_THREAD={})", d.mode.period, env);
++    } else {
++        d.text = fmt::format("on (MH4N_RECORD_THREAD={})", env);
++    }
++    return d;
++}
++// (S7-07, 0130) A cut that is ON unless the run says otherwise (MH4N_SINK_CACHE, MH4N_SINK_PLAN): not set is on always, anything else is ParseMode's (0 off, 1 on,
++// <first>-<last>, alt:<frames>: off first, so that one console run holds many A/B pairs of one scene)
++inline Mode ParseSwitchDefaultOn(const char* v) {
++    if (v == nullptr) {
++        Mode m;
++        m.on = true;
++        return m;
++    }
++    return ParseMode(v);
++}
+ // Whether the draws go to the recording thread at this game frame
+ inline bool Active(const Mode& m, u32 game_frame) {
+     if (!m.on) return false;
+diff --git a/native/include/mh4n/spsc_queue.h b/native/include/mh4n/spsc_queue.h
+ 100644
+--- a/native/include/mh4n/spsc_queue.h
++++ b/native/include/mh4n/spsc_queue.h
+@@ -59,21 +59,39 @@ public:
+     };
+ 
+     // `capacity` slots (at least 1); `spin`: pauses before a wait parks (0: park at once)
+-    explicit SpscQueue(std::size_t capacity, u32 spin = 200, u32 batch = 1)
+-        : slots_(capacity == 0 ? 1 : capacity), spin_(spin), batch_(batch == 0 ? 1 : batch) {}
++    // (S7-07, 0130) `spin_ns`: when above 0, a wait spins for that long (its condition read between pauses; the clock every 16 of them) before it parks, and `spin`
++    // counts nothing: a pause is a few nanoseconds on the console's cores and tens on the PC's, so a count of pauses is not a time. 0: `spin` pauses, as before.
++    explicit SpscQueue(std::size_t capacity, u32 spin = 200, u32 batch = 1, u64 spin_ns = 0)
++        : slots_(capacity == 0 ? 1 : capacity), spin_(spin), batch_(batch == 0 ? 1 : batch), spin_ns_(spin_ns) {}
++    // The spin of the waits that begin from now on (any thread; the owner sets it at a frame boundary)
++    void SetSpinNs(u64 ns) { spin_ns_.store(ns, std::memory_order_relaxed); }
+     bool ConsumerParked() const { return consumer_parked_.load(std::memory_order_acquire); }
+     SpscQueue(const SpscQueue&) = delete;
+     SpscQueue& operator=(const SpscQueue&) = delete;
+ 
+     std::size_t capacity() const { return slots_.size(); }
+ 
++    // (S7-07, 0130) where the fields are, for the test that keeps what each side writes on a cache line of its own
++    struct Layout {
++        std::uintptr_t tail, published, peak, producer_waits, wakes, head, consumer_waits, consumer_wait_ns, consumer_parked, producer_parked, closed, mutex;
++    };
++    Layout LayoutForTest() const {
++        const auto a = [](const void* p) { return reinterpret_cast<std::uintptr_t>(p); };
++        return Layout{a(&tail_), a(&published_), a(&peak_), a(&producer_waits_), a(&wakes_), a(&head_), a(&consumer_waits_), a(&consumer_wait_ns_),
++                      a(&consumer_parked_), a(&producer_parked_), a(&closed_), a(&mutex_)};
++    }
++
+     // ---- the producer ----
+ 
+     // The slot to fill (the next one in order); waits while every slot is in use. Publish follows, before the next Claim.
+     T& Claim() {
+         const u64 t = tail_.load(std::memory_order_relaxed);
+-        if (t - head_.load(std::memory_order_acquire) >= slots_.size()) {
+-            WaitRoom(t);
++        if (t - cached_head_ >= slots_.size()) {  // (the consumer's head is read when the last one seen says full, not at every claim: it is the line it writes at every Done)
++            cached_head_ = head_.load(std::memory_order_acquire);
++            if (t - cached_head_ >= slots_.size()) {
++                WaitRoom(t);
++                cached_head_ = head_.load(std::memory_order_acquire);
++            }
+         }
+         return slots_[t % slots_.size()];
+     }
+@@ -81,14 +99,21 @@ public:
+     void Publish() {
+         const u64 t = tail_.load(std::memory_order_relaxed);
+         tail_.store(t + 1, std::memory_order_release);
+-        const u64 depth = t + 1 - head_.load(std::memory_order_relaxed);
++        u64 depth = t + 1 - cached_head_;  // (at most what is there: the consumer may have done more since)
+         if (depth > peak_.load(std::memory_order_relaxed)) {
+-            peak_.store(depth, std::memory_order_relaxed);
++            cached_head_ = head_.load(std::memory_order_acquire);  // (the exact depth only when it would be a new peak)
++            depth = t + 1 - cached_head_;
++            if (depth > peak_.load(std::memory_order_relaxed)) {
++                peak_.store(depth, std::memory_order_relaxed);
++            }
+         }
+         published_.fetch_add(1, std::memory_order_relaxed);
+         std::atomic_thread_fence(std::memory_order_seq_cst);
+-        if (consumer_parked_.load(std::memory_order_relaxed) && depth >= batch_) {
+-            WakeConsumer();
++        if (consumer_parked_.load(std::memory_order_relaxed)) {  // (the exact depth for the wake: the cached head makes `depth` an upper bound)
++            cached_head_ = head_.load(std::memory_order_acquire);
++            if (t + 1 - cached_head_ >= batch_) {
++                WakeConsumer();
++            }
+         }
+     }
+     // Waits until everything published has been done (returns at once when nothing is).
+@@ -98,10 +123,7 @@ public:
+             return;
+         }
+         WakeIfParked();  // (what is pending is below the batch, and a parked consumer would not come)
+-        for (u32 i = 0; i < spin_; ++i) {
+-            if (head_.load(std::memory_order_acquire) == t) return;
+-            spsc_detail::CpuRelax();
+-        }
++        if (SpinUntil([&] { return head_.load(std::memory_order_acquire) == t; })) return;
+         std::unique_lock lock(mutex_);
+         producer_parked_.store(true, std::memory_order_seq_cst);
+         std::atomic_thread_fence(std::memory_order_seq_cst);
+@@ -122,9 +144,13 @@ public:
+     // The oldest entry published and not done, waiting for one; null when the queue is closed and has none.
+     T* Next() {
+         const u64 h = head_.load(std::memory_order_relaxed);
+-        if (tail_.load(std::memory_order_acquire) == h) {
+-            if (!WaitWork(h)) {
+-                return nullptr;
++        if (cached_tail_ == h) {  // (the producer's tail is read when what the last read showed is used up, not at every Next)
++            cached_tail_ = tail_.load(std::memory_order_acquire);
++            if (cached_tail_ == h) {
++                if (!WaitWork(h)) {
++                    return nullptr;
++                }
++                cached_tail_ = tail_.load(std::memory_order_acquire);
+             }
+         }
+         return &slots_[h % slots_.size()];
+@@ -159,6 +185,24 @@ public:
+     }
+ 
+ private:
++    // Whether `ready` became true within the spin budget (see the constructor)
++    template <typename F>
++    bool SpinUntil(F&& ready) const {
++        const u64 spin_ns = spin_ns_.load(std::memory_order_relaxed);  // (read at each wait: it may be changed between them)
++        if (spin_ns == 0) {
++            for (u32 i = 0; i < spin_; ++i) {
++                if (ready()) return true;
++                spsc_detail::CpuRelax();
++            }
++            return false;
++        }
++        const u64 begin = spsc_detail::NowNs();
++        for (u32 i = 1;; ++i) {
++            if (ready()) return true;
++            spsc_detail::CpuRelax();
++            if ((i & 15) == 0 && spsc_detail::NowNs() - begin >= spin_ns) return ready();
++        }
++    }
+     // The sleeping consumer is woken: the mutex is taken and let go (the consumer either has not yet checked for work, and will see it, or is waiting, and
+     // is woken below) and the notify is made outside it, so the woken thread does not run into the lock
+     void WakeConsumer() {
+@@ -176,11 +220,7 @@ private:
+     void WaitRoom(u64 t) {
+         const u64 begin = spsc_detail::NowNs();
+         WakeIfParked();  // (a full queue with the consumer asleep below the batch)
+-        bool got = false;
+-        for (u32 i = 0; i < spin_ && !got; ++i) {
+-            got = t - head_.load(std::memory_order_acquire) < slots_.size();
+-            if (!got) spsc_detail::CpuRelax();
+-        }
++        const bool got = SpinUntil([&] { return t - head_.load(std::memory_order_acquire) < slots_.size(); });
+         if (!got) {
+             std::unique_lock lock(mutex_);
+             producer_parked_.store(true, std::memory_order_seq_cst);
+@@ -194,11 +234,7 @@ private:
+     // (the consumer) nothing published at `h`: until something is, or the queue is closed (false then, and nothing more will be)
+     bool WaitWork(u64 h) {
+         const u64 begin = spsc_detail::NowNs();
+-        bool got = false;
+-        for (u32 i = 0; i < spin_ && !got; ++i) {
+-            got = tail_.load(std::memory_order_acquire) != h;
+-            if (!got) spsc_detail::CpuRelax();
+-        }
++        bool got = SpinUntil([&] { return tail_.load(std::memory_order_acquire) != h; });
+         if (!got) {
+             std::unique_lock lock(mutex_);
+             consumer_parked_.store(true, std::memory_order_seq_cst);
+@@ -212,17 +248,23 @@ private:
+         return got;
+     }
+ 
+-    std::vector<T> slots_;
++    // The fields by who writes them, each group on cache lines of its own (S7-07, 0130): the producer's counters shared a line with the consumer's park flag
++    // (written at every park), and the producer reads the consumer's head and the consumer reads the producer's tail, so each is kept apart and read through a
++    // copy (cached_head_, cached_tail_) until it says no room, or nothing to take.
++    std::vector<T> slots_;  // (read by both, written by neither)
+     const u32 spin_;
+     const u32 batch_;
+-    std::atomic<u64> wakes_{0};
++    std::atomic<u64> spin_ns_;
+     alignas(64) std::atomic<u64> tail_{0};  // entries published (the producer writes it)
++    u64 cached_head_ = 0;                   // (the producer's) the last head_ it read
++    std::atomic<u64> wakes_{0}, published_{0}, peak_{0}, producer_waits_{0}, producer_wait_ns_{0};
+     alignas(64) std::atomic<u64> head_{0};  // entries done (the consumer writes it)
++    u64 cached_tail_ = 0;                   // (the consumer's) the last tail_ it read
++    std::atomic<u64> consumer_waits_{0}, consumer_wait_ns_{0};
++    // the slow path, written when a side parks or wakes the other: its own lines
++    alignas(64) std::atomic<bool> consumer_parked_{false}, producer_parked_{false}, closed_{false};
+     alignas(64) std::mutex mutex_;
+     std::condition_variable cv_;
+-    std::atomic<bool> consumer_parked_{false}, producer_parked_{false}, closed_{false};
+-    std::atomic<u64> published_{0}, peak_{0};
+-    std::atomic<u64> producer_waits_{0}, producer_wait_ns_{0}, consumer_waits_{0}, consumer_wait_ns_{0};
+ };
+ 
+ }  // namespace mh4n
+diff --git a/native/include/mh4n/record_worker.h b/native/include/mh4n/record_worker.h
+ 100644
+--- a/native/include/mh4n/record_worker.h
++++ b/native/include/mh4n/record_worker.h
+@@ -30,8 +30,8 @@ public:
+     };
+ 
+     RecordWorker(std::size_t capacity, std::function<void(Entry&)> run, std::function<void()> on_start = {}, std::function<void()> on_end = {},
+-                 bool measure = true, u32 spin = 200, u32 batch = 1)
+-        : queue_(capacity, spin, batch), run_(std::move(run)), on_start_(std::move(on_start)), on_end_(std::move(on_end)), measure_(measure) {
++                 bool measure = true, u32 spin = 200, u32 batch = 1, u64 spin_ns = 0)
++        : queue_(capacity, spin, batch, spin_ns), run_(std::move(run)), on_start_(std::move(on_start)), on_end_(std::move(on_end)), measure_(measure) {
+         thread_ = std::thread([this] { Main(); });
+         running_ = true;
+     }
+@@ -41,6 +41,7 @@ public:
+ 
+     // The producer's calls (one thread)
+     Entry& Claim() { return queue_.Claim(); }
++    void SetSpinNs(u64 ns) { queue_.SetSpinNs(ns); }
+     void Publish() { queue_.Publish(); }
+     void Drain() { queue_.Drain(); }
+     bool Idle() const { return queue_.Idle(); }
+diff --git a/native/src/gpu/native/compose.h b/native/src/gpu/native/compose.h
+index 2ad3a35..b449c14 100644
+--- a/native/src/gpu/native/compose.h
++++ b/native/src/gpu/native/compose.h
+@@ -195,7 +195,9 @@ struct OwnedDraw : PreparedDraw {
+     }
+ };
+ 
+-struct ComposerCounters {
++// (S7-07, 0130) a whole number of cache lines, each on a line of its own: Prepare counts in `counters_` and `frame_` on the renderer's thread and Record in
++// `rcounters_` and `rframe_` on the recording thread, four members side by side, and two that share a line move it between the cores at every draw
++struct alignas(64) ComposerCounters {
+     u64 draws = 0;
+     u64 fallback_draws = 0;
+     u64 stubbed_fixup = 0;    // `stubbed:fixup`
+diff --git a/native/src/gpu/native/compose.cpp b/native/src/gpu/native/compose.cpp
+index 7bbce15..b9ed924 100644
+--- a/native/src/gpu/native/compose.cpp
++++ b/native/src/gpu/native/compose.cpp
+@@ -97,7 +97,7 @@ struct DrawComposer::Impl {
+ 
+     // The pass the composer holds open: `pass` as the recording left it (Record's, and what EndPass and BeginTargetPass change), `front` as the renderer's thread
+     // predicts it once the draws it has handed over are recorded (SetMirror; Continues and OpenArea answer with it then)
+-    struct PassState {
++    struct alignas(64) PassState {
+         enum class Open : u8 { None, Target, NoAttach } open = Open::None;
+         rhi::Image* color = nullptr;
+         rhi::Image* depth = nullptr;
+@@ -109,6 +109,9 @@ struct DrawComposer::Impl {
+         }
+     };
+     using Open = PassState::Open;
++    // (S7-07, 0130) each of the two on a cache line of its own: `pass` is written by the thread that records (every draw that begins a pass) and `front` by the
++    // renderer's thread (every draw it prepares), and two that share a line move it between the cores at every draw
++    static_assert(alignof(PassState) >= 64 && sizeof(PassState) % 64 == 0, "PassState is a whole number of cache lines");
+     PassState pass, front;
+     bool mirror = false;
+     std::atomic<u64> mismatches{0};
+@@ -141,8 +144,14 @@ struct DrawComposer::Impl {
+     std::unordered_map<Set1Sig, Kept1, Set1Hash> kept1;
+     std::vector<std::pair<rhi::TimelineValue, std::shared_ptr<rhi::BindingSet>>> kept_free;  // (last use, set)
+     u64 recording = 0, stamp = 0;
+-    PipelineKey last_key{};                     // the last draw's pipeline key and handle (Draw)
+-    std::optional<PipelineHandle> last_handle;
++    // the last draw's pipeline key and handle (Draw: the renderer's thread's, Prepare alone), on cache lines of their own: `stamp` and the rest above are
++    // written by the thread that records at every draw
++    struct alignas(64) LastDraw {
++        PipelineKey key{};
++        std::optional<PipelineHandle> handle;
++    };
++    static_assert(alignof(LastDraw) >= 64, "LastDraw starts on a cache line");
++    LastDraw last;
+     size_t set1_next = 0;  // the entry a new set replaces once the list is full
+ 
+     explicit Impl(std::shared_ptr<rhi::Backend> b) : backend(std::move(b)), arena(backend) {}
+@@ -255,7 +264,7 @@ struct DrawComposer::Impl {
+         set0 = set1 = set2 = nullptr;
+         set1_written.clear();
+         set1_next = 0;
+-        last_handle.reset();
++        last.handle.reset();
+     }
+ };
+ 
+@@ -447,23 +456,23 @@ rhi::Result<DrawResult> DrawComposer::Prepare(const DrawDesc& d, PreparedDraw& p
+         return *built;
+     };
+     bool same_as_last = false;
+-    if (im.last_handle) {
++    if (im.last.handle) {
+         if (memo == shader::VsMemoMode::Off) {
+-            same_as_last = im.last_key == key_of();
++            same_as_last = im.last.key == key_of();
+         } else if (d.fallback_only) {
+-            same_as_last = im.last_key == key_of();
++            same_as_last = im.last.key == key_of();
+         } else {
+-            same_as_last = KeyIs(im.last_key, d);
++            same_as_last = KeyIs(im.last.key, d);
+             KeyMemo().asked.fetch_add(1, std::memory_order_relaxed);
+             KeyMemo().same.fetch_add(same_as_last ? 1 : 0, std::memory_order_relaxed);
+-            if (memo == shader::VsMemoMode::Check && same_as_last != (im.last_key == key_of())) {
++            if (memo == shader::VsMemoMode::Check && same_as_last != (im.last.key == key_of())) {
+                 KeyMemo().mismatches.fetch_add(1, std::memory_order_relaxed);
+             }
+         }
+     }
+     // The draw before mostly had the same key: its handle again, without the provider's hash and table (not a fallback:
+     // that one is asked for again, so the key's own pipeline is taken as soon as it is built).
+-    rhi::Result<PipelineHandle> handle = same_as_last && !im.last_handle->fallback ? rhi::Result<PipelineHandle>(*im.last_handle)
++    rhi::Result<PipelineHandle> handle = same_as_last && !im.last.handle->fallback ? rhi::Result<PipelineHandle>(*im.last.handle)
+                                                                                     : provider_.Lookup(key_of());
+     if (!handle.ok()) {
+         return Err(handle.error());
+@@ -474,9 +483,9 @@ rhi::Result<DrawResult> DrawComposer::Prepare(const DrawDesc& d, PreparedDraw& p
+         out.skipped = true;
+         return out;
+     }
+-    if (!im.last_handle || !same_as_last) {
+-        im.last_key = key_of();
+-        im.last_handle = *handle;
++    if (!im.last.handle || !same_as_last) {
++        im.last.key = key_of();
++        im.last.handle = *handle;
+     }
+     out.fallback = handle->fallback || d.fallback_only;
+     if (out.fallback) {
+diff --git a/native/tests/record_queue_test.cpp b/native/tests/record_queue_test.cpp
+ 100644
+--- a/native/tests/record_queue_test.cpp
++++ b/native/tests/record_queue_test.cpp
+@@ -584,3 +584,232 @@ TEST_CASE("record_probe: a malformed value is off and says so") {
+         CHECK_FALSE(record_probe::Active(m, 5));
+     }
+ }
++
++// ---- the default: on on Horizon (S7-07, 0130, the director's choice after E183) ------------------------------------------------------------
++
++namespace {
++bool Has(const std::string& text, const char* part) { return text.find(part) != std::string::npos; }
++}  // namespace
++
++TEST_CASE("record_probe: MH4N_RECORD_THREAD not set is on on Horizon and off elsewhere, and the start line says which and why") {
++    const record_probe::Decision console = record_probe::DecideMode(nullptr, true);
++    CHECK(console.mode.on);
++    CHECK_FALSE(console.mode.windowed);
++    CHECK_FALSE(console.mode.alternating);
++    CHECK_FALSE(console.mode.malformed);
++    for (u32 frame : {0u, 1u, 7u, 100000u}) CHECK(record_probe::Active(console.mode, frame));
++    CHECK(Has(console.text, "on"));
++    CHECK(Has(console.text, "default"));
++    CHECK(Has(console.text, "Horizon"));
++    CHECK(Has(console.text, "MH4N_RECORD_THREAD=0"));  // how to turn it off
++
++    const record_probe::Decision pc = record_probe::DecideMode(nullptr, false);
++    CHECK_FALSE(pc.mode.on);
++    CHECK_FALSE(pc.mode.malformed);
++    CHECK_FALSE(record_probe::Active(pc.mode, 5));
++    CHECK(Has(pc.text, "off"));
++    CHECK(Has(pc.text, "default"));
++    CHECK(Has(pc.text, "MH4N_RECORD_THREAD=1"));  // how to turn it on
++}
++
++TEST_CASE("record_probe: a value that is set is the user's choice, on Horizon too: 0 and empty turn it off, the rest is what ParseMode says") {
++    for (const bool horizon : {true, false}) {
++        for (const char* v : {"0", ""}) {
++            const record_probe::Decision d = record_probe::DecideMode(v, horizon);
++            CHECK_FALSE(d.mode.on);
++            CHECK_FALSE(d.mode.malformed);
++            CHECK(Has(d.text, "off"));
++            CHECK_FALSE(Has(d.text, "default"));  // not the default: it was chosen
++            CHECK(Has(d.text, "MH4N_RECORD_THREAD="));
++        }
++        for (const char* v : {"1", "100-200", "alt:7", "alt:300"}) {
++            const record_probe::Decision d = record_probe::DecideMode(v, horizon);
++            const record_probe::Mode same = record_probe::ParseMode(v);
++            CHECK(d.mode.on == same.on);
++            CHECK(d.mode.windowed == same.windowed);
++            CHECK(d.mode.alternating == same.alternating);
++            CHECK(d.mode.first == same.first);
++            CHECK(d.mode.last == same.last);
++            CHECK(d.mode.period == same.period);
++            CHECK(d.mode.on);
++            CHECK_FALSE(Has(d.text, "default"));
++            CHECK(Has(d.text, v));  // the value it read
++        }
++        for (const char* v : {"on", "2", "alt:0", "5-1"}) {
++            const record_probe::Decision d = record_probe::DecideMode(v, horizon);
++            CHECK_FALSE(d.mode.on);
++            CHECK(d.mode.malformed);  // off, and the renderer warns once (it did before)
++            CHECK(Has(d.text, "off"));
++            CHECK(Has(d.text, v));
++        }
++    }
++}
++
++TEST_CASE("record_probe: a window's numbers are digits and nothing else") {
++    for (const char* v : {"1x-5", "1-5x", " 1-5", "+1-5", "1- 5", "0x1-5", "1.5-7", "1e1-20", "99999999999-100000000000"}) {
++        const record_probe::Mode m = record_probe::ParseMode(v);
++        CHECK_FALSE(m.on);
++        CHECK(m.malformed);
++    }
++    CHECK(record_probe::ParseMode("007-0010").on);
++    CHECK(record_probe::ParseMode("0-0").on);
++}
++
++// ---- the queue's fields by writer (S7-07, 0130) --------------------------------------------------------------------------------------------
++
++TEST_CASE("spsc_queue: what the producer writes and what the consumer writes are on different cache lines") {
++    SpscQueue<int> q(8);
++    const SpscQueue<int>::Layout l = q.LayoutForTest();
++    const auto line = [](std::uintptr_t address) { return address / 64; };
++    // the producer writes these at every publish (or every wake, or every wait for room) ...
++    const std::uintptr_t producer[] = {l.tail, l.published, l.peak, l.producer_waits, l.wakes};
++    // ... the consumer these at every done (or every park)
++    const std::uintptr_t consumer[] = {l.head, l.consumer_waits, l.consumer_wait_ns};
++    for (std::uintptr_t a : producer) {
++        for (std::uintptr_t b : consumer) CHECK(line(a) != line(b));
++    }
++    // the park flags are read by the other side at every publish and done and written when a side parks: not with the fields that are written all the time
++    for (std::uintptr_t flag : {l.consumer_parked, l.producer_parked}) {
++        for (std::uintptr_t a : producer) CHECK(line(flag) != line(a));
++        for (std::uintptr_t b : consumer) CHECK(line(flag) != line(b));
++    }
++    CHECK(line(l.tail) != line(l.head));
++}
++
++// ---- the waits spin for a time before they park (S7-07, 0130) --------------------------------------------------------------------------------
++
++TEST_CASE("spsc_queue: a consumer that spins for a time takes an entry that comes later without being woken, below the batch") {
++    SpscQueue<int> q(8, 200, /*batch=*/16, /*spin_ns=*/200'000'000);
++    std::atomic<int> taken{0};
++    std::thread consumer([&] {
++        while (int* e = q.Next()) {
++            (void)e;
++            taken.fetch_add(1);
++            q.Done();
++        }
++    });
++    std::this_thread::sleep_for(std::chrono::milliseconds(20));  // (longer than the pauses of the old spin: the consumer would be parked by now)
++    q.Claim() = 7;
++    q.Publish();  // one entry, below the batch: a parked consumer is not woken for it
++    const auto limit = std::chrono::steady_clock::now() + std::chrono::milliseconds(150);
++    while (taken.load() == 0 && std::chrono::steady_clock::now() < limit) std::this_thread::yield();
++    CHECK(taken.load() == 1);
++    CHECK(q.TakeStats().wakes == 0);
++    q.Close();
++    consumer.join();
++}
++
++TEST_CASE("spsc_queue: with a spin time a drain and a full queue still wait for the other side, and a short spin parks") {
++    SpscQueue<int> q(2, 200, 1, /*spin_ns=*/1'000);
++    std::thread consumer([&] {
++        while (int* e = q.Next()) {
++            (void)e;
++            std::this_thread::sleep_for(std::chrono::milliseconds(2));
++            q.Done();
++        }
++    });
++    for (int i = 0; i < 6; ++i) {  // (more entries than slots: the claims wait for room)
++        q.Claim() = i;
++        q.Publish();
++    }
++    q.Drain();
++    CHECK(q.Idle());
++    q.Close();
++    consumer.join();
++}
++
++TEST_CASE("record_probe: MH4N_RECORD_SPIN_US is a number of microseconds from 0 to 10000, and anything else is the default") {
++    CHECK(record_probe::ParseSpinUs(nullptr, 80) == 80);
++    CHECK(record_probe::ParseSpinUs("", 80) == 80);
++    CHECK(record_probe::ParseSpinUs("0", 80) == 0);
++    CHECK(record_probe::ParseSpinUs("25", 80) == 25);
++    CHECK(record_probe::ParseSpinUs("10000", 80) == 10000);
++    CHECK(record_probe::ParseSpinUs("10001", 80) == 10000);  // (clamped)
++    CHECK(record_probe::ParseSpinUs("-5", 80) == 80);
++    CHECK(record_probe::ParseSpinUs("x", 80) == 80);
++    CHECK(record_probe::ParseSpinUs("5x", 80) == 80);
++    CHECK(record_probe::ParseSpinUs("1.5", 80) == 80);
++}
++
++TEST_CASE("record_probe: a cut that is on by default (MH4N_SINK_CACHE, MH4N_SINK_PLAN) is on when not set, and the run can turn it off or alternate it") {
++    const record_probe::Mode unset = record_probe::ParseSwitchDefaultOn(nullptr);
++    CHECK(unset.on);
++    CHECK_FALSE(unset.malformed);
++    for (u32 f : {0u, 1u, 1000u}) CHECK(record_probe::Active(unset, f));
++    for (const char* v : {"0", ""}) {
++        const record_probe::Mode off = record_probe::ParseSwitchDefaultOn(v);
++        CHECK_FALSE(off.on);
++        CHECK_FALSE(off.malformed);
++        CHECK_FALSE(record_probe::Active(off, 5));
++    }
++    CHECK(record_probe::Active(record_probe::ParseSwitchDefaultOn("1"), 5));
++    const record_probe::Mode alt = record_probe::ParseSwitchDefaultOn("alt:10");
++    CHECK(alt.alternating);
++    CHECK_FALSE(record_probe::Active(alt, 5));
++    CHECK(record_probe::Active(alt, 15));
++    const record_probe::Mode bad = record_probe::ParseSwitchDefaultOn("maybe");
++    CHECK(bad.malformed);
++    CHECK_FALSE(bad.on);
++}
++
++// ---- the spin switchable (S7-07, 0130, after the review: the console has not measured a busy spin) -----------------------------------------------
++
++TEST_CASE("record_probe: MH4N_RECORD_SPIN_US defaults to 0, a plain number is that, and alt:<frames>:<us> is 0 first and then <us>") {
++    CHECK(record_probe::ParseSpinMode(nullptr, 0).us == 0);
++    CHECK_FALSE(record_probe::ParseSpinMode(nullptr, 0).alternating);
++    CHECK(record_probe::ParseSpinMode("", 0).us == 0);
++    CHECK(record_probe::ParseSpinMode("0", 7).us == 0);
++    CHECK(record_probe::ParseSpinMode("300", 0).us == 300);
++    CHECK(record_probe::ParseSpinMode("20000", 0).us == 10000);
++    const record_probe::SpinMode alt = record_probe::ParseSpinMode("alt:420:300", 0);
++    CHECK(alt.alternating);
++    CHECK_FALSE(alt.malformed);
++    CHECK(alt.period == 420);
++    CHECK(alt.us == 300);
++    for (u32 f : {0u, 1u, 419u}) CHECK(record_probe::SpinAt(alt, f) == 0);
++    for (u32 f : {420u, 600u, 839u}) CHECK(record_probe::SpinAt(alt, f) == 300);
++    CHECK(record_probe::SpinAt(alt, 840) == 0);
++    CHECK(record_probe::SpinAt(record_probe::ParseSpinMode("50", 0), 12345) == 50);
++    for (const char* v : {"alt:", "alt:7", "alt:0:300", "alt:7:", "alt:7:x", "alt:x:300", "alt:7:300:1", "alt:7:-1", "5x", "-5", "x"}) {
++        const record_probe::SpinMode m = record_probe::ParseSpinMode(v, 11);
++        CAPTURE(v);
++        CHECK(m.malformed);
++        CHECK_FALSE(m.alternating);
++        CHECK(m.us == 11);  // (the fallback)
++    }
++}
++
++TEST_CASE("spsc_queue: a spin changed between waits is the one the next wait uses") {
++    SpscQueue<int> q(8, 200, /*batch=*/16, /*spin_ns=*/0);
++    std::atomic<int> taken{0};
++    std::thread consumer([&] {
++        while (int* e = q.Next()) {
++            (void)e;
++            taken.fetch_add(1);
++            q.Done();
++        }
++    });
++    // spin 0: the consumer parks at once; one entry below the batch is not taken until a drain
++    std::this_thread::sleep_for(std::chrono::milliseconds(20));
++    q.Claim() = 1;
++    q.Publish();
++    std::this_thread::sleep_for(std::chrono::milliseconds(40));
++    CHECK(taken.load() == 0);
++    q.Drain();
++    CHECK(taken.load() == 1);
++    // the spin set now: the consumer (about to wait again) spins for it, and takes the next entry without a wake
++    // (the consumer is parked with the old spin: an entry and a drain bring it to its next wait, which reads the new one)
++    q.SetSpinNs(200'000'000);
++    q.Claim() = 2;
++    q.Publish();
++    q.Drain();
++    CHECK(taken.load() == 2);
++    std::this_thread::sleep_for(std::chrono::milliseconds(20));
++    q.Claim() = 3;
++    q.Publish();
++    const auto limit = std::chrono::steady_clock::now() + std::chrono::milliseconds(150);
++    while (taken.load() < 3 && std::chrono::steady_clock::now() < limit) std::this_thread::yield();
++    CHECK(taken.load() == 3);
++    q.Close();
++    consumer.join();
++}
+diff --git a/native/tests/gpu_compose_test.cpp b/native/tests/gpu_compose_test.cpp
+index 2bd0640..cc364ac 100644
+--- a/native/tests/gpu_compose_test.cpp
++++ b/native/tests/gpu_compose_test.cpp
+@@ -1186,3 +1186,12 @@ TEST_CASE("compose/the_base_description_and_the_one_layout") {
+     CHECK(desc.color_format == rhi::Format::Undefined);
+     CHECK(desc.depth_format == rhi::Format::Undefined);
+ }
++
++// ---- the composer's counters, one cache line each (S7-07, 0130) --------------------------------------------------------------------------------
++
++TEST_CASE("compose/the_counters_of_the_two_threads_are_each_on_cache_lines_of_their_own") {
++    // Prepare counts in counters_ and frame_, Record (the recording thread) in rcounters_ and rframe_: four members of the composer that sit side by side. A struct
++    // that is a whole number of cache lines and starts on one cannot share a line with its neighbour, whatever the composer's address is.
++    CHECK(alignof(native::ComposerCounters) >= 64);
++    CHECK(sizeof(native::ComposerCounters) % 64 == 0);
++}

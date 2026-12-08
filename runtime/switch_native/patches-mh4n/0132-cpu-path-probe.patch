@@ -1,0 +1,350 @@
+S7-07 / 0132 (new in this folder; applies after 0131): the CPU path's probe, standing alone.
+What. include/mh4n/cpu_path_probe.h and its test: per reason (geometry shader, immediate, refused, fallback) and per geometry program, the draws, vertices in and out, triangles, time, and how often the inputs and the output repeat at the same place of the frame before or in the last 8 frames. One `cpu path:` line per MH4N_GPU_COUNTERS window.
+Why. Front 3 of block 10.
+How to turn off. Off unless MH4N_CPU_PATH_PROBE=1 (0134). COST when on, per CPU-path draw: two clock reads, a hash of the programs' uniforms and registers (~5 KB), of the vertex data and indices and of the output vertices, and set insertions (an allocation each): estimated 5-10 us on the PC and 20-40 us on an A57, i.e. 1-2 ms a frame at ~60 CPU-path draws: do not read render_cpu of a run that has it on.
+NOT verified: the console.
+Section 7: The header and the test are ours; no 4u-native file is touched. The tree built from this folder is a MODIFIED version of khorne-hub's material, under GPL-3.0-or-later with the additional terms of section 7 (ADDITIONAL-TERMS in this folder): it is not the official version and it is not made or endorsed by khorne-hub. Checklist: README.md.
+
+diff --git a/native/include/mh4n/cpu_path_probe.h b/native/include/mh4n/cpu_path_probe.h
+new file mode 100644
+index 0000000..040c04a
+--- /dev/null
++++ b/native/include/mh4n/cpu_path_probe.h
+@@ -0,0 +1,181 @@
++// (MH4 Genesis S7-07, 0132) What the CPU path does, by the reason that sends a draw to it (the geometry shader, an immediate vertex, a draw
++// accelerate_draw refuses, or an accelerated draw shaded on the CPU while its pipeline is built), and, for each geometry shader program, how many of its
++// inputs and outputs a frame has and how often the same inputs come again. Off unless MH4N_CPU_PATH_PROBE=1: the renderer notes each CPU-path draw (a few
++// additions and one hash lookup per draw, no allocation once the tables have grown) and one line per window says what they were. Pure: the renderer feeds
++// it and prints it; tests/cpu_path_probe_test.cpp checks it with synthetic draws.
++//
++// "Repeat" is what a memo of the CPU path's output could have used: a draw whose input hash (the programs' uniforms, the draw's vertex data and indices)
++// equals the one of the draw at the same place of the frame before (`same_prev`), or equals one of the last kMemoFrames frames' (`same_recent`); the same
++// is counted for the output hash (the vertices the draw produced). Equal inputs give equal outputs unless the geometry shader's own state (the registers it
++// keeps between invocations) differs: a memo would have to key on that too, and `out_same_*` is the bound that does not need it.
++#pragma once
++
++#include <array>
++#include <string>
++#include <unordered_set>
++#include <vector>
++
++#include <fmt/format.h>
++
++#include "mh4n/types.h"
++
++namespace mh4n::cpu_path_probe {
++
++enum class Reason : u32 { GeometryShader, Immediate, Refused, Fallback, Count };
++inline constexpr size_t kReasons = static_cast<size_t>(Reason::Count);
++inline const char* ReasonName(Reason r) {
++    switch (r) {
++    case Reason::GeometryShader: return "gs";
++    case Reason::Immediate: return "immediate";
++    case Reason::Refused: return "refused";
++    case Reason::Fallback: return "fallback";
++    default: return "?";
++    }
++}
++inline constexpr size_t kMemoFrames = 8;  // how many frames back "recent" looks
++
++// One CPU-path draw, as the renderer saw it
++struct DrawNote {
++    Reason reason = Reason::GeometryShader;
++    u64 program = 0;      // the geometry shader's program (a hash of its words), 0 when the draw has none
++    u64 in_hash = 0;      // the draw's inputs
++    u64 out_hash = 0;     // the draw's output vertices
++    u32 vertices_in = 0;  // vertices the draw gives the vertex shader
++    u32 vs_runs = 0, gs_runs = 0;
++    u32 vertices_out = 0;
++    u32 triangles = 0;
++    u64 ns = 0;  // the run and what the renderer does with its output
++};
++
++struct Tally {
++    u64 draws = 0, vertices_in = 0, vs_runs = 0, gs_runs = 0, vertices_out = 0, triangles = 0, ns = 0;
++    u64 in_same_prev = 0, in_same_recent = 0, out_same_prev = 0, out_same_recent = 0;
++    void Add(const DrawNote& n) {
++        ++draws;
++        vertices_in += n.vertices_in;
++        vs_runs += n.vs_runs;
++        gs_runs += n.gs_runs;
++        vertices_out += n.vertices_out;
++        triangles += n.triangles;
++        ns += n.ns;
++    }
++};
++
++struct ProgramTally {
++    u64 program = 0;
++    Tally t;
++};
++
++struct Window {
++    std::array<Tally, kReasons> by_reason{};
++    std::vector<ProgramTally> programs;  // the geometry shader programs seen, in the order they came
++    u64 frames = 0;                      // game frames that had a CPU-path draw
++};
++
++class Probe {
++public:
++    // A draw of game frame `frame`
++    void Note(u32 frame, const DrawNote& n) {
++        if (!started_ || frame != frame_) {
++            NewFrame(frame);
++        }
++        const size_t index = same_place_++;
++        bool in_prev = index < prev_in_.size() && prev_in_[index] == n.in_hash;
++        bool out_prev = index < prev_out_.size() && prev_out_[index] == n.out_hash;
++        bool in_recent = in_prev, out_recent = out_prev;
++        for (const std::unordered_set<u64>& past : past_in_) in_recent = in_recent || past.count(n.in_hash) != 0;
++        for (const std::unordered_set<u64>& past : past_out_) out_recent = out_recent || past.count(n.out_hash) != 0;
++        cur_in_.push_back(n.in_hash);
++        cur_out_.push_back(n.out_hash);
++        Tally& r = window_.by_reason[static_cast<size_t>(n.reason)];
++        r.Add(n);
++        ProgramTally* p = nullptr;
++        if (n.program != 0) {
++            for (ProgramTally& q : window_.programs) {
++                if (q.program == n.program) p = &q;
++            }
++            if (p == nullptr) {
++                window_.programs.push_back(ProgramTally{n.program, {}});
++                p = &window_.programs.back();
++            }
++            p->t.Add(n);
++        }
++        Tally* const tallies[2] = {&r, p != nullptr ? &p->t : nullptr};
++        for (Tally* t : tallies) {
++            if (t == nullptr) continue;
++            t->in_same_prev += in_prev;
++            t->in_same_recent += in_recent;
++            t->out_same_prev += out_prev;
++            t->out_same_recent += out_recent;
++        }
++    }
++    // What was noted since the last call (and a new window)
++    Window Take() {
++        Window w = std::move(window_);
++        window_ = Window{};
++        w.frames = frames_in_window_;
++        frames_in_window_ = started_ && !cur_in_.empty() ? 1 : 0;
++        return w;
++    }
++
++private:
++    void NewFrame(u32 frame) {
++        if (started_) {
++            prev_in_ = std::move(cur_in_);
++            prev_out_ = std::move(cur_out_);
++            std::unordered_set<u64> in(prev_in_.begin(), prev_in_.end()), out(prev_out_.begin(), prev_out_.end());
++            past_in_.push_back(std::move(in));
++            past_out_.push_back(std::move(out));
++            if (past_in_.size() > kMemoFrames) {
++                past_in_.erase(past_in_.begin());
++                past_out_.erase(past_out_.begin());
++            }
++        }
++        cur_in_.clear();
++        cur_out_.clear();
++        same_place_ = 0;
++        frame_ = frame;
++        started_ = true;
++        ++frames_in_window_;
++    }
++    Window window_;
++    bool started_ = false;
++    u32 frame_ = 0;
++    size_t same_place_ = 0;
++    u64 frames_in_window_ = 0;
++    std::vector<u64> cur_in_, cur_out_, prev_in_, prev_out_;
++    std::vector<std::unordered_set<u64>> past_in_, past_out_;  // the frames before the previous one, oldest first (the previous one is added at a new frame)
++};
++
++inline std::string Percent(u64 part, u64 whole) {
++    return whole != 0 ? fmt::format("{:.0f}%", 100.0 * static_cast<double>(part) / static_cast<double>(whole)) : std::string("n/a");
++}
++
++// "cpu path: ..." one line per window: per reason what a game frame has (draws, vertices into the vertex shader, triangles, ms), and per geometry program the
++// same plus the vertex and geometry shader runs, the triangles a run makes and the repeat of inputs and outputs
++inline std::string FormatLine(const Window& w) {
++    const double frames = w.frames != 0 ? static_cast<double>(w.frames) : 1.0;
++    std::string line = fmt::format("cpu path: game_frames={}", w.frames);
++    for (size_t i = 0; i < kReasons; ++i) {
++        const Tally& t = w.by_reason[i];
++        if (t.draws == 0) continue;
++        line += fmt::format(" {}[draws/f={:.1f} in/f={:.1f} out/f={:.1f} tri/f={:.1f} ms/f={:.3f}]", ReasonName(static_cast<Reason>(i)), static_cast<double>(t.draws) / frames,
++                            static_cast<double>(t.vertices_in) / frames, static_cast<double>(t.vertices_out) / frames, static_cast<double>(t.triangles) / frames,
++                            static_cast<double>(t.ns) / 1e6 / frames);
++    }
++    for (const ProgramTally& p : w.programs) {
++        const Tally& t = p.t;
++        line += fmt::format(" gs {:016x}[draws/f={:.1f} vs_runs/f={:.1f} gs_runs/f={:.1f} tri/run={:.1f} ms/f={:.3f} in_same_prev={} in_same_recent={} out_same_prev={} out_same_recent={}]",
++                            p.program, static_cast<double>(t.draws) / frames, static_cast<double>(t.vs_runs) / frames, static_cast<double>(t.gs_runs) / frames,
++                            t.gs_runs != 0 ? static_cast<double>(t.triangles) / static_cast<double>(t.gs_runs) : 0.0, static_cast<double>(t.ns) / 1e6 / frames,
++                            Percent(t.in_same_prev, t.draws), Percent(t.in_same_recent, t.draws), Percent(t.out_same_prev, t.draws), Percent(t.out_same_recent, t.draws));
++    }
++    return line;
++}
++
++// MH4N_CPU_PATH_PROBE=1 (exactly)
++inline bool SwitchOn(const char* v) {
++    return v != nullptr && v[0] == '1' && v[1] == '\0';
++}
++
++}  // namespace mh4n::cpu_path_probe
+diff --git a/native/tests/cpu_path_probe_test.cpp b/native/tests/cpu_path_probe_test.cpp
+new file mode 100644
+index 0000000..a6750e9
+--- /dev/null
++++ b/native/tests/cpu_path_probe_test.cpp
+@@ -0,0 +1,150 @@
++// mh4n/cpu_path_probe.h: what the CPU path does by reason and by geometry program, and how often its inputs repeat (MH4 Genesis S7-07, 0132). Synthetic draws.
++#include <doctest/doctest.h>
++
++#include <string>
++
++#include "mh4n/cpu_path_probe.h"
++
++using namespace mh4n;
++namespace cp = mh4n::cpu_path_probe;
++
++namespace {
++cp::DrawNote Gs(u64 program, u64 in, u64 out, u32 vin = 1, u32 gs_runs = 1, u32 tri = 22, u64 ns = 1000) {
++    cp::DrawNote n;
++    n.reason = cp::Reason::GeometryShader;
++    n.program = program;
++    n.in_hash = in;
++    n.out_hash = out;
++    n.vertices_in = vin;
++    n.vs_runs = vin;
++    n.gs_runs = gs_runs;
++    n.vertices_out = tri * 3;
++    n.triangles = tri;
++    n.ns = ns;
++    return n;
++}
++bool Has(const std::string& text, const char* part) { return text.find(part) != std::string::npos; }
++}  // namespace
++
++TEST_CASE("cpu_path_probe: the draws are counted by reason, with their vertices, triangles and time") {
++    cp::Probe probe;
++    probe.Note(10, Gs(0xAA, 1, 101, 2, 2, 22, 3000));
++    probe.Note(10, Gs(0xAA, 2, 102, 3, 3, 10, 1000));
++    cp::DrawNote imm;
++    imm.reason = cp::Reason::Immediate;
++    imm.vertices_in = 1;
++    imm.vs_runs = 1;
++    imm.vertices_out = 1;
++    imm.ns = 500;
++    probe.Note(10, imm);
++    cp::DrawNote refused;
++    refused.reason = cp::Reason::Refused;
++    refused.vertices_in = 30;
++    refused.vs_runs = 20;
++    refused.vertices_out = 30;
++    refused.triangles = 10;
++    refused.ns = 2000;
++    probe.Note(11, refused);
++    const cp::Window w = probe.Take();
++    const cp::Tally& gs = w.by_reason[static_cast<size_t>(cp::Reason::GeometryShader)];
++    CHECK(gs.draws == 2);
++    CHECK(gs.vertices_in == 5);
++    CHECK(gs.gs_runs == 5);
++    CHECK(gs.triangles == 32);
++    CHECK(gs.vertices_out == 96);
++    CHECK(gs.ns == 4000);
++    CHECK(w.by_reason[static_cast<size_t>(cp::Reason::Immediate)].draws == 1);
++    CHECK(w.by_reason[static_cast<size_t>(cp::Reason::Refused)].triangles == 10);
++    CHECK(w.by_reason[static_cast<size_t>(cp::Reason::Fallback)].draws == 0);
++    CHECK(w.frames == 2);  // game frames 10 and 11
++    REQUIRE(w.programs.size() == 1);  // only the draws that have a geometry program
++    CHECK(w.programs[0].program == 0xAA);
++    CHECK(w.programs[0].t.draws == 2);
++    CHECK(w.programs[0].t.triangles == 32);
++}
++
++TEST_CASE("cpu_path_probe: a window is taken once and the next one starts empty") {
++    cp::Probe probe;
++    probe.Note(1, Gs(0xAA, 1, 2));
++    CHECK(probe.Take().by_reason[0].draws == 1);
++    const cp::Window empty = probe.Take();
++    CHECK(empty.by_reason[0].draws == 0);
++    CHECK(empty.programs.empty());
++    probe.Note(1, Gs(0xAA, 1, 2));  // (the same frame goes on in the next window)
++    const cp::Window w = probe.Take();
++    CHECK(w.by_reason[0].draws == 1);
++    CHECK(w.frames == 1);
++}
++
++TEST_CASE("cpu_path_probe: the same inputs at the same place of the frame before are counted, and the first frame has nothing before it") {
++    cp::Probe probe;
++    for (u32 frame = 0; frame < 4; ++frame) {
++        probe.Note(frame, Gs(0xAA, 11, 21));
++        probe.Note(frame, Gs(0xAA, 12 + frame, 22));  // its inputs change every frame, its outputs do not
++    }
++    const cp::Window w = probe.Take();
++    const cp::Tally& t = w.by_reason[0];
++    CHECK(t.draws == 8);
++    CHECK(t.in_same_prev == 3);   // the first draw of frames 1 to 3
++    CHECK(t.out_same_prev == 6);  // both draws of frames 1 to 3
++    CHECK(t.in_same_recent == 3);
++    CHECK(t.out_same_recent == 6);
++}
++
++TEST_CASE("cpu_path_probe: recent finds an input that came back at another place or a few frames later, and forgets it after kMemoFrames") {
++    cp::Probe probe;
++    probe.Note(0, Gs(0xAA, 5, 50));
++    probe.Note(1, Gs(0xAA, 6, 60));
++    probe.Note(1, Gs(0xAA, 5, 50));  // the second draw of frame 1 has frame 0's first draw's inputs: not the same place, but recent
++    cp::Window w = probe.Take();
++    CHECK(w.by_reason[0].in_same_prev == 0);
++    CHECK(w.by_reason[0].in_same_recent == 1);
++    CHECK(w.by_reason[0].out_same_recent == 1);
++    // 5 is gone from the memory after kMemoFrames frames without it
++    for (u32 f = 2; f < 2 + cp::kMemoFrames + 2; ++f) probe.Note(f, Gs(0xAA, 100 + f, 1000 + f));
++    probe.Take();
++    probe.Note(40, Gs(0xAA, 5, 50));
++    w = probe.Take();
++    CHECK(w.by_reason[0].in_same_recent == 0);
++    CHECK(w.by_reason[0].out_same_recent == 0);
++}
++
++TEST_CASE("cpu_path_probe: the programs are told apart, each with its own repeats") {
++    cp::Probe probe;
++    for (u32 f = 0; f < 3; ++f) {
++        probe.Note(f, Gs(0xAA, 1, 1));
++        probe.Note(f, Gs(0xBB, 100 + f, 200 + f, 4, 4, 2));
++    }
++    const cp::Window w = probe.Take();
++    REQUIRE(w.programs.size() == 2);
++    CHECK(w.programs[0].program == 0xAA);
++    CHECK(w.programs[0].t.in_same_prev == 2);
++    CHECK(w.programs[1].program == 0xBB);
++    CHECK(w.programs[1].t.in_same_prev == 0);
++    CHECK(w.programs[1].t.gs_runs == 12);
++    CHECK(w.programs[1].t.triangles == 6);
++}
++
++TEST_CASE("cpu_path_probe: the line names the reasons and the programs with their per-frame numbers and repeats") {
++    cp::Probe probe;
++    for (u32 f = 0; f < 2; ++f) {
++        probe.Note(f, Gs(0xAB, 7, 9, 2, 2, 22, 1'500'000));
++    }
++    const std::string line = cp::FormatLine(probe.Take());
++    CHECK(Has(line, "cpu path: game_frames=2"));
++    CHECK(Has(line, "gs[draws/f=1.0"));
++    CHECK(Has(line, "tri/f=22.0"));
++    CHECK(Has(line, "ms/f=1.500"));
++    CHECK(Has(line, "00000000000000ab"));
++    CHECK(Has(line, "tri/run=11.0"));
++    CHECK(Has(line, "in_same_prev=50%"));
++    CHECK_FALSE(Has(line, "immediate["));  // a reason with no draws is not printed
++    CHECK(cp::FormatLine(cp::Window{}) == "cpu path: game_frames=0");
++}
++
++TEST_CASE("cpu_path_probe: the switch is exactly 1") {
++    CHECK(cp::SwitchOn("1"));
++    for (const char* v : {static_cast<const char*>(nullptr), "", "0", "11", "on"}) CHECK_FALSE(cp::SwitchOn(v));
++    CHECK(std::string(cp::ReasonName(cp::Reason::GeometryShader)) == "gs");
++    CHECK(std::string(cp::ReasonName(cp::Reason::Fallback)) == "fallback");
++}
