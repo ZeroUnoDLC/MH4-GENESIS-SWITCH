@@ -64,6 +64,8 @@ if [ -z "${INSIDE:-}" ]; then
         -e MH4N_GPU_FRAMES="${MH4N_GPU_FRAMES:-}" -e MH4N_AA="${MH4N_AA:-}"         -e MH4N_PACE_LATE="${MH4N_PACE_LATE:-}" -e MH4N_PACE_SPIN_US="${MH4N_PACE_SPIN_US:-}" -e MH4N_PACE_ROWS="${MH4N_PACE_ROWS:-}" -e MH4N_GPU_WORK="${MH4N_GPU_WORK:-}" \
         -e MH4N_FIXUP_IDENT="${MH4N_FIXUP_IDENT:-}" -e MH4N_FLIP_PER_TRIANGLE="${MH4N_FLIP_PER_TRIANGLE:-}" -e MH4N_FIXUP_ABLATE="${MH4N_FIXUP_ABLATE:-}" \
         -e MH4N_LIGHTING_FIXUP="${MH4N_LIGHTING_FIXUP:-}" -e MH4N_RING_MEMORY="${MH4N_RING_MEMORY:-}" \
+        -e MH4N_RING_FLUSH="${MH4N_RING_FLUSH:-}" -e MH4N_RING_FLUSH_CHECK="${MH4N_RING_FLUSH_CHECK:-}" -e MH4N_RING_ISOLATE="${MH4N_RING_ISOLATE:-}" \
+        -e MH4N_FIXUP_USED="${MH4N_FIXUP_USED:-}" -e MH4N_UPRIGHT_FAST="${MH4N_UPRIGHT_FAST:-}" \
         -e MH4U_SINGLE_SCREEN="${MH4U_SINGLE_SCREEN:-}" -e MH4N_ONESCREEN_TRACE="${MH4N_ONESCREEN_TRACE:-}" \
         -e MH4N_ONESCREEN_NO_CUT="${MH4N_ONESCREEN_NO_CUT:-}" -e MH4U_WIDESCREEN="${MH4U_WIDESCREEN:-}" \
         -e MH4U_WIDE_RENDER="${MH4U_WIDE_RENDER:-}" -e MH4U_HUD_EDGES="${MH4U_HUD_EDGES:-}" \
@@ -152,6 +154,15 @@ stage_run() {
     [ -n "${MH4N_FIXUP_ABLATE:-}" ] || unset MH4N_FIXUP_ABLATE
     [ -n "${MH4N_LIGHTING_FIXUP:-}" ] || unset MH4N_LIGHTING_FIXUP
     [ -n "${MH4N_RING_MEMORY:-}" ] || unset MH4N_RING_MEMORY
+    # S7-07 (0119-0121): the rings' policy (MH4N_RING_MEMORY=device|host: host is the default on Horizon, device elsewhere; MH4N_RING_FLUSH=each: a flush at each write,
+    # not one at each submission; MH4N_RING_ISOLATE=0|1: the GPU's output on lines of its own, automatic when the memory is not coherent; MH4N_RING_FLUSH_CHECK=1: the
+    # checker; MH4N_FLUSH_SKIP=0 makes lavapipe's coherent memory take the flushes, to count them), the probe's index walk (MH4N_FIXUP_USED=1, or MH4N_FIXUP_IDENT=1) and the
+    # upright pass's shader made for the transfer's formats (MH4N_UPRIGHT_FAST=1); not asked for: not set inside (the defaults stand)
+    [ -n "${MH4N_RING_FLUSH:-}" ] || unset MH4N_RING_FLUSH
+    [ -n "${MH4N_RING_FLUSH_CHECK:-}" ] || unset MH4N_RING_FLUSH_CHECK
+    [ -n "${MH4N_RING_ISOLATE:-}" ] || unset MH4N_RING_ISOLATE
+    [ -n "${MH4N_FIXUP_USED:-}" ] || unset MH4N_FIXUP_USED
+    [ -n "${MH4N_UPRIGHT_FAST:-}" ] || unset MH4N_UPRIGHT_FAST
     # S7-06a: the port's one-screen mode (4u-native's single_screen; MH4U_SINGLE_SCREEN=1|on|off) and its two debug switches
     # (MH4N_ONESCREEN_TRACE=1, MH4N_ONESCREEN_NO_CUT=1); not asked for: not set inside, so the port's own default (off) stands
     [ -n "${MH4U_SINGLE_SCREEN:-}" ] || unset MH4U_SINGLE_SCREEN

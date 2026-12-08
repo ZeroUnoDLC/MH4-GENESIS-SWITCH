@@ -1,0 +1,67 @@
+S7-07 / 0120 (new in this folder; applies after 0119): the GPU-work probe no longer walks every lit draw's indices on the renderer's thread. MH4N_GPU_WORK alone does not; MH4N_FIXUP_IDENT=1 or MH4N_FIXUP_USED=1 does.
+What. include/mh4n/fixup_work.h: CountsUsedVertices(ident, used). native_gpu.cpp, FixupProbe: UsedVertices (the vertices the draw's triangles use: a walk of the draw's index list) runs only when it says so. What else 0116 runs for each lit draw with MH4N_GPU_WORK on: the probe's stride loop over the draw's bindings (a few bindings), the copy of the Job into the draw's PullJob (about 80 bytes), and AddJob at the recording's end (a few additions): a handful of operations; with MH4N_FIXUP_IDENT=1 also the hashes of the draw's vertex data (a walk of every byte of it).
+Why. E177: in the village the renderer's CPU limits (render_cpu 31.7 ms), and the probe walks ~137 thousand indices a frame there; the ~4 ms the probe-on run costs over E175's were not told apart from the flushes'. Measure without the walk.
+Effect on the line. Without the walk no job has its used vertices counted (used_known_jobs 0): `q_used` is 0 and the used-against-run ratio is not given; the rest of the line is as before.
+How to turn off. It is the default. MH4N_FIXUP_USED=1 brings the walk back.
+Verified (PC). fixup_work_test 14 of 15 cases passed before the function existed (4 assertions failed), 15 of 15 (405) after. G2 at 3x with MH4N_GPU_WORK=60 MH4N_FIXUP_USED=1 (with the rest of the console's path): the `gpu work:` line runs and the 3x gate is 52 of 52 against p1; default and with the console's path: 52 of 52 (README's row).
+NOT verified: the console.
+Section 7: src/gpu/native/native_gpu.cpp is 4u-native's (khorne-hub): this patch changes it (GPL-3.0-or-later with the additional terms of section 7, as the rest of that file); include/mh4n/fixup_work.h and tests/fixup_work_test.cpp are ours. The tree built from this folder is a MODIFIED version of khorne-hub's material, under GPL-3.0-or-later with the additional terms of section 7 (ADDITIONAL-TERMS in this folder): it is not the official version and it is not made or endorsed by khorne-hub. Checklist: README.md.
+--- a/native/include/mh4n/fixup_work.h
++++ b/native/include/mh4n/fixup_work.h
+@@ -191,6 +191,15 @@ inline u32 AblatedGroups(Ablate mode, bool flip_pass, u32 groups) {
+     return groups;
+ }
+ 
++// (S7-07, 0120) Whether the probe walks each lit draw's index list to count the vertices its triangles use (UsedVertices): only with MH4N_FIXUP_IDENT=1
++// (which needs them) or MH4N_FIXUP_USED=1. E177 had the walk (~137 thousand indices a frame in a village) on the renderer's thread whenever
++// MH4N_GPU_WORK was on, and the village's CPU was what limited it: the probe must not cost what it measures. Without the walk the line's vertices-used
++// figure covers no job (used_known_jobs 0), the rest of it is as before.
++inline bool CountsUsedVertices(const char* ident, const char* used) {
++    const auto one = [](const char* v) { return v != nullptr && v[0] == '1' && v[1] == '\0'; };
++    return one(ident) || one(used);
++}
++
+ // A 64-bit hash of bytes (for the identities: not a security hash; 8 bytes at a time, the length and the seed mixed in)
+ inline u64 HashBytes(const void* data, size_t size, u64 seed) {
+     constexpr u64 kMul = 0x9E3779B97F4A7C15ull;
+--- a/native/src/gpu/native/native_gpu.cpp
++++ b/native/src/gpu/native/native_gpu.cpp
+@@ -9048,6 +9048,11 @@ private:
+         }();
+         return on;
+     }
++    // (S7-07, 0120) the vertices the triangles use are counted (the index walk) only with MH4N_FIXUP_IDENT=1 or MH4N_FIXUP_USED=1
++    static bool FixupUsed() {
++        static const bool on = fixup_work::CountsUsedVertices(std::getenv("MH4N_FIXUP_IDENT"), std::getenv("MH4N_FIXUP_USED"));
++        return on;
++    }
+     // (S7-07, 0117) MH4N_FLIP_PER_TRIANGLE=1: the flip pass runs one invocation a triangle (FlipPassGlsl(true)); the same indices, a third of the
+     // invocations.
+     // (S7-07, 0118) MH4N_FIXUP_ABLATE=q|f|qf|all: a measurement that leaves work out of the passes (fixup_work.h: THE IMAGE IS WRONG).
+@@ -9078,7 +9083,9 @@ private:
+             job.used_vertices = fixup_work::UsedVertices(d.count, topology, at, pull_low_, pull_job_.vertices, fixup_scratch_);
+             job.used_counted = true;
+         };
+-        if (d.indices_deferred) {
++        if (!FixupUsed()) {
++            // (S7-07, 0120) the walk of the draw's indices is not made: MH4N_GPU_WORK alone leaves the renderer's thread as it was
++        } else if (d.indices_deferred) {
+             count([&](u32 n) -> s64 { return s64{d.list[n]} + base; });
+         } else if (d.index_type == vertex::IndexType::None) {
+             count([](u32 n) -> s64 { return n; });
+--- a/native/tests/fixup_work_test.cpp
++++ b/native/tests/fixup_work_test.cpp
+@@ -362,3 +362,13 @@ TEST_CASE("fixup_work: the ablation switch names what a measurement run leaves o
+     CHECK(fw::AblatedGroups(fw::Ablate::All, true, 40) == 0);
+     CHECK(fw::AblatedGroups(fw::Ablate::Quaternion, false, 0) == 0);  // never more than the pass had
+ }
++
++TEST_CASE("fixup_work: the probe walks a draw's indices to count the vertices its triangles use only when asked (MH4N_FIXUP_IDENT=1 or MH4N_FIXUP_USED=1)") {
++    CHECK_FALSE(fw::CountsUsedVertices(nullptr, nullptr));  // MH4N_GPU_WORK alone costs the renderer no walk of the indices
++    CHECK_FALSE(fw::CountsUsedVertices("0", "0"));
++    CHECK_FALSE(fw::CountsUsedVertices("", ""));
++    CHECK_FALSE(fw::CountsUsedVertices("yes", "2"));
++    CHECK(fw::CountsUsedVertices("1", nullptr));  // the identities need them anyway
++    CHECK(fw::CountsUsedVertices(nullptr, "1"));
++    CHECK(fw::CountsUsedVertices("1", "1"));
++}

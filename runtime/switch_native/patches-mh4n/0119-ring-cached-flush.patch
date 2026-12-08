@@ -1,0 +1,2053 @@
+S7-07 / 0119 (new in this folder; applies after 0118): the renderer's rings in GPU-cached memory by default on Horizon, safely: the writes flushed once at each submission, the GPU's output kept off the CPU's cache lines, and a checker. Block 7 of S7-07.
+What. (1) include: gpu/backend/core/ring_flush.h (ours, pure): RingPolicy (MH4N_RING_MEMORY=device|host, host by default on Horizon, device elsewhere; MH4N_RING_FLUSH=each|submit; MH4N_RING_ISOLATE=0|1; MH4N_RING_FLUSH_CHECK=1; MH4N_FLUSH_SKIP=0 is now part of it), RangeSet (the ranges a recorder wrote), LayoutPull (a pull draw's block with the quaternions and the indices on a granule of their own) and RingCheck (the checker's accounting). (2) buffers.cpp: the ring's memory by the policy (E177: with the rings in the host's cached memory the fix-up compute went from 13.1 to 1.4 ms a frame on the console); Buffer::Flush on a ring's buffer is noted and the recorder's writes are flushed ONCE, over the ranges it wrote (closer than 512 bytes joined, each out to the allocator's atom: the vertex ring's reuse room too), by a pre-submit hook of the recorder (core/submit.cpp, also when it is dropped); Ring::Commit takes the GPU's regions of the allocation (they are not flushed: the CPU did not write them; a part the CPU filled first, the 0118 prefill, is); Ring::GpuRegionAlign; Ring::CheckCounts; RingFlushStats (per ring: writes noted, flush calls, bytes). One line at the first ring says the memory, why, the flush mode, the isolation and the checker. (3) native_gpu.cpp: a pull draw's allocation starts on the granule and its quaternions and indices start and end on it (ring_flush.h: max(the device's nonCoherentAtomSize, 128, a GPU L2 line: an assumption of this code), a power of two; none, as before, when the memory is coherent); counters ringflush_<ring>_notes|calls|kb per frame (MH4N_GPU_COUNTERS). (4) device.cpp/rhi.h: Capabilities::non_coherent_atom_size.
+Why. E177: the rings were in the coherent memory type, which NXVK maps uncached for the GPU; with MH4N_RING_MEMORY=host the village went from 24.5 to 29.5 fps and the field from 24.4 to 28.4. Two costs of that were open: ~807 flush calls a game frame (one per write), and the CPU's write-back of a cache line that holds bytes of both the CPU and the GPU (the quaternion and flip passes write into the vertex ring, allocations were 16-byte aligned and the CPU writes back 64-byte lines): the CPU's copy of a line is older than what the GPU wrote, and its write-back puts the old bytes back.
+Hazards (why each is safe). Ring wrap: the allocator reuses space only after the GPU has passed the submission that used it; what the CPU then writes there shares no line with a live GPU region (they start and end on the granule). VcReset: the recording is submitted (its writes flushed) and the GPU waited for before the room is reused. A write to a ring while an earlier submission runs: the allocations are other bytes, on other lines than any live GPU region; the reuse room's entries are CPU-written, and cleaning a line that holds old entries (already in memory) puts the same bytes back. Kickoffs and vkQueueSubmit: NVK's flush is `dc cvac` (clean) plus a DSB over the range before the call returns; the driver then emits one L2 flush and invalidate before each kickoff's commands (emit_cache_acquire), so the GPU reads what the CPU cleaned. The presenter's submissions: its ring (compositor vertices) is flushed by its recorder's hook the same way. A recorder dropped without a submission flushes what it noted (the room's data outlives it). Nothing reads a ring on the CPU. NOT proven by the PC: lavapipe's memory is coherent.
+How to turn off. MH4N_RING_MEMORY=device (the rings in the upload heap, as before E177); MH4N_RING_FLUSH=each (a flush at each write, as before); MH4N_RING_ISOLATE=0 (the old layout). The checker is off unless MH4N_RING_FLUSH_CHECK=1.
+Verified (PC). Tests first, against stubs: ring_flush_test (new) 0 of 23 cases passed at first, 74 of 110 assertions failed; each later addition red before green; 33 of 33 (612686 assertions). The commit's bookkeeping (NoteCommit: what a commit adds to the recorder's notes and holes, straight into the two sets with no temporary one; RangeSet::Minus in one pass; Add at the end cheap; the sets keep their room between recordings) was written after a review of the renderer's thread cost: it is tested against the old temporary-set computation on 4000 synthetic commits, against a byte mask, and for zero allocations with no region or one (3 cases failed against stubs). gpu_backend_core_test: 9 new cases, 7 failed (19 assertions) against the stubs; 66 of 66 (2203; 1 skipped, as before). G2 at 3x on lavapipe with MH4N_RING_MEMORY=host MH4N_FLUSH_SKIP=0 MH4N_RING_ISOLATE=1 (the console's path, forced: lavapipe's memory is coherent): flush calls a game frame in the village (~500 draws a frame) MH4N_RING_FLUSH=each against the default: 623 -> 120 (vertices 218 -> 110, vertex-stage uniforms 251 -> 4, fragment uniforms 133 -> 2, Lf tables 20 -> 2); MB flushed a game frame 2.45 -> 1.08. The checker (MH4N_RING_FLUSH_CHECK=1) on that run, final build: no finding in any submission of any ring (2765 of the vertex ring, 5119 of the vertex-stage uniforms, 2765 of the fragment uniforms, 2482 of the compositor's): 0 bytes committed with no flush, 0 written with no commit or note, 0 on a shared line. It found three things on the way, all in itself: the ring's first bytes (memory the allocator does not clear), two GPU regions that touch (a RangeSet joined them), and a GPU region the ring was reused over before the checker saw its output. Standing gates in the README's row: G1 (E92), and 3x with the menu closed 52 of 52 against p1 by default and with the console's path forced.
+NOT verified: the console (the memory's behaviour, the cost of the flushes, the image).
+Section 7: src/gpu/backend/core/{buffers.cpp,impl.h,recorder.cpp,submit.cpp,device.cpp}, src/gpu/backend/rhi.h, src/gpu/native/native_gpu.cpp and tests/gpu_backend_core_test.cpp are 4u-native's (khorne-hub): this patch changes them (GPL-3.0-or-later with the additional terms of section 7, as the rest of those files); ring_flush.h and tests/ring_flush_test.cpp are ours. The tree built from this folder is a MODIFIED version of khorne-hub's material, under GPL-3.0-or-later with the additional terms of section 7 (ADDITIONAL-TERMS in this folder): it is not the official version and it is not made or endorsed by khorne-hub. Checklist: README.md.
+--- a/native/src/gpu/backend/core/buffers.cpp
++++ b/native/src/gpu/backend/core/buffers.cpp
+@@ -165,32 +165,35 @@ u32 Buffer::MemoryType() const {
+     return impl_->memory_type;
+ }
+ 
+-// MH4N_FLUSH_SKIP=0 (a measurement aid): the flush of coherent memory is asked of the allocator as before (which then returns at once)
+-static bool FlushSkipOn() {
+-    static const bool on = [] {
+-        const char* v = std::getenv("MH4N_FLUSH_SKIP");
+-        const bool on = v == nullptr || !(v[0] == '0' && v[1] == '\0');
+-        if (!on) {
+-            MH4N_LOG(Info, "RHI", "rhi: MH4N_FLUSH_SKIP=0 (diagnostic): the flush of host-coherent memory is asked of the allocator at every commit");
+-        }
+-        return on;
+-    }();
+-    return on;
+-}
+-
++// (S7-07, 0119) MH4N_FLUSH_SKIP=0 (a measurement aid) is the policy's flush_skip: the flush of coherent memory is asked of the allocator as before
++// (which then returns at once)
+ void Buffer::Flush(u64 offset, u64 size) const {
+-    if (impl_->coherent && FlushSkipOn()) {
++    const core::RingPolicy& policy = impl_->backend->ring_policy;
++    if (impl_->coherent && policy.flush_skip) {
+         // (S7-07, 0105) host-coherent memory: the host's writes are visible to the GPU without a flush (the allocator would return at once);
+         // not a driver scope: the breakdown's map group counts the calls that are made
+         cpu_breakdown::NoteCmd(cpu_breakdown::Cmd::Flush, false);
+         return;
+     }
++    if (impl_->deferred_flush && impl_->deferred_flush(offset, size)) {
++        return;  // (S7-07, 0119) a ring's buffer: noted, and flushed with the recorder's other writes when it is submitted
++    }
++    FlushNow(offset, size);
++}
++
++void Buffer::FlushNow(u64 offset, u64 size) const {
+     MH4N_DRIVER(Map);
+     cpu_breakdown::NoteCmd(cpu_breakdown::Cmd::Flush, true);
+     if (impl_->mapped != nullptr && offset < impl_->desc.size) {
+         Backend::Impl& backend = *impl_->backend;
+-        vmaFlushAllocation(backend.device->allocator, impl_->vulkan()->allocation, offset,
+-                           std::min(size, impl_->desc.size - offset));
++        const u64 length = std::min(size, impl_->desc.size - offset);
++        if (impl_->flush_stat != nullptr) {  // (S7-07, 0119) what the allocator is asked: the range rounded out to its atom
++            const u64 atom = std::max<u64>(backend.caps.non_coherent_atom_size, 1);
++            impl_->flush_stat->calls.fetch_add(1, std::memory_order_relaxed);
++            impl_->flush_stat->bytes.fetch_add(std::min((offset + length + atom - 1) / atom * atom, impl_->desc.size) - offset / atom * atom,
++                                               std::memory_order_relaxed);
++        }
++        vmaFlushAllocation(backend.device->allocator, impl_->vulkan()->allocation, offset, length);
+     }
+ }
+ 
+@@ -258,13 +261,50 @@ Result<std::shared_ptr<Buffer>> Backend::CreateBuffer(const BufferDesc& desc) {
+ 
+ namespace {
+ 
++// The ranges of a ring noted for one recorder, closer than this are flushed in one call (a call costs more than cleaning the bytes between)
++constexpr u64 kFlushBridge = 512;
++// The checker says this many of its findings one by one, then only counts (and a summary every kCheckSummaryEvery submissions)
++constexpr u64 kCheckLines = 40;
++constexpr u64 kCheckSummaryEvery = 2000;
++
++// What one recorder has done to a ring since it began.
++struct Pending {
++    Recorder::Impl* recorder = nullptr;
++    std::vector<u64> ids;      // the spans it committed (stamped when it is submitted)
++    core::RangeSet notes;      // (S7-07, 0119) the CPU's writes not flushed yet: flushed, once, when the recorder is submitted
++    core::RangeSet holes;      // ... and the GPU's regions in what it committed, which the flush does not bridge over
++};
++
++// The slots of RingFlushStats, by the ring's name (the same name, the same slot: every backend of the process adds up)
++struct FlushSlots {
++    std::mutex mutex;
++    std::vector<std::unique_ptr<RingFlushSlot>> slots;
++};
++FlushSlots& AllFlushSlots() {
++    static FlushSlots all;
++    return all;
++}
++RingFlushSlot* FlushSlotFor(const std::string& name) {
++    FlushSlots& all = AllFlushSlots();
++    std::lock_guard lock(all.mutex);
++    for (const auto& s : all.slots) {
++        if (s->name == name) {
++            return s.get();
++        }
++    }
++    all.slots.push_back(std::make_unique<RingFlushSlot>());
++    all.slots.back()->name = name;
++    return all.slots.back().get();
++}
++
+ struct RingState {
+     std::shared_ptr<Backend::Impl> backend;
+     std::shared_ptr<Buffer> buffer;
+     std::mutex mutex;
+     core::RingAllocator allocator;
+-    // The spans each open recorder committed: one hook per recorder stamps them all when it is submitted.
+-    std::vector<std::pair<Recorder::Impl*, std::vector<u64>>> pending;
++    // The spans each open recorder committed and the writes it has to flush: one hook per recorder stamps the spans when it is submitted.
++    std::vector<Pending> pending;
++    std::vector<Pending> spare;  // entries of recorders that were submitted, kept with their room for the next recording's
+     // (Commit's fast path: the recorder the last commit went to and its entry's index in `pending`; a draw commits two
+     // or three times, always to the same recorder until it is submitted)
+     Recorder::Impl* last_recorder = nullptr;
+@@ -273,12 +313,170 @@ struct RingState {
+     // a timeline semaphore's value or the pending fences' status) only when the ring has no room with it. An older
+     // value retires fewer spans, never too many.
+     TimelineValue completed_seen = 0;
++    // (S7-07, 0119) The CPU's writes are flushed at the recorder's submission (the policy's coalesce, and the memory is one the flush is made on)
++    bool defer = false;
++    // (S7-07, 0119) The granule the GPU's regions are kept on (0: none) and the allocator's atom
++    u64 gpu_align = 0;
++    u64 atom = 1;
++    std::string name;
++    RingFlushSlot* slot = nullptr;
++    // (S7-07, 0119) MH4N_RING_FLUSH_CHECK=1: the accounting of what was committed, flushed and changed (under `mutex`)
++    std::unique_ptr<core::RingCheck> check;
++    u64 check_lines = 0;
+     RingState(std::shared_ptr<Backend::Impl> b, std::shared_ptr<Buffer> buf, u64 size)
+         : backend(std::move(b)), buffer(std::move(buf)), allocator(size) {}
++    ~RingState() {
++        if (check != nullptr && check->submits() != 0) {
++            MH4N_LOG(Info, "RHI", "ring flush check: ring \"{}\" at its end: {} submissions, {} bytes committed with no flush, {} bytes written with no commit, {} bytes on shared lines",
++                     name, check->submits(), check->not_flushed_bytes(), check->not_committed_bytes(), check->shared_bytes());
++        }
++    }
+ };
+ 
++// The entry of `recorder` (made when it has none: `created` then, and the caller installs the hooks). `state.mutex` is held.
++Pending& PendingFor(RingState& state, Recorder::Impl* recorder, bool& created) {
++    if (state.last_recorder == recorder && state.last_index < state.pending.size() && state.pending[state.last_index].recorder == recorder) {
++        return state.pending[state.last_index];
++    }
++    auto it = std::find_if(state.pending.begin(), state.pending.end(), [&](const Pending& p) { return p.recorder == recorder; });
++    if (it == state.pending.end()) {
++        Pending p;
++        if (!state.spare.empty()) {
++            p = std::move(state.spare.back());
++            state.spare.pop_back();
++        } else {
++            p.ids.reserve(256);  // (a recording's commits: no reallocation draw after draw)
++            p.notes.Reserve(256);
++            p.holes.Reserve(256);
++        }
++        p.recorder = recorder;
++        state.pending.push_back(std::move(p));
++        it = std::prev(state.pending.end());
++        created = true;
++    }
++    state.last_recorder = recorder;
++    state.last_index = static_cast<std::size_t>(it - state.pending.begin());
++    return *it;
++}
++
++void FlushAtSubmit(RingState& state, Recorder::Impl* recorder) {
++    // (the entry's sets are swapped with this thread's, which keep their room: the entry gets the empty ones with room)
++    thread_local core::RangeSet notes, holes;
++    notes.Clear();
++    holes.Clear();
++    {
++        std::lock_guard lock(state.mutex);
++        const auto it = std::find_if(state.pending.begin(), state.pending.end(), [&](const Pending& p) { return p.recorder == recorder; });
++        if (it != state.pending.end()) {
++            notes.Swap(it->notes);
++            holes.Swap(it->holes);
++        }
++    }
++    // the ranges: close ones joined, the GPU's regions left out of the join, each out to the allocator's atom (it rounds them so; the GPU's
++    // regions start and end on granules, so the rounding does not reach them)
++    const core::RangeSet ranges = notes.Bridged(kFlushBridge).Minus(holes).Rounded(state.atom, state.buffer->Size());
++    for (const core::Range& r : ranges.ranges()) {
++        state.buffer->FlushNow(r.begin, r.end - r.begin);
++    }
++    if (state.check != nullptr) {
++        std::lock_guard lock(state.mutex);
++        for (const core::Range& r : ranges.ranges()) {
++            state.check->Flushed(r.begin, r.end);
++        }
++        const core::RingCheck::Verdict v = state.check->AtSubmit(state.buffer->Mapped().data());
++        // (the first few ranges of a finding, as [begin, end))
++        const auto some = [](const core::RangeSet& r) {
++            std::string out;
++            for (std::size_t i = 0; i < r.ranges().size() && i < 4; ++i) {
++                out += fmt::format("{}[{}, {})", out.empty() ? "" : " ", r.ranges()[i].begin, r.ranges()[i].end);
++            }
++            return out.empty() ? std::string("none") : out;
++        };
++        if ((!v.not_flushed.empty() || !v.not_committed.empty() || !v.shared.empty()) && state.check_lines++ < kCheckLines) {
++            MH4N_LOG(Error, "RHI",
++                     "ring flush check: ring \"{}\", submission {}: {} bytes committed with no flush {}, {} bytes written with no commit {}, {} bytes on cache lines the CPU and the GPU share {}; flushed {}",
++                     state.name, state.check->submits(), v.not_flushed.Bytes(), some(v.not_flushed), v.not_committed.Bytes(), some(v.not_committed), v.shared.Bytes(),
++                     some(v.shared), some(ranges));
++        }
++        if (state.check->submits() % kCheckSummaryEvery == 0) {
++            MH4N_LOG(Info, "RHI", "ring flush check: ring \"{}\": {} submissions, {} bytes committed with no flush, {} bytes written with no commit, {} bytes on shared lines",
++                     state.name, state.check->submits(), state.check->not_flushed_bytes(), state.check->not_committed_bytes(),
++                     state.check->shared_bytes());
++        }
++    }
++}
++
++// The hooks of a recorder's first use of the ring: its spans are stamped with its submission's value, and (a ring that flushes at the submission)
++// what it wrote is flushed just before it.
++void InstallHooks(const std::shared_ptr<RingState>& state, Recorder::Impl* recorder) {
++    recorder->on_submit.push_back([weak = std::weak_ptr<RingState>(state), recorder](TimelineValue value) {
++        if (std::shared_ptr<RingState> state = weak.lock()) {
++            std::lock_guard lock(state->mutex);
++            const auto it = std::find_if(state->pending.begin(), state->pending.end(),
++                                         [&](const Pending& p) { return p.recorder == recorder; });
++            if (it != state->pending.end()) {
++                for (const u64 span : it->ids) {
++                    state->allocator.Stamp(span, value);
++                }
++                Pending done = std::move(*it);
++                state->pending.erase(it);
++                done.recorder = nullptr;
++                done.ids.clear();
++                done.notes.Clear();
++                done.holes.Clear();
++                if (state->spare.size() < 4) {
++                    state->spare.push_back(std::move(done));
++                }
++                state->last_recorder = nullptr;  // (the indices behind it moved)
++            }
++        }
++    });
++    if (state->defer) {
++        recorder->pre_submit.push_back([weak = std::weak_ptr<RingState>(state), recorder] {
++            if (std::shared_ptr<RingState> state = weak.lock()) {
++                FlushAtSubmit(*state, recorder);
++            }
++        });
++    }
++}
++
++// Buffer::Flush on a ring's buffer: the range is noted for the thread's open recorder. False when the thread has none (flushed at once then).
++bool NoteWrite(const std::shared_ptr<RingState>& state, u64 offset, u64 size) {
++    const ThreadState* thread_state = ThisThreadState(*state->backend);
++    Recorder::Impl* recorder = thread_state != nullptr ? thread_state->open : nullptr;
++    if (recorder == nullptr || offset >= state->buffer->Size()) {
++        return false;
++    }
++    const u64 end = std::min(offset + size, state->buffer->Size());
++    bool hook = false;
++    {
++        std::lock_guard lock(state->mutex);
++        Pending& p = PendingFor(*state, recorder, hook);
++        p.notes.Add(offset, end);
++        if (state->check != nullptr) {
++            state->check->Committed(offset, end);
++        }
++    }
++    if (hook) {
++        InstallHooks(state, recorder);
++    }
++    state->slot->notes.fetch_add(1, std::memory_order_relaxed);
++    return true;
++}
++
+ } // namespace
+ 
++std::vector<RingFlushStat> RingFlushStats() {
++    FlushSlots& all = AllFlushSlots();
++    std::lock_guard lock(all.mutex);
++    std::vector<RingFlushStat> out;
++    for (const auto& s : all.slots) {
++        out.push_back(RingFlushStat{s->name, s->notes.load(std::memory_order_relaxed), s->calls.load(std::memory_order_relaxed),
++                                    s->bytes.load(std::memory_order_relaxed)});
++    }
++    return out;
++}
++
+ struct Ring::Impl {
+     std::shared_ptr<RingState> state;
+     u64 last_size = 0;   // the last Map's size
+@@ -294,6 +492,22 @@ const std::shared_ptr<Buffer>& Ring::GetBuffer() const {
+ u64 Ring::Size() const {
+     return impl_->state->allocator.capacity();
+ }
++u64 Ring::GpuRegionAlign() const {
++    return impl_->state->gpu_align;
++}
++RingCheckCounts Ring::CheckCounts() const {
++    RingState& state = *impl_->state;
++    std::lock_guard lock(state.mutex);
++    RingCheckCounts c;
++    if (state.check != nullptr) {
++        c.on = true;
++        c.submits = state.check->submits();
++        c.not_flushed = state.check->not_flushed_bytes();
++        c.not_committed = state.check->not_committed_bytes();
++        c.shared = state.check->shared_bytes();
++    }
++    return c;
++}
+ 
+ Result<RingAllocation> Ring::Map(u64 size, u64 alignment) {
+     MH4N_DRIVER(Map);
+@@ -334,7 +548,7 @@ Result<RingAllocation> Ring::Map(u64 size, u64 alignment) {
+     }
+ }
+ 
+-Result<void> Ring::Commit(u64 size) {
++Result<void> Ring::Commit(u64 size, std::span<const RingRegion> gpu_regions) {
+     RingState& state = *impl_->state;
+     if (size > impl_->last_size) {
+         return Error{fmt::format("Ring::Commit: {} bytes, but the last Map reserved {}", size, impl_->last_size)};
+@@ -344,74 +558,61 @@ Result<void> Ring::Commit(u64 size) {
+     if (recorder == nullptr) {
+         return Error{"Ring::Commit: the calling thread has no open recorder to attach the space to"};
+     }
++    const u64 base = impl_->last_offset;
+     u64 id = 0;
+     bool hook = false;
+     {
+         std::lock_guard lock(state.mutex);
+         id = state.allocator.Commit(size);
+         if (id != 0) {
+-            if (state.last_recorder == recorder && state.last_index < state.pending.size() &&
+-                state.pending[state.last_index].first == recorder) {
+-                state.pending[state.last_index].second.push_back(id);
+-            } else {
+-                auto it = std::find_if(state.pending.begin(), state.pending.end(),
+-                                       [&](const auto& p) { return p.first == recorder; });
+-                if (it == state.pending.end()) {
+-                    std::vector<u64> ids;
+-                    ids.reserve(256);  // (a recording's commits: no reallocation draw after draw)
+-                    state.pending.emplace_back(recorder, std::move(ids));
+-                    it = std::prev(state.pending.end());
+-                    hook = true;
++            Pending& p = PendingFor(state, recorder, hook);
++            p.ids.push_back(id);
++            if (state.defer) {
++                // (S7-07, 0119) what the CPU wrote is the allocation without the GPU's regions (and the part of them the CPU filled first): added straight
++                // to the recorder's sets, as every commit of the renderer's thread comes here (ring_flush.h NoteCommit)
++                core::NoteCommit(p.notes, p.holes, base, size, gpu_regions.data(), gpu_regions.size(), state.gpu_align != 0);
++                if (state.check != nullptr) {
++                    state.check->Committed(base, base + size);
++                    for (const RingRegion& r : gpu_regions) {
++                        if (state.gpu_align != 0 && r.size != 0 && r.offset + r.size <= size) {
++                            state.check->GpuRegion(base + r.offset, base + r.offset + r.size);
++                        }
++                    }
+                 }
+-                it->second.push_back(id);
+-                state.last_recorder = recorder;
+-                state.last_index = static_cast<std::size_t>(it - state.pending.begin());
+             }
+         }
+     }
+     if (id == 0) {
+         return Result<void>{};
+     }
+-    state.buffer->Flush(impl_->last_offset, size); // a no-op on coherent memory
++    if (state.defer) {
++        state.slot->notes.fetch_add(1, std::memory_order_relaxed);
++    } else {
++        state.buffer->Flush(base, size); // a no-op on coherent memory (the policy's flush_skip), else made now (MH4N_RING_FLUSH=each)
++    }
+     if (hook) {
+-        recorder->on_submit.push_back([weak = std::weak_ptr<RingState>(impl_->state), recorder](TimelineValue value) {
+-            if (std::shared_ptr<RingState> state = weak.lock()) {
+-                std::lock_guard lock(state->mutex);
+-                const auto it = std::find_if(state->pending.begin(), state->pending.end(),
+-                                             [&](const auto& p) { return p.first == recorder; });
+-                if (it != state->pending.end()) {
+-                    for (const u64 span : it->second) {
+-                        state->allocator.Stamp(span, value);
+-                    }
+-                    state->pending.erase(it);
+-                    state->last_recorder = nullptr;  // (the indices behind it moved)
+-                }
+-            }
+-        });
++        InstallHooks(impl_->state, recorder);
+     }
+     return Result<void>{};
+ }
+ 
+-// Where a ring that the GPU reads from (vertices, uniforms, tables: not a copy's source) lives. MH4N_RING_MEMORY=host:
+-// the host's cached memory, read by the GPU across the bus at its draws; else (device, the default) the memory the
+-// driver offers for uploads, which on a discrete card with a resizable BAR is the card's own: the renderer's writes of a
+-// draw's vertices and uniforms there go across the bus as they are made.
+-static bool RingInHostMemory(BufferUsage usage) {
+-    static const bool host = [] {
+-        const char* v = std::getenv("MH4N_RING_MEMORY");
+-        return v != nullptr && std::string_view(v) == "host";
+-    }();
+-    return host && !HasUsage(usage, BufferUsage::Transfer);
++// Where a ring that the GPU reads from (vertices, uniforms, tables: not a copy's source) lives: the policy's host_memory (MH4N_RING_MEMORY,
++// ring_flush.h; the host's cached memory by default on Horizon). Host memory: the GPU reads it through its caches, and what the CPU wrote is
++// flushed to it (a Transfer ring is the staging ring's: always coherent upload memory). Device: the memory the driver offers for uploads, which on
++// the Tegra the driver maps uncached for the GPU and on a discrete card with a resizable BAR is the card's own.
++static bool RingInHostMemory(const core::RingPolicy& policy, BufferUsage usage) {
++    return policy.host_memory && !HasUsage(usage, BufferUsage::Transfer);
+ }
+ 
+ Result<std::unique_ptr<Ring>> Backend::CreateRing(u64 size, BufferUsage usage, std::string name, u64 tail_bytes) {
+     MH4N_DRIVER(Alloc);
++    const core::RingPolicy& policy = impl_->ring_policy;
+     BufferDesc desc;
+     desc.size = size + tail_bytes;
+     desc.heap = Heap::Upload;
+     desc.usage = usage;
+     desc.name = std::move(name);
+-    t_ring_in_host_memory = RingInHostMemory(usage);
++    t_ring_in_host_memory = RingInHostMemory(policy, usage);
+     Result<std::shared_ptr<Buffer>> buffer = CreateBuffer(desc);
+     t_ring_in_host_memory = false;
+     if (!buffer.ok()) {
+@@ -419,6 +620,34 @@ Result<std::unique_ptr<Ring>> Backend::CreateRing(u64 size, BufferUsage usage, s
+     }
+     auto impl = std::make_unique<Ring::Impl>();
+     impl->state = std::make_shared<RingState>(impl_, *buffer, size);
++    RingState& state = *impl->state;
++    const bool coherent = (*buffer)->Coherent();
++    state.name = desc.name;
++    state.atom = std::max<u64>(impl_->caps.non_coherent_atom_size, 1);
++    state.slot = FlushSlotFor(desc.name);
++    (*buffer)->impl().flush_stat = state.slot;
++    // the CPU's writes are flushed at the submission unless the memory needs no flush (and MH4N_FLUSH_SKIP=0 does not ask for one) or MH4N_RING_FLUSH=each
++    state.defer = policy.coalesce && !(coherent && policy.flush_skip);
++    // the GPU's regions apart from the CPU's lines: when the memory is not coherent (there the CPU's cache holds lines of it), or when asked
++    if (policy.isolate == core::Isolate::On || (policy.isolate == core::Isolate::Auto && !coherent)) {
++        state.gpu_align = core::GpuRegionAlign(state.atom);
++    }
++    if (state.defer) {
++        (*buffer)->impl().deferred_flush = [weak = std::weak_ptr<RingState>(impl->state)](u64 offset, u64 flush_size) {
++            if (std::shared_ptr<RingState> s = weak.lock()) {
++                return NoteWrite(s, offset, flush_size);
++            }
++            return false;
++        };
++        if (policy.check) {
++            state.check = std::make_unique<core::RingCheck>(desc.size, state.atom, state.gpu_align, (*buffer)->Mapped().data());
++        }
++    }
++    if (!impl_->ring_policy_said.exchange(true)) {
++        MH4N_LOG(Info, "RHI", "{}; the first ring (\"{}\") is in memory type {}{}{}{}{}, atom {} bytes", core::RingPolicyLine(policy), desc.name,
++                 (*buffer)->MemoryType(), ((*buffer)->MemoryFlags() & 1u) != 0 ? " device-local" : "", ((*buffer)->MemoryFlags() & 2u) != 0 ? " host-visible" : "",
++                 ((*buffer)->MemoryFlags() & 4u) != 0 ? " host-coherent" : "", ((*buffer)->MemoryFlags() & 8u) != 0 ? " host-cached" : "", state.atom);
++    }
+     return std::make_unique<Ring>(std::move(impl));
+ }
+ 
+--- a/native/src/gpu/backend/core/device.cpp
++++ b/native/src/gpu/backend/core/device.cpp
+@@ -87,6 +87,7 @@ Probe ProbePhysicalDevice(VkPhysicalDevice device, u32 index, VkSurfaceKHR surfa
+     }
+     caps.uniform_buffer_offset_alignment = static_cast<u32>(props.limits.minUniformBufferOffsetAlignment);
+     caps.storage_buffer_offset_alignment = static_cast<u32>(props.limits.minStorageBufferOffsetAlignment);
++    caps.non_coherent_atom_size = static_cast<u32>(std::max<VkDeviceSize>(props.limits.nonCoherentAtomSize, 1));
+     caps.max_uniform_buffer_range = props.limits.maxUniformBufferRange;
+     caps.max_storage_buffer_range = props.limits.maxStorageBufferRange;
+     caps.geometry_shader = probe.features.geometryShader != VK_FALSE;
+--- a/native/src/gpu/backend/core/impl.h
++++ b/native/src/gpu/backend/core/impl.h
+@@ -15,6 +15,7 @@
+ #include <vector>
+ 
+ #include "gpu/backend/core/policy.h"
++#include "gpu/backend/core/ring_flush.h"
+ #include "gpu/backend/rhi.h"
+ #include "gpu/backend/vulkan_access.h"
+ #include "mh4n/cpu_breakdown.h"
+@@ -94,6 +95,11 @@ struct Backend::Impl : std::enable_shared_from_this<Backend::Impl> {
+ 
+     std::atomic<bool> work_on{false};  // (S7-07, 0115) Backend::SetWorkTimes
+ 
++    // (S7-07, 0119) Where the rings live and how their writes are flushed: from the environment when the backend is made (a test may change it
++    // before it makes a ring), and said once, with the first ring.
++    core::RingPolicy ring_policy = core::RingPolicyFromEnvironment();
++    std::atomic<bool> ring_policy_said{false};
++
+     std::shared_ptr<Instance> instance;
+     Capabilities caps;
+     std::vector<std::string> enabled_extensions;
+@@ -215,6 +221,8 @@ struct Recorder::Impl {
+     // Called with the submission's value when the recorder is submitted, or with 0 when it is dropped.
+     // Rings and binding arenas stamp the space and the sets they gave this recorder with it.
+     std::vector<std::function<void(TimelineValue)>> on_submit;
++    // (S7-07, 0119) Called just before the recorder's lists go to the queue (and when it is dropped): the rings flush there what the recorder wrote.
++    std::vector<std::function<void()>> pre_submit;
+ 
+     // The other modules' per-recorder state, in the pattern of Backend::Impl's slots: a pointer to a type the
+     // owner defines (targets/: the open pass, its attachments, the feedback copies of the recorder; state/:
+@@ -299,6 +307,12 @@ struct Recorder::Impl {
+ 
+ // ---- Resources -----------------------------------------------------------------------------------
+ 
++// (S7-07, 0119) A ring's flush counts (RingFlushStats), by the ring's name
++struct RingFlushSlot {
++    std::string name;
++    std::atomic<u64> notes{0}, calls{0}, bytes{0};
++};
++
+ struct Buffer::Impl {
+     ~Impl();
+     std::shared_ptr<Backend::Impl> backend;
+@@ -308,6 +322,10 @@ struct Buffer::Impl {
+     bool coherent = false; // (S7-07, 0105) the memory is host-coherent: Flush has nothing to do
+     u32 memory_flags = 0;  // (S7-07, 0116) the memory's VkMemoryPropertyFlags and its type's index (Buffer::MemoryFlags, MemoryType)
+     u32 memory_type = 0;
++    // (S7-07, 0119) A ring's buffer: Flush hands the range to the ring (which returns true when it noted it for the submission), and FlushNow counts
++    // its calls in the ring's slot of RingFlushStats.
++    std::function<bool(u64, u64)> deferred_flush;
++    RingFlushSlot* flush_stat = nullptr;
+ 
+     ::plume::VulkanBuffer* vulkan() const { return static_cast<::plume::VulkanBuffer*>(buffer.get()); }
+ };
+--- a/native/src/gpu/backend/core/recorder.cpp
++++ b/native/src/gpu/backend/core/recorder.cpp
+@@ -144,7 +144,12 @@ Recorder::Impl::~Impl() {
+     if (backend == nullptr) {
+         return;
+     }
+-    // Dropped without a submission: the space and the sets it held are free at once.
++    // Dropped without a submission: what it wrote into the rings is flushed all the same (the reuse room's data outlives the recording that wrote
++    // it), the space and the sets it held are free at once.
++    for (auto& flush : pre_submit) {
++        flush();
++    }
++    pre_submit.clear();
+     for (auto& hook : on_submit) {
+         hook(0);
+     }
+--- /dev/null
++++ b/native/src/gpu/backend/core/ring_flush.h
+@@ -0,0 +1,448 @@
++// The renderer's rings in GPU-cached memory (MH4 Genesis S7-07, 0119): the decisions and the bookkeeping that need no device, so that the PC
++// can test them (tests/ring_flush_test.cpp). The device's part is in buffers.cpp (the rings), submit.cpp (the flush before a submission) and
++// native_gpu.cpp (the vertex ring's layout).
++//
++//   - RingPolicy: where the rings live (MH4N_RING_MEMORY: `host` is the host's cached memory, which the Tegra's GPU reads through its caches; `device`
++//     is the memory the driver offers for uploads, which NVK maps uncached for the GPU), when the CPU's writes are flushed (MH4N_RING_FLUSH: at the
++//     submission, or `each` write as before), the isolation of the GPU's output (MH4N_RING_ISOLATE) and the checker (MH4N_RING_FLUSH_CHECK=1). On
++//     Horizon the rings are in host memory by default: E177 measured the fix-up compute going from 13.1 to 1.4 ms a frame with it.
++//   - RangeSet: sorted, merged byte ranges. The flush of a recorder's writes is the set of ranges it wrote, rounded to the device's atom.
++//   - LayoutPull: a pull draw's block in the vertex ring with the two regions the GPU writes (the quaternions and the indices) on a granule of
++//     their own. The CPU's cache writes back whole lines, 64 bytes on the Cortex-A57 (the driver's nonCoherentAtomSize); the GPU's L2 writes back
++//     lines of its own. A line with a CPU-written byte and a GPU-written one can lose either: the CPU's write-back puts back what its copy of the
++//     line held before the GPU wrote. Neither the allocator's 16-byte alignment nor the order of the writes prevents it: only not sharing a line.
++//   - RingCheck: the checker's accounting. What a recorder committed, what was flushed, and a copy of the ring's bytes as of the last submission:
++//     at each submission, a committed byte no flush covered is reported, and so is a byte that changed with nothing committed over it.
++#pragma once
++
++#include <algorithm>
++#include <cstdint>
++#include <cstdlib>
++#include <cstring>
++#include <string>
++#include <vector>
++
++#include "mh4n/types.h"
++
++namespace mh4n::gpu::rhi::core {
++
++struct Range {
++    u64 begin = 0;
++    u64 end = 0;  // one past the last byte
++    bool operator==(const Range& o) const { return begin == o.begin && end == o.end; }
++};
++
++// Sorted, disjoint, non-touching ranges.
++class RangeSet {
++public:
++    void Add(u64 begin, u64 end) {
++        if (end <= begin) {
++            return;
++        }
++        // the ring's usual case: after the last range, or joining it (the earlier ones end before the last begins)
++        if (r_.empty() || begin > r_.back().end) {
++            r_.push_back(Range{begin, end});
++            return;
++        }
++        if (begin >= r_.back().begin) {
++            r_.back().end = std::max(r_.back().end, end);
++            return;
++        }
++        // the first range that ends at or after `begin` (it overlaps or touches when it starts at or before `end`)
++        auto first = std::lower_bound(r_.begin(), r_.end(), begin, [](const Range& r, u64 v) { return r.end < v; });
++        auto last = first;
++        while (last != r_.end() && last->begin <= end) {
++            begin = std::min(begin, last->begin);
++            end = std::max(end, last->end);
++            ++last;
++        }
++        if (first == last) {
++            r_.insert(first, Range{begin, end});
++        } else {
++            *first = Range{begin, end};
++            r_.erase(first + 1, last);
++        }
++    }
++    // Room for n ranges, so that a recording's commits do not regrow the list; Clear keeps it
++    void Reserve(std::size_t n) { r_.reserve(n); }
++    void Swap(RangeSet& other) { r_.swap(other.r_); }
++    void Add(const RangeSet& other) {
++        for (const Range& r : other.r_) {
++            Add(r.begin, r.end);
++        }
++    }
++    void Subtract(u64 begin, u64 end) {
++        if (end <= begin) {
++            return;
++        }
++        std::vector<Range> out;
++        out.reserve(r_.size() + 1);
++        for (const Range& r : r_) {
++            if (r.end <= begin || r.begin >= end) {
++                out.push_back(r);
++                continue;
++            }
++            if (r.begin < begin) {
++                out.push_back(Range{r.begin, begin});
++            }
++            if (r.end > end) {
++                out.push_back(Range{end, r.end});
++            }
++        }
++        r_ = std::move(out);
++    }
++    // Every byte of [begin, end) is in the set (a range that is empty is covered).
++    bool Covers(u64 begin, u64 end) const {
++        if (end <= begin) {
++            return true;
++        }
++        const auto it = std::upper_bound(r_.begin(), r_.end(), begin, [](u64 v, const Range& r) { return v < r.begin; });
++        return it != r_.begin() && std::prev(it)->begin <= begin && end <= std::prev(it)->end;
++    }
++    bool Intersects(u64 begin, u64 end) const {
++        if (end <= begin) {
++            return false;
++        }
++        const auto it = std::lower_bound(r_.begin(), r_.end(), begin, [](const Range& r, u64 v) { return r.end <= v; });
++        return it != r_.end() && it->begin < end;
++    }
++    // One pass over the two sorted lists
++    RangeSet Minus(const RangeSet& other) const {
++        RangeSet out;
++        out.r_.reserve(r_.size() + other.r_.size());
++        std::size_t j = 0;
++        for (const Range& a : r_) {
++            u64 at = a.begin;
++            while (j < other.r_.size() && other.r_[j].end <= at) {
++                ++j;
++            }
++            std::size_t k = j;
++            while (at < a.end && k < other.r_.size() && other.r_[k].begin < a.end) {
++                if (other.r_[k].begin > at) {
++                    out.r_.push_back(Range{at, other.r_[k].begin});
++                }
++                at = std::max(at, other.r_[k].end);
++                ++k;
++            }
++            if (at < a.end) {
++                out.r_.push_back(Range{at, a.end});
++            }
++        }
++        return out;
++    }
++    RangeSet Intersection(const RangeSet& other) const { return Minus(Minus(other)); }
++    // Each range taken out to whole atoms (the way the allocator flushes a mapped range), never past `limit` (the buffer's end need not be a
++    // multiple of the atom), and the ones that then touch joined.
++    RangeSet Rounded(u64 atom, u64 limit) const {
++        if (atom <= 1) {
++            return *this;
++        }
++        RangeSet out;
++        for (const Range& r : r_) {
++            const u64 b = r.begin / atom * atom;
++            const u64 e = std::min((r.end + atom - 1) / atom * atom, std::max(limit, r.end));
++            out.Add(b, e);
++        }
++        return out;
++    }
++    // The ranges whose gap to the next is at most `gap` joined: one call for a few bytes more is cheaper than two.
++    RangeSet Bridged(u64 gap) const {
++        RangeSet out;
++        for (const Range& r : r_) {
++            if (!out.r_.empty() && r.begin - out.r_.back().end <= gap) {
++                out.r_.back().end = r.end;
++            } else {
++                out.r_.push_back(r);
++            }
++        }
++        return out;
++    }
++    u64 Bytes() const {
++        u64 n = 0;
++        for (const Range& r : r_) {
++            n += r.end - r.begin;
++        }
++        return n;
++    }
++    size_t Count() const { return r_.size(); }
++    bool empty() const { return r_.empty(); }
++    void Clear() { r_.clear(); }
++    const std::vector<Range>& ranges() const { return r_; }
++
++private:
++    std::vector<Range> r_;
++};
++
++// What a Ring::Commit of `size` bytes at `base` adds to its recorder's `notes` (what the CPU wrote and has to flush) and `holes` (the GPU's regions in it, not
++// flushed, not joined over): the allocation without the GPU's regions, and the part of a region the CPU filled first; the region's rest is a hole. A Region has
++// offset, size, cpu_offset, cpu_size (rhi.h RingRegion). A region that is empty, or past the commit, or with no isolation (`isolate` false), is not one; the
++// part the CPU filled counts only inside its region. It runs at every commit of the renderer's thread: with no region or one it adds the pieces straight
++// to the two sets (no temporary set, no allocation while they have room); more regions take the general way.
++template <class Region>
++inline void NoteCommit(RangeSet& notes, RangeSet& holes, u64 base, u64 size, const Region* regions, std::size_t count, bool isolate) {
++    const auto valid = [&](const Region& r) { return isolate && r.size != 0 && r.offset + r.size <= size; };
++    std::size_t found = 0;
++    const Region* only = nullptr;
++    for (std::size_t i = 0; i < count; ++i) {
++        if (valid(regions[i])) {
++            ++found;
++            only = &regions[i];
++        }
++    }
++    const u64 end = base + size;
++    if (found == 0) {
++        notes.Add(base, end);
++        return;
++    }
++    if (found == 1) {
++        const u64 h0 = base + only->offset, h1 = h0 + only->size;
++        const bool first = only->cpu_size != 0 && only->cpu_offset + only->cpu_size <= only->size;
++        const u64 c0 = first ? h0 + only->cpu_offset : 0, c1 = first ? c0 + only->cpu_size : 0;
++        notes.Add(base, h0);
++        if (first) {
++            notes.Add(c0, c1);
++            holes.Add(h0, c0);
++            holes.Add(c1, h1);
++        } else {
++            holes.Add(h0, h1);
++        }
++        notes.Add(h1, end);
++        return;
++    }
++    RangeSet all_holes, cpu_first;
++    for (std::size_t i = 0; i < count; ++i) {
++        const Region& r = regions[i];
++        if (!valid(r)) {
++            continue;
++        }
++        all_holes.Add(base + r.offset, base + r.offset + r.size);
++        if (r.cpu_size != 0 && r.cpu_offset + r.cpu_size <= r.size) {
++            cpu_first.Add(base + r.offset + r.cpu_offset, base + r.offset + r.cpu_offset + r.cpu_size);
++        }
++    }
++    RangeSet written;
++    written.Add(base, end);
++    notes.Add(written.Minus(all_holes));
++    notes.Add(cpu_first);
++    holes.Add(all_holes.Minus(cpu_first));
++}
++
++// ---- the policy ----
++
++enum class Isolate : u8 { Auto, On, Off };
++
++struct RingPolicy {
++    bool host_memory = false;   // the rings are in the host's cached memory
++    std::string memory_text;    // why (the start line)
++    bool coalesce = true;       // a recorder's writes are flushed once, at its submission
++    bool check = false;         // MH4N_RING_FLUSH_CHECK=1
++    Isolate isolate = Isolate::Auto;  // the GPU's output on lines of its own: automatic (when the memory is not coherent), always, never
++    bool flush_skip = true;     // a flush of coherent memory is not made (MH4N_FLUSH_SKIP=0: it is asked of the allocator)
++};
++
++// The environment's words (null: not set) and the platform. MH4N_RING_MEMORY=device|host, MH4N_RING_FLUSH=each|submit, MH4N_RING_FLUSH_CHECK=1,
++// MH4N_RING_ISOLATE=0|1, MH4N_FLUSH_SKIP=0.
++inline RingPolicy ResolveRingPolicy(const char* memory, const char* flush, const char* check, const char* isolate, const char* flush_skip, bool horizon) {
++    RingPolicy p;
++    const std::string platform = horizon ? "the default on Horizon" : "the default off Horizon";
++    p.host_memory = horizon;
++    p.memory_text = platform;
++    if (memory != nullptr && *memory != '\0') {
++        const std::string m = memory;
++        if (m == "host" || m == "device") {
++            p.host_memory = m == "host";
++            p.memory_text = "MH4N_RING_MEMORY=" + m;
++        } else {
++            p.memory_text = "MH4N_RING_MEMORY=" + m + " is not device or host: " + platform;
++        }
++    }
++    p.coalesce = !(flush != nullptr && std::string(flush) == "each");
++    p.check = check != nullptr && check[0] == '1' && check[1] == '\0';
++    p.isolate = isolate != nullptr && isolate[0] == '1' && isolate[1] == '\0'   ? Isolate::On
++                : isolate != nullptr && isolate[0] == '0' && isolate[1] == '\0' ? Isolate::Off
++                                                                                 : Isolate::Auto;
++    p.flush_skip = !(flush_skip != nullptr && flush_skip[0] == '0' && flush_skip[1] == '\0');
++    return p;
++}
++
++// The policy of this process: the environment's words, and the platform this is built for (__SWITCH__ is Horizon)
++inline RingPolicy RingPolicyFromEnvironment() {
++#if defined(__SWITCH__)
++    constexpr bool kHorizon = true;
++#else
++    constexpr bool kHorizon = false;
++#endif
++    return ResolveRingPolicy(std::getenv("MH4N_RING_MEMORY"), std::getenv("MH4N_RING_FLUSH"), std::getenv("MH4N_RING_FLUSH_CHECK"),
++                             std::getenv("MH4N_RING_ISOLATE"), std::getenv("MH4N_FLUSH_SKIP"), kHorizon);
++}
++
++inline std::string RingPolicyLine(const RingPolicy& p) {
++    std::string s = "rings: ";
++    s += p.host_memory ? "GPU-cached host memory" : "the upload heap";
++    s += " (" + p.memory_text + "); the CPU's writes are ";
++    s += p.coalesce ? "flushed once at each submission (MH4N_RING_FLUSH=each: at each write)" : "flushed at each write (MH4N_RING_FLUSH=each)";
++    s += "; the GPU's output ";
++    s += p.isolate == Isolate::On    ? "on lines of its own (MH4N_RING_ISOLATE=1)"
++         : p.isolate == Isolate::Off ? "not kept apart (MH4N_RING_ISOLATE=0)"
++                                     : "on lines of its own when the memory is not coherent";
++    s += p.check ? "; checker on (MH4N_RING_FLUSH_CHECK=1)" : "; checker off";
++    if (!p.flush_skip) {
++        s += "; MH4N_FLUSH_SKIP=0 (diagnostic): the flush of host-coherent memory is asked of the allocator";
++    }
++    return s;
++}
++
++// ---- keeping the GPU's output off the CPU's lines ----
++
++// The granule a GPU-written region starts and ends on: the device's nonCoherentAtomSize (the CPU's line: 64 bytes on the Tegra, said by the driver),
++// and at least a GPU L2 line (Maxwell's is 128 bytes: an assumption of this code, the driver does not say it; the cost of the doubt is under
++// 128 bytes a pull draw), a power of two.
++inline u64 GpuRegionAlign(u64 atom) {
++    u64 a = std::max<u64>(atom, 128);
++    u64 p = 1;
++    while (p < a) {
++        p <<= 1;
++    }
++    return p;
++}
++
++// A pull draw's block (header, index list, triangle table: the CPU's; then the quaternions and the indices: the GPU's), in bytes from the start of the
++// ring allocation that holds it (which starts on a granule). `align` 0: no isolation, the words back to back.
++struct PullLayout {
++    u64 header = 0, list = 0, table = 0, quaternions = 0, indices = 0;
++    u64 end = 0;                      // the block's last byte + 1, with the padding that keeps what follows off the GPU's lines
++    u64 gpu_begin = 0, gpu_end = 0;   // the region the GPU writes (quaternions and indices, with the padding), empty without isolation
++};
++inline PullLayout LayoutPull(u64 at, u64 header_bytes, u64 list_bytes, u64 table_bytes, u64 quaternion_bytes, u64 index_bytes, u64 align) {
++    PullLayout t;
++    t.header = at;
++    t.list = t.header + header_bytes;
++    t.table = t.list + list_bytes;
++    const u64 cpu_end = t.table + table_bytes;
++    const auto up = [&](u64 v) { return (v + align - 1) / align * align; };
++    if (align == 0 || quaternion_bytes + index_bytes == 0) {
++        t.quaternions = cpu_end;
++        t.indices = t.quaternions + quaternion_bytes;
++        t.end = t.indices + index_bytes;
++        return t;
++    }
++    t.quaternions = up(cpu_end);
++    t.indices = t.quaternions + quaternion_bytes;
++    t.gpu_begin = t.quaternions;
++    t.gpu_end = up(t.indices + index_bytes);
++    t.end = t.gpu_end;
++    return t;
++}
++
++// ---- the checker's accounting ----
++
++// The bytes that differ between two copies, as ranges.
++inline RangeSet ChangedRanges(const u8* a, const u8* b, u64 size) {
++    RangeSet out;
++    constexpr u64 kBlock = 4096;
++    for (u64 i = 0; i < size;) {
++        const u64 n = std::min<u64>(kBlock, size - i);
++        if (std::memcmp(a + i, b + i, n) == 0) {
++            i += n;
++            continue;
++        }
++        for (u64 j = 0; j < n;) {
++            if (a[i + j] == b[i + j]) {
++                ++j;
++                continue;
++            }
++            const u64 start = i + j;
++            while (j < n && a[i + j] != b[i + j]) {
++                ++j;
++            }
++            out.Add(start, i + j);
++        }
++        i += n;
++    }
++    return out;
++}
++
++class RingCheck {
++public:
++    // `atom`: what a flush is rounded to. `granule`: what the GPU's regions are kept apart on (0: the atom): a CPU byte and a GPU byte in one granule share.
++    // `initial`: the ring's bytes as they are (memory the allocator did not clear is not a write); null: zeros.
++    RingCheck(u64 size, u64 atom, u64 granule = 0, const u8* initial = nullptr)
++        : size_(size), atom_(atom), granule_(granule != 0 ? granule : atom), shadow_(size, 0) {
++        if (initial != nullptr) {
++            std::memcpy(shadow_.data(), initial, size);
++        }
++    }
++
++    struct Verdict {
++        RangeSet not_flushed;    // committed, and no flush covers it (rounded to the atom)
++        RangeSet not_committed;  // changed since the last submission, with no commit over it and not the GPU's
++        RangeSet shared;         // atoms that hold bytes the CPU committed and bytes the GPU writes
++    };
++
++    // The CPU wrote [begin, end) and says so (a Commit, a noted write): those bytes are the CPU's again, and so is the rest of any GPU region it
++    // reaches: a ring is reused only once what was in the space is done with, the GPU's output with it.
++    void Committed(u64 begin, u64 end) {
++        committed_.Add(begin, end);
++        if (end > begin) {
++            // (what the GPU wrote there may be seen only now, at the next submission: those bytes change once, and that is not a write of the CPU's)
++            for (const Range& r : gpu_) {
++                if (r.begin < end && r.end > begin) {
++                    ended_.Add(r.begin, r.end);
++                }
++            }
++            gpu_.erase(std::remove_if(gpu_.begin(), gpu_.end(), [&](const Range& r) { return r.begin < end && r.end > begin; }), gpu_.end());
++        }
++    }
++    // The GPU writes [begin, end) (inside a commit, after it was made): not the CPU's to flush, and its changes are not the CPU's. Each region is kept as it
++    // was given (a RangeSet would join two that touch, and a commit over an old one would then take the new one with it).
++    void GpuRegion(u64 begin, u64 end) {
++        if (end > begin) {
++            gpu_.push_back(Range{begin, end});
++        }
++    }
++    // A flush was made over [begin, end)
++    void Flushed(u64 begin, u64 end) { flushed_.Add(begin, end); }
++
++    // The recorder is about to be submitted. `memory` is the ring's bytes now.
++    Verdict AtSubmit(const u8* memory) {
++        Verdict v;
++        RangeSet gpu;
++        for (const Range& r : gpu_) {
++            gpu.Add(r.begin, r.end);
++        }
++        const RangeSet flushed = flushed_.Rounded(atom_, size_);
++        v.not_flushed = committed_.Minus(flushed).Minus(gpu);
++        const RangeSet changed = ChangedRanges(shadow_.data(), memory, size_);
++        v.not_committed = changed.Minus(committed_).Minus(gpu).Minus(ended_);
++        const RangeSet cpu = committed_.Minus(gpu);
++        v.shared = cpu.Rounded(granule_, size_).Intersection(gpu.Rounded(granule_, size_));
++        for (const Range& r : changed.ranges()) {
++            std::memcpy(shadow_.data() + r.begin, memory + r.begin, r.end - r.begin);
++        }
++        committed_.Clear();
++        flushed_.Clear();
++        ended_.Clear();
++        ++submits_;
++        not_flushed_ += v.not_flushed.Bytes();
++        not_committed_ += v.not_committed.Bytes();
++        shared_ += v.shared.Bytes();
++        return v;
++    }
++
++    u64 submits() const { return submits_; }
++    u64 not_flushed_bytes() const { return not_flushed_; }
++    u64 not_committed_bytes() const { return not_committed_; }
++    u64 shared_bytes() const { return shared_; }
++
++private:
++    u64 size_;
++    u64 atom_;
++    u64 granule_;
++    std::vector<u8> shadow_;
++    RangeSet committed_, flushed_;
++    RangeSet ended_;          // GPU regions this window's commits reached: what the GPU wrote there may show up in this window's diff, once
++    std::vector<Range> gpu_;  // the GPU's regions, each as it was given
++    u64 submits_ = 0, not_flushed_ = 0, not_committed_ = 0, shared_ = 0;
++};
++
++}  // namespace mh4n::gpu::rhi::core
+--- a/native/src/gpu/backend/core/submit.cpp
++++ b/native/src/gpu/backend/core/submit.cpp
+@@ -355,6 +355,14 @@ TimelineValue SubmitRecorder(Backend::Impl& backend, Recorder&& recorder, std::s
+         lists[1] = r.list.get();
+         list_count = 2;
+     }
++    // (S7-07, 0119) What the recorder wrote into the rings, flushed (once for the whole recording) before anything of it reaches the queue
++    {
++        std::vector<std::function<void()>> flushes = std::move(r.pre_submit);
++        r.pre_submit.clear();
++        for (auto& flush : flushes) {
++            flush();
++        }
++    }
+     // S7-05 (0067): the pacing trace's kGpuSubmit, when the call that hands the work to the queue returned, and how long it took with
+     // the wait for the lock in it (every submission to the shared queue, the presenter's composition's included, passes here)
+     const bool traced = pacing::Trace::Get().On();
+--- a/native/src/gpu/backend/rhi.h
++++ b/native/src/gpu/backend/rhi.h
+@@ -66,6 +66,16 @@ inline DebugTally& Tally() {
+     return tally;
+ }
+ 
++// (S7-07, 0119) The flushes of each ring (by its name), over the process: the writes noted, the calls made to the allocator and the bytes they cover
++// (rounded to the device's atom). A debugging aid next to Tally: native_gpu.cpp reports them as per-frame counters (MH4N_GPU_COUNTERS).
++struct RingFlushStat {
++    std::string name;
++    u64 notes = 0;
++    u64 calls = 0;
++    u64 bytes = 0;
++};
++std::vector<RingFlushStat> RingFlushStats();
++
+ // A measurement aid (MH4N_FRAG_STATS): while `pool` (the backend's pipeline-statistics query pool, as a 64-bit
+ // handle) is set, every draw is inside a query at the index `next(user)` returns (UINT32_MAX: none). One recorder
+ // thread only.
+@@ -257,6 +267,9 @@ struct Capabilities {
+     // its range is at most the second (BindingSet::SetUniformBuffer and SetStorageBuffer check them).
+     u32 uniform_buffer_offset_alignment = 256;
+     u32 storage_buffer_offset_alignment = 256;
++    // (S7-07, 0119) The limit of a flush or an invalidate of mapped memory: its offset and size are multiples of it (the allocator rounds them out). On
++    // the Tegra it is the Cortex-A57's cache line, 64 bytes: what the CPU writes back is whole lines.
++    u32 non_coherent_atom_size = 64;
+     u32 max_uniform_buffer_range = 0;
+     u32 max_storage_buffer_range = 0;
+     u32 vendor_id = 0;
+@@ -491,7 +504,10 @@ public:
+     std::span<u8> Mapped() const;
+     // Make host writes to [offset, offset + size) visible to the GPU / GPU writes visible to the host.
+     // No-ops on coherent memory; call them anyway.
++    // (S7-07, 0119) On a ring's buffer the call is noted and the flush is made, with the recorder's other writes, when the recorder is submitted
++    // (MH4N_RING_FLUSH=each: at once); FlushNow always flushes at once.
+     void Flush(u64 offset, u64 size) const;
++    void FlushNow(u64 offset, u64 size) const;
+     void Invalidate(u64 offset, u64 size) const;
+     // (S7-07, 0105) Whether the buffer's memory is host-coherent: its Flush then has nothing to do and is not made. false for the Device heap.
+     bool Coherent() const;
+@@ -506,6 +522,25 @@ private:
+     std::unique_ptr<Impl> impl_;
+ };
+ 
++// (S7-07, 0119) A part of a ring allocation that the GPU writes (the vertex ring's quaternions and indices): it starts and ends on a granule of its
++// own (Ring::GpuRegionAlign), so that no cache line holds bytes of both the CPU and the GPU. `cpu_offset`, `cpu_size`: a part of it the CPU wrote
++// first (zeros that the GPU overwrites), counted from the start of the region, which is flushed all the same.
++struct RingRegion {
++    u64 offset = 0;  // from the start of the allocation
++    u64 size = 0;
++    u64 cpu_offset = 0;
++    u64 cpu_size = 0;
++};
++// (S7-07, 0119) What the ring's checker (MH4N_RING_FLUSH_CHECK=1) has seen, in bytes over every submission: committed with no flush over it,
++// changed with no commit over it (and not the GPU's), and on a cache line that holds both CPU-written and GPU-written bytes.
++struct RingCheckCounts {
++    bool on = false;
++    u64 submits = 0;
++    u64 not_flushed = 0;
++    u64 not_committed = 0;
++    u64 shared = 0;
++};
++
+ // What Ring::Map hands out.
+ struct RingAllocation {
+     std::span<u8> data;  // `size` bytes, writable
+@@ -533,10 +568,17 @@ public:
+     // recorder: they are free again once that recorder's submission has passed. Fails when the thread
+     // has no open recorder, or `size` is above what Map reserved. (If the recorder is dropped without a
+     // submission the space is free at once.)
+-    Result<void> Commit(u64 size);
++    // (S7-07, 0119) `gpu_regions`: the parts of the allocation the GPU writes (RingRegion); they are not flushed (the CPU did not write them) and,
++    // like the allocation's end, must be on a granule (GpuRegionAlign) for the CPU's write-back not to reach them.
++    Result<void> Commit(u64 size, std::span<const RingRegion> gpu_regions = {});
+ 
+     const std::shared_ptr<Buffer>& GetBuffer() const;
+     u64 Size() const;
++    // (S7-07, 0119) The granule the GPU's regions are kept apart on, from the device's atom: 0 when the ring needs none (its memory is coherent), and
++    // then the words are as they were. A Map that holds such a region starts on a multiple of it.
++    u64 GpuRegionAlign() const;
++    // (S7-07, 0119) The checker's counts (`on` false: it is not on for this ring)
++    RingCheckCounts CheckCounts() const;
+ 
+     Impl& impl() const { return *impl_; }
+ 
+--- a/native/src/gpu/native/native_gpu.cpp
++++ b/native/src/gpu/native/native_gpu.cpp
+@@ -45,6 +45,7 @@
+ 
+ #include <fmt/format.h>
+ 
++#include "gpu/backend/core/ring_flush.h"
+ #include "gpu/backend/shared/shared_images.h"
+ #include "gpu/backend/state/state.h"
+ #include "gpu/backend/vulkan_access.h"
+@@ -1947,6 +1948,15 @@ public:
+         tally_transitions_ = rhi::Tally().transitions.load();
+         tally_ring_waits_ = rhi::Tally().ring_waits.load();
+         tally_ring_wait_us_ = rhi::Tally().ring_wait_us.load();
++        for (const rhi::RingFlushStat& r : rhi::RingFlushStats()) {  // (S7-07, 0119) each ring's writes noted, flush calls made and kilobytes they cover, this frame
++            rhi::RingFlushStat& before = ring_flush_before_[r.name];
++            std::string slug = r.name;
++            std::replace(slug.begin(), slug.end(), ' ', '_');
++            out.push_back(Counter{"ringflush_" + slug + "_notes", r.notes - before.notes});
++            out.push_back(Counter{"ringflush_" + slug + "_calls", r.calls - before.calls});
++            out.push_back(Counter{"ringflush_" + slug + "_kb", (r.bytes - before.bytes) / 1024});
++            before = r;
++        }
+         return out;
+     }
+ 
+@@ -7790,7 +7800,8 @@ private:
+             if (!pull_draw) {
+                 loader_->PackIndices(loaded);  // (a list LoadInto left as read)
+             }
+-            u64 bytes = pull_draw ? PullBytes() + PullJobBytes() + 16 : loaded.index_data.size();
++            // (S7-07, 0119: a pull draw's block may take up to two granules of padding, where the GPU's regions begin and end)
++            u64 bytes = pull_draw ? PullBytes() + PullJobBytes() + 16 + 2 * vertex_ring_->GpuRegionAlign() : loaded.index_data.size();
+             for (const vertex::VertexBuffer& b : loaded.buffers) {
+                 bytes += b.Bytes() + 16;
+             }
+@@ -7826,10 +7837,15 @@ private:
+                 upload += part(b.Bytes());
+             }
+             const u64 pull_at = upload;  // (a pull draw's block, after its buffers)
++            // (S7-07, 0119) With the rings in cached memory the quaternions and the indices, which the compute passes write, start and end on a granule
++            // of their own, and the allocation starts on one: no cache line holds bytes of both the CPU and the GPU (ring_flush.h)
++            const u64 gpu_align = pull_draw ? vertex_ring_->GpuRegionAlign() : 0;
++            rhi::core::PullLayout pull_layout;
+             if (pull_draw) {
+-                upload += PullBytes();
++                pull_layout = PullLayoutAt(pull_at, gpu_align);
++                upload = pull_layout.end;
+             }
+-            rhi::Result<rhi::RingAllocation> upload_alloc = vertex_ring_->Map(upload, 16);
++            rhi::Result<rhi::RingAllocation> upload_alloc = vertex_ring_->Map(upload, gpu_align != 0 ? gpu_align : 16);
+             if (!upload_alloc.ok()) {
+                 return drop("the vertex buffers do not fit the ring");
+             }
+@@ -7856,7 +7872,6 @@ private:
+                 // without a flip, the first one the largest the flip pass can write: the flip pass overwrites them all, but
+                 // a driver that finds an indexed draw's range by reading its indices when the draw is recorded (Mali's)
+                 // then finds the right one, not that of whatever the ring held there before.
+-                const u32 vertices = static_cast<u32>(pull_high_ - pull_low_ + 1);
+                 u32* words = reinterpret_cast<u32*>(upload_alloc->data.data() + pull_at);
+                 for (u32 b = 0; b < shader::kPullHeaderWords; ++b) {
+                     words[b] = b < vertex_buffers.size() ? static_cast<u32>(vertex_buffers[b].offset) : 0u;
+@@ -7874,12 +7889,20 @@ private:
+                     // Mali's driver finds an indexed draw's range by reading its indices when the draw is recorded: zeros
+                     // and, first, the largest the flip pass can write give it the right one (the vertices are numbered
+                     // from the draw's first), not that of whatever the ring held there before
+-                    u32* indices = words + shader::kPullHeaderWords + pull_list_words_ + pull_table_words_ + 4 * vertices;
++                    u32* indices = reinterpret_cast<u32*>(upload_alloc->data.data() + pull_layout.indices);
+                     std::memset(indices, 0, 4 * u64{pull_corners_});
+                     indices[0] = static_cast<u32>(pull_high_) * 2 + 1;
+                 }
+             }
+-            if (!vertex_ring_->Commit(upload).ok()) {  // (which flushes the space on memory that is not coherent)
++            rhi::RingRegion gpu_region;
++            std::span<const rhi::RingRegion> gpu_regions;
++            if (pull_draw && pull_layout.gpu_end > pull_layout.gpu_begin) {
++                // (the part of it the CPU fills first, when it does: the prefill, which is flushed with the rest)
++                gpu_region = rhi::RingRegion{pull_layout.gpu_begin, pull_layout.gpu_end - pull_layout.gpu_begin, pull_layout.indices - pull_layout.gpu_begin,
++                                             pull_prefill_indices_ ? 4 * u64{pull_corners_} : 0};
++                gpu_regions = std::span<const rhi::RingRegion>(&gpu_region, 1);
++            }
++            if (!vertex_ring_->Commit(upload, gpu_regions).ok()) {  // (which flushes the space on memory that is not coherent: at the submission)
+                 return drop("the vertex buffers could not be committed");
+             }
+             if (upload_indices) {
+@@ -7902,8 +7925,8 @@ private:
+                 const u32 header_word = static_cast<u32>((upload_alloc->offset + pull_at) / 4);
+                 const u32 list_word = header_word + shader::kPullHeaderWords;
+                 const u32 table_word = list_word + pull_list_words_;
+-                const u32 quaternions_word = table_word + pull_table_words_;
+-                const u32 indices_word = quaternions_word + 4 * vertices;
++                const u32 quaternions_word = static_cast<u32>((upload_alloc->offset + pull_layout.quaternions) / 4);  // (S7-07, 0119: after the CPU's words, on a granule)
++                const u32 indices_word = static_cast<u32>((upload_alloc->offset + pull_layout.indices) / 4);
+                 pull_job_ = PullJob{quaternion_pipeline_, 0, header_word, static_cast<u32>(pull_low_), vertices, quaternions_word,
+                                     list_word, corners, indices_word};
+                 pull_job_.list_form = pull_list_form_;
+@@ -9299,6 +9322,13 @@ private:
+         EnsureRecording();
+     }
+ 
++    // (S7-07, 0119) A pull draw's block in the vertex ring (from `at`, in bytes from the start of its allocation) with the quaternions and the indices
++    // apart from the CPU's words by `align`, a granule (0: back to back, as before): ring_flush.h LayoutPull
++    rhi::core::PullLayout PullLayoutAt(u64 at, u64 align) const {
++        return rhi::core::LayoutPull(at, 4 * u64{shader::kPullHeaderWords}, 4 * u64{pull_list_words_}, 4 * u64{pull_table_words_},
++                                     16 * u64(pull_high_ - pull_low_ + 1), 12 * u64{pull_triangles_}, align);
++    }
++
+     // A pull draw's bytes in the vertex ring: the header, its index list (words), its triangle table (room for every
+     // triangle), the quaternions (4 words a vertex), the indices (room for every triangle's corners).
+     u64 PullBytes() const {
+@@ -9874,6 +9904,7 @@ private:
+     } vs_last_;
+     bool block_unwritten_ = false;  // the fragment block changed since the uniform ring last had it written (DrawImpl)
+     u64 tally_passes_ = 0, tally_transitions_ = 0, tally_ring_waits_ = 0, tally_ring_wait_us_ = 0;  // rhi::Tally() at the last TakeFrameCounters
++    std::map<std::string, rhi::RingFlushStat> ring_flush_before_;  // (S7-07, 0119) rhi::RingFlushStats() at the last TakeFrameCounters
+     cpuvertex::Counters seen_cpu_{};
+     // SetShadows as the last draw saw it, and whether this setting's skipped draws and cleared map are in the log yet
+     bool shadows_were_ = true, shadows_off_told_ = false, shadows_clear_told_ = false;
+--- a/native/tests/gpu_backend_core_test.cpp
++++ b/native/tests/gpu_backend_core_test.cpp
+@@ -2242,3 +2242,258 @@ TEST_CASE("buffer/a_flush_of_coherent_memory_is_not_made_and_is_counted_as_skipp
+     REQUIRE(backend->ReadBuffer(*back, 0, bytes, v).ok());
+     CHECK(reinterpret_cast<const u32*>(bytes.data())[63] == 0xAB00003Fu);
+ }
++
++// ---- the rings' flushes: at the submission, in the ranges the recorder wrote (S7-07, 0119) ----------------------------------------------------
++// The PC's memory is coherent, so these make the policy ask for real flush calls (flush_skip off): what is counted is what the allocator is asked.
++
++namespace {
++
++namespace cb = mh4n::cpu_breakdown;
++
++core::RingPolicy RingsFlushedAtSubmit() {
++    core::RingPolicy p;
++    p.coalesce = true;
++    p.flush_skip = false;
++    p.host_memory = false;
++    return p;
++}
++
++// Restores the backend's policy when the case ends
++struct PolicyGuard {
++    Backend& backend;
++    core::RingPolicy old;
++    explicit PolicyGuard(Backend& b, const core::RingPolicy& now) : backend(b), old(b.impl().ring_policy) { b.impl().ring_policy = now; }
++    ~PolicyGuard() { backend.impl().ring_policy = old; }
++};
++
++struct FlushCounts {
++    u64 issued = 0, skipped = 0;
++};
++template <typename F>
++FlushCounts CountFlushes(F&& body) {
++    cb::DriverTally::Get().SetOn(true);
++    cb::DriverTally::Attach();
++    cb::DetailTally::Get().Take();
++    body();
++    const cb::Detail d = cb::DetailTally::Get().Take();
++    cb::DriverTally::Detach();
++    cb::DriverTally::Get().SetOn(false);
++    const auto& flush = d.cmds[static_cast<size_t>(cb::Cmd::Flush)];
++    return FlushCounts{flush.issued, flush.skipped};
++}
++
++RingFlushStat StatOf(const std::string& name) {
++    for (const RingFlushStat& s : RingFlushStats()) {
++        if (s.name == name) return s;
++    }
++    return {};
++}
++
++u64 RoundUp(u64 v, u64 atom) {
++    return (v + atom - 1) / atom * atom;
++}
++
++std::unique_ptr<Ring> MakeRing(Backend& backend, u64 size, const char* name, u64 tail = 0) {
++    Result<std::unique_ptr<Ring>> made = backend.CreateRing(size, BufferUsage::Uniform | BufferUsage::Storage, name, tail);
++    REQUIRE_MESSAGE(made.ok(), made.error());
++    return std::move(*made);
++}
++
++}  // namespace
++
++TEST_CASE("rings/the writes of a recording are flushed once, at its submission, over the range they cover") {
++    std::shared_ptr<Backend> backend = test::RequireBackend();
++    if (!backend) return;
++    PolicyGuard guard(*backend, RingsFlushedAtSubmit());
++    std::unique_ptr<Ring> ring = MakeRing(*backend, 4096, "rings-a");
++    const u64 atom = backend->Caps().non_coherent_atom_size;
++    Recorder rec = backend->BeginRecording();
++    const FlushCounts during = CountFlushes([&] {
++        for (int i = 0; i < 10; ++i) {
++            Result<RingAllocation> a = ring->Map(100, 16);
++            REQUIRE(a.ok());
++            std::memset(a->data.data(), i + 1, 100);
++            REQUIRE(ring->Commit(100).ok());
++        }
++    });
++    CHECK(during.issued == 0);
++    CHECK(StatOf("rings-a").notes == 10);
++    CHECK(StatOf("rings-a").calls == 0);
++    const FlushCounts at_submit = CountFlushes([&] { backend->WaitIdle(backend->Submit(std::move(rec))); });
++    CHECK(at_submit.issued == 1);
++    CHECK(StatOf("rings-a").calls == 1);
++    CHECK(StatOf("rings-a").bytes == RoundUp(9 * 112 + 100, atom));
++}
++
++TEST_CASE("rings/two ranges far apart are two flushes, and a range noted twice is one") {
++    std::shared_ptr<Backend> backend = test::RequireBackend();
++    if (!backend) return;
++    PolicyGuard guard(*backend, RingsFlushedAtSubmit());
++    std::unique_ptr<Ring> ring = MakeRing(*backend, 4096, "rings-b", 8192);  // the room after the ring, as the vertex ring's reuse room
++    Recorder rec = backend->BeginRecording();
++    Result<RingAllocation> a = ring->Map(64, 16);
++    REQUIRE(a.ok());
++    REQUIRE(ring->Commit(64).ok());
++    ring->GetBuffer()->Flush(0, 64);          // the same bytes again (an explicit flush before Commit, as the callers do)
++    ring->GetBuffer()->Flush(4096 + 1024, 200);  // the room: written outside any Map
++    const FlushCounts at_submit = CountFlushes([&] { backend->WaitIdle(backend->Submit(std::move(rec))); });
++    CHECK(at_submit.issued == 2);
++    CHECK(StatOf("rings-b").calls == 2);
++}
++
++TEST_CASE("rings/a flush with no recorder open is made at once, and so is every flush with MH4N_RING_FLUSH=each") {
++    std::shared_ptr<Backend> backend = test::RequireBackend();
++    if (!backend) return;
++    {
++        PolicyGuard guard(*backend, RingsFlushedAtSubmit());
++        std::unique_ptr<Ring> ring = MakeRing(*backend, 1024, "rings-c");
++        const FlushCounts now = CountFlushes([&] { ring->GetBuffer()->Flush(0, 64); });
++        CHECK(now.issued == 1);
++    }
++    core::RingPolicy each = RingsFlushedAtSubmit();
++    each.coalesce = false;
++    PolicyGuard guard(*backend, each);
++    std::unique_ptr<Ring> ring = MakeRing(*backend, 1024, "rings-d");
++    Recorder rec = backend->BeginRecording();
++    const FlushCounts during = CountFlushes([&] {
++        for (int i = 0; i < 5; ++i) {
++            REQUIRE(ring->Map(64, 16).ok());
++            REQUIRE(ring->Commit(64).ok());
++        }
++    });
++    CHECK(during.issued == 5);
++    const FlushCounts at_submit = CountFlushes([&] { backend->WaitIdle(backend->Submit(std::move(rec))); });
++    CHECK(at_submit.issued == 0);
++}
++
++TEST_CASE("rings/a recorder dropped without a submission still flushes what it wrote (the reuse room's data outlives it)") {
++    std::shared_ptr<Backend> backend = test::RequireBackend();
++    if (!backend) return;
++    PolicyGuard guard(*backend, RingsFlushedAtSubmit());
++    std::unique_ptr<Ring> ring = MakeRing(*backend, 1024, "rings-e");
++    const FlushCounts dropped = CountFlushes([&] {
++        Recorder rec = backend->BeginRecording();
++        REQUIRE(ring->Map(64, 16).ok());
++        REQUIRE(ring->Commit(64).ok());
++    });
++    CHECK(dropped.issued == 1);
++}
++
++TEST_CASE("rings/memory the allocator does not need to flush is left alone, as before") {
++    std::shared_ptr<Backend> backend = test::RequireBackend();
++    if (!backend) return;
++    core::RingPolicy skip = RingsFlushedAtSubmit();
++    skip.flush_skip = true;
++    PolicyGuard guard(*backend, skip);
++    std::unique_ptr<Ring> ring = MakeRing(*backend, 1024, "rings-f");
++    Recorder rec = backend->BeginRecording();
++    const FlushCounts during = CountFlushes([&] {
++        REQUIRE(ring->Map(64, 16).ok());
++        REQUIRE(ring->Commit(64).ok());
++    });
++    if (ring->GetBuffer()->Coherent()) {
++        CHECK(during.issued == 0);
++        CHECK(during.skipped == 1);
++        CHECK(StatOf("rings-f").notes == 0);
++    }
++    backend->WaitIdle(backend->Submit(std::move(rec)));
++}
++
++TEST_CASE("rings/the GPU's regions are not flushed, a part the CPU wrote first is, and the granule comes from the atom") {
++    std::shared_ptr<Backend> backend = test::RequireBackend();
++    if (!backend) return;
++    core::RingPolicy p = RingsFlushedAtSubmit();
++    p.isolate = core::Isolate::On;
++    PolicyGuard guard(*backend, p);
++    std::unique_ptr<Ring> ring = MakeRing(*backend, 8192, "rings-g");
++    const u64 atom = backend->Caps().non_coherent_atom_size;
++    const u64 a = ring->GpuRegionAlign();
++    CHECK(a == core::GpuRegionAlign(atom));
++    CHECK(a >= 128);
++    Recorder rec = backend->BeginRecording();
++    REQUIRE(ring->Map(4 * a, a).ok());
++    const RingRegion region{a, 2 * a, 0, 100};  // the middle two granules are the GPU's; its first 100 bytes were written by the CPU
++    REQUIRE(ring->Commit(4 * a, std::span<const RingRegion>(&region, 1)).ok());
++    const FlushCounts at_submit = CountFlushes([&] { backend->WaitIdle(backend->Submit(std::move(rec))); });
++    CHECK(at_submit.issued == 2);  // [0, a + 100) and [3a, 4a)
++    CHECK(StatOf("rings-g").bytes == RoundUp(a + 100, atom) + a);
++}
++
++TEST_CASE("rings/without the isolation a ring has no granule") {
++    std::shared_ptr<Backend> backend = test::RequireBackend();
++    if (!backend) return;
++    {
++        core::RingPolicy off = RingsFlushedAtSubmit();
++        off.isolate = core::Isolate::Auto;
++        PolicyGuard guard(*backend, off);
++        std::unique_ptr<Ring> ring = MakeRing(*backend, 1024, "rings-h");
++        // auto: apart when the memory is not coherent (the PC's is)
++        CHECK((ring->GpuRegionAlign() != 0) == !ring->GetBuffer()->Coherent());
++    }
++    core::RingPolicy forced_off = RingsFlushedAtSubmit();
++    forced_off.isolate = core::Isolate::Off;
++    PolicyGuard guard(*backend, forced_off);
++    std::unique_ptr<Ring> ring = MakeRing(*backend, 1024, "rings-i");
++    CHECK(ring->GpuRegionAlign() == 0);
++}
++
++TEST_CASE("rings/the checker finds a write no commit covers, and a GPU region that shares a cache line") {
++    std::shared_ptr<Backend> backend = test::RequireBackend();
++    if (!backend) return;
++    core::RingPolicy p = RingsFlushedAtSubmit();
++    p.check = true;
++    p.isolate = core::Isolate::On;
++    PolicyGuard guard(*backend, p);
++    std::unique_ptr<Ring> ring = MakeRing(*backend, 8192, "rings-j");
++    CHECK(ring->CheckCounts().on);
++    // a clean recording
++    {
++        Recorder rec = backend->BeginRecording();
++        Result<RingAllocation> a = ring->Map(256, 16);
++        REQUIRE(a.ok());
++        std::memset(a->data.data(), 7, 256);
++        REQUIRE(ring->Commit(256).ok());
++        backend->WaitIdle(backend->Submit(std::move(rec)));
++    }
++    RingCheckCounts c = ring->CheckCounts();
++    CHECK(c.submits == 1);
++    CHECK(c.not_flushed == 0);
++    CHECK(c.not_committed == 0);
++    CHECK(c.shared == 0);
++    // a write outside every commit
++    {
++        Recorder rec = backend->BeginRecording();
++        Result<RingAllocation> a = ring->Map(64, 16);
++        REQUIRE(a.ok());
++        REQUIRE(ring->Commit(64).ok());
++        ring->GetBuffer()->Mapped()[6000] = 0x5A;
++        backend->WaitIdle(backend->Submit(std::move(rec)));
++    }
++    c = ring->CheckCounts();
++    CHECK(c.submits == 2);
++    CHECK(c.not_committed == 1);
++    // a GPU region that starts inside the cache line the CPU's last bytes are in
++    {
++        Recorder rec = backend->BeginRecording();
++        const u64 a = ring->GpuRegionAlign();
++        REQUIRE(ring->Map(4 * a, a).ok());
++        const RingRegion region{a / 2, a, 0, 0};  // not on a granule
++        REQUIRE(ring->Commit(4 * a, std::span<const RingRegion>(&region, 1)).ok());
++        backend->WaitIdle(backend->Submit(std::move(rec)));
++    }
++    c = ring->CheckCounts();
++    CHECK(c.submits == 3);
++    CHECK(c.shared > 0);
++}
++
++TEST_CASE("rings/the first ring says where the rings are, why, and how they are flushed") {
++    std::shared_ptr<Backend> backend = test::RequireBackend();
++    if (!backend) return;
++    PolicyGuard guard(*backend, RingsFlushedAtSubmit());
++    backend->impl().ring_policy_said = false;
++    LogCapture log;
++    std::unique_ptr<Ring> first = MakeRing(*backend, 1024, "rings-k");
++    std::unique_ptr<Ring> second = MakeRing(*backend, 1024, "rings-l");
++    CHECK(log.Count("rings: ") == 1);
++    CHECK(log.Count("flushed once at each submission") == 1);
++}
+--- /dev/null
++++ b/native/tests/ring_flush_test.cpp
+@@ -0,0 +1,581 @@
++// gpu/backend/core/ring_flush.h: where the renderer's rings live, when their writes are flushed, how the GPU's output is kept off the CPU's
++// cache lines, and the checker's accounting (MH4 Genesis S7-07, 0119). Pure; synthetic ranges and bytes.
++#include <doctest/doctest.h>
++
++#include <atomic>
++#include <cstdlib>
++#include <cstring>
++#include <new>
++#include <random>
++#include <string>
++#include <vector>
++
++#include "gpu/backend/core/ring_flush.h"
++
++using namespace mh4n;
++namespace core = mh4n::gpu::rhi::core;
++using core::Range;
++using core::RangeSet;
++
++// Counts the allocations of this binary while `g_counting` is set (the zero-allocation cases of the commit's bookkeeping)
++namespace {
++std::atomic<bool> g_counting{false};
++std::atomic<unsigned long> g_allocations{0};
++}  // namespace
++void* operator new(std::size_t n) {
++    if (g_counting.load(std::memory_order_relaxed)) g_allocations.fetch_add(1, std::memory_order_relaxed);
++    if (void* p = std::malloc(n != 0 ? n : 1)) return p;
++    throw std::bad_alloc();
++}
++void operator delete(void* p) noexcept { std::free(p); }
++void operator delete(void* p, std::size_t) noexcept { std::free(p); }
++
++namespace {
++std::vector<Range> V(const RangeSet& s) {
++    return s.ranges();
++}
++}  // namespace
++
++// ---- RangeSet ----
++
++TEST_CASE("ring_flush/RangeSet: ranges that overlap or touch become one, the rest stay apart and sorted") {
++    RangeSet s;
++    s.Add(100, 200);
++    s.Add(300, 400);
++    s.Add(200, 250);  // touches the first
++    s.Add(0, 0);      // empty: ignored
++    s.Add(50, 40);    // reversed: ignored
++    CHECK(V(s) == std::vector<Range>{{100, 250}, {300, 400}});
++    s.Add(240, 310);  // bridges both
++    CHECK(V(s) == std::vector<Range>{{100, 400}});
++    CHECK(s.Bytes() == 300);
++    CHECK(s.Count() == 1);
++    s.Add(10, 20);
++    CHECK(V(s) == std::vector<Range>{{10, 20}, {100, 400}});
++}
++
++TEST_CASE("ring_flush/RangeSet: Subtract cuts a range in two, trims it or removes it") {
++    RangeSet s;
++    s.Add(0, 100);
++    s.Subtract(40, 60);
++    CHECK(V(s) == std::vector<Range>{{0, 40}, {60, 100}});
++    s.Subtract(90, 200);
++    CHECK(V(s) == std::vector<Range>{{0, 40}, {60, 90}});
++    s.Subtract(0, 40);
++    CHECK(V(s) == std::vector<Range>{{60, 90}});
++    s.Subtract(0, 1000);
++    CHECK(s.empty());
++    s.Subtract(5, 5);  // nothing
++    CHECK(s.empty());
++}
++
++TEST_CASE("ring_flush/RangeSet: Covers needs the whole range inside one run; Minus and Intersects") {
++    RangeSet s;
++    s.Add(0, 64);
++    s.Add(128, 192);
++    CHECK(s.Covers(10, 60));
++    CHECK(s.Covers(128, 192));
++    CHECK_FALSE(s.Covers(60, 130));
++    CHECK_FALSE(s.Covers(64, 128));
++    CHECK(s.Covers(5, 5));  // nothing is always covered
++    RangeSet other;
++    other.Add(32, 160);
++    CHECK(V(s.Minus(other)) == std::vector<Range>{{0, 32}, {160, 192}});
++    CHECK(s.Intersects(60, 70));
++    CHECK_FALSE(s.Intersects(64, 128));
++    CHECK(s.Bytes() == 128);
++}
++
++TEST_CASE("ring_flush/RangeSet: Rounded takes each range out to whole atoms, within the limit, and merges what then touches") {
++    RangeSet s;
++    s.Add(10, 20);
++    s.Add(60, 70);  // both inside atoms 0 and 1 of 64
++    s.Add(200, 210);
++    const RangeSet r = s.Rounded(64, 1000);
++    CHECK(V(r) == std::vector<Range>{{0, 128}, {192, 256}});
++    // the end of the buffer need not be a multiple: the range stops there (the allocator's rule)
++    RangeSet t;
++    t.Add(990, 995);
++    CHECK(V(t.Rounded(64, 1000)) == std::vector<Range>{{960, 1000}});
++    CHECK(V(s.Rounded(1, 1000)) == V(s));  // an atom of 1 changes nothing
++}
++
++TEST_CASE("ring_flush/RangeSet: Bridged joins ranges a small gap apart, and only those") {
++    RangeSet s;
++    s.Add(0, 100);
++    s.Add(164, 300);   // gap of 64
++    s.Add(2000, 2100); // far
++    CHECK(V(s.Bridged(64)) == std::vector<Range>{{0, 300}, {2000, 2100}});
++    CHECK(V(s.Bridged(63)) == std::vector<Range>{{0, 100}, {164, 300}, {2000, 2100}});
++    CHECK(V(s.Bridged(0)) == V(s));
++}
++
++// ---- the policy ----
++
++TEST_CASE("ring_flush/policy: on Horizon the rings are cached by default, elsewhere they are not") {
++    const core::RingPolicy horizon = core::ResolveRingPolicy(nullptr, nullptr, nullptr, nullptr, nullptr, true);
++    CHECK(horizon.host_memory);
++    CHECK(horizon.memory_text == "the default on Horizon");
++    const core::RingPolicy pc = core::ResolveRingPolicy(nullptr, nullptr, nullptr, nullptr, nullptr, false);
++    CHECK_FALSE(pc.host_memory);
++    CHECK(pc.memory_text == "the default off Horizon");
++}
++
++TEST_CASE("ring_flush/policy: MH4N_RING_MEMORY decides in both places, and something else is the default with a word about it") {
++    CHECK(core::ResolveRingPolicy("device", nullptr, nullptr, nullptr, nullptr, true).host_memory == false);
++    CHECK(core::ResolveRingPolicy("device", nullptr, nullptr, nullptr, nullptr, true).memory_text == "MH4N_RING_MEMORY=device");
++    CHECK(core::ResolveRingPolicy("host", nullptr, nullptr, nullptr, nullptr, false).host_memory == true);
++    CHECK(core::ResolveRingPolicy("host", nullptr, nullptr, nullptr, nullptr, false).memory_text == "MH4N_RING_MEMORY=host");
++    const core::RingPolicy odd = core::ResolveRingPolicy("cached", nullptr, nullptr, nullptr, nullptr, true);
++    CHECK(odd.host_memory);  // the Horizon default
++    CHECK(odd.memory_text.find("not device or host") != std::string::npos);
++    CHECK(core::ResolveRingPolicy("", nullptr, nullptr, nullptr, nullptr, true).host_memory);  // empty: not set
++}
++
++TEST_CASE("ring_flush/policy: the flushes are made at the submission unless MH4N_RING_FLUSH=each") {
++    CHECK(core::ResolveRingPolicy(nullptr, nullptr, nullptr, nullptr, nullptr, true).coalesce);
++    CHECK(core::ResolveRingPolicy(nullptr, "submit", nullptr, nullptr, nullptr, true).coalesce);
++    CHECK_FALSE(core::ResolveRingPolicy(nullptr, "each", nullptr, nullptr, nullptr, true).coalesce);
++    CHECK(core::ResolveRingPolicy(nullptr, "other", nullptr, nullptr, nullptr, true).coalesce);
++}
++
++TEST_CASE("ring_flush/policy: the checker is MH4N_RING_FLUSH_CHECK=1 only; the isolation is automatic, forced on by 1 and off by 0; MH4N_FLUSH_SKIP=0 turns the skip off") {
++    CHECK_FALSE(core::ResolveRingPolicy(nullptr, nullptr, nullptr, nullptr, nullptr, true).check);
++    CHECK(core::ResolveRingPolicy(nullptr, nullptr, "1", nullptr, nullptr, true).check);
++    CHECK_FALSE(core::ResolveRingPolicy(nullptr, nullptr, "0", nullptr, nullptr, true).check);
++    CHECK_FALSE(core::ResolveRingPolicy(nullptr, nullptr, "yes", nullptr, nullptr, true).check);
++    CHECK(core::ResolveRingPolicy(nullptr, nullptr, nullptr, nullptr, nullptr, true).isolate == core::Isolate::Auto);
++    CHECK(core::ResolveRingPolicy(nullptr, nullptr, nullptr, "1", nullptr, true).isolate == core::Isolate::On);
++    CHECK(core::ResolveRingPolicy(nullptr, nullptr, nullptr, "0", nullptr, true).isolate == core::Isolate::Off);
++    CHECK(core::ResolveRingPolicy(nullptr, nullptr, nullptr, nullptr, nullptr, true).flush_skip);
++    CHECK_FALSE(core::ResolveRingPolicy(nullptr, nullptr, nullptr, nullptr, "0", true).flush_skip);
++    CHECK(core::ResolveRingPolicy(nullptr, nullptr, nullptr, nullptr, "1", true).flush_skip);
++}
++
++TEST_CASE("ring_flush/policy: the start line names the memory, why, the flush mode, the checker and the isolation") {
++    const std::string line = core::RingPolicyLine(core::ResolveRingPolicy(nullptr, nullptr, nullptr, nullptr, nullptr, true));
++    CHECK(line.find("GPU-cached host memory") != std::string::npos);
++    CHECK(line.find("the default on Horizon") != std::string::npos);
++    CHECK(line.find("flushed once at each submission") != std::string::npos);
++    const std::string off = core::RingPolicyLine(core::ResolveRingPolicy("device", "each", "1", nullptr, nullptr, false));
++    CHECK(off.find("the upload heap") != std::string::npos);
++    CHECK(off.find("MH4N_RING_MEMORY=device") != std::string::npos);
++    CHECK(off.find("flushed at each write") != std::string::npos);
++    CHECK(off.find("checker on") != std::string::npos);
++}
++
++// ---- keeping the GPU's output off the CPU's lines ----
++
++TEST_CASE("ring_flush/isolation: the granule is the device's atom, at least a GPU L2 line, a power of two") {
++    CHECK(core::GpuRegionAlign(64) == 128);
++    CHECK(core::GpuRegionAlign(0) == 128);
++    CHECK(core::GpuRegionAlign(128) == 128);
++    CHECK(core::GpuRegionAlign(256) == 256);
++    CHECK(core::GpuRegionAlign(192) == 256);  // not a power of two: rounded up
++    CHECK(core::GpuRegionAlign(4096) == 4096);
++}
++
++TEST_CASE("ring_flush/layout: a pull draw's quaternions and indices start and end on the granule, the CPU's words before them") {
++    // at = where the block starts in an allocation that starts on the granule; header 64 bytes, list 100, table 40, 7 vertices (112), 30 corners (120)
++    const core::PullLayout t = core::LayoutPull(48, 64, 100, 40, 112, 120, 128);
++    CHECK(t.header == 48);
++    CHECK(t.list == 48 + 64);
++    CHECK(t.table == 48 + 64 + 100);
++    CHECK(t.quaternions == 256);                    // 252 rounded up to the granule
++    CHECK(t.indices == t.quaternions + 112);
++    CHECK(t.gpu_begin == t.quaternions);
++    CHECK(t.gpu_end == 512);                        // 256 + 112 + 120 = 488 rounded up
++    CHECK(t.end == t.gpu_end);
++    CHECK(t.gpu_begin % 128 == 0);
++    CHECK(t.gpu_end % 128 == 0);
++    // nothing the CPU writes shares a granule with what the GPU writes: the CPU's last byte is before gpu_begin
++    CHECK(t.table + 40 <= t.gpu_begin);
++}
++
++TEST_CASE("ring_flush/layout: with no granule (the memory is coherent) the words are where they were, back to back") {
++    const core::PullLayout t = core::LayoutPull(48, 64, 100, 40, 112, 120, 0);
++    CHECK(t.header == 48);
++    CHECK(t.quaternions == 48 + 64 + 100 + 40);
++    CHECK(t.indices == t.quaternions + 112);
++    CHECK(t.end == t.indices + 120);
++    CHECK(t.gpu_begin == t.gpu_end);  // no region to keep apart
++}
++
++TEST_CASE("ring_flush/layout: a block already on the granule needs no padding before, and an end on it none after") {
++    const core::PullLayout t = core::LayoutPull(0, 64, 64, 0, 128, 128, 128);
++    CHECK(t.quaternions == 128);
++    CHECK(t.end == 384);
++    const core::PullLayout u = core::LayoutPull(0, 64, 64, 0, 0, 128, 128);  // no vertices: the whole GPU part is the indices
++    CHECK(u.quaternions == 128);
++    CHECK(u.indices == 128);
++}
++
++TEST_CASE("ring_flush/layout: a pull draw with no corners has no GPU region to keep apart") {
++    const core::PullLayout t = core::LayoutPull(0, 64, 60, 0, 0, 0, 128);
++    CHECK(t.gpu_begin == t.gpu_end);
++    CHECK(t.end == 124);  // nothing to keep apart: no padding
++}
++
++// ---- the checker's accounting ----
++
++namespace {
++struct Ring {
++    std::vector<u8> memory = std::vector<u8>(1024, 0);
++    core::RingCheck check{1024, 64};
++    void Write(u64 at, u64 n, u8 value) { std::memset(memory.data() + at, value, n); }
++};
++}  // namespace
++
++TEST_CASE("ring_flush/check: a committed range that no flush covers is reported at the submission, once") {
++    Ring r;
++    r.Write(0, 100, 1);
++    r.check.Committed(0, 100);
++    core::RingCheck::Verdict v = r.check.AtSubmit(r.memory.data());
++    CHECK(V(v.not_flushed) == std::vector<Range>{{0, 100}});
++    CHECK(v.not_committed.empty());
++    v = r.check.AtSubmit(r.memory.data());  // the next submission starts clean
++    CHECK(v.not_flushed.empty());
++    CHECK(v.not_committed.empty());
++}
++
++TEST_CASE("ring_flush/check: a flush covers what is in its atoms, as the allocator rounds it") {
++    Ring r;
++    r.Write(10, 20, 1);
++    r.check.Committed(10, 30);
++    r.check.Flushed(10, 30);  // the call's range: the atom around it is flushed
++    CHECK(r.check.AtSubmit(r.memory.data()).not_flushed.empty());
++    r.Write(60, 10, 2);
++    r.check.Committed(60, 70);
++    r.check.Flushed(0, 64);  // ends before the last 6 bytes
++    const core::RingCheck::Verdict v = r.check.AtSubmit(r.memory.data());
++    CHECK(V(v.not_flushed) == std::vector<Range>{{64, 70}});
++}
++
++TEST_CASE("ring_flush/check: bytes the GPU writes are not the CPU's to flush, nor a change to report") {
++    Ring r;
++    r.Write(0, 64, 1);
++    r.check.Committed(0, 256);
++    r.check.GpuRegion(128, 256);
++    r.check.Flushed(0, 128);
++    core::RingCheck::Verdict v = r.check.AtSubmit(r.memory.data());
++    CHECK(v.not_flushed.empty());
++    CHECK(v.not_committed.empty());
++    r.Write(128, 128, 9);  // the GPU wrote its part later
++    v = r.check.AtSubmit(r.memory.data());
++    CHECK(v.not_committed.empty());
++    // a later commit of the same bytes by the CPU makes them the CPU's again
++    r.check.Committed(128, 192);
++    r.Write(128, 64, 3);
++    v = r.check.AtSubmit(r.memory.data());
++    CHECK(V(v.not_flushed) == std::vector<Range>{{128, 192}});
++    // the region was the GPU's as a whole, and the commit reached it: a ring reuses space only once what was in it is done with, so the rest of it is dead
++    // too (not the GPU's any more: a write there that no commit covers is the CPU's)
++    r.Write(192, 8, 4);
++    CHECK(V(r.check.AtSubmit(r.memory.data()).not_committed) == std::vector<Range>{{192, 200}});
++}
++
++TEST_CASE("ring_flush/check: a commit over part of an old GPU region ends all of it, and so no line it leaves is reported as shared") {
++    Ring r;
++    r.check.GpuRegion(256, 512);   // some earlier submission's output, long done with
++    r.check.Committed(300, 400);   // the ring is reused from here, and ends mid-granule of the old region
++    const core::RingCheck::Verdict v = r.check.AtSubmit(r.memory.data());
++    CHECK(v.shared.empty());
++    // a region the commit does not reach stays
++    core::RingCheck check(1024, 64, 128);
++    check.GpuRegion(256, 512);
++    check.Committed(0, 100);
++    check.Committed(520, 600);  // 512 is the end of the region: not reached
++    check.GpuRegion(640, 768);
++    check.Committed(768, 800);  // touches its end, does not reach it
++    std::vector<u8> memory(1024, 0);
++    CHECK(check.AtSubmit(memory.data()).shared.empty());
++    memory[300] = 1;  // changed in the first region (still the GPU's)
++    CHECK(check.AtSubmit(memory.data()).not_committed.empty());
++}
++
++TEST_CASE("ring_flush/check: the ring's contents before the first submission are the shadow, not a write") {
++    std::vector<u8> memory(1024, 0x5A);  // memory the allocator did not clear
++    core::RingCheck check(1024, 64, 0, memory.data());
++    CHECK(check.AtSubmit(memory.data()).not_committed.empty());
++    memory[10] = 1;
++    CHECK(V(check.AtSubmit(memory.data()).not_committed) == std::vector<Range>{{10, 11}});
++}
++
++TEST_CASE("ring_flush/check: a byte written that no commit mentions is reported, with where, and the shadow then takes it") {
++    Ring r;
++    r.Write(0, 64, 1);
++    r.check.Committed(0, 64);
++    r.check.Flushed(0, 64);
++    r.Write(300, 5, 7);  // nobody committed it
++    core::RingCheck::Verdict v = r.check.AtSubmit(r.memory.data());
++    CHECK(V(v.not_committed) == std::vector<Range>{{300, 305}});
++    CHECK(v.not_flushed.empty());
++    v = r.check.AtSubmit(r.memory.data());
++    CHECK(v.not_committed.empty());
++}
++
++TEST_CASE("ring_flush/check: a byte rewritten with the value it had is no change; a rewrite after the commit is one") {
++    Ring r;
++    r.Write(0, 16, 5);
++    r.check.Committed(0, 16);
++    r.check.Flushed(0, 16);
++    CHECK(r.check.AtSubmit(r.memory.data()).not_committed.empty());
++    r.Write(0, 16, 5);  // the same bytes
++    CHECK(r.check.AtSubmit(r.memory.data()).not_committed.empty());
++    r.Write(4, 4, 6);   // different, and not committed this time
++    CHECK(V(r.check.AtSubmit(r.memory.data()).not_committed) == std::vector<Range>{{4, 8}});
++}
++
++TEST_CASE("ring_flush/check: the changes are found at any alignment and at the end of the buffer") {
++    Ring r;
++    r.Write(1, 1, 1);
++    r.Write(63, 2, 1);   // across a 64 boundary
++    r.Write(1023, 1, 1); // the last byte
++    const core::RingCheck::Verdict v = r.check.AtSubmit(r.memory.data());
++    CHECK(V(v.not_committed) == std::vector<Range>{{1, 2}, {63, 65}, {1023, 1024}});
++}
++
++TEST_CASE("ring_flush/check: a GPU region that the CPU's flush rounding would reach is reported as not isolated") {
++    Ring r;
++    r.check.Committed(0, 100);
++    r.check.GpuRegion(100, 200);   // starts inside the atom (64..128) the CPU's last bytes are in
++    const core::RingCheck::Verdict v = r.check.AtSubmit(r.memory.data());
++    CHECK_FALSE(v.shared.empty());
++    CHECK(V(v.shared) == std::vector<Range>{{64, 128}});
++    r.check.Committed(256, 300);
++    r.check.GpuRegion(320, 384);   // atoms 256..320 and 320..384: apart
++    CHECK(r.check.AtSubmit(r.memory.data()).shared.empty());
++}
++
++TEST_CASE("ring_flush/check: the counts a window reports") {
++    Ring r;
++    r.Write(0, 10, 1);
++    r.check.Committed(0, 10);
++    r.check.AtSubmit(r.memory.data());
++    r.check.Committed(20, 30);
++    r.check.Flushed(20, 30);
++    r.check.AtSubmit(r.memory.data());
++    CHECK(r.check.submits() == 2);
++    CHECK(r.check.not_flushed_bytes() == 10);
++    CHECK(r.check.not_committed_bytes() == 0);
++    CHECK(r.check.shared_bytes() == 0);
++}
++
++// ---- the policy from the environment ----
++
++#if !defined(_WIN32)
++#include <cstdlib>
++namespace {
++struct EnvGuard {
++    std::vector<std::pair<std::string, std::string>> saved;
++    void Set(const char* name, const char* value) {
++        const char* old = std::getenv(name);
++        saved.emplace_back(name, old != nullptr ? old : "\x01");
++        if (value != nullptr) {
++            setenv(name, value, 1);
++        } else {
++            unsetenv(name);
++        }
++    }
++    ~EnvGuard() {
++        for (const auto& [name, value] : saved) {
++            if (value == "\x01") {
++                unsetenv(name.c_str());
++            } else {
++                setenv(name.c_str(), value.c_str(), 1);
++            }
++        }
++    }
++};
++}  // namespace
++
++TEST_CASE("ring_flush/policy: the environment's words are read when the policy is made") {
++    EnvGuard guard;
++    guard.Set("MH4N_RING_MEMORY", nullptr);
++    guard.Set("MH4N_RING_FLUSH", nullptr);
++    guard.Set("MH4N_RING_FLUSH_CHECK", nullptr);
++    guard.Set("MH4N_RING_ISOLATE", nullptr);
++    guard.Set("MH4N_FLUSH_SKIP", nullptr);
++    const core::RingPolicy plain = core::RingPolicyFromEnvironment();  // this build is not Horizon's
++    CHECK_FALSE(plain.host_memory);
++    CHECK(plain.coalesce);
++    CHECK_FALSE(plain.check);
++    CHECK(plain.flush_skip);
++    guard.Set("MH4N_RING_MEMORY", "host");
++    guard.Set("MH4N_RING_FLUSH", "each");
++    guard.Set("MH4N_RING_FLUSH_CHECK", "1");
++    guard.Set("MH4N_RING_ISOLATE", "1");
++    guard.Set("MH4N_FLUSH_SKIP", "0");
++    const core::RingPolicy set = core::RingPolicyFromEnvironment();
++    CHECK(set.host_memory);
++    CHECK_FALSE(set.coalesce);
++    CHECK(set.check);
++    CHECK(set.isolate == core::Isolate::On);
++    CHECK_FALSE(set.flush_skip);
++}
++#endif
++
++TEST_CASE("ring_flush/policy: the start line says when the flush of coherent memory is asked of the allocator") {
++    CHECK(core::RingPolicyLine(core::ResolveRingPolicy(nullptr, nullptr, nullptr, nullptr, "0", false)).find("MH4N_FLUSH_SKIP=0") != std::string::npos);
++    CHECK(core::RingPolicyLine(core::ResolveRingPolicy(nullptr, nullptr, nullptr, nullptr, nullptr, false)).find("MH4N_FLUSH_SKIP") == std::string::npos);
++}
++
++TEST_CASE("ring_flush/check: the granule the GPU's regions are kept on is what 'sharing' is measured by, the atom only for the flush") {
++    std::vector<u8> memory(1024, 0);
++    core::RingCheck check(1024, 64, 128);
++    check.Committed(0, 64);
++    check.GpuRegion(64, 192);  // on the CPU's atoms (64), but inside a 128-byte granule the CPU's bytes are in
++    core::RingCheck::Verdict v = check.AtSubmit(memory.data());
++    CHECK(V(v.shared) == std::vector<Range>{{0, 128}});
++    check.Committed(256, 320);
++    check.GpuRegion(384, 512);  // a granule away
++    CHECK(check.AtSubmit(memory.data()).shared.empty());
++    core::RingCheck atoms_only(1024, 64);  // no granule given: the atom
++    atoms_only.Committed(0, 64);
++    atoms_only.GpuRegion(64, 192);
++    CHECK(atoms_only.AtSubmit(memory.data()).shared.empty());
++}
++
++TEST_CASE("ring_flush/check: two GPU regions that touch stay two: a commit over the old one leaves the new one the GPU's") {
++    std::vector<u8> memory(1024, 0);
++    core::RingCheck check(1024, 64, 128);
++    check.GpuRegion(256, 512);  // an earlier lap's output, long done with
++    check.GpuRegion(512, 768);  // this lap's, which borders it
++    check.Committed(300, 400);  // the ring is reused over the old one
++    memory[600] = 9;            // the GPU writes the new region
++    core::RingCheck::Verdict v = check.AtSubmit(memory.data());
++    CHECK(v.not_committed.empty());
++    CHECK(v.shared.empty());
++    memory[300] = 1;  // inside the old region: the commit reached it, so this is the CPU's change and nothing committed it
++    CHECK(V(check.AtSubmit(memory.data()).not_committed) == std::vector<Range>{{300, 301}});
++}
++
++TEST_CASE("ring_flush/check: the GPU's output into a region the ring has since been reused over is not a write, once") {
++    std::vector<u8> memory(1024, 0);
++    core::RingCheck check(1024, 64, 128);
++    check.GpuRegion(256, 512);   // a submission's output ...
++    check.Committed(300, 400);   // ... and the ring reused over part of it (the submission is done: the GPU wrote before this)
++    memory[500] = 7;             // its output, first seen now: after the last check, before this one
++    CHECK(check.AtSubmit(memory.data()).not_committed.empty());
++    memory[500] = 8;             // a second change there is not the GPU's
++    CHECK(V(check.AtSubmit(memory.data()).not_committed) == std::vector<Range>{{500, 501}});
++}
++
++// ---- the commit's bookkeeping (the renderer's hot path): no temporary sets, no allocation ----
++
++namespace {
++struct Region {
++    u64 offset = 0, size = 0, cpu_offset = 0, cpu_size = 0;
++};
++// the computation as it was before: temporary sets, the allocation's range with the regions taken out, and so on
++void NoteCommitOracle(RangeSet& notes, RangeSet& holes_out, u64 base, u64 size, const std::vector<Region>& regions, bool isolate) {
++    RangeSet holes, cpu_first;
++    for (const Region& r : regions) {
++        if (!isolate || r.size == 0 || r.offset + r.size > size) continue;
++        holes.Add(base + r.offset, base + r.offset + r.size);
++        if (r.cpu_size != 0 && r.cpu_offset + r.cpu_size <= r.size) cpu_first.Add(base + r.offset + r.cpu_offset, base + r.offset + r.cpu_offset + r.cpu_size);
++    }
++    RangeSet written;
++    written.Add(base, base + size);
++    written = written.Minus(holes);
++    written.Add(cpu_first);
++    notes.Add(written);
++    holes_out.Add(holes.Minus(cpu_first));
++}
++}  // namespace
++
++TEST_CASE("ring_flush/NoteCommit: what a commit adds to the notes and the holes is what the temporary sets gave, on many synthetic commits") {
++    std::mt19937 rng(12345u + 7u);
++    const auto pick = [&](u64 n) { return n == 0 ? u64{0} : static_cast<u64>(rng() % n); };
++    for (int iteration = 0; iteration < 4000; ++iteration) {
++        RangeSet notes_a, holes_a, notes_b, holes_b;
++        // earlier commits of the recording, in ring order (or not: a wrap)
++        for (int e = 0; e < 3; ++e) {
++            const u64 b = pick(4000), len = 1 + pick(300);
++            notes_a.Add(b, b + len);
++            notes_b.Add(b, b + len);
++            if (pick(2) == 0) {
++                holes_a.Add(b + 50, b + 90);
++                holes_b.Add(b + 50, b + 90);
++            }
++        }
++        const u64 base = (iteration % 3 == 0 ? 0 : pick(5000)) / 16 * 16;
++        const u64 size = 16 + pick(2000);
++        std::vector<Region> regions;
++        const u64 count = pick(4) == 0 ? 0 : (pick(8) == 0 ? 2 : 1);
++        for (u64 k = 0; k < count; ++k) {
++            Region r;
++            switch (pick(5)) {
++            case 0: r.offset = 0; r.size = size; break;                      // the whole allocation
++            case 1: r.offset = 0; r.size = 1 + pick(size); break;            // at the start
++            case 2: r.size = 1 + pick(size); r.offset = size - r.size; break;  // at the end
++            case 3: r.offset = pick(size); r.size = 1 + pick(size); break;   // anywhere, perhaps past the end (invalid: ignored)
++            default: r.size = pick(3) == 0 ? 0 : 1 + pick(size / 2 + 1); r.offset = pick(size / 2 + 1); break;
++            }
++            switch (pick(4)) {
++            case 0: r.cpu_size = 0; break;                                   // none
++            case 1: r.cpu_offset = 0; r.cpu_size = r.size; break;            // the whole region
++            case 2: r.cpu_offset = pick(r.size + 1); r.cpu_size = pick(r.size + 1); break;  // partial, perhaps past the region's end (invalid: ignored)
++            default: r.cpu_offset = 0; r.cpu_size = 1 + pick(r.size + 1); break;
++            }
++            regions.push_back(r);
++        }
++        const bool isolate = pick(6) != 0;
++        NoteCommitOracle(notes_a, holes_a, base, size, regions, isolate);
++        core::NoteCommit(notes_b, holes_b, base, size, regions.data(), regions.size(), isolate);
++        INFO("iteration " << iteration << " base " << base << " size " << size << " regions " << regions.size() << " isolate " << isolate);
++        REQUIRE(V(notes_a) == V(notes_b));
++        REQUIRE(V(holes_a) == V(holes_b));
++    }
++}
++
++TEST_CASE("ring_flush/NoteCommit: a commit with no region, or one, into sets with room takes no allocation") {
++    RangeSet notes, holes;
++    notes.Reserve(64);
++    holes.Reserve(64);
++    const Region one{256, 512, 256, 100};
++    g_allocations = 0;
++    g_counting = true;
++    for (u64 i = 0; i < 20; ++i) {
++        core::NoteCommit(notes, holes, i * 2048, 200, static_cast<const Region*>(nullptr), 0, true);           // a uniform's commit
++        core::NoteCommit(notes, holes, i * 2048 + 1024, 1024, &one, 1, true);                                // a pull draw's: the GPU's part in the middle, the prefill at its start
++        core::NoteCommit(notes, holes, i * 2048 + 1024, 1024, &one, 1, false);                               // the same with no isolation
++    }
++    g_counting = false;
++    CHECK(g_allocations.load() == 0);
++    CHECK(notes.Count() > 20);
++}
++
++TEST_CASE("ring_flush/RangeSet: Minus is one pass over the two lists, whatever the number of ranges, and agrees with a byte mask") {
++    std::mt19937 rng(99u);
++    for (int iteration = 0; iteration < 300; ++iteration) {
++        RangeSet a, b;
++        std::vector<u8> mask_a(2000, 0), mask_b(2000, 0);
++        for (int k = 0; k < 12; ++k) {
++            const u64 x = rng() % 1800, n = 1 + rng() % 80;
++            a.Add(x, x + n);
++            for (u64 i = x; i < x + n; ++i) mask_a[i] = 1;
++            const u64 y = rng() % 1800, m = 1 + rng() % 120;
++            b.Add(y, y + m);
++            for (u64 i = y; i < y + m; ++i) mask_b[i] = 1;
++        }
++        const RangeSet d = a.Minus(b);
++        std::vector<u8> got(2000, 0);
++        for (const Range& r : d.ranges()) {
++            REQUIRE(r.begin < r.end);
++            for (u64 i = r.begin; i < r.end; ++i) got[i] = 1;
++        }
++        for (u64 i = 0; i < 2000; ++i) REQUIRE(got[i] == (mask_a[i] != 0 && mask_b[i] == 0 ? 1 : 0));
++        for (std::size_t i = 1; i < d.ranges().size(); ++i) REQUIRE(d.ranges()[i - 1].end < d.ranges()[i].begin);  // sorted, not touching
++    }
++    // 100 holes taken out of one range: the result's own storage, not an allocation a hole
++    RangeSet whole, holes;
++    whole.Add(0, 100000);
++    for (u64 i = 0; i < 100; ++i) holes.Add(i * 1000 + 100, i * 1000 + 200);
++    g_allocations = 0;
++    g_counting = true;
++    const RangeSet rest = whole.Minus(holes);
++    g_counting = false;
++    CHECK(rest.Count() == 101);
++    CHECK(g_allocations.load() <= 2);
++}

@@ -1,0 +1,423 @@
+S7-07 / 0121 (new in this folder; applies after 0120): the top screen's upright pass with a shader made for the transfer's formats (MH4N_UPRIGHT_FAST=1, OFF by default), and a start line with the properties of the images that pass reads and writes (probe on only).
+What. (1) gpu/native/screen_readout.h (ours): kScreenFragmentGlsl moves here from native_gpu.cpp unchanged, and SpecialiseScreenFragment(source, bits_in, bits_out) makes the shader of one pair of formats: the same text with `p.bits_in` and `p.bits_out` replaced by constants (`const uvec4 kBitsIn`, `kBitsOut`), nothing else, so the arithmetic is the generic shader's. (2) native_gpu.cpp: with MH4N_UPRIGHT_FAST=1 the upright pass takes the pipeline made for its transfer's pair of formats at the pair's first use (ScreenPipelineFor; the generic one if it cannot be made), with a line when it is made; the uniform block, the sets and the ring are the same. (3) mh4n/gpu_passes.h ImageLine, rhi.h Image::Properties (targets/images.cpp): with MH4N_GPU_PASSES or MH4N_GPU_WORK on, at the third top-screen transfer one `GPU passes:` line each for the scene target (the pass's source), the upright picture (its destination), the edge-AA scratch and the snapshot image: size, VkFormat, usage, tiling, levels, samples and the memory type with its flags.
+Why. E175-E177 take the upright pass for a plain full-screen copy of 1200x720 that costs a constant 4.0 ms (~2 GPU clocks a pixel, 1.8 ms at 2x: proportional to pixels, memory-clock insensitive: 4.0 ms at 1331 and 1600 MHz). It is not a copy: the game's transfer is RGBA8 -> RGB565 (the start line `the top screen's picture is drawn upright: the device shares no images (transfer formats 0 -> 2)`), so each pixel goes through Depths, which cuts each of the three channels to the target's bits and again to the output's, and expands them (Expand: four compares, a variable shift), the bits read from the uniform block, so that the compiler cannot drop the cases that do not apply: ~100-150 ALU operations a pixel against 2 for a copy. The snapshot blits (no conversion) read the same pictures in ~0.3 ms. The edge AA pass samples several times and has no conversion. With the formats as constants the compiler leaves the one case that applies.
+How to turn off. It is off: MH4N_UPRIGHT_FAST unset or anything but 1. The image lines are on with the probes.
+Verified (PC). Tests first, against stubs: screen_readout_test 4 of 5 cases passed (5 assertions failed); 5 of 5 (2170): the specialised text keeps everything but the two uses, and the generic shader and the one of each of the 16 pairs of transfer formats compile. gpu_passes_test 6 of 7 (15 assertions failed), 7 of 7 (53). The image: the 3x gate with the switch ON, 52 of 52 against p1 (the pair of the game's transfer, 0 -> 2, is the one that runs on the PC too: the shader for it compiled in 1.2 ms), and 2x -> 3x live with it ON, 52 of 52 and 52 of 52 against a run without it. The standing gates with it off: README's row.
+NOT verified: the console, and that this is what the pass costs: the PC has no GPU like the Tegra's. If `upright_ms` does not fall, the cost is elsewhere (the next measurement is in the experiment's row).
+Section 7: src/gpu/native/native_gpu.cpp, src/gpu/backend/rhi.h and src/gpu/backend/targets/images.cpp are 4u-native's (khorne-hub): this patch changes them (GPL-3.0-or-later with the additional terms of section 7, as the rest of those files); gpu/native/screen_readout.h holds the shader's text (4u-native's, moved) and our function; include/mh4n/gpu_passes.h and the tests are ours. The tree built from this folder is a MODIFIED version of khorne-hub's material, under GPL-3.0-or-later with the additional terms of section 7 (ADDITIONAL-TERMS in this folder): it is not the official version and it is not made or endorsed by khorne-hub. Checklist: README.md.
+--- a/native/include/mh4n/gpu_passes.h
++++ b/native/include/mh4n/gpu_passes.h
+@@ -133,6 +133,36 @@ private:
+     u64 previous_end_ns_ = 0;
+ };
+ 
++// (S7-07, 0121) One image of the screen transfer as the device has it, for the probe's start line (MH4N_GPU_PASSES or MH4N_GPU_WORK on): its size, VkFormat
++// (the number), usage (VkImageUsageFlags bits: 1 transfer-src, 2 transfer-dst, 4 sampled, 8 storage, 0x10 color-attachment, 0x20 depth-stencil),
++// tiling, levels, layers, samples, and the memory it is in (the type's index and VkMemoryPropertyFlags: 1 device-local, 2 host-visible, 4 host-coherent,
++// 8 host-cached). Host-coherent memory is mapped uncached for the GPU by NVK (nvkmd_nvgpu_mem.c): a read of it does not go through the GPU's caches.
++inline std::string ImageLine(const char* what, u32 width, u32 height, u32 vk_format, u32 usage, bool linear, u32 levels, u32 layers, u32 samples,
++                             bool shadow_source, u32 memory_type, u32 memory_flags) {
++    std::string use;
++    const auto add = [&](u32 bit, const char* name) {
++        if ((usage & bit) != 0) use += (use.empty() ? "" : ", ") + std::string(name);
++    };
++    add(0x4, "sampled");
++    add(0x1, "transfer-src");
++    add(0x2, "transfer-dst");
++    add(0x10, "color-attachment");
++    add(0x20, "depth-stencil-attachment");
++    add(0x8, "storage");
++    std::string memory;
++    const auto flag = [&](u32 bit, const char* name) {
++        if ((memory_flags & bit) != 0) memory += (memory.empty() ? "" : " ") + std::string(name);
++    };
++    flag(0x1, "device-local");
++    flag(0x2, "host-visible");
++    flag(0x4, "host-coherent");
++    flag(0x8, "host-cached");
++    return fmt::format("{}: {}x{}, format {}, usage {}{}, {} tiling, {} level{}, {} layer{}, {} sample{}, memory type {} ({}){}", what, width, height,
++                       vk_format, use, shadow_source ? ", mutable format" : "", linear ? "linear" : "optimal", levels, levels == 1 ? "" : "s", layers,
++                       layers == 1 ? "" : "s", samples, samples == 1 ? "" : "s", memory_type, memory,
++                       (memory_flags & 0x4) != 0 ? ": GPU-uncached on NVK" : "");
++}
++
+ inline std::string FormatLine(const Window& w, u32 vblanks) {
+     std::string line = fmt::format("gpu passes: vblanks={} frames={} total_ms={:.2f}", vblanks, w.frames, static_cast<double>(w.total_ns) / 1e6);
+     for (size_t s = 0; s < kSections; ++s) {
+--- a/native/src/gpu/backend/rhi.h
++++ b/native/src/gpu/backend/rhi.h
+@@ -902,6 +902,19 @@ struct ImageDesc {
+ // A view of an image, made on first use.
+ enum class ImageView : u8 { Sampled, Depth, Stencil, ShadowStorage };
+ 
++// (S7-07, 0121) What the device made of an image, for the probe's start line (gpu_passes.h ImageLine): the Vulkan format and usage bits, the tiling, the samples
++// and the memory it is in (the type's index and its VkMemoryPropertyFlags). An image the backend only wraps has no memory of its own to say.
++struct ImageProperties {
++    u32 vk_format = 0;
++    u32 usage = 0;
++    u32 samples = 1;
++    u32 memory_type = 0;
++    u32 memory_flags = 0;
++    bool linear = false;
++    bool shadow_source = false;
++    bool wrapped = false;
++};
++
+ class Image {
+ public:
+     struct Impl;
+@@ -916,6 +929,7 @@ public:
+     u32 MipLevels() const;
+     u32 Layers() const;
+     u64 Id() const;  // unique in the backend for its whole life: no other image ever has it (a key that outlives the image)
++    ImageProperties Properties() const;  // (S7-07, 0121)
+ 
+     Impl& impl() const { return *impl_; }
+ 
+--- a/native/src/gpu/backend/targets/images.cpp
++++ b/native/src/gpu/backend/targets/images.cpp
+@@ -243,6 +243,23 @@ u32 Image::Height() const { return impl_->height; }
+ u32 Image::MipLevels() const { return impl_->mip_levels; }
+ u32 Image::Layers() const { return impl_->layers; }
+ u64 Image::Id() const { return impl_->id; }
++ImageProperties Image::Properties() const {
++    ImageProperties p;
++    p.vk_format = static_cast<u32>(impl_->vk_format);
++    p.usage = static_cast<u32>(impl_->usage);
++    p.shadow_source = impl_->shadow_source;
++    p.wrapped = impl_->wrapped;
++    const ::plume::VulkanTexture* texture = impl_->vulkan();
++    if (!impl_->wrapped && texture != nullptr && texture->allocation != nullptr) {
++        p.samples = static_cast<u32>(texture->desc.multisampling.sampleCount);
++        p.linear = texture->desc.textureArrangement == ::plume::RenderTextureArrangement::ROW_MAJOR;
++        p.memory_type = texture->allocationInfo.memoryType;
++        VkMemoryPropertyFlags flags = 0;
++        vmaGetAllocationMemoryProperties(impl_->backend->device->allocator, texture->allocation, &flags);
++        p.memory_flags = static_cast<u32>(flags);
++    }
++    return p;
++}
+ 
+ Sampler::Sampler(std::unique_ptr<Impl> impl) : impl_(std::move(impl)) {}
+ Sampler::~Sampler() = default;
+--- a/native/src/gpu/native/native_gpu.cpp
++++ b/native/src/gpu/native/native_gpu.cpp
+@@ -725,58 +725,6 @@ void main() {
+ }
+ )";
+ 
+-// One pixel (x, y) of the upright screen at N x. The display shows column x, row y of the screen from the framebuffer's
+-// pixel x * W + W - 1 - y (DisplayShadow::BuildScreen with ReadOut::Display: W pixels per framebuffer row, each column read
+-// from its top; screen_readout.h); at N x that is row o.x, column W' - 1 - o.y with W' = W * N, so each 1x pixel becomes its
+-// N x N block. That framebuffer pixel (row fy, column fx) came from the transfer's input row fy (flipped: H' - 1 - fy) and column fx, and the transfer's input
+-// row r is image row `first_row - r` of the target (the image is stored bottom up). The colour goes through the depths
+-// the 1x path keeps: the target's format (the write-back cuts each component to its bits, the transfer expands them, as
+-// Azahar's Convert8To5 and Convert5To8 do) and the transfer's output format (cut, then expanded by the display).
+-constexpr const char* kScreenFragmentGlsl = R"(#version 450
+-#extension GL_EXT_samplerless_texture_functions : require
+-layout(set = 0, binding = 0) uniform texture2D target;
+-layout(std140, set = 0, binding = 1) uniform Params {
+-    ivec4 map;       // x: N, y: W' (pixels per framebuffer row at N x), z: H' (rows the transfer wrote at N x), w: flipped
+-    ivec4 first;     // x: the target's image row of the transfer's input row 0
+-    uvec4 bits_in;   // bits of r, g, b of the target's format
+-    uvec4 bits_out;  // bits of r, g, b of the transfer's output format
+-} p;
+-layout(location = 0) out vec4 color;
+-
+-uint Expand(uint v, uint bits) {
+-    if (bits >= 8u) return v;
+-    if (bits == 6u) return (v << 2) | (v >> 4);
+-    if (bits == 5u) return (v << 3) | (v >> 2);
+-    if (bits == 4u) return (v << 4) | v;
+-    return v * 255u;
+-}
+-
+-float Depths(float f, uint bits_in, uint bits_out) {
+-    uint v = uint(roundEven(clamp(f, 0.0, 1.0) * 255.0));
+-    v = Expand(v >> (8u - bits_in), bits_in);
+-    v = Expand(v >> (8u - bits_out), bits_out);
+-    return float(v) / 255.0;
+-}
+-
+-void main() {
+-    ivec2 o = ivec2(gl_FragCoord.xy);
+-    int n = p.map.x, w = p.map.y, h = p.map.z;
+-    // (screen_readout.h: row o.x, column w - 1 - o.y; no divide, no read past the framebuffer)
+-)" MH4N_SCREEN_READOUT_GLSL R"(    if (fy >= h) {
+-        color = vec4(0.0, 0.0, 0.0, 1.0);
+-        return;
+-    }
+-    int row = p.map.w != 0 ? h - 1 - fy : fy;
+-    vec4 t = texelFetch(target, ivec2(fx, p.first.x - row), 0);
+-    if (all(equal(p.bits_in.xyz, uvec3(8u))) && all(equal(p.bits_out.xyz, uvec3(8u)))) {
+-        color = vec4(t.rgb, 1.0);  // (8 bits in and out: the depths change nothing)
+-        return;
+-    }
+-    color = vec4(Depths(t.r, p.bits_in.x, p.bits_out.x), Depths(t.g, p.bits_in.y, p.bits_out.y),
+-                 Depths(t.b, p.bits_in.z, p.bits_out.z), 1.0);
+-}
+-)";
+-
+ struct ScreenParams {
+     s32 map[4];
+     s32 first[4];
+@@ -4471,6 +4419,59 @@ private:
+         return desc;
+     }
+ 
++    // (S7-07, 0121) MH4N_UPRIGHT_FAST=1 (off by default): the upright pass runs a shader made for the transfer's formats (screen_readout.h): the game's top
++    // screen goes RGBA8 -> RGB565, and the generic shader works out Expand's cases from its uniform block for every pixel, three channels, twice each.
++    static bool UprightFast() {
++        static const bool on = [] {
++            const char* v = std::getenv("MH4N_UPRIGHT_FAST");
++            return v != nullptr && v[0] == '1' && v[1] == 0;
++        }();
++        return on;
++    }
++    // The upright pass's pipeline for the transfer's formats: the generic one, or (UprightFast) one made for the pair at its first use (the generic one
++    // again when it cannot be made).
++    rhi::Pipeline* ScreenPipelineFor(u32 in_format, u32 out_format) {
++        if (!UprightFast()) {
++            return screen_pipeline_.get();
++        }
++        const u32 key = (in_format << 8) | out_format;
++        if (const auto it = screen_pipelines_.find(key); it != screen_pipelines_.end()) {
++            return it->second != nullptr ? it->second.get() : screen_pipeline_.get();
++        }
++        std::vector<u32> fs;
++        std::string error;
++        double ms = 0;
++        const std::string source = SpecialiseScreenFragment(kScreenFragmentGlsl, TransferBits(in_format), TransferBits(out_format));
++        rhi::GraphicsPipelineDesc desc;
++        desc.vertex.spirv = screen_vs_;
++        desc.topology = rhi::Topology::TriangleList;
++        desc.color_format = backend_->ChooseFormat(rhi::Format::Rgba8Unorm, rhi::FormatUse::ColorTarget).format;
++        desc.sets = {ScreenSetDesc()};
++        desc.name = fmt::format("scaled screen {} -> {}", in_format, out_format);
++        std::shared_ptr<rhi::Pipeline> made;
++        if (!fragment::CompileFragmentGlslToSpirv(source, fs, error, &ms)) {
++            MH4N_LOG(Error, kLog, "the upright pass's shader for transfer formats {} -> {} does not compile, the generic one is used: {}", in_format, out_format, error);
++        } else {
++            desc.fragment.spirv = fs;
++            rhi::Result<std::shared_ptr<rhi::Pipeline>> pipeline = backend_->CreateGraphicsPipeline(desc);
++            if (!pipeline.ok()) {
++                MH4N_LOG(Error, kLog, "the upright pass's pipeline for transfer formats {} -> {}, the generic one is used: {}", in_format, out_format, pipeline.error());
++            } else {
++                made = *pipeline;
++                MH4N_LOG(Info, kLog, "MH4N_UPRIGHT_FAST=1: the upright pass for transfer formats {} -> {} runs a shader made for them (compiled in {:.1f} ms)", in_format,
++                         out_format, ms);
++            }
++        }
++        screen_pipelines_[key] = made;
++        return made != nullptr ? made.get() : screen_pipeline_.get();
++    }
++    // (S7-07, 0121) One image of the upright pass as the device has it (the probe's start line)
++    void SayImage(const char* what, const rhi::Image& image) {
++        const rhi::ImageProperties p = image.Properties();
++        MH4N_LOG(Info, kLog, "GPU passes: {}", gpu_passes::ImageLine(what, image.Width(), image.Height(), p.vk_format, p.usage, p.linear, image.MipLevels(), image.Layers(),
++                                                                       p.samples, p.shadow_source, p.memory_type, p.memory_flags));
++    }
++
+     bool EnsureScreenPipeline() {
+         if (screen_pipeline_ != nullptr) {
+             return true;
+@@ -5443,9 +5444,16 @@ private:
+             pass.color = aa ? aa_scratch_.get() : (fsr ? fsr_src_.get() : &target);
+             pass.color_load = rhi::LoadOp::Load;
+             pass.area = rhi::Rect{0, 0, image_width, image_height};
++            if ((gpu_passes::Enabled() || gpu_work::Enabled()) && width == 240 && height >= 400 && ++upright_image_lines_ == 3) {
++                // (S7-07, 0121) the probe says, once, what the upright pass reads and writes as the device has it (the third top screen: the snapshot exists by then)
++                SayImage("scene target (the upright pass's source)", *source->image);
++                SayImage("upright picture (its destination)", target);
++                if (aa) SayImage("edge AA scratch", *aa_scratch_);
++                if (entry->snapshot != nullptr) SayImage("snapshot (async screen source)", *entry->snapshot);
++            }
+             rec_->MarkSection(static_cast<u32>(gpu_passes::Section::Upright));  // (S7-07, 0106)
+             rec_->BeginTargetPass(pass);
+-            rec_->SetPipeline(*screen_pipeline_);
++            rec_->SetPipeline(*ScreenPipelineFor(in_format, out_format));
+             rec_->Bind(**set, 0);
+             rhi::Viewport viewport;
+             viewport.x = 0.0f;
+@@ -9632,6 +9640,8 @@ private:
+     std::shared_ptr<rhi::Pipeline> screen_pipeline_;
+     std::unique_ptr<rhi::BindingArena> screen_arena_;
+     std::vector<u32> screen_vs_, screen_fs_;
++    std::map<u32, std::shared_ptr<rhi::Pipeline>> screen_pipelines_;  // (S7-07, 0121) by transfer formats, made for them (MH4N_UPRIGHT_FAST=1)
++    u32 upright_image_lines_ = 0;  // (S7-07, 0121) top-screen transfers seen by the probe's start line of the upright pass's images
+     bool screen_pipeline_failed_ = false;
+     // Edge anti-aliasing (S7-06o, 0093; edge_aa.h): the pass's pipeline, its sets, its sampler and the image the upright picture is drawn
+     // into first (the pass reads it and writes the screen's image)
+--- a/native/src/gpu/native/screen_readout.h
++++ b/native/src/gpu/native/screen_readout.h
+@@ -13,7 +13,9 @@
+ // (W - 1 - y1) * N + (N - 1 - j)), which is the block's own N columns, in the same block as the 1x pixel's.
+ #pragma once
+ 
++#include <array>
+ #include <cstdint>
++#include <string>
+ 
+ // The statements of the shader's mapping, as text, so that the test can see the shader holds exactly the mirror below.
+ #define MH4N_SCREEN_READOUT_GLSL \
+@@ -22,6 +24,82 @@
+ 
+ namespace mh4n::gpu::native {
+ 
++// One pixel (x, y) of the upright screen at N x. The display shows column x, row y of the screen from the framebuffer's
++// pixel x * W + W - 1 - y (DisplayShadow::BuildScreen with ReadOut::Display: W pixels per framebuffer row, each column read
++// from its top; screen_readout.h); at N x that is row o.x, column W' - 1 - o.y with W' = W * N, so each 1x pixel becomes its
++// N x N block. That framebuffer pixel (row fy, column fx) came from the transfer's input row fy (flipped: H' - 1 - fy) and column fx, and the transfer's input
++// row r is image row `first_row - r` of the target (the image is stored bottom up). The colour goes through the depths
++// the 1x path keeps: the target's format (the write-back cuts each component to its bits, the transfer expands them, as
++// Azahar's Convert8To5 and Convert5To8 do) and the transfer's output format (cut, then expanded by the display).
++inline constexpr const char* kScreenFragmentGlsl = R"(#version 450
++#extension GL_EXT_samplerless_texture_functions : require
++layout(set = 0, binding = 0) uniform texture2D target;
++layout(std140, set = 0, binding = 1) uniform Params {
++    ivec4 map;       // x: N, y: W' (pixels per framebuffer row at N x), z: H' (rows the transfer wrote at N x), w: flipped
++    ivec4 first;     // x: the target's image row of the transfer's input row 0
++    uvec4 bits_in;   // bits of r, g, b of the target's format
++    uvec4 bits_out;  // bits of r, g, b of the transfer's output format
++} p;
++layout(location = 0) out vec4 color;
++
++uint Expand(uint v, uint bits) {
++    if (bits >= 8u) return v;
++    if (bits == 6u) return (v << 2) | (v >> 4);
++    if (bits == 5u) return (v << 3) | (v >> 2);
++    if (bits == 4u) return (v << 4) | v;
++    return v * 255u;
++}
++
++float Depths(float f, uint bits_in, uint bits_out) {
++    uint v = uint(roundEven(clamp(f, 0.0, 1.0) * 255.0));
++    v = Expand(v >> (8u - bits_in), bits_in);
++    v = Expand(v >> (8u - bits_out), bits_out);
++    return float(v) / 255.0;
++}
++
++void main() {
++    ivec2 o = ivec2(gl_FragCoord.xy);
++    int n = p.map.x, w = p.map.y, h = p.map.z;
++    // (screen_readout.h: row o.x, column w - 1 - o.y; no divide, no read past the framebuffer)
++)" MH4N_SCREEN_READOUT_GLSL R"(    if (fy >= h) {
++        color = vec4(0.0, 0.0, 0.0, 1.0);
++        return;
++    }
++    int row = p.map.w != 0 ? h - 1 - fy : fy;
++    vec4 t = texelFetch(target, ivec2(fx, p.first.x - row), 0);
++    if (all(equal(p.bits_in.xyz, uvec3(8u))) && all(equal(p.bits_out.xyz, uvec3(8u)))) {
++        color = vec4(t.rgb, 1.0);  // (8 bits in and out: the depths change nothing)
++        return;
++    }
++    color = vec4(Depths(t.r, p.bits_in.x, p.bits_out.x), Depths(t.g, p.bits_in.y, p.bits_out.y),
++                 Depths(t.b, p.bits_in.z, p.bits_out.z), 1.0);
++}
++)";
++
++// (S7-07, 0121) The shader for one pair of transfer formats: the generic one reads the bits of the target's format and of the transfer's output from its
++// uniform block, so that for every pixel it works out which of Expand's cases apply (the display's output is RGB565 in the game: bits 8, 8, 8 in and 5, 6, 5
++// out, three channels, each cut and expanded through Expand twice, every case a compare). With the bits as constants the compiler leaves the one case that
++// applies. The text is the generic shader's with `p.bits_in` and `p.bits_out` replaced by constants, nothing else: the same arithmetic, so the same bytes.
++inline std::string SpecialiseScreenFragment(const std::string& source, const std::array<std::uint32_t, 3>& bits_in, const std::array<std::uint32_t, 3>& bits_out) {
++    std::string s = source;
++    const auto replace_all = [&s](const std::string& from, const std::string& to) {
++        for (std::size_t at = s.find(from); at != std::string::npos; at = s.find(from, at + to.size())) {
++            s.replace(at, from.size(), to);
++        }
++    };
++    replace_all("p.bits_in", "kBitsIn");
++    replace_all("p.bits_out", "kBitsOut");
++    const std::string anchor = "layout(location = 0) out vec4 color;\n";
++    const std::size_t at = s.find(anchor);
++    if (at != std::string::npos) {
++        const auto uvec = [](const std::array<std::uint32_t, 3>& b) {
++            return "uvec4(" + std::to_string(b[0]) + "u, " + std::to_string(b[1]) + "u, " + std::to_string(b[2]) + "u, 0u)";
++        };
++        s.insert(at + anchor.size(), "const uvec4 kBitsIn = " + uvec(bits_in) + ";\nconst uvec4 kBitsOut = " + uvec(bits_out) + ";\n");
++    }
++    return s;
++}
++
+ struct ScreenSource {
+     std::uint32_t row = 0;     // the framebuffer's row (a column of the upright picture), at N x
+     std::uint32_t column = 0;  // the pixel in that row, at N x
+--- a/native/tests/gpu_passes_test.cpp
++++ b/native/tests/gpu_passes_test.cpp
+@@ -111,3 +111,27 @@ TEST_CASE("gpu_passes: the time between a frame's end and the next frame's begin
+     totals.AddSpan(2'604'000'000, 2'624'000'000);
+     CHECK(totals.Take().gap_ns == 2'000'000);
+ }
++
++TEST_CASE("gpu_passes: an image's line says its size, format, usage, tiling, levels, samples and where its memory is") {
++    // a colour target as plume makes it: RGBA8 (VK_FORMAT_R8G8B8A8_UNORM = 37), sampled, copied from and to, drawn into; optimal tiling; the Tegra's type 0
++    const std::string line = gp::ImageLine("scene target", 720, 1200, 37, 0x17, false, 1, 1, 1, false, 0, 0xB);
++    CHECK(line.find("scene target") != std::string::npos);
++    CHECK(line.find("720x1200") != std::string::npos);
++    CHECK(line.find("format 37") != std::string::npos);
++    CHECK(line.find("sampled") != std::string::npos);
++    CHECK(line.find("transfer-src") != std::string::npos);
++    CHECK(line.find("color-attachment") != std::string::npos);
++    CHECK(line.find("storage") == std::string::npos);
++    CHECK(line.find("optimal tiling") != std::string::npos);
++    CHECK(line.find("1 level") != std::string::npos);
++    CHECK(line.find("1 sample") != std::string::npos);
++    CHECK(line.find("memory type 0 (device-local host-visible host-cached)") != std::string::npos);
++    CHECK(line.find("GPU-uncached") == std::string::npos);
++    // linear tiling, a shadow source (storage, mutable format), and memory the driver maps uncached for the GPU
++    const std::string odd = gp::ImageLine("shadow", 64, 64, 37, 0x1F, true, 1, 1, 1, true, 1, 0x7);
++    CHECK(odd.find("linear tiling") != std::string::npos);
++    CHECK(odd.find("storage") != std::string::npos);
++    CHECK(odd.find("mutable format") != std::string::npos);
++    CHECK(odd.find("memory type 1 (device-local host-visible host-coherent)") != std::string::npos);
++    CHECK(odd.find("GPU-uncached") != std::string::npos);
++}
+--- a/native/tests/screen_readout_test.cpp
++++ b/native/tests/screen_readout_test.cpp
+@@ -8,6 +8,7 @@
+ #include <string>
+ #include <vector>
+ 
++#include "gpu/fragment/generator.h"
+ #include "gpu/native/screen_readout.h"
+ #include "gpu_capture/image.h"
+ 
+@@ -96,3 +97,37 @@ TEST_CASE("screen_readout: the scaled mapping at N = 1 and N = 3 is the 1x displ
+         CHECK(ScreenSourceOf(width - 1, height - 1, w).row == width - 1);
+     }
+ }
++
++// ---- the shader of one pair of transfer formats (S7-07, 0121) ----
++
++TEST_CASE("screen_readout: the shader made for a pair of formats has their bits as constants and is the generic shader otherwise") {
++    const std::string generic = kScreenFragmentGlsl;
++    const std::string s = SpecialiseScreenFragment(generic, {8, 8, 8}, {5, 6, 5});
++    CHECK(s.find("p.bits_in") == std::string::npos);
++    CHECK(s.find("p.bits_out") == std::string::npos);
++    CHECK(s.find("const uvec4 kBitsIn = uvec4(8u, 8u, 8u, 0u);") != std::string::npos);
++    CHECK(s.find("const uvec4 kBitsOut = uvec4(5u, 6u, 5u, 0u);") != std::string::npos);
++    // what the depths do and where the pixel comes from are the generic shader's, word for word; the block keeps its members (the same sets and ring)
++    for (const char* kept : {"uint Expand(uint v, uint bits) {", "float Depths(float f, uint bits_in, uint bits_out) {", "uvec4 bits_in;", "uvec4 bits_out;",
++                             "texelFetch(target, ivec2(fx, p.first.x - row), 0)", MH4N_SCREEN_READOUT_GLSL}) {
++        CHECK_MESSAGE(s.find(kept) != std::string::npos, kept);
++    }
++    // a different pair, a different text; the same pair, the same text
++    CHECK(SpecialiseScreenFragment(generic, {8, 8, 8}, {8, 8, 8}) != s);
++    CHECK(SpecialiseScreenFragment(generic, {8, 8, 8}, {5, 6, 5}) == s);
++}
++
++TEST_CASE("screen_readout: the generic shader and the one made for each pair of formats the transfers have compile") {
++    namespace fragment = mh4n::gpu::fragment;
++    std::vector<u32> spirv;
++    std::string error;
++    REQUIRE_MESSAGE(fragment::CompileFragmentGlslToSpirv(kScreenFragmentGlsl, spirv, error), error);
++    const std::array<std::array<std::uint32_t, 3>, 4> formats = {{{8, 8, 8}, {5, 6, 5}, {5, 5, 5}, {4, 4, 4}}};
++    for (const auto& in : formats) {
++        for (const auto& out : formats) {
++            const std::string source = SpecialiseScreenFragment(kScreenFragmentGlsl, in, out);
++            CHECK_MESSAGE(fragment::CompileFragmentGlslToSpirv(source, spirv, error), error);
++            CHECK(spirv.size() > 10);
++        }
++    }
++}
