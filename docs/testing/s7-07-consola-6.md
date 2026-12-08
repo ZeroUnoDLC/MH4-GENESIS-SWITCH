@@ -1,6 +1,6 @@
 # S7-07, sesión de consola 6: ¿la GPU lee sin caché los datos del cómputo?
 
-Estado: **pendiente**. Guía del 6 de diciembre para la única sesión del sexto bloque de S7-07 ([E176](../EXPERIMENTOS.md)).
+Estado: **hecha** (6 de diciembre; [E177](../EXPERIMENTOS.md)). **Sí: era la memoria.** Con los datos en memoria con caché, el cómputo baja de 13,1 a 1,4 ms por cuadro en la aldea, que pasa de 24,5 a 29,5 cuadros/s; ahora ahí limita la CPU. En el campo, de 24,4 a 28,4, y a 32,2 sin suavizado. El director no vio nada raro en la imagen. Alcanzó con R1. Guía del 6 de diciembre para la única sesión del sexto bloque de S7-07 ([E176](../EXPERIMENTOS.md)).
 
 En E175, en la aldea a 3×, la GPU tardaba 40,5 ms por cuadro, y **13,1 eran cómputo**: el arreglo de iluminación que el *renderer* hace antes de dibujar. Para 30 cuadros/s hay que bajar de 33,3.
 
