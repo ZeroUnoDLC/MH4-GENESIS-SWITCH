@@ -1,6 +1,6 @@
 # S7-07, sesión de consola 10: ¿cuánto ganan el giro de la espera y los recortes de la ruta de la CPU?
 
-Estado: **pendiente**. Guía del 7 de diciembre para la única sesión del décimo bloque de S7-07 ([E184](../EXPERIMENTOS.md)).
+Estado: **hecha** (7 de diciembre; [E185](../EXPERIMENTOS.md)). **La imagen, bien.** Con el hilo encendido, la pérdida del traspaso desapareció en la aldea: `prep` 2,9 → 1,6 ms, 39 cuadros/s a 3×. **El giro no conviene** (gasta ~40 % de un núcleo y no baja `render_cpu`) y queda apagado. **Los recortes no ganan** en la consola. 2× en el campo sigue en 42–44 cuadros/s: faltan ~5 ms para 60. R2 mostró que la ruta de la CPU del campo son partículas: un dibujo de ~206 puntos (1,4 ms) y ~36 chicos que repiten su salida el 97 % de las veces. Guía del 7 de diciembre para la única sesión del décimo bloque de S7-07 ([E184](../EXPERIMENTOS.md)).
 
 En la [sesión 9](s7-07-consola-9.md) ([E183](../EXPERIMENTOS.md)), el segundo hilo de grabación llevó 2× en el campo de 36 a 45 cuadros/s. Para 60 faltan ~4 ms de CPU. El décimo bloque trae tres cambios:
 
