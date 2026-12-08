@@ -1,6 +1,6 @@
 # S7-07, sesión de consola 8: ¿3× a 30 también en el campo, y qué necesita 2× a 60?
 
-Estado: **por hacer**. Guía del 7 de diciembre para la única sesión del octavo bloque de S7-07 ([E180](../EXPERIMENTOS.md)).
+Estado: **hecha** (7 de diciembre; [E181](../EXPERIMENTOS.md)). **El campo a 3× con suavizado va a 34,3 cuadros/s de mediana, pero su entrada queda en 28–29, limitada por la GPU.** Sin grabar los dibujos, el *renderer* tarda un 27 % menos (−8 ms en la aldea), y entre los núcleos 0 y 1 queda casi un núcleo libre. A 2× en el campo, la ruta de la CPU cuesta 3,5 ms. El tramo sin grabar no puso la pantalla negra: el director estaba quieto y no notó nada. Guía del 7 de diciembre para la única sesión del octavo bloque de S7-07 ([E180](../EXPERIMENTOS.md)).
 
 En E179, la aldea a 3× llegó a 30 parejos. Quedaron dos cosas:
 
