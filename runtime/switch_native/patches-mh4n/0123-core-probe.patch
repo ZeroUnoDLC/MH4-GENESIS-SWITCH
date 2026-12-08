@@ -1,0 +1,939 @@
+S7-07 / 0123 (new in this folder; applies after 0122): the core probe, MH4N_CORE_PROBE=<top-screen VBlanks> (OFF by default): is there a core for a second recording thread, and what do our threads and the cores do.
+What. include/mh4n/core_probe.h (ours, pure, tested): the switch, a thread's start line (core preference, affinity, priority), one window's line, a core's busy share from its idle clock. src/common/core_probe.cpp (ours): the registry of threads (every thread that names itself with SetHostThreadName, through a new observer in host_thread_name.h; on Horizon also every thread of the program through the pthread_create wrap's entry), the readings (Horizon: svcGetInfo ThreadTickCount of each thread's handle for each core, IdleTickCount of the calling thread's core, svcGetThreadCoreMask, svcGetThreadPriority; Linux: the threads' CPU clocks and /proc/stat), and the monitor thread. runner/switch_entry.cpp: Install after the --env options, the thread entry notes the thread's start and end, and nvIoctl, nvIoctl2 and nvIoctl3 are wrapped at the link (runner/CMakeLists.txt, -Wl,--wrap) to count the driver's ioctls to nvdrv and their time, the renderer's apart from the others' (a clock read each side of an IPC; without the probe a test of a flag). display_mem.cpp: the top-screen VBlank counts toward the window and, at its end, wakes the monitor (one notify). runner/main.cpp: Install on the PC.
+Lines. One start line per thread when it is named: "core probe: thread NAME tid=.. core_pref=.. affinity=0x.. priority=..". One line per window, on the monitor thread: "core probe: window_ms= vblanks= game_frames= core0[busy=% ours=% other=%] ... NAME[cpu=% ms/frame= core0=% core1=% core2=%] ... ioctl[renderer calls= ms= others calls= ms=]". busy is 1 - idle/time of that core; ours the sum of our threads' ticks on it; other the rest (other processes: the system modules and the nvservices that answer our ioctls). Horizon allows IdleTickCount only for the calling thread's own core, so the monitor (priority 43, above the scheduler's 44, so that a core that never idles still lets it read) moves itself to each core of the process once a window, reads, and goes back: three svcSetThreadCoreMask and three reads, a few microseconds each, at a window of two seconds. A thread that began or ended in the window is [new] or [ended], one whose time cannot be read [n/a].
+Why. E179: at 2x in the field the renderer's thread is on the CPU 94 percent of the time (cpu_ms 948 of wall_ms 1006, idle 0.1) and takes 26.8 ms a game frame. Before anyone builds a second recording thread the console has to say whether a core is left for it, and whether the CPU time of the renderer is compute or waiting.
+What the PC can and cannot show. It shows the thread names and which thread works, each thread's CPU time (its own clock) and each core's busy share (/proc/stat, the PC's cores). It cannot show a thread's time per core (only the core it last ran on), Horizon's affinity and priorities, nor the ioctls (there is no nvdrv): those fields are n/a or absent. The numbers prove the accounting, not the console's milliseconds.
+How to turn off. It is off: MH4N_CORE_PROBE unset, 0 or not a positive number. Cost with it on: one wake-up of the monitor a window and ~30 syscalls; the ioctl wrap two clock reads on a call that is an IPC (a few hundred a second).
+Verified (PC). core_probe_test: 0 of 6 cases passed against the stubs (28 assertions failed), 6 of 6 (44) with the accounting, 7 of 7 (46) with the PC case added. G2 at 3x with the render thread on and MH4N_CORE_PROBE=60: the start lines of the 15 threads (main, coreprobe, render, present, stats, 4 pipeline workers, pipesave, check, 3 decode) and a window line each (the pipeline worker at 98 percent while the pipelines compile, the renderer at 3 percent in the village's quiet, every core at 30 percent).
+NOT verified: the console (the Horizon readings: IdleTickCount's handle and the core migration are as libnx's svc.h and Atmosphere's kern_svc_info.cpp say; if a core's idle time cannot be read the line says busy=n/a for it).
+Section 7: src/display_mem/display_mem.cpp, runner/main.cpp, runner/switch_entry.cpp, runner/CMakeLists.txt and include/mh4n/host_thread_name.h are 4u-native's or the port's (khorne-hub): this patch changes them (GPL-3.0-or-later with the additional terms of section 7, as the rest of those files); include/mh4n/core_probe.h, src/common/core_probe.cpp and tests/core_probe_test.cpp are ours. The tree built from this folder is a MODIFIED version of khorne-hub's material, under GPL-3.0-or-later with the additional terms of section 7 (ADDITIONAL-TERMS in this folder): it is not the official version and it is not made or endorsed by khorne-hub. Checklist: README.md.
+diff --git a/native/include/mh4n/core_probe.h b/native/include/mh4n/core_probe.h
+new file mode 100644
+index 0000000..e58bd34
+--- /dev/null
++++ b/native/include/mh4n/core_probe.h
+@@ -0,0 +1,220 @@
++// (MH4 Genesis S7-07, 0123) Is there a core for a second recording thread, and what do the cores and our threads do: a measurement, off unless
++// MH4N_CORE_PROBE=<vblanks> is set (the window, in top-screen VBlanks, like MH4N_CPU_BREAKDOWN's; 120 is a window of about two seconds).
++//
++// E179 (the console, 2x in the field): the renderer's thread is on the CPU 95 % of the time (cpu_ms 948 of wall_ms 1006, idle 0.1) and the A57 has three
++// cores for the process. Before anyone builds a second recording thread (0123's design notes) the console has to say what the other cores do. Horizon
++// lets a process read, from user mode (libnx svc.h):
++//   - svcGetInfo(InfoType_ThreadTickCount, thread handle, core): the ticks one of our threads spent on one core (TickCountInfo_Core0..3), or on all
++//     (TickCountInfo_Total). Read from another thread it counts up to the thread's last switch (Atmosphere's kern_svc_info.cpp adds the slice in
++//     progress only when the caller asks for itself): over a window of seconds that is nothing;
++//   - svcGetInfo(InfoType_IdleTickCount, INVALID_HANDLE, TickCountInfo_Total): the idle ticks of the CALLING thread's core ("only usable with the
++//     current thread's core"), so a core's idle time is read by a thread that runs on it: the probe's monitor thread moves itself to each core of the
++//     process once a window (svcSetThreadCoreMask, a few microseconds each, at a priority above the scheduler's so that a core that never idles
++//     still lets it read), reads, and goes back;
++//   - svcGetThreadCoreMask and svcGetThreadPriority: each thread's preferred core, affinity and priority (the start lines).
++// A core's busy share is 1 - idle / time between the two readings; "ours" is what our threads' ticks on that core add up to; "other" is the rest
++// (other processes: the system modules, and the nvservices that answers our ioctls). The ioctls of the driver (nvIoctl, nvIoctl2, nvIoctl3: the
++// runner wraps them at the link) are counted per window, the renderer's own apart.
++//
++// The PC (Linux) shows each thread's CPU time (its own clock) and each core's busy share (/proc/stat), the thread names and which thread did what: it
++// cannot show a thread's time per core (only the core it last ran on), affinity, priorities, or the ioctls (there is no nvdrv), and its cores are
++// another CPU's: the numbers prove the accounting, not the console's milliseconds.
++//
++// The cost: one line per thread when it is named (a thread's start), and per window the monitor thread's wake-up, three moves between cores and
++// ~4 syscalls a thread; nothing per draw (the ioctl wrap adds two clock reads to a call that is an IPC). Off: not made, the wrap's test of a flag.
++//
++// This file is pure (the accounting and the lines): tests/core_probe_test.cpp drives it with synthetic readings.
++#pragma once
++
++#include <algorithm>
++#include <array>
++#include <cstddef>
++#include <cstdint>
++#include <cstdlib>
++#include <optional>
++#include <string>
++#include <vector>
++
++#include <fmt/format.h>
++
++#include "mh4n/types.h"
++
++namespace mh4n::core_probe {
++
++inline constexpr size_t kMaxCores = 4;
++
++// MH4N_CORE_PROBE=<vblanks>: the window (0, or anything that is not a positive number: off). As cpu_breakdown::ParseFrames.
++inline u32 ParseFrames(const char* text) {
++    if (text == nullptr || *text == '\0') {
++        return 0;
++    }
++    char* end = nullptr;
++    const long long value = std::strtoll(text, &end, 10);
++    if (end == text || *end != '\0' || value <= 0 || value > 100000) {
++        return 0;
++    }
++    return static_cast<u32>(value);
++}
++inline u32 WindowFrames() {
++    static const u32 frames = ParseFrames(std::getenv("MH4N_CORE_PROBE"));
++    return frames;
++}
++inline bool Enabled() {
++    return WindowFrames() != 0;
++}
++
++// What the system says of a thread when it is named. preferred_core -1, affinity 0 and priority < 0: not read.
++struct ThreadInfo {
++    std::string name;
++    u64 tid = 0;
++    s32 preferred_core = -1;
++    u64 affinity = 0;
++    s32 priority = -1;
++};
++
++inline std::string FormatStartLine(const ThreadInfo& t) {
++    std::string core = t.preferred_core == -1 ? "n/a" : fmt::format("{}", t.preferred_core);
++    std::string affinity = t.affinity == 0 ? "n/a" : fmt::format("0x{:x}", t.affinity);
++    std::string priority = t.priority < 0 ? "n/a" : fmt::format("{}", t.priority);
++    return fmt::format("core probe: thread {} tid={} core_pref={} affinity={} priority={}", t.name, t.tid, core, affinity, priority);
++}
++
++// One reading of a thread of ours. `id` is unique to a registration (a thread that ends and another that takes its handle are two).
++struct ThreadSample {
++    std::string name;
++    u64 id = 0;
++    bool ok = false;
++    bool per_core = false;  // core_ns is read (Horizon); else only total_ns (the PC)
++    u64 total_ns = 0;
++    std::array<u64, kMaxCores> core_ns{};
++};
++// One reading of a core's idle time, with the clock it was read by (the monitor reads each core at its own moment).
++struct CoreSample {
++    bool ok = false;
++    u64 idle_ns = 0;
++    u64 at_ns = 0;
++};
++struct IoctlTotals {
++    u64 calls = 0, ns = 0;  // since the start
++};
++struct Sample {
++    u64 at_ns = 0;  // the monotonic clock when the sample began
++    u32 vblanks = 0, game_frame = 0;
++    std::array<CoreSample, kMaxCores> cores{};
++    std::vector<ThreadSample> threads;
++    bool have_ioctls = false;
++    IoctlTotals ioctl_renderer, ioctl_others;
++};
++
++// A core's busy share between two readings, in percent. Nothing without both, with no time between them, with a counter that went back or an idle time
++// longer than the time between.
++inline std::optional<double> BusyPercent(const CoreSample& before, const CoreSample& now) {
++    if (!before.ok || !now.ok || now.at_ns <= before.at_ns || now.idle_ns < before.idle_ns) {
++        return std::nullopt;
++    }
++    const u64 wall = now.at_ns - before.at_ns;
++    const u64 idle = now.idle_ns - before.idle_ns;
++    if (idle > wall) {
++        return std::nullopt;
++    }
++    return 100.0 * static_cast<double>(wall - idle) / static_cast<double>(wall);
++}
++
++inline std::string FormatWindow(const Sample& before, const Sample& now) {
++    const u64 window_ns = now.at_ns > before.at_ns ? now.at_ns - before.at_ns : 0;
++    const u32 vblanks = now.vblanks - before.vblanks;
++    const u32 frames = now.game_frame >= before.game_frame ? now.game_frame - before.game_frame : 0;
++    const auto pct = [&](u64 ns) { return window_ns == 0 ? 0.0 : 100.0 * static_cast<double>(ns) / static_cast<double>(window_ns); };
++    std::string line = fmt::format("core probe: window_ms={:.2f} vblanks={} game_frames={}", static_cast<double>(window_ns) / 1e6, vblanks, frames);
++
++    struct Mine {
++        const ThreadSample* before;
++        const ThreadSample* now;
++    };
++    std::vector<Mine> kept;
++    std::vector<std::string> notes;  // the threads that began, ended or cannot be read
++    for (const ThreadSample& t : now.threads) {
++        const auto it = std::find_if(before.threads.begin(), before.threads.end(), [&](const ThreadSample& o) { return o.id == t.id; });
++        if (it == before.threads.end()) {
++            notes.push_back(fmt::format("{}[new]", t.name));
++        } else if (!it->ok || !t.ok || t.total_ns < it->total_ns) {
++            notes.push_back(fmt::format("{}[n/a]", t.name));
++        } else {
++            kept.push_back(Mine{&*it, &t});
++        }
++    }
++    for (const ThreadSample& o : before.threads) {
++        const auto it = std::find_if(now.threads.begin(), now.threads.end(), [&](const ThreadSample& t) { return t.id == o.id; });
++        if (it == now.threads.end()) {
++            notes.push_back(fmt::format("{}[ended]", o.name));
++        }
++    }
++
++    // the cores: busy by the idle clock, ours by the threads' ticks on it
++    std::array<u64, kMaxCores> ours{};
++    std::array<bool, kMaxCores> ours_known{};
++    for (const Mine& m : kept) {
++        if (m.before->per_core && m.now->per_core) {
++            for (size_t c = 0; c < kMaxCores; ++c) {
++                ours[c] += m.now->core_ns[c] >= m.before->core_ns[c] ? m.now->core_ns[c] - m.before->core_ns[c] : 0;
++                ours_known[c] = true;
++            }
++        }
++    }
++    for (size_t c = 0; c < kMaxCores; ++c) {
++        const std::optional<double> busy = BusyPercent(before.cores[c], now.cores[c]);
++        if (!busy && ours[c] == 0) {
++            continue;
++        }
++        const double mine = pct(ours[c]);
++        if (busy && !ours_known[c]) {
++            line += fmt::format(" core{}[busy={:.1f}%]", c, *busy);  // (no thread's time per core is read here: the PC)
++        } else if (busy) {
++            line += fmt::format(" core{}[busy={:.1f}% ours={:.1f}% other={:.1f}%]", c, *busy, mine, std::max(0.0, *busy - mine));
++        } else {
++            line += fmt::format(" core{}[busy=n/a ours={:.1f}%]", c, mine);
++        }
++    }
++
++    for (const Mine& m : kept) {
++        const u64 cpu = m.now->total_ns - m.before->total_ns;
++        const std::string per_frame = frames == 0 ? "n/a" : fmt::format("{:.2f}", static_cast<double>(cpu) / 1e6 / frames);
++        if (m.before->per_core && m.now->per_core) {
++            line += fmt::format(" {}[cpu={:.1f}% ms/frame={}", m.now->name, pct(cpu), per_frame);
++            for (size_t c = 0; c < kMaxCores; ++c) {
++                const u64 on_core = m.now->core_ns[c] >= m.before->core_ns[c] ? m.now->core_ns[c] - m.before->core_ns[c] : 0;
++                if (c < 3 || on_core != 0) line += fmt::format(" core{}={:.1f}%", c, pct(on_core));
++            }
++            line += "]";
++        } else {
++            line += fmt::format(" {}[cpu={:.1f}% ms/frame={}]", m.now->name, pct(cpu), per_frame);
++        }
++    }
++    for (const std::string& n : notes) {
++        line += " " + n;
++    }
++    if (now.have_ioctls && before.have_ioctls) {
++        const auto d = [](u64 a, u64 b) { return b >= a ? b - a : u64{0}; };
++        line += fmt::format(" ioctl[renderer calls={} ms={:.2f} others calls={} ms={:.2f}]", d(before.ioctl_renderer.calls, now.ioctl_renderer.calls),
++                            static_cast<double>(d(before.ioctl_renderer.ns, now.ioctl_renderer.ns)) / 1e6, d(before.ioctl_others.calls, now.ioctl_others.calls),
++                            static_cast<double>(d(before.ioctl_others.ns, now.ioctl_others.ns)) / 1e6);
++    }
++    return line;
++}
++
++// ---- the runtime (common/core_probe.cpp) ----------------------------------------------------------------------------------------
++
++// The runner's entry, when Enabled(): the names threads give themselves are watched (host_thread_name.h), the calling thread is registered, and the
++// first window begins at the first top-screen VBlank. A start line for every thread, when it is named.
++void Install(const char* calling_thread_name);
++// Horizon (the pthread_create wrap): the calling thread is one of the program's, with this start routine; named later by SetHostThreadName or not at all.
++void NoteThreadStart(const void* routine);
++void NoteThreadEnd();
++// The end of a top-screen VBlank, on the thread that draws: at the window's end the monitor thread takes the sample and logs the line.
++void OnTopVBlank(u32 game_frame);
++// Installed (the entry called Install with the probe on): the wrap of the ioctls reads this, not the environment (an ioctl can come before the entry has set it).
++bool Active();
++// An ioctl of the driver took `ns` on the calling thread (the wrap of nvIoctl: Horizon).
++void NoteIoctl(u64 ns);
++
++}  // namespace mh4n::core_probe
+diff --git a/native/include/mh4n/host_thread_name.h b/native/include/mh4n/host_thread_name.h
+index 31a151c..e06a86f 100644
+--- a/native/include/mh4n/host_thread_name.h
++++ b/native/include/mh4n/host_thread_name.h
+@@ -17,12 +17,17 @@ namespace mh4n {
+ inline void (*g_host_thread_namer)(const char* name) = nullptr;
+ #endif
+ 
++// (S7-07, 0123) The core probe (core_probe.h) watches the names: a thread that names itself is on its list, with its core, affinity and priority. Set once, before
++// the threads start (MH4N_CORE_PROBE); nothing otherwise.
++inline void (*g_thread_name_observer)(const char* name) = nullptr;
++
+ inline void SetHostThreadName(const char* name) {
+ #if defined(__linux__) || defined(__ANDROID__)
+     pthread_setname_np(pthread_self(), name);
+ #else
+     if (g_host_thread_namer != nullptr) g_host_thread_namer(name);
+ #endif
++    if (g_thread_name_observer != nullptr) g_thread_name_observer(name);
+ }
+ 
+ }  // namespace mh4n
+diff --git a/native/runner/CMakeLists.txt b/native/runner/CMakeLists.txt
+index b6ce247..1c2c62e 100644
+--- a/native/runner/CMakeLists.txt
++++ b/native/runner/CMakeLists.txt
+@@ -116,6 +116,8 @@ if (MH4N_SWITCH)
+     endif()
+     # S7-04: every pthread_create goes through switch_entry.cpp's __wrap_pthread_create (the thread stacks: 128 KiB is libnx's default).
+     target_link_options(mh4u_native_runner_nx PRIVATE "-Wl,--wrap=pthread_create")
++    # S7-07 (0123): the driver's ioctls to nvdrv go through switch_entry.cpp's __wrap_nvIoctl* (counted only with MH4N_CORE_PROBE).
++    target_link_options(mh4u_native_runner_nx PRIVATE "-Wl,--wrap=nvIoctl" "-Wl,--wrap=nvIoctl2" "-Wl,--wrap=nvIoctl3")
+     nx_generate_nacp(OUTPUT mh4u_native_runner.nacp NAME "MH4 Genesis (modified)" AUTHOR "MH4 Genesis" VERSION "S7-02")
+     nx_create_nro(mh4u_native_runner_nx
+         OUTPUT "${CMAKE_BINARY_DIR}/bin/mh4u_native_runner.nro"
+diff --git a/native/runner/main.cpp b/native/runner/main.cpp
+index a7d3637..abb03b9 100644
+--- a/native/runner/main.cpp
++++ b/native/runner/main.cpp
+@@ -8,6 +8,7 @@
+ 
+ #include "../src/common/utf8.h"
+ #include "../src/services/fs/dump_source.h"
++#include "mh4n/core_probe.h"
+ #include "mh4n/loader.h"
+ #include "mh4n/log.h"
+ #include "mh4n/options.h"
+@@ -131,6 +132,7 @@ int main(int argc, char** argv) {
+         }
+         mh4n::SetLogFilter(parsed);
+     }
++    mh4n::core_probe::Install("mh4n-main");  // (S7-07, 0123) MH4N_CORE_PROBE=<vblanks>: the threads' map and the cores' load; nothing without it
+     if (options.positional().size() != 1) {
+         const std::string text = kUsage + mh4n::Usage("runner");
+         std::fputs(text.c_str(), stderr);
+diff --git a/native/runner/switch_entry.cpp b/native/runner/switch_entry.cpp
+index ed7bee9..66a905f 100644
+--- a/native/runner/switch_entry.cpp
++++ b/native/runner/switch_entry.cpp
+@@ -81,6 +81,7 @@ size_t __nx_heap_size = 0;
+ #include "mh4n/menu_state.h"
+ #include "mh4n/sd_log.h"
+ #include "mh4n/settings.h"
++#include "mh4n/core_probe.h"
+ #include "mh4n/thread_shutdown.h"
+ 
+ // S7-04: libnx gives a thread made without a stack size 128 KiB (__syscall_thread_create), and every std::thread is made so
+@@ -108,7 +109,9 @@ struct StartInfo {
+ void* CountedThreadEntry(void* raw) {
+     const StartInfo info = *static_cast<StartInfo*>(raw);
+     delete static_cast<StartInfo*>(raw);
++    mh4n::core_probe::NoteThreadStart(reinterpret_cast<const void*>(info.start));  // (S7-07, 0123) MH4N_CORE_PROBE: the thread is on the probe's map
+     void* result = info.start(info.arg);
++    mh4n::core_probe::NoteThreadEnd();
+     std::lock_guard lock(g_live_mutex);
+     for (auto it = g_live_routines.begin(); it != g_live_routines.end(); ++it) {
+         if (*it == reinterpret_cast<void*>(info.start)) {
+@@ -120,6 +123,35 @@ void* CountedThreadEntry(void* raw) {
+ }
+ }  // namespace
+ 
++// (S7-07, 0123) MH4N_CORE_PROBE: the driver's ioctls to nvdrv (libnx's nvIoctl, nvIoctl2 and nvIoctl3, each an IPC to the nvservices process) are counted and timed,
++// the renderer's apart from the others: -Wl,--wrap=nvIoctl... (runner/CMakeLists.txt). Without the probe a call is the real one and a test of a flag.
++extern "C" {
++Result __real_nvIoctl(u32 fd, u32 request, void* argp);
++Result __real_nvIoctl2(u32 fd, u32 request, void* argp, const void* inbuf, size_t inbuf_size);
++Result __real_nvIoctl3(u32 fd, u32 request, void* argp, void* outbuf, size_t outbuf_size);
++Result __wrap_nvIoctl(u32 fd, u32 request, void* argp) {
++    if (!mh4n::core_probe::Active()) return __real_nvIoctl(fd, request, argp);
++    const u64 begin = armGetSystemTick();
++    const Result rc = __real_nvIoctl(fd, request, argp);
++    mh4n::core_probe::NoteIoctl(armTicksToNs(armGetSystemTick() - begin));
++    return rc;
++}
++Result __wrap_nvIoctl2(u32 fd, u32 request, void* argp, const void* inbuf, size_t inbuf_size) {
++    if (!mh4n::core_probe::Active()) return __real_nvIoctl2(fd, request, argp, inbuf, inbuf_size);
++    const u64 begin = armGetSystemTick();
++    const Result rc = __real_nvIoctl2(fd, request, argp, inbuf, inbuf_size);
++    mh4n::core_probe::NoteIoctl(armTicksToNs(armGetSystemTick() - begin));
++    return rc;
++}
++Result __wrap_nvIoctl3(u32 fd, u32 request, void* argp, void* outbuf, size_t outbuf_size) {
++    if (!mh4n::core_probe::Active()) return __real_nvIoctl3(fd, request, argp, outbuf, outbuf_size);
++    const u64 begin = armGetSystemTick();
++    const Result rc = __real_nvIoctl3(fd, request, argp, outbuf, outbuf_size);
++    mh4n::core_probe::NoteIoctl(armTicksToNs(armGetSystemTick() - begin));
++    return rc;
++}
++}
++
+ extern "C" int __wrap_pthread_create(pthread_t* thread, const pthread_attr_t* attr, void* (*start)(void*), void* arg) {
+     constexpr std::size_t kThreadStack = std::size_t{2} << 20;
+     std::size_t size = 0;
+@@ -698,6 +730,7 @@ int main(int argc, char** argv) {
+ 
+     Say("mh4n-switch: scheduler thread pinned to core %d: %s\n", mh4n::kHorizonSchedulerCore,
+                 mh4n::PinThisThreadToSchedulerCore() ? "yes" : "NO (the process may not use it)");
++    mh4n::core_probe::Install("mh4n-main-scheduler");  // (S7-07, 0123) MH4N_CORE_PROBE=<vblanks> (set by --env above): the threads' map and the cores' load
+     ProbeTimer();
+     std::fflush(stdout);
+ 
+diff --git a/native/src/common/CMakeLists.txt b/native/src/common/CMakeLists.txt
+index 96b6c0c..4a7f164 100644
+--- a/native/src/common/CMakeLists.txt
++++ b/native/src/common/CMakeLists.txt
+@@ -1,6 +1,7 @@
+ mh4n_module(
+     SOURCES
+         assert.cpp
++        core_probe.cpp
+         crc32.cpp
+         host_thread_cpu.cpp
+         log.cpp
+diff --git a/native/src/common/core_probe.cpp b/native/src/common/core_probe.cpp
+new file mode 100644
+index 0000000..9b9d3ed
+--- /dev/null
++++ b/native/src/common/core_probe.cpp
+@@ -0,0 +1,372 @@
++// The runtime of the core probe (MH4 Genesis S7-07, 0123): see mh4n/core_probe.h. The accounting and the lines are in the header (tested); this file reads the
++// system (Horizon: svcGetInfo, svcGetThreadCoreMask; Linux: the threads' CPU clocks and /proc/stat) and runs the monitor thread.
++#if defined(__SWITCH__)
++#include <switch.h>
++#elif defined(__linux__)
++#include <pthread.h>
++#include <sched.h>
++#include <sys/syscall.h>
++#include <time.h>
++#include <unistd.h>
++#endif
++
++#include <atomic>
++#include <chrono>
++#include <condition_variable>
++#include <cstdio>
++#include <cstdlib>
++#include <cstring>
++#include <mutex>
++#include <thread>
++
++#include "mh4n/core_probe.h"
++#include "mh4n/host_thread_name.h"
++#include "mh4n/log.h"
++#include "mh4n/thread_shutdown.h"
++
++namespace mh4n::core_probe {
++
++namespace {
++
++constexpr const char* kLog = "CoreProbe";
++
++u64 SteadyNs() {
++    return static_cast<u64>(std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now().time_since_epoch()).count());
++}
++
++#if defined(__SWITCH__)
++using ThreadHandle = ::Handle;
++ThreadHandle CurrentHandle() {
++    return threadGetCurHandle();
++}
++u64 TidOf(ThreadHandle h) {
++    u64 tid = 0;
++    return R_SUCCEEDED(svcGetThreadId(&tid, h)) ? tid : 0;
++}
++void Describe(ThreadHandle h, ThreadInfo& info) {
++    s32 preferred = -1;
++    u64 affinity = 0;
++    if (R_SUCCEEDED(svcGetThreadCoreMask(&preferred, &affinity, h))) {
++        info.preferred_core = preferred;
++        info.affinity = affinity;
++    }
++    s32 priority = 0;
++    if (R_SUCCEEDED(svcGetThreadPriority(&priority, h))) {
++        info.priority = priority;
++    }
++}
++bool Read(ThreadHandle h, ThreadSample& out) {
++    u64 ticks = 0;
++    if (R_FAILED(svcGetInfo(&ticks, InfoType_ThreadTickCount, h, TickCountInfo_Total))) {
++        return false;
++    }
++    out.total_ns = armTicksToNs(ticks);
++    out.per_core = true;
++    for (u32 c = 0; c < kMaxCores; ++c) {
++        u64 t = 0;
++        out.core_ns[c] = R_SUCCEEDED(svcGetInfo(&t, InfoType_ThreadTickCount, h, c)) ? armTicksToNs(t) : 0;
++    }
++    return true;
++}
++#elif defined(__linux__)
++using ThreadHandle = clockid_t;
++ThreadHandle CurrentHandle() {
++    clockid_t clock{};
++    return pthread_getcpuclockid(pthread_self(), &clock) == 0 ? clock : static_cast<clockid_t>(-1);
++}
++u64 TidOf(ThreadHandle) {
++    return static_cast<u64>(::syscall(SYS_gettid));
++}
++void Describe(ThreadHandle, ThreadInfo& info) {
++    cpu_set_t set;
++    CPU_ZERO(&set);
++    if (pthread_getaffinity_np(pthread_self(), sizeof set, &set) == 0) {
++        u64 mask = 0;
++        for (int c = 0; c < 64; ++c) {
++            if (CPU_ISSET(c, &set)) mask |= u64{1} << c;
++        }
++        info.affinity = mask;
++    }
++    int policy = 0;
++    sched_param param{};
++    if (pthread_getschedparam(pthread_self(), &policy, &param) == 0) {
++        info.priority = param.sched_priority;
++    }
++}
++bool Read(ThreadHandle clock, ThreadSample& out) {
++    timespec t{};
++    if (clock == static_cast<clockid_t>(-1) || clock_gettime(clock, &t) != 0) {
++        return false;
++    }
++    out.total_ns = static_cast<u64>(t.tv_sec) * 1'000'000'000 + static_cast<u64>(t.tv_nsec);
++    out.per_core = false;
++    return true;
++}
++#else
++using ThreadHandle = int;
++ThreadHandle CurrentHandle() { return 0; }
++u64 TidOf(ThreadHandle) { return 0; }
++void Describe(ThreadHandle, ThreadInfo&) {}
++bool Read(ThreadHandle, ThreadSample&) { return false; }
++#endif
++
++struct Entry {
++    u64 id = 0;
++    std::string name;
++    ThreadHandle handle{};
++    u64 tid = 0;
++    bool alive = true;
++};
++
++std::mutex g_mutex;
++std::vector<Entry> g_entries;
++u64 g_last_id = 0;
++thread_local u64 t_entry = 0;  // the calling thread's entry (0: none)
++thread_local bool t_renderer = false;
++
++// The ioctls of the driver: totals since the start (renderer's thread, every other)
++std::atomic<u64> g_ioctl_calls[2]{};
++std::atomic<u64> g_ioctl_ns[2]{};
++
++std::atomic<bool> g_installed{false};
++
++void SayStart(const Entry& e) {
++    ThreadInfo info;
++    info.name = e.name;
++    info.tid = e.tid;
++    Describe(e.handle, info);
++    MH4N_LOG(Info, kLog, "{}", FormatStartLine(info));
++}
++
++// ---- the monitor ----------------------------------------------------------------------------------------------------------------
++
++std::mutex g_monitor_mutex;
++std::condition_variable g_monitor_cv;
++u64 g_requested = 0;       // windows asked for (the VBlank counter's thread)
++u32 g_request_vblanks = 0, g_request_frame = 0;
++bool g_monitor_stop = false;
++std::atomic<u32> g_vblanks{0};
++
++#if defined(__SWITCH__)
++void ReadCores(Sample& s) {
++    u64 allowed = 0;
++    if (R_FAILED(svcGetInfo(&allowed, InfoType_CoreMask, CUR_PROCESS_HANDLE, 0))) {
++        return;
++    }
++    for (u32 c = 0; c < kMaxCores; ++c) {
++        if ((allowed & (u64{1} << c)) == 0) {
++            continue;
++        }
++        // (IdleTickCount is the idle time of the calling thread's own core: the monitor goes there, reads, and goes on)
++        if (R_FAILED(svcSetThreadCoreMask(CUR_THREAD_HANDLE, static_cast<s32>(c), u64{1} << c))) {
++            continue;
++        }
++        u64 idle = 0;
++        const u64 at = SteadyNs();
++        if (R_SUCCEEDED(svcGetInfo(&idle, InfoType_IdleTickCount, INVALID_HANDLE, TickCountInfo_Total))) {
++            s.cores[c] = CoreSample{true, armTicksToNs(idle), at};
++        }
++    }
++    const u64 off_scheduler = allowed & ~(u64{1} << 2);
++    svcSetThreadCoreMask(CUR_THREAD_HANDLE, -1, off_scheduler != 0 ? off_scheduler : allowed);
++}
++#elif defined(__linux__)
++void ReadCores(Sample& s) {
++    std::FILE* f = std::fopen("/proc/stat", "r");
++    if (f == nullptr) {
++        return;
++    }
++    const u64 at = SteadyNs();
++    char line[512];
++    const long hz = ::sysconf(_SC_CLK_TCK) > 0 ? ::sysconf(_SC_CLK_TCK) : 100;
++    while (std::fgets(line, sizeof line, f) != nullptr) {
++        unsigned cpu = 0;
++        unsigned long long user = 0, nice = 0, system = 0, idle = 0, iowait = 0;
++        if (std::sscanf(line, "cpu%u %llu %llu %llu %llu %llu", &cpu, &user, &nice, &system, &idle, &iowait) == 6 && cpu < kMaxCores) {
++            s.cores[cpu] = CoreSample{true, (idle + iowait) * 1'000'000'000ull / static_cast<u64>(hz), at};
++        }
++    }
++    std::fclose(f);
++}
++#else
++void ReadCores(Sample&) {}
++#endif
++
++Sample TakeSample(u32 vblanks, u32 frame) {
++    Sample s;
++    s.at_ns = SteadyNs();
++    s.vblanks = vblanks;
++    s.game_frame = frame;
++    {
++        std::lock_guard lock(g_mutex);
++        for (const Entry& e : g_entries) {
++            if (!e.alive) {
++                continue;
++            }
++            ThreadSample t;
++            t.name = e.name;
++            t.id = e.id;
++            t.ok = Read(e.handle, t);
++            s.threads.push_back(std::move(t));
++        }
++    }
++#if defined(__SWITCH__)
++    s.have_ioctls = true;
++    s.ioctl_renderer = IoctlTotals{g_ioctl_calls[1].load(), g_ioctl_ns[1].load()};
++    s.ioctl_others = IoctlTotals{g_ioctl_calls[0].load(), g_ioctl_ns[0].load()};
++#endif
++    ReadCores(s);
++    return s;
++}
++
++void MonitorMain() {
++    SetHostThreadName("mh4n-coreprobe");
++#if defined(__SWITCH__)
++    svcSetThreadPriority(CUR_THREAD_HANDLE, 43);  // above the scheduler's (44): it gets to read a core that never idles
++#endif
++    std::optional<Sample> previous;
++    u64 seen = 0;
++    for (;;) {
++        u32 vblanks = 0, frame = 0;
++        {
++            std::unique_lock lock(g_monitor_mutex);
++            g_monitor_cv.wait(lock, [&] { return g_monitor_stop || g_requested != seen; });
++            if (g_monitor_stop) {
++                return;
++            }
++            seen = g_requested;
++            vblanks = g_request_vblanks;
++            frame = g_request_frame;
++        }
++        Sample now = TakeSample(vblanks, frame);
++        if (previous) {
++            MH4N_LOG(Info, kLog, "{}", FormatWindow(*previous, now));
++        }
++        previous = std::move(now);
++    }
++}
++
++std::thread* g_monitor = nullptr;  // (never destroyed by static destruction: Stop joins it first)
++
++void Stop() {
++    {
++        std::lock_guard lock(g_monitor_mutex);
++        g_monitor_stop = true;
++    }
++    g_monitor_cv.notify_all();
++    if (g_monitor != nullptr && g_monitor->joinable()) {
++        g_monitor->join();
++    }
++}
++
++}  // namespace
++
++void NoteThreadStart(const void* routine) {
++    if (!g_installed.load()) {
++        return;
++    }
++    Entry e;
++    e.handle = CurrentHandle();
++    e.tid = TidOf(e.handle);
++    e.name = fmt::format("thread@{}", static_cast<const void*>(routine));
++    {
++        std::lock_guard lock(g_mutex);
++        e.id = ++g_last_id;
++        // a handle that a thread that ended had is this one's now
++        for (Entry& o : g_entries) {
++            if (o.alive && o.tid == e.tid && e.tid != 0) o.alive = false;
++        }
++        t_entry = e.id;
++        g_entries.push_back(e);
++    }
++    SayStart(e);
++}
++
++void NoteThreadEnd() {
++    if (t_entry == 0) {
++        return;
++    }
++    std::lock_guard lock(g_mutex);
++    for (Entry& e : g_entries) {
++        if (e.id == t_entry) e.alive = false;
++    }
++    t_entry = 0;
++}
++
++namespace {
++void NoteName(const char* name) {
++    if (!g_installed.load() || name == nullptr) {
++        return;
++    }
++    Entry copy;
++    {
++        std::lock_guard lock(g_mutex);
++        Entry* mine = nullptr;
++        for (Entry& e : g_entries) {
++            if (e.id == t_entry && t_entry != 0) mine = &e;
++        }
++        if (mine == nullptr) {
++            Entry e;
++            e.id = ++g_last_id;
++            e.handle = CurrentHandle();
++            e.tid = TidOf(e.handle);
++            t_entry = e.id;
++            g_entries.push_back(e);
++            mine = &g_entries.back();
++        }
++        mine->name = name;
++        copy = *mine;
++    }
++    t_renderer = std::strcmp(name, "mh4n-render") == 0;
++    SayStart(copy);
++}
++}  // namespace
++
++void Install(const char* calling_thread_name) {
++    if (!Enabled() || g_installed.exchange(true)) {
++        return;
++    }
++    g_thread_name_observer = &NoteName;
++    NoteName(calling_thread_name != nullptr ? calling_thread_name : "main");
++    MH4N_LOG(Info, kLog, "core probe: on, a window every {} top-screen VBlanks; cores {} (a thread's time per core and the idle time of a core: {})", WindowFrames(),
++#if defined(__SWITCH__)
++             "0-3 (the process's mask says which)", "read by svcGetInfo on Horizon"
++#elif defined(__linux__)
++             "0-3 of the machine", "the CPU clock of the thread and /proc/stat: no time per core, no affinity of Horizon's"
++#else
++             "none", "not read here"
++#endif
++    );
++    g_monitor = new std::thread(MonitorMain);
++    thread_shutdown::Add(&Stop);  // (Horizon: the entry runs these before main returns)
++    std::atexit(&Stop);           // (the PC)
++}
++
++void OnTopVBlank(u32 game_frame) {
++    if (!g_installed.load(std::memory_order_relaxed)) {
++        return;
++    }
++    const u32 n = g_vblanks.fetch_add(1) + 1;
++    if (n != 1 && n % WindowFrames() != 0) {
++        return;  // (the first VBlank takes the baseline, then one a window)
++    }
++    {
++        std::lock_guard lock(g_monitor_mutex);
++        g_request_vblanks = n;
++        g_request_frame = game_frame;
++        ++g_requested;
++    }
++    g_monitor_cv.notify_one();
++}
++
++bool Active() {
++    return g_installed.load(std::memory_order_relaxed);
++}
++
++void NoteIoctl(u64 ns) {
++    const size_t which = t_renderer ? 1 : 0;
++    g_ioctl_calls[which].fetch_add(1, std::memory_order_relaxed);
++    g_ioctl_ns[which].fetch_add(ns, std::memory_order_relaxed);
++}
++
++}  // namespace mh4n::core_probe
+diff --git a/native/src/display_mem/display_mem.cpp b/native/src/display_mem/display_mem.cpp
+index 958bdd8..6212541 100644
+--- a/native/src/display_mem/display_mem.cpp
++++ b/native/src/display_mem/display_mem.cpp
+@@ -4,6 +4,7 @@
+ // Copyright 2023-2026 Citra Emulator Project / Azahar Emulator Project (regs_external.h)
+ // Copyright 2023-2024 Citra Emulator Project / Azahar Emulator Project (regs_lcd.h)
+ #include "display_mem/display_mem.h"
++#include "mh4n/core_probe.h"
+ #include "mh4n/cpu_breakdown.h"
+ 
+ #include <algorithm>
+@@ -256,6 +257,9 @@ void DisplayMemGpu::VBlank(u32 screen) {
+     }
+     const cpu_breakdown::ScopeGuard breakdown_scope(cpu_breakdown::Scope::VBlank);
+     inner_->VBlank(screen);
++    if (screen == 0 && core_probe::Enabled()) {
++        core_probe::OnTopVBlank(link_ != nullptr ? link_->game_frame.load() : 0);  // (S7-07, 0123) MH4N_CORE_PROBE: a window's end wakes the monitor thread
++    }
+     // MH4N_GPU_COUNTERS=N: every N top-screen VBlanks, the inner GPU's non-zero frame counters (a debugging aid)
+     static const int counters_every = [] { const char* v = std::getenv("MH4N_GPU_COUNTERS"); return v ? std::atoi(v) : 0; }();
+     if (screen == 0 && counters_every > 0) {
+diff --git a/native/tests/core_probe_test.cpp b/native/tests/core_probe_test.cpp
+new file mode 100644
+index 0000000..cbb7736
+--- /dev/null
++++ b/native/tests/core_probe_test.cpp
+@@ -0,0 +1,165 @@
++// mh4n/core_probe.h: the accounting of the core probe (MH4 Genesis S7-07, 0123). Pure; a fake clock and synthetic threads.
++#include <doctest/doctest.h>
++
++#include <string>
++
++#include "mh4n/core_probe.h"
++
++using namespace mh4n;
++namespace cp = mh4n::core_probe;
++
++namespace {
++constexpr u64 kMs = 1'000'000;
++bool Has(const std::string& s, const char* part) {
++    return s.find(part) != std::string::npos;
++}
++}  // namespace
++
++TEST_CASE("core_probe: the switch is a positive number of VBlanks, as the breakdown's") {
++    CHECK(cp::ParseFrames("120") == 120);
++    CHECK(cp::ParseFrames("1") == 1);
++    CHECK(cp::ParseFrames("100000") == 100000);
++    CHECK(cp::ParseFrames("100001") == 0);
++    CHECK(cp::ParseFrames("0") == 0);
++    CHECK(cp::ParseFrames("-5") == 0);
++    CHECK(cp::ParseFrames("12x") == 0);
++    CHECK(cp::ParseFrames("") == 0);
++    CHECK(cp::ParseFrames(nullptr) == 0);
++}
++
++TEST_CASE("core_probe: a core's busy share is one minus its idle time over the time between the two samples") {
++    cp::CoreSample a{true, 100 * kMs, 1000 * kMs};
++    cp::CoreSample b{true, 400 * kMs, 2000 * kMs};
++    REQUIRE(cp::BusyPercent(a, b).has_value());
++    CHECK(*cp::BusyPercent(a, b) == doctest::Approx(70.0));
++    // a core that was idle all the time, and one that never was
++    CHECK(*cp::BusyPercent(a, cp::CoreSample{true, 1100 * kMs, 2000 * kMs}) == doctest::Approx(0.0));
++    CHECK(*cp::BusyPercent(a, cp::CoreSample{true, 100 * kMs, 2000 * kMs}) == doctest::Approx(100.0));
++    // no reading, no time between the samples, a counter that went back, more idle than time: nothing
++    CHECK_FALSE(cp::BusyPercent(a, cp::CoreSample{}).has_value());
++    CHECK_FALSE(cp::BusyPercent(cp::CoreSample{}, b).has_value());
++    CHECK_FALSE(cp::BusyPercent(a, cp::CoreSample{true, 400 * kMs, 1000 * kMs}).has_value());
++    CHECK_FALSE(cp::BusyPercent(a, cp::CoreSample{true, 50 * kMs, 2000 * kMs}).has_value());
++    CHECK_FALSE(cp::BusyPercent(a, cp::CoreSample{true, 2200 * kMs, 2000 * kMs}).has_value());
++}
++
++TEST_CASE("core_probe: a thread's start line says its core, affinity and priority") {
++    cp::ThreadInfo t;
++    t.name = "synthetic-render";
++    t.tid = 77;
++    t.preferred_core = -2;
++    t.affinity = 0x3;
++    t.priority = 59;
++    const std::string line = cp::FormatStartLine(t);
++    CHECK(Has(line, "core probe: thread synthetic-render"));
++    CHECK(Has(line, "tid=77"));
++    CHECK(Has(line, "core_pref=-2"));
++    CHECK(Has(line, "affinity=0x3"));
++    CHECK(Has(line, "priority=59"));
++    // what the platform does not say is n/a, not 0
++    cp::ThreadInfo unknown;
++    unknown.name = "synthetic-other";
++    const std::string u = cp::FormatStartLine(unknown);
++    CHECK(Has(u, "core_pref=n/a"));
++    CHECK(Has(u, "affinity=n/a"));
++    CHECK(Has(u, "priority=n/a"));
++}
++
++TEST_CASE("core_probe: a window's line has each core's busy and our share of it, each thread's CPU by core, and the ioctls") {
++    cp::Sample a, b;
++    a.at_ns = 10'000 * kMs;
++    b.at_ns = 11'000 * kMs;  // a window of 1000 ms
++    a.vblanks = 0;
++    b.vblanks = 120;
++    a.game_frame = 100;
++    b.game_frame = 135;  // 35 game frames
++    // core 0: 60 % busy; core 1: 95 % busy; core 2: no reading
++    a.cores[0] = {true, 0, a.at_ns};
++    b.cores[0] = {true, 400 * kMs, b.at_ns};
++    a.cores[1] = {true, 0, a.at_ns};
++    b.cores[1] = {true, 50 * kMs, b.at_ns};
++    // the renderer: 945 ms on core 1; the presenter: 100 ms on core 0 and 20 on core 1; the scheduler: 900 ms on core 2 (no idle reading there)
++    cp::ThreadSample r{"synthetic-render", 1, true, true, 0, {}};
++    cp::ThreadSample rn = r;
++    rn.total_ns = 945 * kMs;
++    rn.core_ns = {0, 945 * kMs, 0, 0};
++    cp::ThreadSample p{"synthetic-present", 2, true, true, 0, {}};
++    cp::ThreadSample pn = p;
++    pn.total_ns = 120 * kMs;
++    pn.core_ns = {100 * kMs, 20 * kMs, 0, 0};
++    cp::ThreadSample s{"synthetic-main", 3, true, true, 0, {}};
++    cp::ThreadSample sn = s;
++    sn.total_ns = 900 * kMs;
++    sn.core_ns = {0, 0, 900 * kMs, 0};
++    a.threads = {r, p, s};
++    b.threads = {rn, pn, sn};
++    a.have_ioctls = b.have_ioctls = true;
++    b.ioctl_renderer = {210, 4 * kMs};
++    b.ioctl_others = {30, 9 * kMs};
++    const std::string line = cp::FormatWindow(a, b);
++    INFO(line);
++    CHECK(Has(line, "core probe: window_ms=1000.00"));
++    CHECK(Has(line, "vblanks=120"));
++    CHECK(Has(line, "game_frames=35"));
++    CHECK(Has(line, "core0[busy=60.0% ours=10.0% other=50.0%]"));
++    CHECK(Has(line, "core1[busy=95.0% ours=96.5% other=0.0%]"));  // (ours is read at the thread's last switch: it can top the idle clock's by a little)
++    CHECK(Has(line, "core2[busy=n/a ours=90.0%]"));
++    CHECK(Has(line, "synthetic-render[cpu=94.5% ms/frame=27.00 core0=0.0% core1=94.5% core2=0.0%]"));
++    CHECK(Has(line, "synthetic-present[cpu=12.0% ms/frame=3.43 core0=10.0% core1=2.0% core2=0.0%]"));
++    CHECK(Has(line, "synthetic-main[cpu=90.0% ms/frame=25.71 core0=0.0% core1=0.0% core2=90.0%]"));
++    CHECK(Has(line, "ioctl[renderer calls=210 ms=4.00 others calls=30 ms=9.00]"));
++}
++
++TEST_CASE("core_probe: a thread that began in the window, or ended in it, or whose time cannot be read, is not counted as a delta") {
++    cp::Sample a, b;
++    a.at_ns = 0;
++    b.at_ns = 1000 * kMs;
++    cp::ThreadSample kept{"synthetic-kept", 1, true, false, 100 * kMs, {}};
++    cp::ThreadSample kept_now = kept;
++    kept_now.total_ns = 600 * kMs;
++    cp::ThreadSample gone{"synthetic-gone", 2, true, false, 50 * kMs, {}};
++    cp::ThreadSample born{"synthetic-born", 3, true, false, 10 * kMs, {}};
++    cp::ThreadSample bad{"synthetic-bad", 4, false, false, 0, {}};
++    a.threads = {kept, gone, bad};
++    b.threads = {kept_now, born, bad};
++    const std::string line = cp::FormatWindow(a, b);
++    INFO(line);
++    CHECK(Has(line, "synthetic-kept[cpu=50.0%"));
++    CHECK(Has(line, "synthetic-gone[ended]"));
++    CHECK(Has(line, "synthetic-born[new]"));
++    CHECK(Has(line, "synthetic-bad[n/a]"));
++    // a thread whose per-core time is not read (the PC): its total only
++    CHECK_FALSE(Has(line, "synthetic-kept[cpu=50.0% ms/frame=n/a core0"));
++    // no frames in the window: the per-frame number is n/a
++    CHECK(Has(line, "ms/frame=n/a"));
++    // no ioctl counting: no ioctl part
++    CHECK_FALSE(Has(line, "ioctl["));
++}
++
++TEST_CASE("core_probe: a thread of the same id and a smaller total (a reused slot) is not a negative time") {
++    cp::Sample a, b;
++    a.at_ns = 0;
++    b.at_ns = 1000 * kMs;
++    cp::ThreadSample x{"synthetic-x", 5, true, false, 500 * kMs, {}};
++    cp::ThreadSample y = x;
++    y.total_ns = 100 * kMs;
++    a.threads = {x};
++    b.threads = {y};
++    CHECK(Has(cp::FormatWindow(a, b), "synthetic-x[n/a]"));
++}
++
++TEST_CASE("core_probe: where no thread's time per core is read, a core says its busy share only") {
++    cp::Sample a, b;
++    a.at_ns = 0;
++    b.at_ns = 1000 * kMs;
++    a.cores[0] = {true, 0, 0};
++    b.cores[0] = {true, 500 * kMs, 1000 * kMs};
++    cp::ThreadSample x{"synthetic-x", 5, true, false, 0, {}};
++    cp::ThreadSample y = x;
++    y.total_ns = 100 * kMs;
++    a.threads = {x};
++    b.threads = {y};
++    const std::string line = cp::FormatWindow(a, b);
++    CHECK(Has(line, "core0[busy=50.0%]"));
++    CHECK_FALSE(Has(line, "ours="));
++}

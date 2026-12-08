@@ -1,0 +1,516 @@
+S7-07 / 0124 (new in this folder; applies after 0123): the vertex probe, MH4N_VTX_PROBE=1 (OFF by default): what the renderer's `vtx` section is made of, counted and in laps.
+What. include/mh4n/vtx_probe.h (ours, pure, tested): the switch (exactly 1), the counts and laps as `vtxp_*` fields. native_gpu.cpp, DrawImpl: with the probe on, the vtx section (counted since 0100 as one number: 7.7 ms a game frame at 2x in the field, E179) is cut into laps charged like the section's own (the counters' clock: MH4N_GPU_COUNTERS or MH4N_CPU_BREAKDOWN; they add up to vtx_us): load (the CPU path's reason and the vertex loader), range (the pull range), memo (the vertex shader's config and hash), ready (the pipeline's readiness), cpu_run (the CPU path's run), cpu_post (the assembler, the batch, the room and the upload), room, lookup (the reuse room's), copy (the ring's Map and the copies from guest memory), pull (the fix-up's list, table and job, the Commit), finish. And the counts: the accelerated draws, the vertices and buffers the loader found, their bytes, the lookups and copies, the pull corners, the CPU path's draws, triangles and upload bytes. JoinHeldCpuDraw (a CPU-path draw that joins a held one is run and assembled before the draw's sections begin: in what the breakdown calls the gap) has its own count and time, join_draws and join_us. cpu_vertex.{h,cpp}: with SetTimingProbe, the runner's own laps in Counters::probe_*: the per-draw setup (uniforms, output map, pipeline state), the loading and configuring before the loop, the loop, and of the loop the vertex program and the geometry pipeline's submit (two clock reads each per vertex).
+Cost. Off: the test of one flag at each lap and each count (a static bool). On: five to eleven clock reads a draw and some additions on the renderer's thread, and four more a vertex on the CPU path; the console's R1 of E179 has MH4N_GPU_COUNTERS on already, whose NowUs the laps use (the section's own ten reads). Not per draw in the other threads.
+Why. E179: vtx is 7.7 ms of the 26.8 ms a frame at 2x in the field (6.6 in the village), cpu_us 3.8 of those. The next block's cuts have to be chosen by what the section does, not by a guess: copying is not it (see below).
+What it says (PC, village G2 at 2x, medians of 17 windows from the busy part, microseconds a game frame; the PC's CPU is ~8x the console's and lavapipe is not the driver: counts and proportions transfer, microseconds do not): vtx 314 = load 67 (21%), cpu_run 70 (22%), ready 61 (19%), memo 29 (9%), lookup 13, copy 13, pull 12, room 11, cpu_post 8, finish 6, range 4; join 24 outside it. Per frame: 73 accelerated draws, 20.9k vertices and 146 buffers loaded (338 KB), 52 lookups of which all hit (vcache_hits 52, misses 0), 94 buffer copies (9 KB copied against 320 KB saved: the reuse of 0094 saves 97% of the bytes), 34k pull corners (plcache 54 hits, 0 misses), 15.8 + 19.5 CPU-path draws and 244 vertices (224 triangles, 59 KB uploaded). The CPU runner: setup 1.7, loading/configuring 8.7, loop 158 of which the vertex program 21 and the geometry submit 22; the rest of the loop (the attribute fetch and float24 conversion, the vertex cache, the output) 115. Counts at 2x and 3x, window by window at the same VBlank numbers (39 windows): native_draws, accelerated draws, loaded vertices, buffers and bytes equal to the unit (354485; 116243; 33409544; 232486; 558689328); the CPU path's draws and vertices differ by 0.1% and 3% (held draws and the pipelines' readiness depend on timing).
+Verified (PC). vtx_probe_test: 0 of 3 cases passed against the stub (10 assertions failed), 3 of 3 (17); with the split laps and the join, 3 of 3 (24).
+NOT verified: the console (the proportions are the PC's).
+Section 7: src/gpu/native/native_gpu.cpp and src/gpu/cpuvertex/cpu_vertex.{h,cpp} are 4u-native's (khorne-hub): this patch changes them (GPL-3.0-or-later with the additional terms of section 7, as the rest of those files); include/mh4n/vtx_probe.h and tests/vtx_probe_test.cpp are ours. The tree built from this folder is a MODIFIED version of khorne-hub's material, under GPL-3.0-or-later with the additional terms of section 7 (ADDITIONAL-TERMS in this folder): it is not the official version and it is not made or endorsed by khorne-hub. Checklist: README.md.
+diff --git a/native/include/mh4n/vtx_probe.h b/native/include/mh4n/vtx_probe.h
+new file mode 100644
+index 0000000..81a1b46
+--- /dev/null
++++ b/native/include/mh4n/vtx_probe.h
+@@ -0,0 +1,83 @@
++// (MH4 Genesis S7-07, 0124) What the renderer's `vtx` section is made of, off unless MH4N_VTX_PROBE=1: the section (E179: 7.7 ms of a 26.8 ms frame at 2x in the
++// field, 6.6 in the village) is split into the laps below and the work in them counted, and the CPU path's run (cpu_us, 3.8 ms of the 7.7) into its setup, its
++// preparation and its loop. The laps are charged like the section's own (the counters' clock, MH4N_GPU_COUNTERS or MH4N_CPU_BREAKDOWN: a NowUs() read at each
++// boundary, nothing without it) and add up to vtx_us; the counts are plain additions. Everything rides the `counters` lines as vtxp_* fields (a field that is 0 is
++// not printed). The cost, with the probe on: five to nine clock reads and some additions a draw; with it off, the test of one flag.
++//
++// (JoinHeldCpuDraw is not in these laps: a draw that joins a held CPU-path draw is run and assembled before the draw's sections begin, and its time is part of what
++// the breakdown calls the gap. It has its own count and time, join_draws and join_us, with the runner's own laps added to run_*.)
++//
++// The laps, in the order a draw goes through them (native_gpu.cpp DrawImpl):
++//   load       the CPU path's reason, the vertex loader (LoadInto: the draw's attribute buffers and index list as pointers into guest memory)
++//   range      the pull range (EnsureFlipPass, PullRange: the draw's vertex range for the lighting fix-up)
++//   memo       the vertex shader's config and hash (the memo, 0102) and the builder's source
++//   ready      the pipeline's readiness (BigDraw, PrepareAccelerated)
++//   cpu_run    the CPU path's run of the draw (the vertex program and the geometry shader on the CPU; the same as cpu_us)
++//   cpu_post   what the CPU path does with its output: the primitive assembler, the batch, the room, the upload
++//   room       the accelerated path's index packing, the byte count, EnsureRoom
++//   lookup     the reuse room's planning and lookups (VcLookup: the 64-byte sample compare)
++//   copy       the ring's Map and the copies of the buffers and the index list from guest memory
++//   pull       the lighting fix-up's list, triangle table and job (and the ring's Commit)
++//   finish     the rest up to the targets' section
++#pragma once
++
++#include <atomic>
++#include <string>
++#include <utility>
++#include <vector>
++
++#include "mh4n/types.h"
++
++namespace mh4n::vtx_probe {
++
++struct Counts {
++    u64 load_us = 0, range_us = 0, memo_us = 0, ready_us = 0, cpu_run_us = 0, cpu_post_us = 0, room_us = 0, lookup_us = 0, copy_us = 0, pull_us = 0, finish_us = 0;
++    u64 accel_draws = 0, loaded_vertices = 0, loaded_buffers = 0, buffer_bytes = 0, index_bytes = 0, lookups = 0, copies = 0, pull_corners = 0;
++    u64 cpu_draws = 0, cpu_triangles = 0, cpu_upload_bytes = 0;
++    u64 run_setup_us = 0, run_prep_us = 0, run_loop_us = 0;  // the CPU runner's own: its per-draw setup, its loading and configuring, its vertex loop
++    u64 join_draws = 0, join_us = 0;  // CPU-path draws that joined a held one (JoinHeldCpuDraw: at the start of a draw, outside the vtx section: the run and the assembler)
++    u64 run_vs_us = 0, run_gs_us = 0;                         // ... of the loop: the vertex program per vertex, and the geometry pipeline's submit per vertex
++};
++
++// MH4N_VTX_PROBE=1 (exactly)
++inline bool SwitchOn(const char* v) {
++    return v != nullptr && v[0] == '1' && v[1] == '\0';
++}
++
++inline u64 SectionUs(const Counts& c) {
++    return c.load_us + c.range_us + c.memo_us + c.ready_us + c.cpu_run_us + c.cpu_post_us + c.room_us + c.lookup_us + c.copy_us + c.pull_us + c.finish_us;
++}
++
++inline std::vector<std::pair<std::string, u64>> Fields(const Counts& c) {
++    return {{"vtxp_load_us", c.load_us},
++            {"vtxp_range_us", c.range_us},
++            {"vtxp_memo_us", c.memo_us},
++            {"vtxp_ready_us", c.ready_us},
++            {"vtxp_cpu_run_us", c.cpu_run_us},
++            {"vtxp_cpu_post_us", c.cpu_post_us},
++            {"vtxp_room_us", c.room_us},
++            {"vtxp_lookup_us", c.lookup_us},
++            {"vtxp_copy_us", c.copy_us},
++            {"vtxp_pull_us", c.pull_us},
++            {"vtxp_finish_us", c.finish_us},
++            {"vtxp_accel_draws", c.accel_draws},
++            {"vtxp_loaded_vertices", c.loaded_vertices},
++            {"vtxp_loaded_buffers", c.loaded_buffers},
++            {"vtxp_buffer_bytes", c.buffer_bytes},
++            {"vtxp_index_bytes", c.index_bytes},
++            {"vtxp_lookups", c.lookups},
++            {"vtxp_copies", c.copies},
++            {"vtxp_pull_corners", c.pull_corners},
++            {"vtxp_cpu_draws", c.cpu_draws},
++            {"vtxp_cpu_triangles", c.cpu_triangles},
++            {"vtxp_cpu_upload_bytes", c.cpu_upload_bytes},
++            {"vtxp_run_setup_us", c.run_setup_us},
++            {"vtxp_run_prep_us", c.run_prep_us},
++            {"vtxp_run_loop_us", c.run_loop_us},
++            {"vtxp_join_draws", c.join_draws},
++            {"vtxp_join_us", c.join_us},
++            {"vtxp_run_vs_us", c.run_vs_us},
++            {"vtxp_run_gs_us", c.run_gs_us}};
++}
++
++}  // namespace mh4n::vtx_probe
+diff --git a/native/src/gpu/cpuvertex/cpu_vertex.cpp b/native/src/gpu/cpuvertex/cpu_vertex.cpp
+index 77860ed..53efb58 100644
+--- a/native/src/gpu/cpuvertex/cpu_vertex.cpp
++++ b/native/src/gpu/cpuvertex/cpu_vertex.cpp
+@@ -17,6 +17,7 @@
+ 
+ #include <algorithm>
+ #include <array>
++#include <chrono>
+ #include <cmath>
+ #include <cstdlib>
+ #include <cstring>
+@@ -236,6 +237,10 @@ struct CpuVertexRunner::Impl final : public VertexSink {
+     std::vector<u16> vertex_slot_stamp = std::vector<u16>(65536, 0);
+     std::vector<u8> vertex_slot = std::vector<u8>(65536, 0);
+     u16 vertex_stamp = 0;
++    bool timing = false;  // (S7-07, 0124) Counters::probe_*
++    static u64 NowNs() {
++        return static_cast<u64>(std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now().time_since_epoch()).count());
++    }
+ 
+     // ---- the pieces of a run --------------------------------------------------------------------------------------
+     void ReadOutputMap(const pica::PicaState& s);
+@@ -454,6 +459,7 @@ RunStatus CpuVertexRunner::Impl::RunImmediate(const pica::DrawCall& draw, const
+ RunStatus CpuVertexRunner::Impl::RunLoadVertices(gpu::Host& host, const pica::DrawCall& draw,
+                                                  const pica::PicaState& s, RunMode mode) {
+     const bool is_indexed = draw.kind == pica::DrawKind::Indexed;
++    const u64 prep_begin = timing ? NowNs() : 0;
+ 
+     // regs.internal.rasterizer.ValidateSemantics() (an ASSERT in Azahar), which LoadVertices calls.
+     // Only the Full mode is that function: RunMode::VertexOnly stands for the accelerated path
+@@ -571,6 +577,8 @@ RunStatus CpuVertexRunner::Impl::RunLoadVertices(gpu::Host& host, const pica::Dr
+     std::vector<OutputVertex>& vertices = out.vertices;
+     // (reserve a draw's worth, at most 64K entries up front: a geometry shader can emit more)
+     vertices.reserve(std::max<std::size_t>(vertices.capacity(), std::min<std::size_t>(draw.num_vertices, 65536)));
++    const u64 loop_begin = timing ? NowNs() : 0;
++    if (timing) counters.probe_prep_ns += loop_begin - prep_begin;
+ 
+     for (u32 index = 0; index < draw.num_vertices; ++index) {
+         // Indexed rendering doesn't use the start offset
+@@ -647,10 +655,12 @@ RunStatus CpuVertexRunner::Impl::RunLoadVertices(gpu::Host& host, const pica::Dr
+             // Invoke the vertex shader for this vertex.
+             ++counters.vs_invocations;
+             RunError error;
++            const u64 vs_begin = timing ? NowNs() : 0;
+             if (!engine.Run(setup, shader_unit, error)) {
+                 return Fail(s, error, 0);
+             }
+             shader_unit.WriteOutput(vs_output_mask, vs_output);
++            if (timing) counters.probe_vs_ns += NowNs() - vs_begin;
+ 
+             // Cache the vertex when doing indexed rendering.
+             if (is_indexed) {
+@@ -671,6 +681,7 @@ RunStatus CpuVertexRunner::Impl::RunLoadVertices(gpu::Host& host, const pica::Dr
+         }
+ 
+         // Send to geometry pipeline
++        const u64 gs_begin = timing ? NowNs() : 0;
+         if (mode == RunMode::VertexOnly) {
+             SubmitVertex(vs_output);
+         } else if (!pipeline.SubmitVertex(vs_output)) {
+@@ -678,7 +689,9 @@ RunStatus CpuVertexRunner::Impl::RunLoadVertices(gpu::Host& host, const pica::Dr
+             const bool in_program = e.kind != Unhandled::GeometryOverflow && e.kind != Unhandled::GeometryConfig;
+             return Fail(s, e, in_program ? 1 : 2);
+         }
++        if (timing) counters.probe_gs_ns += NowNs() - gs_begin;
+     }
++    if (timing) counters.probe_loop_ns += NowNs() - loop_begin;
+     return RunStatus::Ok;
+ }
+ 
+@@ -687,6 +700,7 @@ RunStatus CpuVertexRunner::Impl::Run(gpu::Host& host, const pica::DrawCall& draw
+     out.winding_before.clear();
+     last_error.clear();
+     ++counters.draws;
++    const u64 setup_begin = timing ? NowNs() : 0;
+ 
+     const pica::PicaState& s = *draw.state;
+     ReadOutputMap(s);
+@@ -704,6 +718,7 @@ RunStatus CpuVertexRunner::Impl::Run(gpu::Host& host, const pica::DrawCall& draw
+     if (mode == RunMode::Full) {
+         SyncGsUniforms(s);
+     }
++    if (timing) counters.probe_setup_ns += NowNs() - setup_begin;
+ 
+     const RunStatus status = draw.kind == pica::DrawKind::Immediate ? RunImmediate(draw, s, mode)
+                                                                     : RunLoadVertices(host, draw, s, mode);
+@@ -729,6 +744,10 @@ void CpuVertexRunner::SetNativePrograms(const PicaNativeEntry* entries, u32 coun
+     impl_->check_native = check;
+ }
+ 
++void CpuVertexRunner::SetTimingProbe(bool on) {
++    impl_->timing = on;
++}
++
+ void CpuVertexRunner::NoteDraw(const pica::DrawCall& draw) {
+     impl_->SyncGsUniforms(*draw.state);
+ }
+diff --git a/native/src/gpu/cpuvertex/cpu_vertex.h b/native/src/gpu/cpuvertex/cpu_vertex.h
+index f797f26..0ef1021 100644
+--- a/native/src/gpu/cpuvertex/cpu_vertex.h
++++ b/native/src/gpu/cpuvertex/cpu_vertex.h
+@@ -190,6 +190,9 @@ struct Counters {
+     u64 vertices_out = 0; // OutputVertex entries produced by draws that ran to their end
+     u64 vs_invocations = 0;
+     u64 gs_invocations = 0;
++    // (S7-07, 0124) with SetTimingProbe(true): where a run's time goes, in ns: the per-draw setup (uniforms, output map, pipeline state), the loading and
++    // configuring before the vertex loop, and the loop (the vertex program and the geometry shader for every vertex)
++    u64 probe_setup_ns = 0, probe_prep_ns = 0, probe_loop_ns = 0, probe_vs_ns = 0, probe_gs_ns = 0;  // (vs, gs: of the loop)
+ };
+ 
+ struct OutputStream {
+@@ -210,6 +213,7 @@ public:
+     void SetNativePrograms(const PicaNativeEntry* entries, u32 count, bool check);
+     void NoteDraw(const pica::DrawCall& draw);
+     void Reset();
++    void SetTimingProbe(bool on);  // (S7-07, 0124) MH4N_VTX_PROBE: Counters::probe_* are filled (three clock reads a draw); off: not read
+ 
+     const OutputStream& output() const;
+     const Counters& counters() const;
+diff --git a/native/src/gpu/native/native_gpu.cpp b/native/src/gpu/native/native_gpu.cpp
+index 17a6df7..efc2bb8 100644
+--- a/native/src/gpu/native/native_gpu.cpp
++++ b/native/src/gpu/native/native_gpu.cpp
+@@ -53,6 +53,7 @@
+ #include "mh4n/ab_switches.h"
+ #include "mh4n/cpu_breakdown.h"
+ #include "mh4n/gpu_passes.h"
++#include "mh4n/vtx_probe.h"
+ #include "mh4n/fixup_work.h"
+ #include "mh4n/gpu_work.h"
+ #include "mh4n/pace_policy.h"
+@@ -1954,6 +1955,7 @@ public:
+         add("prep_us", frame_.prep_us);
+         add("tex_us", frame_.tex_us);
+         add("vtx_us", frame_.vtx_us);
++        for (const auto& [name, value] : vtx_probe::Fields(frame_.vtxp)) add(name, value);  // (S7-07, 0124: all 0 without MH4N_VTX_PROBE=1)
+         add("tgt_us", frame_.tgt_us);
+         add("compose_us", frame_.compose_us);
+         add("pass_begins", frame_.pass_begins);
+@@ -2175,6 +2177,7 @@ private:
+         u64 target_box_copied = 0;  // hand-overs that copied the box they would have owed (no owing: OwingAllowed)
+         u64 cpu_held = 0, cpu_joined = 0;        // CPU-path draws held back, and draws that joined them
+         u64 draw_us = 0, prep_us = 0, tex_us = 0, vtx_us = 0, tgt_us = 0, compose_us = 0;
++        vtx_probe::Counts vtxp;  // (S7-07, 0124) MH4N_VTX_PROBE=1: the vtx section's laps and what they work on
+         std::map<std::string, u64, std::less<>> stubbed;
+         std::map<std::string, u64, std::less<>> provider;  // the pipeline provider's other counters (N2-16)
+     };
+@@ -2593,6 +2596,7 @@ private:
+                         }
+                     }
+                     runner_.SetNativePrograms(kept.data(), static_cast<u32>(kept.size()), native_check_);
++                    runner_.SetTimingProbe(vtx_probe::SwitchOn(std::getenv("MH4N_VTX_PROBE")));  // (S7-07, 0124)
+                     MH4N_LOG(Info, kLog, "the code library has {} PICA programs compiled ({} with loops, jumps or calls, {} of shaders with no geometry shader){}{}",
+                              count, flow, vs_only, simple ? ": MH4N_PICA_NATIVE=simple leaves those to the interpreter" : "",
+                              native_check_ ? " (each run checked against the interpreter)" : "");
+@@ -4419,6 +4423,11 @@ private:
+         return desc;
+     }
+ 
++    // (S7-07, 0124) MH4N_VTX_PROBE=1 (vtx_probe.h)
++    static bool VtxProbeOn() {
++        static const bool on = vtx_probe::SwitchOn(std::getenv("MH4N_VTX_PROBE"));
++        return on;
++    }
+     // (S7-07, 0121, on by default since 0122; MH4N_UPRIGHT_FAST=0 goes back) the upright pass runs a shader made for the transfer's formats (screen_readout.h): the
+     // game's top screen goes RGBA8 -> RGB565, and the generic shader works out Expand's cases from its uniform block for every pixel, three channels, twice each.
+     static bool UprightFast() {
+@@ -7672,6 +7681,15 @@ private:
+         }
+ 
+         // ---- the vertices ----
++        // (S7-07, 0124) MH4N_VTX_PROBE=1: the section's laps (vtx_probe.h); without it `vp` does nothing and the counts are not added
++        const bool vprobe = VtxProbeOn();
++        u64 vp_lap = vprobe ? NowUs() : 0;
++        const auto vp = [&](u64& into) {
++            if (!vprobe) return;
++            const u64 now = NowUs();
++            into += now - vp_lap;
++            vp_lap = now;
++        };
+         const cpuvertex::CpuReason cpu_reason = cpuvertex::CpuPathReason(draw, assembler_.IsEmpty());
+         bool use_cpu = cpu_reason != cpuvertex::CpuReason::None;
+         frame_.cpu_gs += cpu_reason == cpuvertex::CpuReason::GeometryShader;
+@@ -7689,6 +7707,14 @@ private:
+             loader_->LoadInto(host_, draw, loaded, false, needs.fixup_gs && fixup_mode_ == FixupMode::Vs);
+             frame_.restart_widened += loader_->counters().restart_widened - seen_restart_widened_;
+             seen_restart_widened_ = loader_->counters().restart_widened;
++            if (vprobe) {
++                vp(frame_.vtxp.load_us);
++                ++frame_.vtxp.accel_draws;
++                frame_.vtxp.loaded_vertices += loaded.count;
++                frame_.vtxp.loaded_buffers += loaded.buffers.size();
++                frame_.vtxp.index_bytes += loaded.index_data.size();
++                for (const vertex::VertexBuffer& b : loaded.buffers) frame_.vtxp.buffer_bytes += b.Bytes();
++            }
+             if (loaded.status != vertex::LoadStatus::Ok) {
+                 return drop("the vertex data could not be loaded");
+             }
+@@ -7699,6 +7725,7 @@ private:
+             options.exact_arithmetic = exact_shaders_;
+             // the fix-up in the vertex stage when the draw can take it (PullRange), else the geometry stage
+             pull_draw = needs.fixup_gs && fixup_mode_ == FixupMode::Vs && EnsureFlipPass() && PullRange(loaded);
++            vp(frame_.vtxp.range_us);
+             options.pull_fixup = pull_draw;
+             options.geometry_stage = !pull_draw && DecideFixup(needs.fixup_gs, VertexStageKind::Translated,
+                                                                 backend_->Caps().geometry_shader,
+@@ -7719,6 +7746,7 @@ private:
+                 builder_->AddVertexSource(vs_config.config, state.vs, vs_hash);
+                 last_vs_source_ = vs_hash;
+             }
++            vp(frame_.vtxp.memo_us);
+             const bool big = BigDraw(draw, geometry, width, height, draw_scale);
+             const PipelineReadiness readiness = PrepareAccelerated(key, needs, ff, loaded, vs_hash, color_address != 0,
+                                                                    depth_address != 0 && wants_depth, depth_format, pull_draw,
+@@ -7741,6 +7769,7 @@ private:
+             }
+         }
+ 
++        vp(frame_.vtxp.ready_us);
+         const rhi::Capabilities& caps = backend_->Caps();
+         std::vector<rhi::VertexBufferBinding>& vertex_buffers = draw_buffers_;  // (kept from draw to draw)
+         vertex_buffers.clear();
+@@ -7758,6 +7787,15 @@ private:
+             frame_.cpu_us += NowUs() - cpu_start;
+             runner_saw = true;
+             const cpuvertex::Counters& c = runner_.counters();
++            if (vprobe) {
++                vp(frame_.vtxp.cpu_run_us);
++                ++frame_.vtxp.cpu_draws;
++                frame_.vtxp.run_setup_us += (c.probe_setup_ns - seen_cpu_.probe_setup_ns + 500) / 1000;
++                frame_.vtxp.run_prep_us += (c.probe_prep_ns - seen_cpu_.probe_prep_ns + 500) / 1000;
++                frame_.vtxp.run_loop_us += (c.probe_loop_ns - seen_cpu_.probe_loop_ns + 500) / 1000;
++                frame_.vtxp.run_vs_us += (c.probe_vs_ns - seen_cpu_.probe_vs_ns + 500) / 1000;
++                frame_.vtxp.run_gs_us += (c.probe_gs_ns - seen_cpu_.probe_gs_ns + 500) / 1000;
++            }
+             frame_.cpu_vertices += c.vertices - seen_cpu_.vertices;
+             frame_.cpu_path_draws += c.draws - seen_cpu_.draws;
+             frame_.cpu_path_unhandled += c.unhandled - seen_cpu_.unhandled;
+@@ -7799,6 +7837,11 @@ private:
+             static const rhi::VertexLayout layout = cpuvertex::MakeBatchVertexLayout();  // (the same for every CPU-path draw)
+             desc.vertex.input = InputKeyOf(layout);
+             desc.fallback_only = cpu_fallback;
++            if (vprobe) {
++                vp(frame_.vtxp.cpu_post_us);
++                frame_.vtxp.cpu_triangles += batch_.VertexCount() / 3;
++                frame_.vtxp.cpu_upload_bytes += batch_.VertexCount() * cpuvertex::kHardwareVertexStride;
++            }
+         } else {
+             runner_.NoteDraw(draw);
+             runner_saw = true;
+@@ -7811,6 +7854,7 @@ private:
+                 bytes += b.Bytes() + 16;
+             }
+             EnsureRoom(bytes);
++            vp(frame_.vtxp.room_us);
+             // The buffers and the index list, or a pull draw's block, in one allocation of the ring (each part 16-byte
+             // aligned): one Map, Flush and Commit a draw (each one takes the ring's lock and Commit a recorder lookup).
+             const bool upload_indices = loaded.index_type != vertex::IndexType::None && !pull_draw;
+@@ -7837,10 +7881,12 @@ private:
+                 const vertex::VertexBuffer& b = loaded.buffers[i];
+                 if (vcache && i < 16 && VertexReuseEligible(vcache_bytes_, false, b.source != nullptr, b.Bytes())) {
+                     reused_at[i] = VcLookup(b, part(b.Bytes()));
++                    if (vprobe) ++frame_.vtxp.lookups;
+                     continue;
+                 }
+                 upload += part(b.Bytes());
+             }
++            vp(frame_.vtxp.lookup_us);
+             const u64 pull_at = upload;  // (a pull draw's block, after its buffers)
+             // (S7-07, 0119) With the rings in cached memory the quaternions and the indices, which the compute passes write, start and end on a granule
+             // of their own, and the allocation starts on one: no cache line holds bytes of both the CPU and the GPU (ring_flush.h)
+@@ -7863,6 +7909,7 @@ private:
+                 }
+                 vertex_reuse_.counters().ring_copy_bytes += b.Bytes();
+                 b.CopyTo(upload_alloc->data.data() + at);  // from guest memory
++                if (vprobe) ++frame_.vtxp.copies;
+                 vertex_buffers.push_back(rhi::VertexBufferBinding{vertex_ring_->GetBuffer().get(), upload_alloc->offset + at});
+                 at += part(b.Bytes());
+             }
+@@ -7871,6 +7918,7 @@ private:
+                 index_buffer = vertex_ring_->GetBuffer().get();
+                 index_offset = upload_alloc->offset + at;
+             }
++            vp(frame_.vtxp.copy_us);
+             if (pull_draw) {
+                 // The header (each binding's data in the ring, as bytes) and the corners, which the CPU writes, then the
+                 // quaternions and the indices, which the compute passes write (vertex_shader.h). The indices as they are
+@@ -7910,6 +7958,10 @@ private:
+             if (!vertex_ring_->Commit(upload, gpu_regions).ok()) {  // (which flushes the space on memory that is not coherent: at the submission)
+                 return drop("the vertex buffers could not be committed");
+             }
++            if (vprobe) {
++                vp(frame_.vtxp.pull_us);
++                if (pull_draw) frame_.vtxp.pull_corners += pull_corners_;
++            }
+             if (upload_indices) {
+                 index_type = loaded.index_type == vertex::IndexType::U8    ? rhi::IndexType::U8
+                              : loaded.index_type == vertex::IndexType::U32 ? rhi::IndexType::U32
+@@ -7959,6 +8011,7 @@ private:
+         }
+ 
+         // ---- the targets ----
++        vp(frame_.vtxp.finish_us);
+         section(frame_.vtx_us);
+         const std::pair<u32, u32> draw_rows = RowsOf(height, geometry.scissor, draw_scale);  // the rows the draw covers
+         Target* color = color_address == 0 ? nullptr
+@@ -8475,6 +8528,14 @@ private:
+         const cpuvertex::RunStatus status = runner_.Run(host_, draw, cpuvertex::RunMode::Full);
+         frame_.cpu_us += NowUs() - cpu_start;
+         const cpuvertex::Counters& c = runner_.counters();
++        if (VtxProbeOn()) {
++            ++frame_.vtxp.join_draws;
++            frame_.vtxp.run_setup_us += (c.probe_setup_ns - seen_cpu_.probe_setup_ns + 500) / 1000;
++            frame_.vtxp.run_prep_us += (c.probe_prep_ns - seen_cpu_.probe_prep_ns + 500) / 1000;
++            frame_.vtxp.run_loop_us += (c.probe_loop_ns - seen_cpu_.probe_loop_ns + 500) / 1000;
++            frame_.vtxp.run_vs_us += (c.probe_vs_ns - seen_cpu_.probe_vs_ns + 500) / 1000;
++            frame_.vtxp.run_gs_us += (c.probe_gs_ns - seen_cpu_.probe_gs_ns + 500) / 1000;
++        }
+         frame_.cpu_vertices += c.vertices - seen_cpu_.vertices;
+         frame_.cpu_path_draws += c.draws - seen_cpu_.draws;
+         frame_.cpu_path_unhandled += c.unhandled - seen_cpu_.unhandled;
+@@ -8491,6 +8552,7 @@ private:
+         assembler_.SubmitStream(runner_.output(), [&](const cpuvertex::OutputVertex& a, const cpuvertex::OutputVertex& b,
+                                                       const cpuvertex::OutputVertex& v) { held_.batch.AddTriangle(a, b, v); });
+         vertex_bytes_in_recording_ += (held_.batch.VertexCount() - before) * cpuvertex::kHardwareVertexStride;
++        if (VtxProbeOn()) frame_.vtxp.join_us += NowUs() - cpu_start;
+         ++frame_.cpu_joined;
+         return true;
+     }
+diff --git a/native/tests/vtx_probe_test.cpp b/native/tests/vtx_probe_test.cpp
+new file mode 100644
+index 0000000..be5e247
+--- /dev/null
++++ b/native/tests/vtx_probe_test.cpp
+@@ -0,0 +1,83 @@
++// mh4n/vtx_probe.h: the vertex probe's switch and counters (MH4 Genesis S7-07, 0124). Pure; synthetic counts.
++#include <doctest/doctest.h>
++
++#include <string>
++
++#include "mh4n/vtx_probe.h"
++
++using namespace mh4n;
++namespace vp = mh4n::vtx_probe;
++
++namespace {
++u64 Find(const std::vector<std::pair<std::string, u64>>& fields, const char* name, bool* found = nullptr) {
++    for (const auto& [n, v] : fields) {
++        if (n == name) {
++            if (found != nullptr) *found = true;
++            return v;
++        }
++    }
++    if (found != nullptr) *found = false;
++    return 0;
++}
++}  // namespace
++
++TEST_CASE("vtx_probe: the switch is exactly 1") {
++    CHECK(vp::SwitchOn("1"));
++    CHECK_FALSE(vp::SwitchOn(nullptr));
++    CHECK_FALSE(vp::SwitchOn(""));
++    CHECK_FALSE(vp::SwitchOn("0"));
++    CHECK_FALSE(vp::SwitchOn("11"));
++    CHECK_FALSE(vp::SwitchOn("on"));
++}
++
++TEST_CASE("vtx_probe: the fields are the counts under their names, and the sub-steps' time adds up to the section's") {
++    vp::Counts c;
++    c.load_us = 10;
++    c.range_us = 12;
++    c.memo_us = 5;
++    c.ready_us = 3;
++    c.cpu_run_us = 30;
++    c.cpu_post_us = 40;
++    c.room_us = 50;
++    c.lookup_us = 60;
++    c.copy_us = 70;
++    c.pull_us = 80;
++    c.finish_us = 90;
++    c.accel_draws = 7;
++    c.lookups = 5;
++    c.copies = 2;
++    c.cpu_draws = 3;
++    c.run_setup_us = 11;
++    c.run_vs_us = 4;
++    c.join_draws = 8;
++    c.join_us = 99;
++    c.run_gs_us = 6;
++    const auto fields = vp::Fields(c);
++    CHECK(Find(fields, "vtxp_load_us") == 10);
++    CHECK(Find(fields, "vtxp_finish_us") == 90);
++    CHECK(Find(fields, "vtxp_accel_draws") == 7);
++    CHECK(Find(fields, "vtxp_lookups") == 5);
++    CHECK(Find(fields, "vtxp_copies") == 2);
++    CHECK(Find(fields, "vtxp_cpu_draws") == 3);
++    CHECK(Find(fields, "vtxp_run_setup_us") == 11);
++    CHECK(Find(fields, "vtxp_range_us") == 12);
++    CHECK(Find(fields, "vtxp_memo_us") == 5);
++    CHECK(Find(fields, "vtxp_ready_us") == 3);
++    CHECK(Find(fields, "vtxp_run_vs_us") == 4);
++    CHECK(Find(fields, "vtxp_join_draws") == 8);
++    CHECK(Find(fields, "vtxp_join_us") == 99);
++    CHECK(Find(fields, "vtxp_run_gs_us") == 6);
++    CHECK(vp::SectionUs(c) == 450);  // (the laps cover the section: 10 + 12 + 5 + 3 + 30 + 40 + 50 + 60 + 70 + 80 + 90; join_us is outside it)
++    bool found = true;
++    Find(fields, "vtxp_nothing", &found);
++    CHECK_FALSE(found);
++}
++
++TEST_CASE("vtx_probe: a clear takes the counts back to zero") {
++    vp::Counts c;
++    c.copies = 4;
++    c.load_us = 9;
++    c = vp::Counts{};
++    CHECK(vp::SectionUs(c) == 0);
++    CHECK(Find(vp::Fields(c), "vtxp_copies") == 0);
++}

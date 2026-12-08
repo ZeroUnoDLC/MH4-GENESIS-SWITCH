@@ -1,0 +1,194 @@
+S7-07 / 0125 (new in this folder; applies after 0124): MH4N_DRAW_ABLATE=1 or =<first>-<last> (OFF by default; a MEASUREMENT whose image is wrong): the draws are prepared as always and not recorded, always or only while the game's frame is in a window.
+What. native_gpu.cpp: DrawOrAblate, used where DrawImpl and FlushHeldCpuDraw called composer_->Draw: with the switch, the draw answers "skipped" (as a draw whose pipeline is not built yet) and nothing is recorded for it: no descriptor sets, no pipeline or buffer binds, no vkCmd* of the draw. Everything before it runs: the PICA state, the vertex loading and the reuse lookups, the ring writes, the textures, the pipeline's key and lookup, the CPU path. include/mh4n/vtx_probe.h: ParseAblate(env) ("1": always; "<first>-<last>", decimal game frames with first <= last: a window; unset, "" or "0": off; anything else: off and `malformed`, which the renderer says in one Warning line) and AblateActive(ablate, game_frame) (the window includes both ends). The renderer reads the frame with a relaxed load of pacing::g_game_frame (an atomic it already uses: no syscall) and logs "draw ablate: on|off at game frame N (top-screen VBlank M)" when the state changes (the window starts and ends; "1" says it once, when it starts). display_mem.cpp counts the top-screen VBlanks for those lines (one relaxed add a VBlank).
+Why. A second recording thread would take composer_->Draw (the descriptor sets, the binds and the vkCmd* of the draw: `compose`, 5.2 ms of the 26.8 at 2x in the field, 4.4 of them driver calls: record 2.4, bind 1.0, map 0.5, submit 0.4) away from the thread that reads the PICA state. What the renderer's thread costs with the recording left out is what is left for it: the ceiling of that design, in one number, before anyone builds it. The passes are not begun and the screens come out empty: only render_cpu and the breakdown mean anything in such a run.
+How to turn off. It is off: MH4N_DRAW_ABLATE unset, 0, or anything that is not 1 or a window. With a window the title, the load and the walk to the window are drawn normally.
+Verified (PC). vtx_probe_test: with the parser and the decision stubbed off, 3 of 5 cases passed (23 assertions failed); 5 of 5 (73). A G2 run at 2x with MH4N_DRAW_ABLATE=1500-1900 and MH4N_CPU_BREAKDOWN=60: the lines appear at the window's frames and the renderer thread's CPU falls inside it and comes back after.
+NOT verified: the console.
+Section 7: src/gpu/native/native_gpu.cpp and src/display_mem/display_mem.cpp are 4u-native's (khorne-hub): this patch changes them (GPL-3.0-or-later with the additional terms of section 7, as the rest of that file); include/mh4n/vtx_probe.h and tests/vtx_probe_test.cpp are ours. The tree built from this folder is a MODIFIED version of khorne-hub's material, under GPL-3.0-or-later with the additional terms of section 7 (ADDITIONAL-TERMS in this folder): it is not the official version and it is not made or endorsed by khorne-hub. Checklist: README.md.
+diff --git a/native/include/mh4n/vtx_probe.h b/native/include/mh4n/vtx_probe.h
+index 81a1b46..490cb59 100644
+--- a/native/include/mh4n/vtx_probe.h
++++ b/native/include/mh4n/vtx_probe.h
+@@ -44,6 +44,57 @@ inline bool SwitchOn(const char* v) {
+     return v != nullptr && v[0] == '1' && v[1] == '\0';
+ }
+ 
++// (S7-07, 0125) MH4N_DRAW_ABLATE=1 or =<first>-<last>: a MEASUREMENT whose image is wrong. Every draw is prepared as always (the PICA state, the vertices, the
++// textures, the ring writes, the pipeline's key and lookup) and then NOT recorded: composer_->Draw (the descriptor sets, the pipeline binds, the vkCmd* of the
++// draw) is left out. What the renderer thread's CPU time then is, is the part that has to stay in order on the thread that reads the PICA state: the ceiling of
++// a second recording thread, which would take the rest away. "1": always. "<first>-<last>" (decimal game frames, first <= last): only while the game's frame is
++// in that window, both ends included, so that the title and the load are drawn and the director can play into the window. Unset, "" or "0": off. Anything else:
++// off, `malformed` (the renderer says so in one line).
++struct Ablate {
++    bool on = false, windowed = false, malformed = false;
++    u32 first = 0, last = 0;
++};
++inline Ablate ParseAblate(const char* v) {
++    Ablate a;
++    if (v == nullptr || v[0] == '\0' || (v[0] == '0' && v[1] == '\0')) {
++        return a;
++    }
++    if (v[0] == '1' && v[1] == '\0') {
++        a.on = true;
++        return a;
++    }
++    const auto number = [](const char*& p, u32& out) {
++        if (*p < '0' || *p > '9') return false;
++        u64 value = 0;
++        while (*p >= '0' && *p <= '9') {
++            value = value * 10 + static_cast<u64>(*p - '0');
++            if (value > 0xFFFFFFFFull) return false;
++            ++p;
++        }
++        out = static_cast<u32>(value);
++        return true;
++    };
++    const char* p = v;
++    u32 first = 0, last = 0;
++    if (number(p, first) && *p == '-') {
++        ++p;
++        if (number(p, last) && *p == '\0' && first <= last) {
++            a.on = a.windowed = true;
++            a.first = first;
++            a.last = last;
++            return a;
++        }
++    }
++    a.malformed = true;
++    return a;
++}
++// Whether the recording is left out at this game frame
++inline bool AblateActive(const Ablate& a, u32 game_frame) {
++    return a.on && (!a.windowed || (game_frame >= a.first && game_frame <= a.last));
++}
++// The top-screen VBlanks seen (display_mem.cpp), for the lines that say when a window starts and ends
++inline std::atomic<u32> g_top_vblanks{0};
++
+ inline u64 SectionUs(const Counts& c) {
+     return c.load_us + c.range_us + c.memo_us + c.ready_us + c.cpu_run_us + c.cpu_post_us + c.room_us + c.lookup_us + c.copy_us + c.pull_us + c.finish_us;
+ }
+diff --git a/native/src/display_mem/display_mem.cpp b/native/src/display_mem/display_mem.cpp
+index 6212541..7165195 100644
+--- a/native/src/display_mem/display_mem.cpp
++++ b/native/src/display_mem/display_mem.cpp
+@@ -6,6 +6,7 @@
+ #include "display_mem/display_mem.h"
+ #include "mh4n/core_probe.h"
+ #include "mh4n/cpu_breakdown.h"
++#include "mh4n/vtx_probe.h"
+ 
+ #include <algorithm>
+ #include <chrono>
+@@ -257,6 +258,7 @@ void DisplayMemGpu::VBlank(u32 screen) {
+     }
+     const cpu_breakdown::ScopeGuard breakdown_scope(cpu_breakdown::Scope::VBlank);
+     inner_->VBlank(screen);
++    if (screen == 0) vtx_probe::g_top_vblanks.fetch_add(1, std::memory_order_relaxed);  // (S7-07, 0125: the draw ablation's lines name the VBlank)
+     if (screen == 0 && core_probe::Enabled()) {
+         core_probe::OnTopVBlank(link_ != nullptr ? link_->game_frame.load() : 0);  // (S7-07, 0123) MH4N_CORE_PROBE: a window's end wakes the monitor thread
+     }
+diff --git a/native/src/gpu/native/native_gpu.cpp b/native/src/gpu/native/native_gpu.cpp
+index efc2bb8..90e518d 100644
+--- a/native/src/gpu/native/native_gpu.cpp
++++ b/native/src/gpu/native/native_gpu.cpp
+@@ -4423,6 +4423,34 @@ private:
+         return desc;
+     }
+ 
++    // (S7-07, 0125) MH4N_DRAW_ABLATE=1 or =<first>-<last> (vtx_probe.h; off by default; the image is wrong): the draw is not recorded, always or while the
++    // game's frame (pacing::g_game_frame, an atomic the renderer's thread reads with a relaxed load) is in the window; one line when it starts and one when it ends
++    rhi::Result<DrawResult> DrawOrAblate(const DrawDesc& desc) {
++        static const vtx_probe::Ablate ablate = [] {
++            const char* v = std::getenv("MH4N_DRAW_ABLATE");
++            const vtx_probe::Ablate a = vtx_probe::ParseAblate(v);
++            if (a.malformed) {
++                MH4N_LOG(Warning, kLog, "draw ablate: MH4N_DRAW_ABLATE={} is neither 1 nor <first>-<last>: off", v);
++            }
++            return a;
++        }();
++        if (ablate.on) {
++            const u32 frame = ablate.windowed ? pacing::g_game_frame.load(std::memory_order_relaxed) : 0;
++            const bool active = ablate.windowed ? vtx_probe::AblateActive(ablate, frame) : true;
++            if (active != ablate_was_active_ && (ablate.windowed || active)) {
++                MH4N_LOG(Info, kLog, "draw ablate: {} at game frame {} (top-screen VBlank {})", active ? "on" : "off",
++                         pacing::g_game_frame.load(std::memory_order_relaxed), vtx_probe::g_top_vblanks.load(std::memory_order_relaxed));
++            }
++            ablate_was_active_ = active;
++            if (active) {
++                DrawResult skipped;
++                skipped.skipped = true;  // (as a draw whose pipeline is not built yet: nothing recorded)
++                return skipped;
++            }
++        }
++        return composer_->Draw(*rec_, desc);
++    }
++    bool ablate_was_active_ = false;
+     // (S7-07, 0124) MH4N_VTX_PROBE=1 (vtx_probe.h)
+     static bool VtxProbeOn() {
+         static const bool on = vtx_probe::SwitchOn(std::getenv("MH4N_VTX_PROBE"));
+@@ -8264,7 +8292,7 @@ private:
+             DrawTextOutline(desc);
+         }
+         FragStatsTag(key, color, depth);
+-        rhi::Result<DrawResult> result = composer_->Draw(*rec_, desc);
++        rhi::Result<DrawResult> result = DrawOrAblate(desc);
+         FragStatsTag();
+         if (pingpong && result.ok() && !result->skipped) {
+             CommitPingPong(draw_rows);
+@@ -8605,7 +8633,7 @@ private:
+             DrawTextOutline(held_.desc);
+         }
+         FragStatsTag(held_.key, nullptr, nullptr);
+-        rhi::Result<DrawResult> result = composer_->Draw(*rec_, held_.desc);
++        rhi::Result<DrawResult> result = DrawOrAblate(held_.desc);
+         FragStatsTag();
+         if (!result.ok()) {
+             MH4N_LOG(Error, kLog, "draw: {}", result.error());
+diff --git a/native/tests/vtx_probe_test.cpp b/native/tests/vtx_probe_test.cpp
+index be5e247..46bf202 100644
+--- a/native/tests/vtx_probe_test.cpp
++++ b/native/tests/vtx_probe_test.cpp
+@@ -81,3 +81,43 @@ TEST_CASE("vtx_probe: a clear takes the counts back to zero") {
+     CHECK(vp::SectionUs(c) == 0);
+     CHECK(Find(vp::Fields(c), "vtxp_copies") == 0);
+ }
++
++TEST_CASE("vtx_probe: MH4N_DRAW_ABLATE is 1 (always), a window <first>-<last>, or off; a bad one is off and says so") {
++    const vp::Ablate always = vp::ParseAblate("1");
++    CHECK(always.on);
++    CHECK_FALSE(always.windowed);
++    CHECK_FALSE(always.malformed);
++    const vp::Ablate w = vp::ParseAblate("2000-2900");
++    CHECK(w.on);
++    CHECK(w.windowed);
++    CHECK(w.first == 2000);
++    CHECK(w.last == 2900);
++    CHECK(vp::ParseAblate("5-5").on);
++    for (const char* off : {static_cast<const char*>(nullptr), "", "0"}) {
++        const vp::Ablate a = vp::ParseAblate(off);
++        CHECK_FALSE(a.on);
++        CHECK_FALSE(a.malformed);  // (unset or 0: plainly off, nothing to say)
++    }
++    for (const char* bad : {"true", "11", "2000", "2000-", "-2900", "2900-2000", "a-b", "1-2-3", "2000 -2900", "2000-2900x", "-1", "99999999999-5"}) {
++        const vp::Ablate a = vp::ParseAblate(bad);
++        INFO(bad);
++        CHECK_FALSE(a.on);
++        CHECK(a.malformed);
++    }
++}
++
++TEST_CASE("vtx_probe: a window leaves the recording out for the frames first..last, both included, and only those") {
++    const vp::Ablate w = vp::ParseAblate("2000-2900");
++    CHECK_FALSE(vp::AblateActive(w, 0));
++    CHECK_FALSE(vp::AblateActive(w, 1999));
++    CHECK(vp::AblateActive(w, 2000));
++    CHECK(vp::AblateActive(w, 2500));
++    CHECK(vp::AblateActive(w, 2900));
++    CHECK_FALSE(vp::AblateActive(w, 2901));
++    CHECK_FALSE(vp::AblateActive(w, 0xFFFFFFFFu));
++    const vp::Ablate always = vp::ParseAblate("1");
++    CHECK(vp::AblateActive(always, 0));
++    CHECK(vp::AblateActive(always, 0xFFFFFFFFu));
++    CHECK_FALSE(vp::AblateActive(vp::ParseAblate("0"), 2500));
++    CHECK_FALSE(vp::AblateActive(vp::ParseAblate("bad"), 2500));
++}
