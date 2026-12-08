@@ -1,6 +1,6 @@
 # S7-07, sesión de consola 9: ¿el segundo hilo de grabación funciona y gana en la consola?
 
-Estado: **por hacer**. Guía del 7 de diciembre para la única sesión del noveno bloque de S7-07 ([E182](../EXPERIMENTOS.md)).
+Estado: **hecha** (7 de diciembre; [E183](../EXPERIMENTOS.md)). **El hilo funciona en la consola y la imagen está bien.** Encendido contra apagado, en las mismas escenas: la aldea a 3× pasa de 33 a 38 cuadros/s y el campo a 2× de 36 a 45, con `render_cpu` 4,5–5,3 ms más bajo. Cumple la condición del ADR-008. R2 no hizo falta. Guía del 7 de diciembre para la única sesión del noveno bloque de S7-07 ([E182](../EXPERIMENTOS.md)).
 
 El [ADR-008](../decisions/ADR-008-segundo-hilo-de-grabacion.md) agrega un segundo hilo. El primero prepara los dibujos y el segundo los graba. En la sesión 8 ([E181](../EXPERIMENTOS.md)), sin grabar, el *renderer* tardaba un 27 % menos, y quedaba casi un núcleo libre.
 
