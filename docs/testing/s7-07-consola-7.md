@@ -1,6 +1,6 @@
 # S7-07, sesión de consola 7: los anillos con caché por defecto, ¿bien y con menos CPU?
 
-Estado: **por hacer**. Guía del 6 de diciembre para la única sesión del séptimo bloque de S7-07 ([E178](../EXPERIMENTOS.md)).
+Estado: **hecha** (6 de diciembre; [E179](../EXPERIMENTOS.md)). **La imagen, bien; la aldea a 3×, a 33,4 cuadros/s, nunca por debajo de 29,5**, con `render_cpu` de vuelta en 27,5 ms. `MH4N_UPRIGHT_FAST=1` baja el pase de enderezar de 4,0 a 1,3 ms con la misma imagen. El campo con suavizado sigue en 28,4, limitado por la GPU, y 2× en el campo va a 35,3, limitado por la CPU (26,8 ms). R3 a R5 no hicieron falta. Guía del 6 de diciembre para la única sesión del séptimo bloque de S7-07 ([E178](../EXPERIMENTOS.md)).
 
 En E177, con los anillos en memoria con caché, la aldea pasó de 24,5 a 29,5 cuadros/s y el campo de 24,4 a 28,4. Quedaron dos límites:
 
