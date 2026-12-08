@@ -1,0 +1,750 @@
+S7-07 / 0128 (new in this folder; applies after 0127): DrawComposer::Draw in two, Prepare and Record.
+What. Prepare decides (the checks, the fix-up stage, the key and the pipeline's lookup, the skip when the pipeline is not built, the prediction of the open pass); Record records (the pass, the destination copy, the binding sets, the binds, the draw). Draw is Prepare then Record: the same code in the same order, so with no second thread nothing changes. PreparedDraw/OwnedDraw (a copy of the description and of the vertex bindings, the fragment key not: Record does not read it). SetMirror/Resync/mirror_mismatches: with the mirror on, Continues and OpenArea answer with the pass the queued draws will leave, and Record counts the draws whose recorded pass was not the predicted one. Counters of the two sides are kept apart and added.
+Why. ADR-008 point 1. Tests (against stubs 3 new cases failed): gpu_compose_test 17 cases, 15 pass (the 2 that failed before still do).
+How to turn off. Draw is as before.
+NOT verified: the console.
+Section 7: src/gpu/native/compose.{h,cpp} are 4u-native's (khorne-hub): this patch changes them (GPL-3.0-or-later with the additional terms of section 7, as the rest of that file); the tests are ours. The tree built from this folder is a MODIFIED version of khorne-hub's material, under GPL-3.0-or-later with the additional terms of section 7 (ADDITIONAL-TERMS in this folder): it is not the official version and it is not made or endorsed by khorne-hub. Checklist: README.md.
+
+diff --git a/native/src/gpu/native/compose.h b/native/src/gpu/native/compose.h
+index 0fbd7fb..2ad3a35 100644
+--- a/native/src/gpu/native/compose.h
++++ b/native/src/gpu/native/compose.h
+@@ -32,7 +32,9 @@
+ //     min/max emulation) is applied by N2-13 when the pipeline is built (`BaseDescOf` copies it as it is).
+ #pragma once
+ 
++#include <algorithm>
+ #include <array>
++#include <atomic>
+ #include <functional>
+ #include <memory>
+ #include <optional>
+@@ -161,6 +163,38 @@ struct DrawResult {
+     bool set0_reused = false, set1_reused = false, set2_reused = false;
+ };
+ 
++// (S7-07, 0126, ADR-008) A draw decided and not recorded yet (DrawComposer::Prepare): what Record needs, so that the two can run on two threads. `d` is the
++// description (the caller's, or the OwnedDraw's own copy), `pipeline` the one the provider answered with.
++struct PreparedDraw {
++    const DrawDesc* d = nullptr;
++    std::shared_ptr<rhi::Pipeline> pipeline;
++    DrawResult result;  // what Prepare knows: fallback, fixup, fixup_stubbed, dst_copied (Record adds the sets reused)
++    bool cube = false, shadow = false, shadow_pass = false;  // texture unit 0's class and the pass kind (Record has no fragment key)
++    // the open pass as Prepare predicted it would be once this draw is recorded (DrawComposer::SetMirror); Record checks it
++    bool predicted = false;
++    u8 predicted_open = 0;
++    const rhi::Image* predicted_color = nullptr;
++    const rhi::Image* predicted_depth = nullptr;
++    rhi::Rect predicted_area{};
++    u32 predicted_w = 0, predicted_h = 0;
++};
++
++// A PreparedDraw that holds its own copy of the description (and of the vertex buffer bindings it points to, and not of the fragment key: Record does not
++// read it): the caller's may then change or go while the draw waits for its thread. Made once and reused (a queue's slot).
++struct OwnedDraw : PreparedDraw {
++    DrawDesc own;
++    std::array<rhi::VertexBufferBinding, rhi::kMaxVertexBindings> own_buffers{};
++    // Call after Prepare, with the description Prepare was given
++    void Own() {
++        own = *d;
++        own.fragment = nullptr;
++        const size_t n = std::min<size_t>(own.vertex_buffers.size(), own_buffers.size());
++        std::copy_n(own.vertex_buffers.begin(), n, own_buffers.begin());
++        own.vertex_buffers = std::span<const rhi::VertexBufferBinding>(own_buffers.data(), n);
++        d = &own;
++    }
++};
++
+ struct ComposerCounters {
+     u64 draws = 0;
+     u64 fallback_draws = 0;
+@@ -212,7 +246,22 @@ public:
+ 
+     rhi::Result<DrawResult> Draw(rhi::Recorder& rec, const DrawDesc& draw);
+ 
+-    const ComposerCounters& counters() const { return counters_; }
++    // (S7-07, 0126, ADR-008) Draw in two: Prepare decides (the checks, the fix-up stage, the pipeline's key and lookup: everything that depends on what
++    // the renderer's thread knows) and Record records (the pass, the destination copy, the binding sets, the binds and the draw), so that two threads can
++    // do them, the second with an ActingScope for the first. Prepare answers `skipped` (nothing to record: `out` is not made) as Draw does. Draw is Prepare
++    // and Record one after the other.
++    rhi::Result<DrawResult> Prepare(const DrawDesc& draw, PreparedDraw& out);
++    rhi::Result<DrawResult> Record(rhi::Recorder& rec, const PreparedDraw& draw);
++    // With the mirror on (the renderer's thread, before the first draw is prepared: no draw may be waiting to be recorded), Prepare predicts the open pass
++    // each recorded draw will leave, and Continues and OpenArea answer with that prediction: the draws still waiting do not change what the renderer
++    // decides. Record counts the draws whose recorded pass was not the predicted one (mirror_mismatches), and Resync makes the prediction the recorded
++    // state (the renderer's thread, with nothing waiting). BeginRecording, BeginTargetPass and EndPass set both.
++    void SetMirror(bool on);
++    u64 mirror_mismatches() const;
++    void Resync();
++
++    // The counts of the draws Prepare decided and the draws Record recorded, together (any thread: read them with nothing waiting to be recorded)
++    ComposerCounters counters() const;
+     // `stubbed:fixup`, `dst_copies`, ... since the last call; reading resets them.
+     std::vector<FrameCounter> TakeFrameCounters();
+ 
+@@ -222,8 +271,9 @@ private:
+     std::unique_ptr<Impl> impl_;
+     PipelineProvider& provider_;
+     const FixupGeneratorRegistry* fixup_;
+-    ComposerCounters counters_;
+-    ComposerCounters frame_;
++    // what Prepare counts (the renderer's thread) and what Record counts (the recording thread's, when there is one): apart, so that the two never write one
++    ComposerCounters counters_, rcounters_;
++    ComposerCounters frame_, rframe_;
+ };
+ 
+ }  // namespace mh4n::gpu::native
+diff --git a/native/src/gpu/native/compose.cpp b/native/src/gpu/native/compose.cpp
+index 087ac9d..7bbce15 100644
+--- a/native/src/gpu/native/compose.cpp
++++ b/native/src/gpu/native/compose.cpp
+@@ -95,11 +95,24 @@ struct DrawComposer::Impl {
+     bool dummies_in_recording = false, dummies_cleared = false;
+     std::shared_ptr<rhi::Sampler> sampler;
+ 
+-    enum class Open : u8 { None, Target, NoAttach } open = Open::None;
+-    rhi::Image* open_color = nullptr;
+-    rhi::Image* open_depth = nullptr;
+-    rhi::Rect open_area{};
+-    u32 open_w = 0, open_h = 0;
++    // The pass the composer holds open: `pass` as the recording left it (Record's, and what EndPass and BeginTargetPass change), `front` as the renderer's thread
++    // predicts it once the draws it has handed over are recorded (SetMirror; Continues and OpenArea answer with it then)
++    struct PassState {
++        enum class Open : u8 { None, Target, NoAttach } open = Open::None;
++        rhi::Image* color = nullptr;
++        rhi::Image* depth = nullptr;
++        rhi::Rect area{};
++        u32 w = 0, h = 0;
++        bool operator==(const PassState& o) const {
++            return open == o.open && color == o.color && depth == o.depth && area.x == o.area.x && area.y == o.area.y && area.width == o.area.width &&
++                   area.height == o.area.height && w == o.w && h == o.h;
++        }
++    };
++    using Open = PassState::Open;
++    PassState pass, front;
++    bool mirror = false;
++    std::atomic<u64> mismatches{0};
++    const PassState& Seen() const { return mirror ? front : pass; }
+ 
+     std::optional<Set0Sig> sig0;
+     std::optional<Set1Sig> sig1;
+@@ -134,6 +147,27 @@ struct DrawComposer::Impl {
+ 
+     explicit Impl(std::shared_ptr<rhi::Backend> b) : backend(std::move(b)), arena(backend) {}
+ 
++    // The pass begun, in the recording's state (`pass`) and its counts: what the draw's Record does, on the thread that records it
++    void BeginPass(rhi::Recorder& rec, const rhi::TargetPassDesc& desc, ComposerCounters& counters, ComposerCounters& frame_counters) {
++        if (pass.open == Open::NoAttach) {
++            rec.EndPass();
++            pass.open = Open::None;
++        }
++        const rhi::Rect area = desc.area;
++        const bool continues = pass.open == Open::Target && pass.color == desc.color && pass.depth == desc.depth && pass.area.x == area.x &&
++                               pass.area.y == area.y && pass.area.width == area.width && pass.area.height == area.height;
++        rec.BeginTargetPass(desc);
++        if (!continues) {
++            ++counters.pass_begins;
++            ++frame_counters.pass_begins;
++        }
++        pass.open = Open::Target;
++        pass.color = desc.color;
++        pass.depth = desc.depth;
++        pass.area = area;
++    }
++
++
+     // The kept set of `sig` bound as set 1 (set1, sig1): found and its images prepared for this recording, or written.
+     rhi::Result<void> BindKept1(const Set1Sig& sig, ComposerCounters& frame) {
+         Kept1* kept = nullptr;
+@@ -213,8 +247,8 @@ struct DrawComposer::Impl {
+         }
+     }
+     void Forget() {
+-        open = Open::None;
+-        open_color = open_depth = nullptr;
++        pass = PassState{};
++        front = PassState{};
+         sig0.reset();
+         sig1.reset();
+         sig2.reset();
+@@ -303,50 +337,53 @@ void DrawComposer::Submitted(bool ok) {
+ 
+ void DrawComposer::BeginTargetPass(rhi::Recorder& rec, const rhi::TargetPassDesc& pass) {
+     Impl& im = *impl_;
+-    if (im.open == Impl::Open::NoAttach) {
+-        rec.EndPass();
+-        im.open = Impl::Open::None;
+-    }
+-    const rhi::Rect area = pass.area;
+-    const bool continues = im.open == Impl::Open::Target && im.open_color == pass.color && im.open_depth == pass.depth &&
+-                           im.open_area.x == area.x && im.open_area.y == area.y && im.open_area.width == area.width &&
+-                           im.open_area.height == area.height;
+-    rec.BeginTargetPass(pass);
+-    if (!continues) {
+-        ++counters_.pass_begins;
+-        ++frame_.pass_begins;
+-    }
+-    im.open = Impl::Open::Target;
+-    im.open_color = pass.color;
+-    im.open_depth = pass.depth;
+-    im.open_area = area;
++    im.BeginPass(rec, pass, rcounters_, rframe_);
++    if (im.mirror) {
++        im.front = im.pass;  // (called with nothing waiting to be recorded: the two agree)
++    }
+ }
+ 
+ void DrawComposer::EndPass(rhi::Recorder& rec) {
+     Impl& im = *impl_;
+-    if (im.open != Impl::Open::None) {
++    if (im.pass.open != Impl::Open::None) {
+         rec.EndPass();
+-        im.open = Impl::Open::None;
++        im.pass.open = Impl::Open::None;
+     }
++    if (im.mirror) {
++        im.front = im.pass;
++    }
++}
++
++void DrawComposer::SetMirror(bool on) {
++    Impl& im = *impl_;
++    im.mirror = on;
++    im.front = im.pass;
++}
++u64 DrawComposer::mirror_mismatches() const {
++    return impl_->mismatches.load(std::memory_order_relaxed);
++}
++void DrawComposer::Resync() {
++    Impl& im = *impl_;
++    im.front = im.pass;
+ }
+ 
+ std::optional<rhi::Rect> DrawComposer::OpenArea(const rhi::Image* color, const rhi::Image* depth) const {
+-    const Impl& im = *impl_;
+-    if (im.open != Impl::Open::Target || im.open_color != color || im.open_depth != depth) {
++    const Impl::PassState& seen = impl_->Seen();
++    if (seen.open != Impl::Open::Target || seen.color != color || seen.depth != depth) {
+         return std::nullopt;
+     }
+-    return im.open_area;
++    return seen.area;
+ }
+ 
+ bool DrawComposer::Continues(const DrawDesc& d) const {
+-    const Impl& im = *impl_;
++    const Impl::PassState& seen = impl_->Seen();
+     if (d.needs.shadow_write_pass) {
+-        return d.shadow_target != nullptr && im.open == Impl::Open::NoAttach && im.open_w == d.shadow_target->Width() &&
+-               im.open_h == d.shadow_target->Height();
++        return d.shadow_target != nullptr && seen.open == Impl::Open::NoAttach && seen.w == d.shadow_target->Width() &&
++               seen.h == d.shadow_target->Height();
+     }
+     const rhi::Rect& a = d.target.area;
+-    return im.open == Impl::Open::Target && im.open_color == d.target.color && im.open_depth == d.target.depth &&
+-           im.open_area.x == a.x && im.open_area.y == a.y && im.open_area.width == a.width && im.open_area.height == a.height;
++    return seen.open == Impl::Open::Target && seen.color == d.target.color && seen.depth == d.target.depth &&
++           seen.area.x == a.x && seen.area.y == a.y && seen.area.width == a.width && seen.area.height == a.height;
+ }
+ 
+ static FixupDecision FixupOf(const DrawDesc& d, const rhi::Capabilities& caps, const FixupGeneratorRegistry* registry) {
+@@ -375,7 +412,7 @@ bool DrawComposer::KeyIs(const PipelineKey& key, const DrawDesc& d) const {
+     return !d.fallback_only && native::KeyIs(key, PiecesOf(d));
+ }
+ 
+-rhi::Result<DrawResult> DrawComposer::Draw(rhi::Recorder& rec, const DrawDesc& d) {
++rhi::Result<DrawResult> DrawComposer::Prepare(const DrawDesc& d, PreparedDraw& prepared) {
+     Impl& im = *impl_;
+     if (d.fragment == nullptr) {
+         return Err("DrawComposer::Draw: no fragment key");
+@@ -447,6 +484,72 @@ rhi::Result<DrawResult> DrawComposer::Draw(rhi::Recorder& rec, const DrawDesc& d
+         ++frame_.fallback_draws;
+     }
+ 
++
++    // What the record will do to the pass is known now: the renderer's thread decides with it (Continues, OpenArea) before the draw is recorded.
++    // (BeginTargetPass of the normal kind; EndPass and the shadow pass's own begin for the other)
++    if (!shadow_pass && d.needs.dst_copy && d.target.color != nullptr) {
++        out.dst_copied = true;
++    }
++    prepared.d = &d;
++    prepared.pipeline = std::move(handle->pipeline);
++    prepared.shadow_pass = shadow_pass;
++    {
++        using fragment::regenum::TextureType;
++        const TextureType type = d.fragment->texture.texture0_type();
++        prepared.cube = type == TextureType::TextureCube || type == TextureType::ShadowCube;
++        prepared.shadow = type == TextureType::Shadow2D;
++    }
++    prepared.result = out;
++    prepared.predicted = false;
++    if (im.mirror) {
++        Impl::PassState& f = im.front;
++        if (!shadow_pass) {
++            f.open = Impl::Open::Target;
++            f.color = d.target.color;
++            f.depth = d.target.depth;
++            f.area = d.target.area;
++        } else {
++            if (f.open == Impl::Open::Target) {
++                f.open = Impl::Open::None;
++            }
++            const u32 w = d.shadow_target->Width(), h = d.shadow_target->Height();
++            if (f.open == Impl::Open::NoAttach && (f.w != w || f.h != h)) {
++                f.open = Impl::Open::None;
++            }
++            if (f.open != Impl::Open::NoAttach) {
++                f.open = Impl::Open::NoAttach;
++                f.w = w;
++                f.h = h;
++                f.color = f.depth = nullptr;
++            }
++        }
++        prepared.predicted = true;
++        prepared.predicted_open = static_cast<u8>(f.open);
++        prepared.predicted_color = f.color;
++        prepared.predicted_depth = f.depth;
++        prepared.predicted_area = f.area;
++        prepared.predicted_w = f.w;
++        prepared.predicted_h = f.h;
++    }
++    return out;
++}
++
++rhi::Result<DrawResult> DrawComposer::Draw(rhi::Recorder& rec, const DrawDesc& d) {
++    PreparedDraw prepared;
++    rhi::Result<DrawResult> decided = Prepare(d, prepared);
++    if (!decided.ok() || decided->skipped) {
++        return decided;
++    }
++    return Record(rec, prepared);
++}
++
++rhi::Result<DrawResult> DrawComposer::Record(rhi::Recorder& rec, const PreparedDraw& prepared) {
++    Impl& im = *impl_;
++    const DrawDesc& d = *prepared.d;
++    const bool shadow_pass = prepared.shadow_pass;
++    DrawResult out = prepared.result;
++    const std::shared_ptr<rhi::Pipeline>& pipeline = prepared.pipeline;
++
+     // The pass, for the normal kind (the shadow kind begins after its set is written: a barrier must not land inside it).
+     rhi::Image* twin = nullptr;
+     if (!shadow_pass) {
+@@ -454,19 +557,19 @@ rhi::Result<DrawResult> DrawComposer::Draw(rhi::Recorder& rec, const DrawDesc& d
+         // (the colour loaded, unless the renderer says the draw writes all of the render area; the depth's is the draw's: a
+         // clear the renderer owes the target, or a load)
+         pass.color_load = d.target.color_load == rhi::LoadOp::DontCare ? rhi::LoadOp::DontCare : rhi::LoadOp::Load;
+-        BeginTargetPass(rec, pass);
++        im.BeginPass(rec, pass, rcounters_, rframe_);
+         // A draw with no colour target (depth only) reads and writes no colour: its destination copy is skipped and the
+         // dummy image stands in (dropping the draw lost its depth, and its error line per draw, thousands in a hunt on
+         // the Galaxy, was a stutter of its own).
+         if (d.needs.dst_copy && d.target.color != nullptr) {
+             twin = &rec.FeedbackCopy(*d.target.color);
+             out.dst_copied = true;
+-            ++counters_.dst_copies;
+-            ++frame_.dst_copies;
++            ++rcounters_.dst_copies;
++            ++rframe_.dst_copies;
+         }
+-    } else if (im.open == Impl::Open::Target) {
++    } else if (im.pass.open == Impl::Open::Target) {
+         rec.EndPass();
+-        im.open = Impl::Open::None;
++        im.pass.open = Impl::Open::None;
+     }
+ 
+     // Set 0: uniforms and tables.
+@@ -481,7 +584,7 @@ rhi::Result<DrawResult> DrawComposer::Draw(rhi::Recorder& rec, const DrawDesc& d
+     sig0.pull = d.pull_words;
+     if (im.sig0 && *im.sig0 == sig0 && im.set0 != nullptr) {
+         out.set0_reused = true;
+-        ++counters_.sets_reused;
++        ++rcounters_.sets_reused;
+     } else {
+         rhi::Result<rhi::BindingSet*> set = im.arena.Acquire(PipelineLayoutSets()[set::kUniforms]);
+         if (!set.ok()) return Err(set.error());
+@@ -508,14 +611,12 @@ rhi::Result<DrawResult> DrawComposer::Draw(rhi::Recorder& rec, const DrawDesc& d
+         }
+         im.set0 = &s;
+         im.sig0 = sig0;
+-        ++counters_.sets_acquired;
++        ++rcounters_.sets_acquired;
+     }
+ 
+     // Set 1: the textures. Unit 0 goes to the class its type names; the other classes hold the dummies.
+-    using fragment::regenum::TextureType;
+-    const TextureType type = d.fragment->texture.texture0_type();
+-    const bool cube = type == TextureType::TextureCube || type == TextureType::ShadowCube;
+-    const bool shadow = type == TextureType::Shadow2D;
++    const bool cube = prepared.cube;
++    const bool shadow = prepared.shadow;
+     Set1Sig sig1;
+     auto pick = [&](const TextureBinding& unit, const rhi::Image* dummy) { return unit.image != nullptr ? unit.image : dummy; };
+     sig1.images[binding::kTex0] = pick(d.units[0], im.dummy_2d.get());
+@@ -546,8 +647,8 @@ rhi::Result<DrawResult> DrawComposer::Draw(rhi::Recorder& rec, const DrawDesc& d
+     if (KeptSetsOn()) {
+         if (im.sig1 && *im.sig1 == sig1 && im.set1 != nullptr) {
+             out.set1_reused = true;
+-            ++counters_.sets_reused;
+-        } else if (rhi::Result<void> r = im.BindKept1(sig1, frame_); !r.ok()) {
++            ++rcounters_.sets_reused;
++        } else if (rhi::Result<void> r = im.BindKept1(sig1, rframe_); !r.ok()) {
+             return Err(r.error());
+         }
+     } else if (!(im.sig1 && *im.sig1 == sig1 && im.set1 != nullptr)) {
+@@ -574,12 +675,12 @@ rhi::Result<DrawResult> DrawComposer::Draw(rhi::Recorder& rec, const DrawDesc& d
+         // (bound above)
+     } else if (im.sig1 && *im.sig1 == sig1 && im.set1 != nullptr) {
+         out.set1_reused = true;
+-        ++counters_.sets_reused;
++        ++rcounters_.sets_reused;
+     } else if (written != nullptr) {
+         im.set1 = written;
+         im.sig1 = sig1;
+         out.set1_reused = true;
+-        ++counters_.sets_reused;
++        ++rcounters_.sets_reused;
+     } else {
+         rhi::Result<rhi::BindingSet*> set = im.arena.Acquire(PipelineLayoutSets()[set::kTextures]);
+         if (!set.ok()) return Err(set.error());
+@@ -596,8 +697,8 @@ rhi::Result<DrawResult> DrawComposer::Draw(rhi::Recorder& rec, const DrawDesc& d
+         }
+         im.set1 = &s;
+         im.sig1 = sig1;
+-        ++counters_.sets_acquired;
+-        ++frame_.set1_writes;
++        ++rcounters_.sets_acquired;
++        ++rframe_.set1_writes;
+         constexpr size_t kWrittenSets = 48;
+         if (im.set1_written.size() < kWrittenSets) {
+             im.set1_written.push_back({sig1, &s});
+@@ -612,7 +713,7 @@ rhi::Result<DrawResult> DrawComposer::Draw(rhi::Recorder& rec, const DrawDesc& d
+     sig2.image = shadow_pass ? d.shadow_target : im.dummy_shadow.get();
+     if (im.sig2 && *im.sig2 == sig2 && im.set2 != nullptr) {
+         out.set2_reused = true;
+-        ++counters_.sets_reused;
++        ++rcounters_.sets_reused;
+     } else {
+         rhi::Result<rhi::BindingSet*> set = im.arena.Acquire(PipelineLayoutSets()[set::kShadow]);
+         if (!set.ok()) return Err(set.error());
+@@ -620,29 +721,29 @@ rhi::Result<DrawResult> DrawComposer::Draw(rhi::Recorder& rec, const DrawDesc& d
+         if (!r.ok()) return Err(r.error());
+         im.set2 = *set;
+         im.sig2 = sig2;
+-        ++counters_.sets_acquired;
++        ++rcounters_.sets_acquired;
+     }
+ 
+     // The shadow-write pass: no attachments, the size of the shadow source.
+     if (shadow_pass) {
+         const u32 w = d.shadow_target->Width(), h = d.shadow_target->Height();
+-        if (im.open == Impl::Open::NoAttach && (im.open_w != w || im.open_h != h)) {
++        if (im.pass.open == Impl::Open::NoAttach && (im.pass.w != w || im.pass.h != h)) {
+             rec.EndPass();
+-            im.open = Impl::Open::None;
++            im.pass.open = Impl::Open::None;
+         }
+-        if (im.open != Impl::Open::NoAttach) {
++        if (im.pass.open != Impl::Open::NoAttach) {
+             rec.BeginPass(rhi::PassDesc{w, h});
+-            im.open = Impl::Open::NoAttach;
+-            im.open_w = w;
+-            im.open_h = h;
+-            im.open_color = im.open_depth = nullptr;
+-            ++counters_.pass_begins;
+-            ++frame_.pass_begins;
++            im.pass.open = Impl::Open::NoAttach;
++            im.pass.w = w;
++            im.pass.h = h;
++            im.pass.color = im.pass.depth = nullptr;
++            ++rcounters_.pass_begins;
++            ++rframe_.pass_begins;
+         }
+     }
+ 
+     // The draw.
+-    rec.SetPipeline(*handle->pipeline);
++    rec.SetPipeline(*pipeline);
+     // the dynamic offsets of set 0, in binding order (kVsPicaUniforms, kVsUniforms, kFragmentBlock)
+     const std::array<u32, 3> offsets = {static_cast<u32>(sig0.vs_pica.offset), static_cast<u32>(sig0.vs.offset),
+                                         static_cast<u32>(sig0.fragment.offset)};
+@@ -668,17 +769,43 @@ rhi::Result<DrawResult> DrawComposer::Draw(rhi::Recorder& rec, const DrawDesc& d
+     } else {
+         rec.Draw(d.count, 1, d.first, d.first_instance);
+     }
++    if (prepared.predicted) {
++        // (the self-check of the prediction: the pass the renderer's thread counted on is the one this record left)
++        Impl::PassState expected;
++        expected.open = static_cast<Impl::Open>(prepared.predicted_open);
++        expected.color = const_cast<rhi::Image*>(prepared.predicted_color);
++        expected.depth = const_cast<rhi::Image*>(prepared.predicted_depth);
++        expected.area = prepared.predicted_area;
++        expected.w = prepared.predicted_w;
++        expected.h = prepared.predicted_h;
++        if (!(expected == im.pass)) {
++            im.mismatches.fetch_add(1, std::memory_order_relaxed);
++        }
++    }
+     return out;
+ }
+ 
++// (S7-07, 0126)
++ComposerCounters DrawComposer::counters() const {
++    ComposerCounters sum = counters_;
++    sum.dst_copies += rcounters_.dst_copies;
++    sum.sets_acquired += rcounters_.sets_acquired;
++    sum.sets_reused += rcounters_.sets_reused;
++    sum.pass_begins += rcounters_.pass_begins;
++    sum.set1_writes += rcounters_.set1_writes;
++    return sum;
++}
++
+ std::vector<FrameCounter> DrawComposer::TakeFrameCounters() {
+     std::vector<FrameCounter> out;
++    // (S7-07, 0126) what Record counted (the recording thread's: read here with nothing waiting to be recorded) with what Prepare counted
+     out.push_back({"stubbed:fixup", frame_.stubbed_fixup});
+-    out.push_back({"dst_copies", frame_.dst_copies});
++    out.push_back({"dst_copies", frame_.dst_copies + rframe_.dst_copies});
+     out.push_back({"fallback_draws", frame_.fallback_draws});
+-    out.push_back({"pass_begins", frame_.pass_begins});
+-    out.push_back({"set1_writes", frame_.set1_writes});
++    out.push_back({"pass_begins", frame_.pass_begins + rframe_.pass_begins});
++    out.push_back({"set1_writes", frame_.set1_writes + rframe_.set1_writes});
+     frame_ = ComposerCounters{};
++    rframe_ = ComposerCounters{};
+     return out;
+ }
+ 
+diff --git a/native/tests/gpu_compose_test.cpp b/native/tests/gpu_compose_test.cpp
+index 619882b..2bd0640 100644
+--- a/native/tests/gpu_compose_test.cpp
++++ b/native/tests/gpu_compose_test.cpp
+@@ -8,9 +8,11 @@
+ // Every shader draws a full-screen triangle into a 4x4 target; the pixel values below are the shader's arithmetic.
+ #include <doctest/doctest.h>
+ 
++#include <atomic>
+ #include <cstring>
+ #include <memory>
+ #include <string>
++#include <thread>
+ #include <vector>
+ 
+ #include "gpu/fragment/feature.h"
+@@ -526,6 +528,215 @@ TEST_CASE("compose/a_draw_after_the_destination_copy_reads_tex_color") {
+     CHECK(rig.composer->counters().dst_copies == 1);
+ }
+ 
++// ---- Draw in two: Prepare and Record, on two threads (S7-07, 0126, ADR-008) ---------------------------------------------------------------
++
++namespace {
++
++// The default provider, with the answer "not built yet" on demand (a draw whose pipeline is still being built is left out)
++class GatedProvider final : public native::PipelineProvider {
++public:
++    explicit GatedProvider(native::PipelineProvider& inner) : inner_(inner) {}
++    bool pending = false;
++    rhi::Result<native::PipelineHandle> Lookup(const native::PipelineKey& key) override {
++        if (pending) {
++            native::PipelineHandle handle;
++            handle.pending = true;
++            return handle;
++        }
++        return inner_.Lookup(key);
++    }
++    void ReportMiss(const native::PipelineKey& key, std::string_view reason) override { inner_.ReportMiss(key, reason); }
++    native::ProviderCounters Counters() const override { return inner_.Counters(); }
++    std::vector<native::FrameCounter> TakeFrameCounters() override { return inner_.TakeFrameCounters(); }
++
++private:
++    native::PipelineProvider& inner_;
++};
++
++struct BreachCount {
++    std::atomic<int> total{0};
++    rhi::OwnerRuleHandler previous;
++    BreachCount() { previous = rhi::SetOwnerRuleHandler([this](const rhi::OwnerRuleBreach&) { total.fetch_add(1); }); }
++    ~BreachCount() { rhi::SetOwnerRuleHandler(previous); }
++};
++
++}  // namespace
++
++TEST_CASE("compose/split/draws_prepared_on_one_thread_and_recorded_on_another_draw_what_Draw_draws_and_the_prediction_of_the_pass_is_the_recorded_one") {
++    auto backend = test::RequireBackend();
++    if (!backend) return;
++    BreachCount breaches;
++    Rig rig(backend);
++    rig.composer->SetMirror(true);
++    auto state = NewState();
++    auto target = MakeImage(*backend, 4, 4);
++    auto shadow = MakeImage(*backend, 4, 4, true);
++
++    rhi::Recorder rec = backend->BeginRecording();
++    rig.composer->BeginRecording(rec);
++    rig.uniforms->BeginRecording();
++    rec.ClearImage(*shadow, Rgba(0, 0, 0, 0));
++    rhi::Result<FragmentState::Prepared> prepared = rig.fragment->Prepare(*state, {}, nullptr);
++    REQUIRE(prepared.ok());
++    rhi::Result<FragmentUniformRing::Allocation> alloc = rig.uniforms->Write(rig.fragment->block(), prepared->block_changed);
++    REQUIRE(alloc.ok());
++    FragmentKey normal_key = rig.fragment->key();
++    normal_key.user.raw = kColorIn;
++    FragmentKey shadow_key = rig.fragment->key();
++    shadow_key.user.raw = kShadowWrite;
++    native::DrawDesc normal = rig.Desc(normal_key, target.get());
++    normal.fragment_uniforms = *alloc;
++    native::DrawDesc write = rig.Desc(shadow_key, nullptr);
++    write.fragment_uniforms = *alloc;
++    write.needs.shadow_write_pass = true;
++    write.shadow_target = shadow.get();
++    write.color_format = rhi::Format::Undefined;
++
++    // the renderer's thread: the pass is begun, and then every draw is prepared (normal, shadow write, shadow write, normal) and nothing is recorded yet
++    rig.composer->BeginTargetPass(rec, ClearPass(target.get(), 0, 0, 0, 0));
++    CHECK(rig.composer->OpenArea(target.get(), nullptr).has_value());
++    std::vector<std::unique_ptr<native::OwnedDraw>> waiting;
++    const std::array<const native::DrawDesc*, 4> order{&normal, &write, &write, &normal};
++    for (size_t i = 0; i < order.size(); ++i) {
++        auto draw = std::make_unique<native::OwnedDraw>();
++        rhi::Result<native::DrawResult> r = rig.composer->Prepare(*order[i], *draw);
++        REQUIRE_MESSAGE(r.ok(), r.error());
++        CHECK_FALSE(r->skipped);
++        draw->Own();  // (the description is the draw's own now: what the caller held may go)
++        waiting.push_back(std::move(draw));
++        if (order[i] == &normal) {
++            CHECK(rig.composer->OpenArea(target.get(), nullptr).has_value());  // the renderer sees the pass the waiting draw will leave open
++            CHECK(rig.composer->Continues(normal));
++            CHECK_FALSE(rig.composer->Continues(write));
++        } else {
++            CHECK_FALSE(rig.composer->OpenArea(target.get(), nullptr).has_value());
++            CHECK(rig.composer->Continues(write));
++            CHECK_FALSE(rig.composer->Continues(normal));
++        }
++    }
++    CHECK(rig.composer->counters().draws == 4);  // decided at Prepare
++    CHECK(rig.composer->counters().pass_begins == 1);  // ... and the passes not begun yet by the waiting ones: only the clear's
++    // the recording thread acts for the renderer's and records them in order
++    std::atomic<int> recorded{0};
++    const std::thread::id owner = std::this_thread::get_id();
++    std::thread recording([&] {
++        rhi::ActingScope scope(*backend, owner);
++        for (auto& draw : waiting) {
++            rhi::Result<native::DrawResult> r = rig.composer->Record(rec, *draw);
++            if (!r.ok()) return;
++            recorded.fetch_add(1);
++        }
++    });
++    recording.join();
++    CHECK(recorded.load() == 4);
++    CHECK(rig.composer->mirror_mismatches() == 0);
++    Run(*backend, std::move(rec));
++    // the same pixels and the same passes as the draws made one by one (compose/a_shadow_write_pass...)
++    CHECK(AllPixels(*backend, *target, 4, 4, {255, 0, 0, 255}));
++    CHECK(AllPixels(*backend, *shadow, 4, 4, {7, 0, 0, 0}));
++    CHECK(rig.composer->counters().pass_begins == 3);
++    CHECK(rig.composer->counters().sets_acquired > 0);
++    REQUIRE(rig.built.size() == 2);
++    CHECK(rig.built[0].pass == native::PassKind::Normal);
++    CHECK(rig.built[1].pass == native::PassKind::ShadowWrite);
++    CHECK(breaches.total.load() == 0);
++}
++
++TEST_CASE("compose/split/the_destination_copy_is_known_at_prepare_and_made_by_the_recording_thread_for_the_renderers") {
++    auto backend = test::RequireBackend();
++    if (!backend) return;
++    BreachCount breaches;
++    Rig rig(backend);
++    rig.composer->SetMirror(true);
++    auto state = NewState();
++    auto target = MakeImage(*backend, 4, 4);
++    rhi::Recorder rec = backend->BeginRecording();
++    rig.composer->BeginRecording(rec);
++    rig.uniforms->BeginRecording();
++    rhi::Result<FragmentState::Prepared> prepared = rig.fragment->Prepare(*state, {}, nullptr);
++    REQUIRE(prepared.ok());
++    rhi::Result<FragmentUniformRing::Allocation> alloc = rig.uniforms->Write(rig.fragment->block(), prepared->block_changed);
++    REQUIRE(alloc.ok());
++    FragmentKey key = rig.fragment->key();
++    key.user.raw = kDst;
++    native::DrawDesc d = rig.Desc(key, target.get());
++    d.fragment_uniforms = *alloc;
++    d.needs.dst_copy = true;
++    rig.composer->BeginTargetPass(rec, ClearPass(target.get(), 1, 0, 0, 1));  // red
++    native::OwnedDraw draw;
++    rhi::Result<native::DrawResult> r = rig.composer->Prepare(d, draw);
++    REQUIRE_MESSAGE(r.ok(), r.error());
++    CHECK(r->dst_copied);  // (from the needs and the target: no recording needed to know)
++    draw.Own();
++    const std::thread::id owner = std::this_thread::get_id();
++    std::atomic<int> ok{0};
++    std::thread recording([&] {
++        rhi::ActingScope scope(*backend, owner);
++        ok.store(rig.composer->Record(rec, draw).ok() ? 1 : 0);  // (the twin of the colour target is made here, and is the renderer's image)
++    });
++    recording.join();
++    CHECK(ok.load() == 1);
++    Run(*backend, std::move(rec));
++    CHECK(AllPixels(*backend, *target, 4, 4, {255, 102, 0, 255}));
++    CHECK(rig.composer->counters().dst_copies == 1);
++    CHECK(breaches.total.load() == 0);
++}
++
++TEST_CASE("compose/split/a_draw_left_out_does_not_change_the_prediction_and_a_draw_that_is_not_changes_it") {
++    auto backend = test::RequireBackend();
++    if (!backend) return;
++    Rig rig(backend);
++    GatedProvider gate(*rig.provider);
++    rhi::Result<std::unique_ptr<native::DrawComposer>> made = native::DrawComposer::Create(backend, gate);
++    REQUIRE(made.ok());
++    std::unique_ptr<native::DrawComposer> composer = std::move(*made);
++    composer->SetMirror(true);
++    auto state = NewState();
++    auto target = MakeImage(*backend, 4, 4);
++    auto shadow = MakeImage(*backend, 4, 4, true);
++    rhi::Recorder rec = backend->BeginRecording();
++    composer->BeginRecording(rec);
++    rig.uniforms->BeginRecording();
++    rhi::Result<FragmentState::Prepared> prepared = rig.fragment->Prepare(*state, {}, nullptr);
++    REQUIRE(prepared.ok());
++    rhi::Result<FragmentUniformRing::Allocation> alloc = rig.uniforms->Write(rig.fragment->block(), prepared->block_changed);
++    REQUIRE(alloc.ok());
++    FragmentKey shadow_key = rig.fragment->key();
++    shadow_key.user.raw = kShadowWrite;
++    native::DrawDesc write = rig.Desc(shadow_key, nullptr);
++    write.fragment_uniforms = *alloc;
++    write.needs.shadow_write_pass = true;
++    write.shadow_target = shadow.get();
++    write.color_format = rhi::Format::Undefined;
++    composer->BeginTargetPass(rec, ClearPass(target.get(), 0, 0, 0, 0));
++    REQUIRE(composer->OpenArea(target.get(), nullptr).has_value());
++
++    gate.pending = true;  // the pipeline is not built yet: the draw is left out, nothing will be recorded for it
++    native::PreparedDraw left_out;
++    rhi::Result<native::DrawResult> skipped = composer->Prepare(write, left_out);
++    REQUIRE(skipped.ok());
++    CHECK(skipped->skipped);
++    CHECK(composer->OpenArea(target.get(), nullptr).has_value());  // the pass is as it was
++    CHECK_FALSE(composer->Continues(write));
++    CHECK(composer->counters().draws == 1);  // (it was asked for all the same)
++
++    gate.pending = false;
++    native::PreparedDraw taken;
++    rhi::Result<native::DrawResult> r = composer->Prepare(write, taken);
++    REQUIRE_MESSAGE(r.ok(), r.error());
++    CHECK_FALSE(r->skipped);
++    CHECK_FALSE(composer->OpenArea(target.get(), nullptr).has_value());  // now it is the shadow pass
++    CHECK(composer->Continues(write));
++    // EndPass sets the prediction and the recorded state together
++    composer->EndPass(rec);
++    CHECK_FALSE(composer->Continues(write));
++    // and Resync takes the recorded state: after the shadow draw is recorded in the pass the composer holds, the two agree
++    composer->BeginTargetPass(rec, ClearPass(target.get(), 0, 0, 0, 0));
++    composer->Resync();
++    CHECK(composer->OpenArea(target.get(), nullptr).has_value());
++    CHECK(composer->mirror_mismatches() == 0);
++}
++
+ // ---- the fix-up stage -------------------------------------------------------------------------------------------------------
+ 
+ TEST_CASE("compose/the_fixup_stage_is_in_the_pipeline_only_when_it_is_needed_possible_and_generated") {

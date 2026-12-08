@@ -1,0 +1,380 @@
+S7-07 / 0129 (new in this folder; applies after 0128): MH4N_RECORD_THREAD=1, =<first>-<last> or =alt:<frames> (OFF by default): a second thread records the draws.
+What. native_gpu.cpp: with the switch the draws (DrawOrAblate, the text outline, the held CPU draw) are prepared on the renderer thread and queued (128 entries) for "mh4n-record", which records them in the frame's recorder under an ActingScope; the dynamic state (blend constants, stencil) is queued in order with them. Every other use of the recorder (RecSlot) first drains the queue: the submission, a live change of scale/AA/FSR, the frame counters, the backend's implicit uses (the quiesce hook; the causes are counted). THE SUBMISSION, ITS RING FLUSH AND ITS STAMPING STAY ON THE RENDERER THREAD, after a drain (ADR-008 point 1 lists the submission among what moves; stage 1 does not move it: an asynchronous submit needs recorders detached from their thread and ring spans unstamped while the renderer maps on, and E181's ceiling of -27% was measured with the submission still on the renderer thread). The prelude and RecordFixupPasses stay on the renderer thread. With =alt:<frames> the draws go to the thread on and off alternating every <frames> game frames (off first), for an A/B of one scene in one run, switched the same way and with the same "record thread: on|off at game frame N" line at each change. MH4N_RECORD_BATCH=<n> (default 16, from a PC sweep of 1/4/8/16/32 in the heavy village: compose 0.90 ms per game frame off, 0.68/0.61/0.54/0.48/0.44 on; wakes 59/53/40/28/19 a frame; the renderer's wait at the drains 0.10/0.27/0.32/0.40/0.59 ms) is how many draws are pending before a parked thread is woken. With =<first>-<last> (game frames, as 0125) the draws go to the thread only inside the window, switched at a recording's start with the queue empty. MH4N_FRAG_STATS refuses it (one Warning). display_mem.cpp: with MH4N_CPU_BREAKDOWN a line "breakdown record:" per window: entries, draws, the thread's CPU per game frame, producer/consumer waits, peak depth, drains by cause with their wait, mirror_mismatches, errors.
+Why. ADR-008, E181.
+How to turn off. It is off: unset, empty, 0 or anything that is not 1 or a window. Off, per draw there is one flag test (record_now_) and per recorder use one pointer test; no thread, no queue.
+NOT verified: the console.
+Section 7: src/gpu/native/native_gpu.cpp and src/display_mem/display_mem.cpp are 4u-native's (khorne-hub): this patch changes them (GPL-3.0-or-later with the additional terms of section 7, as the rest of that file); include/mh4n/record_*.h are ours. The tree built from this folder is a MODIFIED version of khorne-hub's material, under GPL-3.0-or-later with the additional terms of section 7 (ADDITIONAL-TERMS in this folder): it is not the official version and it is not made or endorsed by khorne-hub. Checklist: README.md.
+
+diff --git a/native/src/gpu/native/native_gpu.cpp b/native/src/gpu/native/native_gpu.cpp
+index 90e518d..916aa12 100644
+--- a/native/src/gpu/native/native_gpu.cpp
++++ b/native/src/gpu/native/native_gpu.cpp
+@@ -58,6 +58,8 @@
+ #include "mh4n/gpu_work.h"
+ #include "mh4n/pace_policy.h"
+ #include "mh4n/pace_probe.h"
++#include "mh4n/record_probe.h"
++#include "mh4n/record_worker.h"
+ #include "gpu/cpuvertex/primitive_assembly.h"
+ #include "gpu/cpuvertex/shader_interpreter.h"
+ #include "gpu/cpuvertex/triangle_batch.h"
+@@ -843,6 +845,55 @@ void Ps1Downscale(const std::vector<u8>& rgba, u32 width, u32 height, u32 shift,
+ 
+ // ---- the GPU --------------------------------------------------------------------------------------------------------
+ 
++// ---- the recording thread (S7-07, 0126, ADR-008) ---------------------------------------------------------------------
++
++// The frame's recorder as the renderer's thread holds it. With the recording thread on, a use of the recorder that is not a draw handed to that thread (a clear,
++// a copy, a pass of the screens, an upload, the submission) first waits for the thread to be done with what it was given: every `*rec_` and `rec_->` does,
++// through `sync` (set only while the thread is on: with it off this is a test of one pointer).
++class RecSlot {
++public:
++    explicit operator bool() const { return recorder_.has_value(); }
++    rhi::Recorder* operator->() {
++        Sync();
++        return &*recorder_;
++    }
++    rhi::Recorder& operator*() {
++        Sync();
++        return *recorder_;
++    }
++    void emplace(rhi::Recorder&& recorder) { recorder_.emplace(std::move(recorder)); }
++    void reset() {
++        Sync();
++        recorder_.reset();
++    }
++    // The recorder itself, with no wait: for what is queued for the recording thread (which is the one that records into it from then on)
++    rhi::Recorder* Raw() { return recorder_.has_value() ? &*recorder_ : nullptr; }
++    void SetSync(void (*sync)(void*), void* context) {
++        sync_ = sync;
++        context_ = context;
++    }
++
++private:
++    void Sync() {
++        if (sync_ != nullptr) {
++            sync_(context_);
++        }
++    }
++    std::optional<rhi::Recorder> recorder_;
++    void (*sync_)(void*) = nullptr;
++    void* context_ = nullptr;
++};
++
++// What the renderer's thread hands to the recording thread, in order: a draw it has prepared, or a change of the dynamic state (the blend constants and
++// the stencil registers, which the draws after it record under). The slot is reused (the queue's), so a draw's description is copied into it once.
++struct RecordEntry {
++    enum class Kind : u8 { Draw, Dynamic } kind = Kind::Draw;
++    rhi::Recorder* recorder = nullptr;
++    OwnedDraw draw;
++    fbops::DynamicState dynamic{};
++    bool constants_from_alpha = false;
++};
++
+ class Impl final : public NativeGpu, public pica::Backend, public ScaledScreens, public live::LiveGraphicsControl {
+ public:
+     Impl(Host& host, const NativeOptions& options)
+@@ -879,6 +930,7 @@ public:
+             FlushRecording();
+             backend_->WaitIdle();
+         }
++        StopRecordThread();  // (S7-07, 0126) joined here: no thread of ours is left at exit
+     }
+ 
+     // (S7-07, 0102) what the memo of the draw's config and keys did: the config's hits, the keys' (asked: draws that had a last key to compare with)
+@@ -1271,6 +1323,7 @@ public:
+     // forgotten; FSR and the edge smoothing are switched, their images and pipelines made when they are needed (as at the start) and let go when
+     // they are off. Pipelines do not depend on the scale (the scale is in the draw's viewport and the images' sizes), so none is remade.
+     void ApplyLive() {
++        SyncRecording(record_probe::Cause::Live);  // (S7-07, 0126) the targets are made again: the draws recorded first
+         live::LiveGraphics want;
+         u64 serial = 0;
+         {
+@@ -2610,6 +2663,187 @@ private:
+         return true;
+     }
+ 
++    // ---- the recording thread (S7-07, 0126, ADR-008) ----
++
++    static void SyncFromRecorder(void* self) { static_cast<Impl*>(self)->SyncRecording(record_probe::Cause::Recorder); }
++
++    // MH4N_RECORD_THREAD: 1, or <first>-<last> (decimal game frames: the draws go to the thread only while the game's frame is in the window, both ends included,
++    // switched at a recording's start); unset, empty or 0: off. Refused (one Warning) with MH4N_FRAG_STATS, which tags each draw as the renderer's thread makes it
++    // and reads the tag as it is recorded.
++    void ReadRecordConfig() {
++        record_cfg_read_ = true;
++        const char* v = std::getenv("MH4N_RECORD_THREAD");
++        record_cfg_ = record_probe::ParseMode(v);
++        if (record_cfg_.malformed) {
++            MH4N_LOG(Warning, kLog, "record thread: MH4N_RECORD_THREAD={} is none of 1, <first>-<last> and alt:<frames>: off", v);
++        }
++        record_batch_ = record_probe::ParseBatch(std::getenv("MH4N_RECORD_BATCH"), kRecordQueueDepth, kRecordBatchDefault);
++        if (record_cfg_.on && std::getenv("MH4N_FRAG_STATS") != nullptr) {
++            MH4N_LOG(Warning, kLog, "record thread: off, MH4N_FRAG_STATS tags each draw as it is prepared and reads the tag when it is recorded");
++            record_cfg_ = record_probe::Mode{};
++        }
++    }
++
++    // At the start of each recording (nothing is queued then: the last one's submission waited for the queue to empty): do the draws go to the recording
++    // thread from here? The thread is made the first time and kept (idle) outside a window.
++    void UpdateRecordMode() {
++        if (!record_cfg_read_) {
++            ReadRecordConfig();
++        }
++        if (!record_cfg_.on) {
++            return;
++        }
++        const u32 frame = pacing::g_game_frame.load(std::memory_order_relaxed);
++        const bool want = record_probe::Active(record_cfg_, frame);
++        if (want == record_now_) {
++            return;
++        }
++        if (want) {
++            StartRecordThread();
++        } else {
++            record_now_ = false;
++            rec_.SetSync(nullptr, nullptr);
++            backend_->SetQuiesceHook({});
++            composer_->SetMirror(false);
++        }
++        if (record_cfg_.windowed || record_cfg_.alternating || want) {
++            MH4N_LOG(Info, kLog, "record thread: {} at game frame {}", want ? "on" : "off", frame);
++        }
++    }
++
++    void StartRecordThread() {
++        if (record_ == nullptr) {
++            const std::thread::id owner = std::this_thread::get_id();
++            rhi::Backend* backend = backend_.get();
++            record_ = std::make_unique<RecordWorker<RecordEntry>>(
++                kRecordQueueDepth, [this](RecordEntry& entry) { RunRecordEntry(entry); },
++                [this, backend, owner] { record_scope_.emplace(*backend, owner); },  // (on its thread, for the life of it)
++                [this] { record_scope_.reset(); }, cpu_breakdown::Enabled(), 200, record_batch_);
++            record_probe::Probe::Get().SetSource([this] { return TakeRecordWindow(); });
++        }
++        record_now_ = true;
++        rec_.SetSync(&SyncFromRecorder, this);
++        backend_->SetQuiesceHook([this] { SyncRecording(record_probe::Cause::Hook); });
++        composer_->SetMirror(true);
++    }
++
++    void StopRecordThread() {
++        if (record_ == nullptr) {
++            return;
++        }
++        record_probe::Probe::Get().ClearSource();
++        rec_.SetSync(nullptr, nullptr);
++        if (backend_ != nullptr) {
++            backend_->SetQuiesceHook({});
++        }
++        record_now_ = false;
++        record_->Stop();  // (what is queued is recorded first)
++        record_.reset();
++    }
++
++    // The recording thread's: one entry
++    void RunRecordEntry(RecordEntry& entry) {
++        if (entry.kind == RecordEntry::Kind::Dynamic) {
++            fbops::ApplyDynamicState(*entry.recorder, entry.dynamic, entry.constants_from_alpha);
++            return;
++        }
++        rhi::Result<DrawResult> result = composer_->Record(*entry.recorder, entry.draw);
++        entry.draw.pipeline.reset();
++        if (!result.ok()) {
++            if (record_errors_.fetch_add(1, std::memory_order_relaxed) < 8) {
++                MH4N_LOG(Error, kLog, "draw: {}", result.error());
++            }
++        }
++    }
++
++    // The renderer's thread waits until the recording thread has recorded everything it was given (when it was given nothing, this is a test of two
++    // atomics). `cause` is what asked, for the breakdown's record line.
++    void SyncRecording(record_probe::Cause cause) {
++        if (record_ == nullptr || record_->Idle()) {
++            return;
++        }
++        const size_t i = static_cast<size_t>(cause);
++        ++drain_n_[i];
++        if (cpu_breakdown::Enabled()) {
++            const u64 begin = cpu_breakdown::SteadyNs();
++            record_->Drain();
++            const u64 took = cpu_breakdown::SteadyNs() - begin;
++            drain_ns_[i] += took;
++            drain_blocked_[i] += took >= 50'000 ? 1 : 0;
++        } else {
++            record_->Drain();
++        }
++        composer_->Resync();  // (the pass the composer holds is what was recorded: the prediction is that again)
++    }
++
++    // The window of the record line (display_mem.cpp asks at the end of a breakdown window, on the renderer's thread)
++    record_probe::Window TakeRecordWindow() {
++        record_probe::Window w;
++        if (record_ == nullptr) {
++            return w;
++        }
++        const RecordWorker<RecordEntry>::Stats s = record_->TakeStats();
++        w.entries = s.entries;
++        w.draws = std::exchange(record_draws_, 0);
++        w.dynamics = std::exchange(record_dynamics_, 0);
++        w.busy_ns = s.busy_ns;
++        w.producer_waits = s.producer_waits;
++        w.producer_wait_ns = s.producer_wait_ns;
++        w.consumer_waits = s.consumer_waits;
++        w.consumer_wait_ns = s.consumer_wait_ns;
++        w.peak_depth = s.peak_depth;
++        w.wakes = s.wakes;
++        w.batch = record_batch_;
++        for (size_t i = 0; i < record_probe::kCauses; ++i) {
++            w.drains[i] = std::exchange(drain_n_[i], 0);
++            w.drain_blocked[i] = std::exchange(drain_blocked_[i], 0);
++            w.drain_wait_ns[i] = std::exchange(drain_ns_[i], 0);
++        }
++        const u64 mismatches = composer_->mirror_mismatches();
++        w.mirror_mismatches = mismatches - record_mismatches_seen_;
++        record_mismatches_seen_ = mismatches;
++        w.errors = record_errors_.exchange(0, std::memory_order_relaxed);
++        const std::optional<host_thread_cpu::Reading> now = host_thread_cpu::Read(host_thread_cpu::Role::Record);
++        if (now && record_cpu_last_ && now->id == record_cpu_last_->id && now->ns >= record_cpu_last_->ns) {
++            w.cpu_ns = now->ns - record_cpu_last_->ns;
++        }
++        record_cpu_last_ = now;
++        return w;
++    }
++
++    // A draw to the composer: recorded here (the thread's own recorder, as ever), or prepared here and handed to the recording thread
++    rhi::Result<DrawResult> ComposeDraw(const DrawDesc& desc) {
++        if (!record_now_) {
++            return composer_->Draw(*rec_, desc);
++        }
++        RecordEntry& entry = record_->Claim();  // (waits for room: the queue is full)
++        rhi::Result<DrawResult> prepared = composer_->Prepare(desc, entry.draw);
++        if (!prepared.ok() || prepared->skipped) {
++            return prepared;  // (nothing queued: the slot is not published)
++        }
++        entry.draw.Own();  // (what `desc` points to is this thread's, and changes with the next draw)
++        entry.kind = RecordEntry::Kind::Draw;
++        entry.recorder = rec_.Raw();
++        record_->Publish();
++        ++record_draws_;
++        return prepared;
++    }
++
++    // The dynamic state (blend constants, stencil registers) in the recorder, in order with the draws
++    void ApplyDynamicNow(const fbops::DynamicState& dynamic, bool constants_from_alpha) {
++        if (!record_now_) {
++            fbops::ApplyDynamicState(*rec_, dynamic, constants_from_alpha);
++            return;
++        }
++        RecordEntry& entry = record_->Claim();
++        entry.kind = RecordEntry::Kind::Dynamic;
++        entry.recorder = rec_.Raw();
++        entry.dynamic = dynamic;
++        entry.constants_from_alpha = constants_from_alpha;
++        record_->Publish();
++        ++record_dynamics_;
++    }
++
+     void EnsureRecording() {
+         if (rec_) {
+             return;
+@@ -2620,6 +2854,7 @@ private:
+             frame_marked_ = true;
+         }
+         composer_->BeginRecording(*rec_);
++        UpdateRecordMode();  // (S7-07, 0126) the draws of this recording go to the recording thread, or not
+         uniform_ring_->BeginRecording();
+         ++recording_serial_;
+         if (trace_.active) {
+@@ -2640,6 +2875,7 @@ private:
+             return;
+         }
+         FlushHeldCpuDraw();
++        SyncRecording(record_probe::Cause::Submit);  // (S7-07, 0126) the frame's last draws are recorded before its passes and its submission
+         TraceEvent("submit");
+         composer_->EndPass(*rec_);
+         RecordFixupPasses();
+@@ -4448,7 +4684,7 @@ private:
+                 return skipped;
+             }
+         }
+-        return composer_->Draw(*rec_, desc);
++        return ComposeDraw(desc);
+     }
+     bool ablate_was_active_ = false;
+     // (S7-07, 0124) MH4N_VTX_PROBE=1 (vtx_probe.h)
+@@ -8132,7 +8368,7 @@ private:
+         }
+         fbops::DynamicState dynamic = fbops::MakeDynamicState(state);
+         if (!dynamic_applied_ || !(dynamic == last_dynamic_) || plan->constants_from_alpha != last_constants_from_alpha_) {
+-            fbops::ApplyDynamicState(*rec_, dynamic, plan->constants_from_alpha);
++            ApplyDynamicNow(dynamic, plan->constants_from_alpha);
+             last_dynamic_ = dynamic;
+             last_constants_from_alpha_ = plan->constants_from_alpha;
+             dynamic_applied_ = true;
+@@ -8602,7 +8838,7 @@ private:
+             rhi::Viewport moved = v;
+             moved.x += d[0] * px, moved.y += d[1] * px;
+             o.viewport = moved;
+-            (void)composer_->Draw(*rec_, o);
++            (void)ComposeDraw(o);
+         }
+         if (!text_outline_told_) {
+             MH4N_LOG(Info, kLog, "text outline: the game's letters outlined ({} px)", px);
+@@ -8972,6 +9208,7 @@ private:
+     }
+ 
+     void CountComposer() {
++        SyncRecording(record_probe::Cause::Frame);  // (S7-07, 0126) what the recording thread counts is read with it idle
+         // The composer's and the provider's counters since the last draw.
+         for (const FrameCounter& c : composer_->TakeFrameCounters()) {
+             if (c.name == "stubbed:fixup") frame_.stubbed_fixup += c.value;
+@@ -9848,8 +10085,24 @@ private:
+     bool touch_left_out_told_ = false;
+ 
+     // the recording
+-    std::optional<rhi::Recorder> rec_;
++    RecSlot rec_;
+     bool frame_marked_ = false;
++    // ---- the recording thread (S7-07, 0126, ADR-008; MH4N_RECORD_THREAD=1 or =<first>-<last>, off by default) ----
++    // The draws the renderer's thread prepares go through a queue to a thread that records them in the frame's recorder (composer_->Record, the draws'
++    // sets, binds and vkCmd*); every other use of the recorder waits for the queue to empty first (RecSlot, SyncRecording). It is decided at the start of
++    // each recording whether the draws go that way (record_now_): so a window of game frames switches at a recording's start with the queue empty.
++    static constexpr u32 kRecordQueueDepth = 128;
++    static constexpr u32 kRecordBatchDefault = 16;  // (MH4N_RECORD_BATCH)
++    record_probe::Mode record_cfg_;
++    u32 record_batch_ = 1;
++    bool record_cfg_read_ = false;
++    bool record_now_ = false;
++    std::unique_ptr<RecordWorker<RecordEntry>> record_;
++    std::optional<rhi::ActingScope> record_scope_;  // (made and ended on the recording thread: it acts for this one)
++    std::array<u64, record_probe::kCauses> drain_n_{}, drain_blocked_{}, drain_ns_{};
++    std::atomic<u64> record_errors_{0};
++    u64 record_draws_ = 0, record_dynamics_ = 0, record_mismatches_seen_ = 0;
++    std::optional<host_thread_cpu::Reading> record_cpu_last_;
+     u64 gpu_total_taken_ = 0;  // FrameGpuTimeTotalNs at the last TakeFrameCounters
+     u32 draws_in_recording_ = 0;
+     u64 vertex_bytes_in_recording_ = 0;
+diff --git a/native/src/display_mem/display_mem.cpp b/native/src/display_mem/display_mem.cpp
+index 7165195..4d2b93a 100644
+--- a/native/src/display_mem/display_mem.cpp
++++ b/native/src/display_mem/display_mem.cpp
+@@ -19,6 +19,7 @@
+ #include "gpu/queue/queue_gpu.h"
+ #include "mh4n/options.h"
+ #include "mh4n/pace_probe.h"
++#include "mh4n/record_probe.h"
+ #include "mh4n/pacing_trace.h"
+ #include "mh4n/gpu_debug.h"
+ #include "mh4n/log.h"
+@@ -235,6 +236,10 @@ void DisplayMemGpu::BreakdownEnd() {
+             MH4N_LOG(Info, kLog, "{}", pace_probe::FormatRow(row));
+         }
+     }
++    // (S7-07, 0126) the recording thread's line, when MH4N_RECORD_THREAD registered a source: what it did, what each side waited for, why the renderer's thread drained
++    if (const std::optional<record_probe::Window> record = record_probe::Probe::Get().Take()) {
++        MH4N_LOG(Info, kLog, "{}", record_probe::FormatLine(*record, window.vblanks, frames));
++    }
+     size_t seen = 0;
+     const std::vector<cpu_breakdown::ProgramEntry> top = cpu_breakdown::ProgramStats::Get().Take(8, &seen);
+     MH4N_LOG(Info, kLog, "{}", cpu_breakdown::FormatPrograms(top, seen));

@@ -2,6 +2,8 @@
 
 **Estado:** aceptada por el director el 2026-12-07 (opción A, con el diseño de abajo), después de la [sesión 8](../testing/s7-07-consola-8.md) ([E181](../EXPERIMENTOS.md)). Se construye en el noveno bloque de S7-07, apagada por defecto. La condición de revisión está al final.
 
+**Nota del 7 de diciembre (noveno bloque, [E182](../EXPERIMENTOS.md)).** La primera etapa deja **el envío del cuadro**, con su *flush* y su marca en los anillos, **en el primer hilo**, después de vaciar la fila. El punto 1 de la decisión lo ponía en el segundo. Se aceptó porque el techo de E181 (−27 %) se midió con el envío en el primer hilo, y porque mandarlo desde el segundo pediría *recorders* desatados de su hilo. Si la consola muestra que hace falta, es una segunda etapa. Los anillos no necesitaron una entrega explícita: el que escribe sigue siendo el hilo que abrió el *recorder*. Lo que el segundo hilo usa en su nombre (los conjuntos de descriptores, las imágenes) pasa por `rhi::ActingScope`.
+
 **Contexto.**
 - La meta de S7-07 es 2× a 60 cuadros/s en portátil, con las frecuencias normales (CPU 1020 MHz). Hoy, a 2×, la GPU casi entra (~16 ms por cuadro) y **frena la CPU del hilo del *renderer***: 26,8 ms por cuadro en el campo, contra los 16,7 que pide 60.
 - Ese hilo hace dos trabajos seguidos para cada dibujo:

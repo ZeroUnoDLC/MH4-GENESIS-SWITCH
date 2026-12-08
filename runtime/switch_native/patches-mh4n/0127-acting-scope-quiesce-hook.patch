@@ -1,0 +1,569 @@
+S7-07 / 0127 (new in this folder; applies after 0126): rhi::ActingScope and Backend::SetQuiesceHook: a thread that records for the thread that opened the recorder.
+What. While an ActingScope(backend, owner) lives, the calling thread is the owner for the backend's owner rule: its open recorder is the owner's (ThisThreadState, so a ring's Commit and a binding arena's Acquire attach to the recorder the owner submits and stamps), the images the owner owns are its to record on and sample, an image it makes is the owner's. The rings need no per-recorder API for this: the writer stays the thread that opened the recorder (0119's invariant is untouched: every range flushed before the submission that reads it, every span stamped with it). Recorder::Impl's on_submit and pre_submit lists are added to and taken under a mutex (two threads may now add hooks). Backend::SetQuiesceHook: a hook the owner thread runs before the backend uses its open recorder without being asked (a binding set's image, an arena's set, a readback's check), so that the owner finishes what the other thread was given first.
+Why. ADR-008 point 4 (the rings and the arenas to the frame's recorder). Tests (against stubs 5 new cases failed): gpu_backend_core_test 68/68, gpu_backend_targets_test 42/42.
+How to turn off. No effect without a scope (one thread-local compare).
+NOT verified: the console.
+Section 7: src/gpu/backend/** is 4u-native's (khorne-hub): this patch changes them (GPL-3.0-or-later with the additional terms of section 7, as the rest of that file); the tests are ours. The tree built from this folder is a MODIFIED version of khorne-hub's material, under GPL-3.0-or-later with the additional terms of section 7 (ADDITIONAL-TERMS in this folder): it is not the official version and it is not made or endorsed by khorne-hub. Checklist: README.md.
+
+diff --git a/native/src/gpu/backend/rhi.h b/native/src/gpu/backend/rhi.h
+index 93240a6..d166481 100644
+--- a/native/src/gpu/backend/rhi.h
++++ b/native/src/gpu/backend/rhi.h
+@@ -1233,6 +1233,12 @@ public:
+     };
+     MemoryUse Memory() const;
+     // Memory for images made ahead: an image of `bytes` (RGBA8, the textures' kind; at most half a block, so that it
++    // (S7-07, 0126, ADR-008) The calling thread is the one that opens and submits the frame's recorder, and another thread (an ActingScope) records
++    // draws into it for it. `hook` runs on the calling thread, and only on it, just before the backend uses its open recorder in a way no Recorder
++    // call asked for (a binding set that samples an image the thread owns, a binding arena's set, a readback's check that the recorder has not
++    // touched the image): the owner makes the other thread finish what it was given first. An empty hook clears it. Nothing is called while no hook is set.
++    void SetQuiesceHook(std::function<void()> hook);
++
+     // goes into one) made and destroyed at once, so that the allocator takes a new block now if it has no room, and keeps
+     // it empty for the images to come (VMA keeps one empty block). Any thread: VMA locks itself.
+     void ReserveImageMemory(u64 bytes) const;
+@@ -1258,6 +1264,25 @@ Result<std::shared_ptr<Backend>> CreateBackend(std::shared_ptr<Instance> instanc
+ // paths check. An attachment of an open pass and a depth-stencil target cannot be handed over (breach).
+ void HandOver(Image& image, std::thread::id thread, Wait wait);
+ 
++// (S7-07, 0126, ADR-008) While the scope lives, the calling thread records on behalf of `owner`, the thread that began the recorder it is given (it
++// reaches it by reference): for the backend this thread is `owner`. Its open recorder is the owner's (so a ring's Commit and a binding arena's Acquire
++// attach to the recorder the owner submits, and the arena's set is stamped with that submission), the images the owner owns are this thread's to record
++// on and to sample (the owner rule's check of the image's thread, a draw's PrepareUse), and an image it makes is the owner's.
++// The rule that keeps this sound is the caller's: the two threads never use the recorder at once (the owner hands over a draw through a queue, and drains
++// the queue before it touches the recorder itself or submits it; Backend::SetQuiesceHook is the backend's reminder of that). The owner may begin and
++// submit recorders while no scope of another thread is recording in them. Scopes nest (the inner one is undone first).
++class ActingScope {
++public:
++    ActingScope(Backend& backend, std::thread::id owner);
++    ~ActingScope();
++    ActingScope(const ActingScope&) = delete;
++    ActingScope& operator=(const ActingScope&) = delete;
++
++private:
++    struct Impl;
++    std::unique_ptr<Impl> impl_;
++};
++
+ // Per-draw binding sets of one recording thread, recycled by timeline value (X5, X5b).
+ class BindingArena {
+ public:
+diff --git a/native/src/gpu/backend/core/impl.h b/native/src/gpu/backend/core/impl.h
+index 4114617..d1c7dcb 100644
+--- a/native/src/gpu/backend/core/impl.h
++++ b/native/src/gpu/backend/core/impl.h
+@@ -144,6 +144,11 @@ struct Backend::Impl : std::enable_shared_from_this<Backend::Impl> {
+     std::vector<std::unique_ptr<::plume::RenderCommandList>> free_lists;
+     std::deque<InFlightList> in_flight_lists;
+ 
++    // (S7-07, 0126) Backend::SetQuiesceHook: set and called by one thread (the owner), `has_quiesce` is what the others look at
++    std::atomic<bool> has_quiesce{false};
++    std::thread::id quiesce_owner;
++    std::function<void()> quiesce_hook;
++
+     // The owner rule.
+     std::mutex thread_mutex;
+     std::unordered_map<std::thread::id, ThreadState> threads;  // (entries are never erased: their addresses hold)
+@@ -189,19 +194,48 @@ struct Backend::Impl : std::enable_shared_from_this<Backend::Impl> {
+ // The calling thread's ThreadState in `backend`, without the thread map's lock once found (the rings and the
+ // binding arena ask at every draw). Only the thread itself writes its entry's `open`. Null until the thread has
+ // begun a recorder on that backend.
++// (S7-07, 0126) What a thread remembers of the backend it last asked about: its own ThreadState (or, while an ActingScope lives, the state of the thread it acts for,
++// which the scope puts here: so the lookup below, and everything that asks for "the calling thread's open recorder", answers for the owner at no cost) and
++// whom it acts for.
++struct ThreadCache {
++    u64 serial = 0;
++    ThreadState* state = nullptr;
++    u64 acting_serial = 0;           // the backend the thread acts in (0: it acts for nobody)
++    std::thread::id acting_owner{};  // ... and for which thread
++};
++inline ThreadCache& ThisThreadCache() {
++    thread_local ThreadCache cache;
++    return cache;
++}
++
+ inline ThreadState* ThisThreadState(Backend::Impl& backend) {
+-    thread_local u64 cached_serial = 0;
+-    thread_local ThreadState* cached = nullptr;
+-    if (cached_serial != backend.serial) {
++    ThreadCache& cache = ThisThreadCache();
++    if (cache.serial != backend.serial) {
+         std::lock_guard lock(backend.thread_mutex);
+         const auto it = backend.threads.find(std::this_thread::get_id());
+         if (it == backend.threads.end()) {
+             return nullptr;
+         }
+-        cached_serial = backend.serial;
+-        cached = &it->second;
++        cache.serial = backend.serial;
++        cache.state = &it->second;
++    }
++    return cache.state;
++}
++
++// (S7-07, 0126) The thread the calling thread is for the backend's owner rule: itself, or the thread an ActingScope makes it act for.
++inline std::thread::id EffectiveThread(const Backend::Impl& backend) {
++    const ThreadCache& cache = ThisThreadCache();
++    return cache.acting_serial == backend.serial ? cache.acting_owner : std::this_thread::get_id();
++}
++inline bool IsActing(const Backend::Impl& backend) {
++    return ThisThreadCache().acting_serial == backend.serial;
++}
++// (S7-07, 0126) Backend::SetQuiesceHook's hook, for a use of the open recorder that the backend makes for the calling thread: only the thread that set it, and
++// not while it acts for another.
++inline void QuiesceOwner(Backend::Impl& backend) {
++    if (backend.has_quiesce.load(std::memory_order_acquire) && !IsActing(backend) && backend.quiesce_owner == std::this_thread::get_id()) {
++        backend.quiesce_hook();
+     }
+-    return cached;
+ }
+ 
+ struct Recorder::Impl {
+@@ -223,6 +257,29 @@ struct Recorder::Impl {
+     std::vector<std::function<void(TimelineValue)>> on_submit;
+     // (S7-07, 0119) Called just before the recorder's lists go to the queue (and when it is dropped): the rings flush there what the recorder wrote.
+     std::vector<std::function<void()>> pre_submit;
++    // (S7-07, 0126) Two threads may add to the two lists at once (the renderer's thread's first commit in a ring, the recording thread's binding set): they are
++    // added through these, and taken (moved out) under the same lock.
++    std::mutex hooks_mutex;
++    void AddOnSubmit(std::function<void(TimelineValue)> hook) {
++        std::lock_guard lock(hooks_mutex);
++        on_submit.push_back(std::move(hook));
++    }
++    void AddPreSubmit(std::function<void()> hook) {
++        std::lock_guard lock(hooks_mutex);
++        pre_submit.push_back(std::move(hook));
++    }
++    std::vector<std::function<void(TimelineValue)>> TakeOnSubmit() {
++        std::lock_guard lock(hooks_mutex);
++        std::vector<std::function<void(TimelineValue)>> out = std::move(on_submit);
++        on_submit.clear();
++        return out;
++    }
++    std::vector<std::function<void()>> TakePreSubmit() {
++        std::lock_guard lock(hooks_mutex);
++        std::vector<std::function<void()>> out = std::move(pre_submit);
++        pre_submit.clear();
++        return out;
++    }
+ 
+     // The other modules' per-recorder state, in the pattern of Backend::Impl's slots: a pointer to a type the
+     // owner defines (targets/: the open pass, its attachments, the feedback copies of the recorder; state/:
+diff --git a/native/src/gpu/backend/core/submit.cpp b/native/src/gpu/backend/core/submit.cpp
+index f158b5e..ee85476 100644
+--- a/native/src/gpu/backend/core/submit.cpp
++++ b/native/src/gpu/backend/core/submit.cpp
+@@ -357,8 +357,7 @@ TimelineValue SubmitRecorder(Backend::Impl& backend, Recorder&& recorder, std::s
+     }
+     // (S7-07, 0119) What the recorder wrote into the rings, flushed (once for the whole recording) before anything of it reaches the queue
+     {
+-        std::vector<std::function<void()>> flushes = std::move(r.pre_submit);
+-        r.pre_submit.clear();
++        std::vector<std::function<void()>> flushes = r.TakePreSubmit();
+         for (auto& flush : flushes) {
+             flush();
+         }
+@@ -452,8 +451,7 @@ TimelineValue SubmitRecorder(Backend::Impl& backend, Recorder&& recorder, std::s
+             r.has_prelude = false;
+         }
+     }
+-    std::vector<std::function<void(TimelineValue)>> hooks = std::move(r.on_submit);
+-    r.on_submit.clear();
++    std::vector<std::function<void(TimelineValue)>> hooks = r.TakeOnSubmit();
+     for (auto& hook : hooks) {
+         hook(value);
+     }
+@@ -539,4 +537,39 @@ Result<void> Backend::ReadBuffer(const Buffer& buffer, u64 offset, std::span<u8>
+     return Result<void>{};
+ }
+ 
++// ---- (S7-07, 0126) A thread that records for another (ADR-008) ----------------------------------------------------------------------
++
++struct ActingScope::Impl {
++    Backend::Impl* backend = nullptr;
++    ThreadCache saved;  // what the thread remembered before: put back at the end (a scope inside a scope, or a thread of another backend)
++};
++
++ActingScope::ActingScope(Backend& backend, std::thread::id owner) : impl_(std::make_unique<Impl>()) {
++    Backend::Impl& b = backend.impl();
++    impl_->backend = &b;
++    ThreadState* state = nullptr;
++    {
++        std::lock_guard lock(b.thread_mutex);
++        state = &b.threads[owner];  // (made if the owner has not begun a recorder yet; entries are never erased: the address holds)
++    }
++    ThreadCache& cache = ThisThreadCache();
++    impl_->saved = cache;
++    cache.serial = b.serial;  // the lookup of "this thread's state" now answers with the owner's
++    cache.state = state;
++    cache.acting_serial = b.serial;
++    cache.acting_owner = owner;
++}
++
++ActingScope::~ActingScope() {
++    ThisThreadCache() = impl_->saved;
++}
++
++void Backend::SetQuiesceHook(std::function<void()> hook) {
++    Impl& b = *impl_;
++    b.has_quiesce.store(false, std::memory_order_release);
++    b.quiesce_hook = std::move(hook);
++    b.quiesce_owner = std::this_thread::get_id();
++    b.has_quiesce.store(static_cast<bool>(b.quiesce_hook), std::memory_order_release);
++}
++
+ } // namespace mh4n::gpu::rhi
+diff --git a/native/src/gpu/backend/core/buffers.cpp b/native/src/gpu/backend/core/buffers.cpp
+index b6a8147..486dbd3 100644
+--- a/native/src/gpu/backend/core/buffers.cpp
++++ b/native/src/gpu/backend/core/buffers.cpp
+@@ -409,7 +409,7 @@ void FlushAtSubmit(RingState& state, Recorder::Impl* recorder) {
+ // The hooks of a recorder's first use of the ring: its spans are stamped with its submission's value, and (a ring that flushes at the submission)
+ // what it wrote is flushed just before it.
+ void InstallHooks(const std::shared_ptr<RingState>& state, Recorder::Impl* recorder) {
+-    recorder->on_submit.push_back([weak = std::weak_ptr<RingState>(state), recorder](TimelineValue value) {
++    recorder->AddOnSubmit([weak = std::weak_ptr<RingState>(state), recorder](TimelineValue value) {
+         if (std::shared_ptr<RingState> state = weak.lock()) {
+             std::lock_guard lock(state->mutex);
+             const auto it = std::find_if(state->pending.begin(), state->pending.end(),
+@@ -432,7 +432,7 @@ void InstallHooks(const std::shared_ptr<RingState>& state, Recorder::Impl* recor
+         }
+     });
+     if (state->defer) {
+-        recorder->pre_submit.push_back([weak = std::weak_ptr<RingState>(state), recorder] {
++        recorder->AddPreSubmit([weak = std::weak_ptr<RingState>(state), recorder] {
+             if (std::shared_ptr<RingState> state = weak.lock()) {
+                 FlushAtSubmit(*state, recorder);
+             }
+diff --git a/native/src/gpu/backend/core/recorder.cpp b/native/src/gpu/backend/core/recorder.cpp
+index 87792fc..1d9e7f9 100644
+--- a/native/src/gpu/backend/core/recorder.cpp
++++ b/native/src/gpu/backend/core/recorder.cpp
+@@ -146,14 +146,12 @@ Recorder::Impl::~Impl() {
+     }
+     // Dropped without a submission: what it wrote into the rings is flushed all the same (the reuse room's data outlives the recording that wrote
+     // it), the space and the sets it held are free at once.
+-    for (auto& flush : pre_submit) {
++    for (auto& flush : TakePreSubmit()) {
+         flush();
+     }
+-    pre_submit.clear();
+-    for (auto& hook : on_submit) {
++    for (auto& hook : TakeOnSubmit()) {
+         hook(0);
+     }
+-    on_submit.clear();
+     targets.reset();
+     state.reset();
+     if (counted) {
+diff --git a/native/src/gpu/backend/targets/images.cpp b/native/src/gpu/backend/targets/images.cpp
+index 9fc5c84..b6bd4d3 100644
+--- a/native/src/gpu/backend/targets/images.cpp
++++ b/native/src/gpu/backend/targets/images.cpp
+@@ -47,7 +47,8 @@ VkImageAspectFlags AspectOf(const Image::Impl& image) {
+ }
+ 
+ Recorder::Impl* OpenRecorder(Backend::Impl& backend, std::thread::id thread) {
+-    if (thread == std::this_thread::get_id()) {
++    if (thread == EffectiveThread(backend)) {
++        QuiesceOwner(backend);  // (S7-07, 0126) the owner's own use of its recorder: the thread that records for it must be done first
+         const ThreadState* state = ThisThreadState(backend);
+         return state != nullptr ? state->open : nullptr;
+     }
+@@ -215,7 +216,7 @@ Result<std::shared_ptr<Image>> MakeImage(const std::shared_ptr<Backend::Impl>& b
+                   (depth ? VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT : 0) |
+                   ((plume_desc.flags & ::plume::RenderTextureFlag::RENDER_TARGET) ? VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT : 0) |
+                   ((plume_desc.flags & ::plume::RenderTextureFlag::STORAGE) ? VK_IMAGE_USAGE_STORAGE_BIT : 0);
+-    impl->owner = std::this_thread::get_id();
++    impl->owner = EffectiveThread(*backend_ptr);  // (S7-07, 0126: the thread an ActingScope acts for, if any)
+     impl->texture = backend.device_owner->createTexture(plume_desc);
+     if (impl->texture == nullptr || impl->vulkan()->vk == VK_NULL_HANDLE || impl->vulkan()->imageView == VK_NULL_HANDLE) {
+         return Error{where + fmt::format("the device could not make a {}x{} image of format {}", desc.width, desc.height,
+@@ -352,7 +353,7 @@ Result<std::shared_ptr<Image>> WrapExternalImage(Backend& backend, VkImage image
+     impl->height = height;
+     impl->wrapped = true;
+     impl->vk_format = vk_format;
+-    impl->owner = std::this_thread::get_id();
++    impl->owner = EffectiveThread(*backend_ptr);  // (S7-07, 0126: the thread an ActingScope acts for, if any)
+     // Plume's public constructor for a VkImage it does not own: ownership false (never destroyed), the held layout
+     // UNKNOWN (so the first operation moves it to GENERAL without keeping contents). Its description is empty, and
+     // plume reads it for barriers, copies and the framebuffer: fill it as the image's.
+@@ -378,7 +379,7 @@ void HandOver(Image& image, std::thread::id thread, Wait wait) {
+     Image::Impl& impl = image.impl();
+     std::lock_guard lock(impl.owner_mutex);
+ #if MH4N_RHI_CHECKS
+-    if (impl.owner != std::this_thread::get_id() && !impl.handover_pending) {
++    if (impl.owner != EffectiveThread(*impl.backend) && !impl.handover_pending) {
+         ReportOwnerRuleBreach(OwnerRule::ForeignThread, "HandOver of an image by a thread that does not own it");
+         return;
+     }
+diff --git a/native/src/gpu/backend/targets/layouts.cpp b/native/src/gpu/backend/targets/layouts.cpp
+index 65b8047..d345883 100644
+--- a/native/src/gpu/backend/targets/layouts.cpp
++++ b/native/src/gpu/backend/targets/layouts.cpp
+@@ -165,7 +165,7 @@ void Acquire(Recorder::Impl& recorder, Image::Impl& image) {
+         RecorderTargetsData* raw = &data;
+         Recorder::Impl* self = &recorder;
+         // Runs when the recorder is submitted (value > 0, after the command buffer has ended) or dropped (0).
+-        recorder.on_submit.push_back([raw, self](TimelineValue value) {
++        recorder.AddOnSubmit([raw, self](TimelineValue value) {
+             if (value == 0) {
+                 // A recorder that was never submitted left no barrier on the GPU: the state the images were in
+                 // when the recorder first touched them is the true one again.
+diff --git a/native/src/gpu/backend/targets/bindings.cpp b/native/src/gpu/backend/targets/bindings.cpp
+index 896e1ee..6a2ef24 100644
+--- a/native/src/gpu/backend/targets/bindings.cpp
++++ b/native/src/gpu/backend/targets/bindings.cpp
+@@ -50,7 +50,7 @@ Result<int> CheckSlot(const BindingSet::Impl& set, u32 binding, BindingType type
+ // the image only samples it (after a wait on the value that produced it, which is the caller's).
+ Result<void> PrepareUse(Image::Impl& image) {
+     Backend::Impl& backend = *image.backend;
+-    const std::thread::id thread = std::this_thread::get_id();
++    const std::thread::id thread = EffectiveThread(backend);  // (S7-07, 0126: the thread an ActingScope acts for, if any)
+     Recorder::Impl* recorder = OpenRecorder(backend, thread);
+     if (image.open_pass_in != nullptr && image.open_pass_in == recorder) {
+         if (recorder->in_pass) {
+@@ -292,7 +292,7 @@ BindingArena::~BindingArena() {
+ Result<BindingSet*> BindingArena::Acquire(const BindingSetDesc& desc) {
+     ArenaState& state = *impl_->state;
+     Backend::Impl& backend = state.backend->impl();
+-    Recorder::Impl* recorder = OpenRecorder(backend, std::this_thread::get_id());
++    Recorder::Impl* recorder = OpenRecorder(backend, EffectiveThread(backend));
+     if (recorder == nullptr) {
+         return Error{"BindingArena::Acquire: the calling thread has no open recorder to attach the set to"};
+     }
+@@ -356,7 +356,7 @@ Result<BindingSet*> BindingArena::Acquire(const BindingSetDesc& desc) {
+         }
+         break;
+     }
+-    recorder->on_submit.push_back([weak = std::weak_ptr<ArenaState>(impl_->state), chosen](TimelineValue value) {
++    recorder->AddOnSubmit([weak = std::weak_ptr<ArenaState>(impl_->state), chosen](TimelineValue value) {
+         if (std::shared_ptr<ArenaState> state = weak.lock()) {
+             std::lock_guard lock(state->mutex);
+             chosen->pending = false;
+diff --git a/native/src/gpu/backend/sync/timestamps.cpp b/native/src/gpu/backend/sync/timestamps.cpp
+index 4d15111..b1e33c8 100644
+--- a/native/src/gpu/backend/sync/timestamps.cpp
++++ b/native/src/gpu/backend/sync/timestamps.cpp
+@@ -280,7 +280,7 @@ void Recorder::MarkFrame(FrameMark mark) {
+         const u64 id = frame.id;
+         data.current_frame = id;
+         data.frames.push_back(std::move(frame));
+-        r.on_submit.push_back([backend, id](TimelineValue value) {
++        r.AddOnSubmit([backend, id](TimelineValue value) {
+             SyncData& d = SyncState(*backend);
+             std::lock_guard guard(d.frame_mutex);
+             FrameQuery* f = Find(d, id);
+@@ -309,7 +309,7 @@ void Recorder::MarkFrame(FrameMark mark) {
+     frame->end_marked = true;
+     const u64 id = frame->id;
+     data.current_frame = 0;
+-    r.on_submit.push_back([backend, id](TimelineValue value) {
++    r.AddOnSubmit([backend, id](TimelineValue value) {
+         SyncData& d = SyncState(*backend);
+         std::lock_guard guard(d.frame_mutex);
+         FrameQuery* f = Find(d, id);
+diff --git a/native/src/gpu/backend/readback/readback.cpp b/native/src/gpu/backend/readback/readback.cpp
+index 95457c5..f55a7d3 100644
+--- a/native/src/gpu/backend/readback/readback.cpp
++++ b/native/src/gpu/backend/readback/readback.cpp
+@@ -180,7 +180,7 @@ Result<void> CheckSubmitted(Backend::Impl& backend, Image::Impl& image, const ch
+     if (image.open_pass_in != nullptr) {
+         return Error{fmt::format("{}: the image is an attachment of an open pass: submit that recorder first", who)};
+     }
+-    Recorder::Impl* open = targets::OpenRecorder(backend, std::this_thread::get_id());
++    Recorder::Impl* open = targets::OpenRecorder(backend, EffectiveThread(backend));
+     if (open != nullptr && open->targets != nullptr) {
+         for (const TouchedImage& touched : Data(*open).touched) {
+             if (touched.image == &image) {
+diff --git a/native/tests/gpu_backend_core_test.cpp b/native/tests/gpu_backend_core_test.cpp
+index 53a6f3a..2e8489c 100644
+--- a/native/tests/gpu_backend_core_test.cpp
++++ b/native/tests/gpu_backend_core_test.cpp
+@@ -2497,3 +2497,76 @@ TEST_CASE("rings/the first ring says where the rings are, why, and how they are
+     CHECK(log.Count("rings: ") == 1);
+     CHECK(log.Count("flushed once at each submission") == 1);
+ }
++
++// ---- a thread that records for another: the recording thread of ADR-008 (S7-07, 0126) -----------------------------------------------------------
++
++TEST_CASE("acting/rings_written_by_a_thread_acting_for_the_recorders_owner_are_flushed_and_stamped_with_the_owners_submission") {
++    std::shared_ptr<Backend> backend = test::RequireBackend();
++    if (!backend) return;
++    PolicyGuard guard(*backend, RingsFlushedAtSubmit());
++    std::unique_ptr<Ring> ring = MakeRing(*backend, 4096, "acting-a");
++    std::unique_ptr<Ring> bare = MakeRing(*backend, 1024, "acting-b");
++    const std::thread::id owner = std::this_thread::get_id();
++    Recorder rec = backend->BeginRecording();  // the owner opens the recorder
++    for (int i = 0; i < 2; ++i) {
++        Result<RingAllocation> a = ring->Map(100, 16);
++        REQUIRE(a.ok());
++        std::memset(a->data.data(), i + 1, 100);
++        REQUIRE(ring->Commit(100).ok());
++    }
++    std::atomic<int> acting_commits{0}, outside_refused{0}, after_refused{0};
++    std::thread other([&] {
++        // outside a scope this thread has no recorder of its own: its commit is refused, as ever
++        if (bare->Map(64, 16).ok() && !bare->Commit(64).ok()) outside_refused.store(1);
++        {
++            ActingScope scope(*backend, owner);  // ... inside, the recorder is the owner's
++            for (int i = 0; i < 5; ++i) {
++                Result<RingAllocation> a = ring->Map(100, 16);
++                if (!a.ok()) return;
++                std::memset(a->data.data(), 0x40 + i, 100);
++                if (ring->Commit(100).ok()) acting_commits.fetch_add(1);
++            }
++        }
++        if (bare->Map(64, 16).ok() && !bare->Commit(64).ok()) after_refused.store(1);  // ... and the scope ended with its block
++    });
++    other.join();
++    CHECK(outside_refused.load() == 1);
++    CHECK(acting_commits.load() == 5);
++    CHECK(after_refused.load() == 1);
++    CHECK(StatOf("acting-a").notes == 7);  // both threads' commits were noted for the one recorder
++    // the owner submits: what both wrote is flushed once, in one range (the allocations are close), and every span is stamped with that submission
++    const FlushCounts at_submit = CountFlushes([&] { backend->WaitIdle(backend->Submit(std::move(rec))); });
++    CHECK(at_submit.issued == 1);
++    CHECK(StatOf("acting-a").calls == 1);
++    // stamped: the whole ring can be taken again (an unstamped span is "in a recorder not submitted yet" and the Map fails)
++    CHECK(ring->Map(4096, 16).ok());
++}
++
++TEST_CASE("acting/two_threads_attaching_rings_to_one_recorder_at_once_lose_no_hook") {
++    std::shared_ptr<Backend> backend = test::RequireBackend();
++    if (!backend) return;
++    PolicyGuard guard(*backend, RingsFlushedAtSubmit());
++    constexpr int kRings = 16;
++    std::vector<std::unique_ptr<Ring>> rings;
++    for (int i = 0; i < kRings; ++i) rings.push_back(MakeRing(*backend, 256, ("acting-c" + std::to_string(i)).c_str()));
++    const std::thread::id owner = std::this_thread::get_id();
++    std::atomic<int> failures{0};
++    for (int round = 0; round < 60; ++round) {
++        Recorder rec = backend->BeginRecording();
++        // each ring's first commit in a recorder installs its hooks into the recorder's lists: the owner does half the rings and the acting thread the
++        // other half, at the same time
++        std::thread other([&] {
++            ActingScope scope(*backend, owner);
++            for (int i = kRings / 2; i < kRings; ++i) {
++                if (!rings[i]->Map(64, 16).ok() || !rings[i]->Commit(64).ok()) failures.fetch_add(1);
++            }
++        });
++        for (int i = 0; i < kRings / 2; ++i) {
++            if (!rings[i]->Map(64, 16).ok() || !rings[i]->Commit(64).ok()) failures.fetch_add(1);
++        }
++        other.join();
++        backend->WaitIdle(backend->Submit(std::move(rec)));
++    }
++    // (a lost hook leaves a span unstamped, and a ring that wraps over it fails: 60 rounds of 64 bytes wrap a ring of 256 bytes fifteen times)
++    CHECK(failures.load() == 0);
++}
+diff --git a/native/tests/gpu_backend_targets_test.cpp b/native/tests/gpu_backend_targets_test.cpp
+index ad5658e..99f0bc5 100644
+--- a/native/tests/gpu_backend_targets_test.cpp
++++ b/native/tests/gpu_backend_targets_test.cpp
+@@ -1934,3 +1934,105 @@ TEST_CASE("owner_rule/the_feedback_twin_follows_its_target_in_a_hand_over") {
+     receiver.join();
+     CHECK(breaches.Total() == 0);
+ }
++
++// ---- a thread that records for another: the recording thread of ADR-008 (S7-07, 0126) -----------------------------------------------------
++
++TEST_CASE("acting/a_thread_acting_for_the_owner_binds_and_samples_the_owners_images_into_the_owners_recorder_with_no_breach") {
++    std::shared_ptr<Backend> backend = MakeBackend();
++    if (!backend) return;
++    BreachCapture breaches;
++    const std::shared_ptr<Pipeline> red = MakePipeline(*backend, Spv(spv_fs_vert), Spv(spv_red_frag), Format::Rgba8Unorm, Format::Undefined);
++    const std::shared_ptr<Pipeline> fetch = MakePipeline(*backend, Spv(spv_fs_vert), Spv(spv_fetch_frag), Format::Rgba8Unorm,
++                                                          Format::Undefined, {}, {kSampledAndSampler});
++    const std::shared_ptr<Sampler> sampler = NearestSampler(*backend);
++    BindingArena arena(backend);
++    std::shared_ptr<Image> x = MakeImage(*backend, Format::Rgba8Unorm, 4, 4);  // the owner's (this thread's)
++    std::shared_ptr<Image> y = MakeImage(*backend, Format::Rgba8Unorm, 4, 4);
++    Recorder rec = backend->BeginRecording();
++    rec.BeginTargetPass(Pass(x.get()));
++    rec.SetPipeline(*red);
++    rec.Draw(3);
++    // the second pass is recorded by another thread, into the owner's recorder, while the owner waits for it
++    std::atomic<int> recorded{0};
++    const std::thread::id owner = std::this_thread::get_id();
++    std::thread recording([&] {
++        ActingScope scope(*backend, owner);
++        rec.BeginTargetPass(Pass(y.get(), nullptr, {0, 0, 1, 1}));  // blue, so a missing sample shows
++        Result<BindingSet*> set = arena.Acquire(kSampledAndSampler);  // attached to the owner's recorder
++        if (!set.ok()) return;
++        if (!(*set)->SetSampledImage(0, *x, ImageView::Sampled).ok()) return;  // the owner's image: this thread's to sample while it acts
++        if (!(*set)->SetSampler(1, *sampler).ok()) return;
++        rec.SetPipeline(*fetch);
++        rec.Bind(**set, 0);
++        rec.Draw(3);
++        recorded.store(1);
++    });
++    recording.join();
++    CHECK(recorded.load() == 1);
++    backend->Submit(std::move(rec));  // the owner submits it
++    backend->WaitIdle();
++    const std::array<u8, 4> red_pixel{255, 0, 0, 255};
++    for (Image* image : {x.get(), y.get()}) {
++        const std::vector<u8> pixels = ReadBack(*backend, *image, 4, 4, 4);
++        for (u32 i = 0; i < 16; ++i) CHECK(Texel(pixels, 4, i % 4, i / 4) == red_pixel);
++    }
++    CHECK(breaches.Total() == 0);
++    // the arena's set was stamped with the owner's submission: it comes round again
++    Recorder next = backend->BeginRecording();
++    Result<BindingSet*> again = arena.Acquire(kSampledAndSampler);
++    CHECK(again.ok());
++}
++
++TEST_CASE("acting/an_image_the_acting_thread_makes_belongs_to_the_owner_and_the_scope_is_undone_at_its_end") {
++    std::shared_ptr<Backend> backend = MakeBackend();
++    if (!backend) return;
++    BreachCapture breaches;
++    const std::thread::id owner = std::this_thread::get_id();
++    std::shared_ptr<Image> made;
++    std::thread::id other_id;
++    std::thread::id owner_after;
++    std::thread other([&] {
++        other_id = std::this_thread::get_id();
++        {
++            ActingScope scope(*backend, owner);
++            made = MakeImage(*backend, Format::Rgba8Unorm, 4, 4);  // (the feedback twin the composer's draw makes is made this way)
++        }
++        std::shared_ptr<Image> own = MakeImage(*backend, Format::Rgba8Unorm, 4, 4);
++        owner_after = own->impl().owner;
++    });
++    other.join();
++    REQUIRE(made != nullptr);
++    CHECK(made->impl().owner == owner);       // the owner's, not the thread that happened to make it
++    CHECK(owner_after == other_id);           // outside the scope an image is its maker's again
++    CHECK(breaches.Total() == 0);
++}
++
++TEST_CASE("acting/the_quiesce_hook_runs_on_the_owners_own_uses_of_its_open_recorder_and_on_no_other_thread") {
++    std::shared_ptr<Backend> backend = MakeBackend();
++    if (!backend) return;
++    BreachCapture breaches;
++    BindingArena arena(backend);
++    std::shared_ptr<Image> x = MakeImage(*backend, Format::Rgba8Unorm, 4, 4);
++    std::atomic<int> calls{0};
++    backend->SetQuiesceHook([&] { ++calls; });
++    Recorder rec = backend->BeginRecording();
++    CHECK(arena.Acquire(kSampledAndSampler).ok());  // (a binding set attached to the open recorder)
++    CHECK(calls.load() == 1);
++    CHECK(PrepareSampledImage(*x).ok());            // (an image's barrier into it)
++    CHECK(calls.load() == 2);
++    const std::thread::id owner = std::this_thread::get_id();
++    std::thread acting([&] {
++        ActingScope scope(*backend, owner);
++        CHECK(arena.Acquire(kSampledAndSampler).ok());
++        CHECK(PrepareSampledImage(*x).ok());
++    });
++    acting.join();
++    CHECK(calls.load() == 2);  // the acting thread is the one the owner waits for: it is not asked to wait for itself
++    std::thread stranger([&] { (void)arena.Acquire(kSampledAndSampler); });  // (no recorder of its own: an error, and no hook)
++    stranger.join();
++    CHECK(calls.load() == 2);
++    backend->SetQuiesceHook({});
++    CHECK(arena.Acquire(kSampledAndSampler).ok());
++    CHECK(calls.load() == 2);  // cleared
++    backend->WaitIdle(backend->Submit(std::move(rec)));
++}

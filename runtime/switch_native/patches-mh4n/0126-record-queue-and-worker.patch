@@ -1,0 +1,1174 @@
+S7-07 / 0126 (new in this folder; applies after 0125): the queue and the thread of ADR-008, standing alone (nothing uses them yet).
+What. include/mh4n/spsc_queue.h: a bounded queue of one producer and one consumer, in order (Claim/Publish, Next/Done, Drain, Close; spin then park; counts of waits, wakes and the peak depth). A PARKED consumer is woken by Publish only once `batch` entries are pending (the consumer records ~3 us a draw, the renderer prepares ~20 us a draw, so it parks after nearly every entry and each wake is a system call on the thread the queue relieves); Drain, Close and a Claim that finds no room wake it whatever the batch is, so a batch above the capacity cannot deadlock; the notify is made outside the mutex. include/mh4n/record_worker.h: the thread "mh4n-record" (named with SetHostThreadName, so it is off core 2 on Horizon and on the core probe's map; default priority, the renderer's; clean Stop that joins it). include/mh4n/record_probe.h: the "breakdown record:" line (with the wakes and the batch), ParseBatch (MH4N_RECORD_BATCH) and ParseMode/Active (MH4N_RECORD_THREAD: 1, <first>-<last>, alt:<frames>). host_thread_cpu: a Role::Record. tests/record_queue_test.cpp: 27 cases, 624 assertions (against stubs: 14 of 15 failed for the queue, worker and line; 4 more for the batch and the line; 4 more for the mode).
+Why. ADR-008 (a second thread records the draws the renderer thread prepares).
+How to turn off. Nothing is used until 0129.
+NOT verified: the console.
+Section 7: src/common/host_thread_cpu.cpp and include/mh4n/host_thread_cpu.h are 4u-native's (ours since 0062 in part) 4u-native's (khorne-hub): this patch changes them (GPL-3.0-or-later with the additional terms of section 7, as the rest of that file); the queue, the worker, the probe and the test are ours. The tree built from this folder is a MODIFIED version of khorne-hub's material, under GPL-3.0-or-later with the additional terms of section 7 (ADDITIONAL-TERMS in this folder): it is not the official version and it is not made or endorsed by khorne-hub. Checklist: README.md.
+
+diff --git a/native/include/mh4n/spsc_queue.h b/native/include/mh4n/spsc_queue.h
+new file mode 100644
+index 0000000..3761a39
+--- /dev/null
++++ b/native/include/mh4n/spsc_queue.h
+@@ -0,0 +1,228 @@
++// (MH4 Genesis S7-07, 0126) A bounded queue of one producer and one consumer, in order, with the slots reused: the hand-over from the renderer's thread
++// (which prepares a draw) to the recording thread (which records it), ADR-008. Header only, no dependency on the renderer; tested in
++// tests/record_queue_test.cpp.
++//
++// The producer is ONE thread (the renderer's) and the consumer is ONE thread (the recording thread): the two never swap. The producer calls Claim,
++// fills the slot it got and calls Publish; the consumer calls Next, works on the entry in place and calls Done, which gives the slot back. So an entry
++// stays valid and untouched from Next to Done, and "finished" (what Drain waits for) means Done was called, not only that the entry was taken.
++//   * Claim waits while every slot is in use (published and not Done);
++//   * Next waits while nothing is published, and answers null once Close was called and what was published has been done;
++//   * Drain (producer) waits until everything published has been Done: after it the consumer is idle and what it wrote is visible to the producer;
++//   * Close (producer) ends the stream.
++// The waits spin for a few microseconds (`spin` pauses: the other side is usually about to hand over) and then park on a condition variable, which the
++// other side notifies only when a thread is parked: a hand-over with nobody waiting is two atomic accesses. What a wait cost is counted (TakeStats).
++// (S7-07, 0130) `batch`: a consumer that is PARKED is woken by Publish only once `batch` entries are pending (the consumer is faster than the producer, so it
++// parks after nearly every entry, and a wake is a system call on the thread the queue is there to relieve). Drain, Close and a Claim that finds no room wake
++// it whatever `batch` is, so a batch above the capacity cannot deadlock. The wake takes the mutex only to order itself after the consumer's wait, and
++// notifies outside it. A consumer that is running or spinning takes entries as they come: the batch only governs the sleeping one.
++#pragma once
++
++#include <atomic>
++#include <chrono>
++#include <condition_variable>
++#include <cstddef>
++#include <mutex>
++#include <vector>
++
++#include "mh4n/types.h"
++
++#if defined(__x86_64__) || defined(_M_X64) || defined(__i386__)
++#include <immintrin.h>
++#endif
++
++namespace mh4n {
++
++namespace spsc_detail {
++inline void CpuRelax() {
++#if defined(__x86_64__) || defined(_M_X64) || defined(__i386__)
++    _mm_pause();
++#elif defined(__aarch64__)
++    asm volatile("yield" ::: "memory");
++#else
++    std::atomic_signal_fence(std::memory_order_seq_cst);
++#endif
++}
++inline u64 NowNs() {
++    return static_cast<u64>(std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now().time_since_epoch()).count());
++}
++}  // namespace spsc_detail
++
++template <typename T>
++class SpscQueue {
++public:
++    struct Stats {
++        u64 published = 0;                                  // entries published since the last TakeStats
++        u64 producer_waits = 0, producer_wait_ns = 0;       // Claims that found no room (the wait for it)
++        u64 consumer_waits = 0, consumer_wait_ns = 0;       // Nexts that found nothing published (the wait for it)
++        u64 peak_depth = 0;                                 // the most entries published and not done at once
++        u64 wakes = 0;                                      // times the producer woke a parked consumer
++    };
++
++    // `capacity` slots (at least 1); `spin`: pauses before a wait parks (0: park at once)
++    explicit SpscQueue(std::size_t capacity, u32 spin = 200, u32 batch = 1)
++        : slots_(capacity == 0 ? 1 : capacity), spin_(spin), batch_(batch == 0 ? 1 : batch) {}
++    bool ConsumerParked() const { return consumer_parked_.load(std::memory_order_acquire); }
++    SpscQueue(const SpscQueue&) = delete;
++    SpscQueue& operator=(const SpscQueue&) = delete;
++
++    std::size_t capacity() const { return slots_.size(); }
++
++    // ---- the producer ----
++
++    // The slot to fill (the next one in order); waits while every slot is in use. Publish follows, before the next Claim.
++    T& Claim() {
++        const u64 t = tail_.load(std::memory_order_relaxed);
++        if (t - head_.load(std::memory_order_acquire) >= slots_.size()) {
++            WaitRoom(t);
++        }
++        return slots_[t % slots_.size()];
++    }
++    // The claimed slot is complete: the consumer may take it.
++    void Publish() {
++        const u64 t = tail_.load(std::memory_order_relaxed);
++        tail_.store(t + 1, std::memory_order_release);
++        const u64 depth = t + 1 - head_.load(std::memory_order_relaxed);
++        if (depth > peak_.load(std::memory_order_relaxed)) {
++            peak_.store(depth, std::memory_order_relaxed);
++        }
++        published_.fetch_add(1, std::memory_order_relaxed);
++        std::atomic_thread_fence(std::memory_order_seq_cst);
++        if (consumer_parked_.load(std::memory_order_relaxed) && depth >= batch_) {
++            WakeConsumer();
++        }
++    }
++    // Waits until everything published has been done (returns at once when nothing is).
++    void Drain() {
++        const u64 t = tail_.load(std::memory_order_relaxed);
++        if (head_.load(std::memory_order_acquire) == t) {
++            return;
++        }
++        WakeIfParked();  // (what is pending is below the batch, and a parked consumer would not come)
++        for (u32 i = 0; i < spin_; ++i) {
++            if (head_.load(std::memory_order_acquire) == t) return;
++            spsc_detail::CpuRelax();
++        }
++        std::unique_lock lock(mutex_);
++        producer_parked_.store(true, std::memory_order_seq_cst);
++        std::atomic_thread_fence(std::memory_order_seq_cst);
++        cv_.wait(lock, [&] { return head_.load(std::memory_order_acquire) == t; });
++        producer_parked_.store(false, std::memory_order_relaxed);
++    }
++    // No more entries: the consumer finishes what is published and then gets null from Next.
++    void Close() {
++        {
++            std::lock_guard lock(mutex_);
++            closed_.store(true, std::memory_order_seq_cst);
++        }
++        cv_.notify_all();
++    }
++
++    // ---- the consumer ----
++
++    // The oldest entry published and not done, waiting for one; null when the queue is closed and has none.
++    T* Next() {
++        const u64 h = head_.load(std::memory_order_relaxed);
++        if (tail_.load(std::memory_order_acquire) == h) {
++            if (!WaitWork(h)) {
++                return nullptr;
++            }
++        }
++        return &slots_[h % slots_.size()];
++    }
++    // The entry Next gave is finished: its slot goes back to the producer.
++    void Done() {
++        const u64 h = head_.load(std::memory_order_relaxed);
++        head_.store(h + 1, std::memory_order_release);
++        std::atomic_thread_fence(std::memory_order_seq_cst);
++        if (producer_parked_.load(std::memory_order_relaxed)) {
++            { std::lock_guard lock(mutex_); }  // (after the producer's wait began: it cannot miss this)
++            cv_.notify_all();
++        }
++    }
++
++    // ---- both ----
++
++    std::size_t Depth() const { return static_cast<std::size_t>(tail_.load(std::memory_order_acquire) - head_.load(std::memory_order_acquire)); }
++    bool Idle() const { return Depth() == 0; }
++
++    // What has been counted since the last call (any thread), and a new window.
++    Stats TakeStats() {
++        Stats s;
++        s.published = published_.exchange(0, std::memory_order_relaxed);
++        s.producer_waits = producer_waits_.exchange(0, std::memory_order_relaxed);
++        s.producer_wait_ns = producer_wait_ns_.exchange(0, std::memory_order_relaxed);
++        s.consumer_waits = consumer_waits_.exchange(0, std::memory_order_relaxed);
++        s.consumer_wait_ns = consumer_wait_ns_.exchange(0, std::memory_order_relaxed);
++        s.peak_depth = peak_.exchange(0, std::memory_order_relaxed);
++        s.wakes = wakes_.exchange(0, std::memory_order_relaxed);
++        return s;
++    }
++
++private:
++    // The sleeping consumer is woken: the mutex is taken and let go (the consumer either has not yet checked for work, and will see it, or is waiting, and
++    // is woken below) and the notify is made outside it, so the woken thread does not run into the lock
++    void WakeConsumer() {
++        wakes_.fetch_add(1, std::memory_order_relaxed);
++        { std::lock_guard lock(mutex_); }
++        cv_.notify_all();
++    }
++    void WakeIfParked() {
++        std::atomic_thread_fence(std::memory_order_seq_cst);
++        if (consumer_parked_.load(std::memory_order_relaxed)) {
++            WakeConsumer();
++        }
++    }
++    // (the producer) no room for the slot at `t`: until the consumer has done one
++    void WaitRoom(u64 t) {
++        const u64 begin = spsc_detail::NowNs();
++        WakeIfParked();  // (a full queue with the consumer asleep below the batch)
++        bool got = false;
++        for (u32 i = 0; i < spin_ && !got; ++i) {
++            got = t - head_.load(std::memory_order_acquire) < slots_.size();
++            if (!got) spsc_detail::CpuRelax();
++        }
++        if (!got) {
++            std::unique_lock lock(mutex_);
++            producer_parked_.store(true, std::memory_order_seq_cst);
++            std::atomic_thread_fence(std::memory_order_seq_cst);
++            cv_.wait(lock, [&] { return t - head_.load(std::memory_order_acquire) < slots_.size(); });
++            producer_parked_.store(false, std::memory_order_relaxed);
++        }
++        producer_waits_.fetch_add(1, std::memory_order_relaxed);
++        producer_wait_ns_.fetch_add(spsc_detail::NowNs() - begin, std::memory_order_relaxed);
++    }
++    // (the consumer) nothing published at `h`: until something is, or the queue is closed (false then, and nothing more will be)
++    bool WaitWork(u64 h) {
++        const u64 begin = spsc_detail::NowNs();
++        bool got = false;
++        for (u32 i = 0; i < spin_ && !got; ++i) {
++            got = tail_.load(std::memory_order_acquire) != h;
++            if (!got) spsc_detail::CpuRelax();
++        }
++        if (!got) {
++            std::unique_lock lock(mutex_);
++            consumer_parked_.store(true, std::memory_order_seq_cst);
++            std::atomic_thread_fence(std::memory_order_seq_cst);
++            cv_.wait(lock, [&] { return tail_.load(std::memory_order_acquire) != h || closed_.load(std::memory_order_acquire); });
++            consumer_parked_.store(false, std::memory_order_relaxed);
++            got = tail_.load(std::memory_order_acquire) != h;
++        }
++        consumer_waits_.fetch_add(1, std::memory_order_relaxed);
++        consumer_wait_ns_.fetch_add(spsc_detail::NowNs() - begin, std::memory_order_relaxed);
++        return got;
++    }
++
++    std::vector<T> slots_;
++    const u32 spin_;
++    const u32 batch_;
++    std::atomic<u64> wakes_{0};
++    alignas(64) std::atomic<u64> tail_{0};  // entries published (the producer writes it)
++    alignas(64) std::atomic<u64> head_{0};  // entries done (the consumer writes it)
++    alignas(64) std::mutex mutex_;
++    std::condition_variable cv_;
++    std::atomic<bool> consumer_parked_{false}, producer_parked_{false}, closed_{false};
++    std::atomic<u64> published_{0}, peak_{0};
++    std::atomic<u64> producer_waits_{0}, producer_wait_ns_{0}, consumer_waits_{0}, consumer_wait_ns_{0};
++};
++
++}  // namespace mh4n
+diff --git a/native/include/mh4n/record_worker.h b/native/include/mh4n/record_worker.h
+new file mode 100644
+index 0000000..6f7ca1a
+--- /dev/null
++++ b/native/include/mh4n/record_worker.h
+@@ -0,0 +1,102 @@
++// (MH4 Genesis S7-07, 0126) The recording thread (ADR-008): a thread, "mh4n-record", that runs the entries a producer publishes, in order, one at a time.
++// Header only; the entry's type and what running it does are the owner's (native_gpu.cpp records draws). Tested in tests/record_queue_test.cpp.
++//
++//   * The thread names itself with SetHostThreadName (so on Horizon it is one of the host threads that stay off core 2, and the core probe lists it), takes
++//     the CPU-time role of host_thread_cpu::Role::Record (the console's status line and the breakdown's record line read it) and has the default priority,
++//     the renderer thread's: nothing here sets one.
++//   * `on_start` runs on the thread before the first entry (the owner makes the thread act for the renderer's: Backend ActingScope), and `on_end` is its
++//     last act (what its thread-local state needs undone).
++//   * Stop (the producer's thread, or the destructor) lets the thread finish what was published and joins it: no thread is left behind, which is what the
++//     entry's reaper (thread_shutdown.h) needs at exit. Stop is idempotent.
++//   * `measure`: the time each entry takes is counted (two clock reads an entry): off, nothing is read.
++#pragma once
++
++#include <functional>
++#include <thread>
++#include <utility>
++
++#include "mh4n/host_thread_cpu.h"
++#include "mh4n/host_thread_name.h"
++#include "mh4n/spsc_queue.h"
++
++namespace mh4n {
++
++template <typename Entry>
++class RecordWorker {
++public:
++    struct Stats : SpscQueue<Entry>::Stats {
++        u64 entries = 0;  // entries run since the last TakeStats
++        u64 busy_ns = 0;  // the time they took (measure only)
++    };
++
++    RecordWorker(std::size_t capacity, std::function<void(Entry&)> run, std::function<void()> on_start = {}, std::function<void()> on_end = {},
++                 bool measure = true, u32 spin = 200, u32 batch = 1)
++        : queue_(capacity, spin, batch), run_(std::move(run)), on_start_(std::move(on_start)), on_end_(std::move(on_end)), measure_(measure) {
++        thread_ = std::thread([this] { Main(); });
++        running_ = true;
++    }
++    ~RecordWorker() { Stop(); }
++    RecordWorker(const RecordWorker&) = delete;
++    RecordWorker& operator=(const RecordWorker&) = delete;
++
++    // The producer's calls (one thread)
++    Entry& Claim() { return queue_.Claim(); }
++    void Publish() { queue_.Publish(); }
++    void Drain() { queue_.Drain(); }
++    bool Idle() const { return queue_.Idle(); }
++    std::size_t Depth() const { return queue_.Depth(); }
++
++    // Everything published is run, the thread ends and is joined.
++    void Stop() {
++        if (!running_) {
++            return;
++        }
++        queue_.Close();
++        if (thread_.joinable()) {
++            thread_.join();
++        }
++        running_ = false;
++    }
++    bool running() const { return running_; }
++
++    Stats TakeStats() {
++        Stats s;
++        static_cast<typename SpscQueue<Entry>::Stats&>(s) = queue_.TakeStats();
++        s.entries = entries_.exchange(0, std::memory_order_relaxed);
++        s.busy_ns = busy_ns_.exchange(0, std::memory_order_relaxed);
++        return s;
++    }
++
++private:
++    void Main() {
++        SetHostThreadName("mh4n-record");
++        const host_thread_cpu::Registration cpu_time(host_thread_cpu::Role::Record);
++        if (on_start_) {
++            on_start_();
++        }
++        while (Entry* entry = queue_.Next()) {
++            if (measure_) {
++                const u64 begin = spsc_detail::NowNs();
++                run_(*entry);
++                busy_ns_.fetch_add(spsc_detail::NowNs() - begin, std::memory_order_relaxed);
++            } else {
++                run_(*entry);
++            }
++            entries_.fetch_add(1, std::memory_order_relaxed);
++            queue_.Done();
++        }
++        if (on_end_) {
++            on_end_();
++        }
++    }
++
++    SpscQueue<Entry> queue_;
++    std::function<void(Entry&)> run_;
++    std::function<void()> on_start_, on_end_;
++    const bool measure_;
++    std::atomic<u64> entries_{0}, busy_ns_{0};
++    std::thread thread_;
++    bool running_ = false;
++};
++
++}  // namespace mh4n
+diff --git a/native/include/mh4n/record_probe.h b/native/include/mh4n/record_probe.h
+new file mode 100644
+index 0000000..c27d944
+--- /dev/null
++++ b/native/include/mh4n/record_probe.h
+@@ -0,0 +1,200 @@
++// (MH4 Genesis S7-07, 0126) The recording thread's line of the breakdown (MH4N_CPU_BREAKDOWN=<vblanks>, with MH4N_RECORD_THREAD on), one per window like the
++// others: what the thread did, what each side waited for, how deep the queue got and why the renderer's thread had to wait for the queue to empty (ADR-008,
++// point 5). Pure: the numbers come from a source the renderer registers (display_mem.cpp asks it at the end of a window), so the format is tested
++// with synthetic counts (tests/record_queue_test.cpp). Nothing is read or counted when the recording thread is off.
++#pragma once
++
++#include <algorithm>
++#include <array>
++#include <cstdlib>
++#include <cstring>
++#include <functional>
++#include <mutex>
++#include <optional>
++#include <string>
++
++#include <fmt/format.h>
++
++#include "mh4n/types.h"
++
++namespace mh4n::record_probe {
++
++// Why the renderer's thread waited for the queue to empty (a drain), by the place that asked.
++enum class Cause : u32 {
++    Submit,    // the recording is submitted (FlushRecording): the frame's last draws must be recorded first
++    Recorder,  // a use of the recorder that is not a draw (a clear, a copy, a blit, a pass of the screens, an upload, a barrier)
++    Hook,      // a use the backend makes of the open recorder for the renderer's thread (a binding set's image, a readback's check): rhi's quiesce hook
++    Live,      // a live change of the scale, the edge smoothing or FSR
++    Frame,     // the frame's counters are read
++    Other,     // anything else (the thread stops)
++    Count
++};
++inline constexpr size_t kCauses = static_cast<size_t>(Cause::Count);
++inline const char* CauseName(Cause cause) {
++    switch (cause) {
++    case Cause::Submit: return "submit";
++    case Cause::Recorder: return "recorder";
++    case Cause::Hook: return "hook";
++    case Cause::Live: return "live";
++    case Cause::Frame: return "frame";
++    case Cause::Other: return "other";
++    default: return "?";
++    }
++}
++
++// One window's counts (sums over its VBlanks)
++struct Window {
++    u64 entries = 0, draws = 0, dynamics = 0;  // run by the thread: all, the draws among them, the dynamic-state changes among them
++    u64 busy_ns = 0;                            // the time the entries took (wall)
++    std::optional<u64> cpu_ns;                  // the thread's CPU time over the window (host_thread_cpu); none when it cannot be read
++    u64 producer_waits = 0, producer_wait_ns = 0;  // the renderer's thread found the queue full
++    u64 consumer_waits = 0, consumer_wait_ns = 0;  // the recording thread found it empty
++    u64 peak_depth = 0;                            // the most draws queued and not yet recorded at once
++    std::array<u64, kCauses> drains{};             // the renderer's thread waited for the queue to empty, by cause
++    std::array<u64, kCauses> drain_blocked{};      // ... and how many of those had to wait (the queue was not already empty)
++    std::array<u64, kCauses> drain_wait_ns{};      // ... the time they waited
++    u64 mirror_mismatches = 0;                     // the composer's open pass, as the renderer's thread predicted it, differed from the recorded one
++    u64 errors = 0;                                // draws the recording thread could not record
++    u64 wakes = 0;                                 // times the renderer's thread woke the parked recording thread
++    u64 batch = 0;                                 // the draws pending before it does (MH4N_RECORD_BATCH)
++};
++
++// MH4N_RECORD_BATCH: how many draws are pending before a parked recording thread is woken. A positive decimal number, clamped to `capacity`; unset, empty or
++// anything else: `fallback`.
++inline u32 ParseBatch(const char* text, u32 capacity, u32 fallback) {
++    if (text == nullptr || *text == '\0') {
++        return fallback;
++    }
++    char* end = nullptr;
++    const long long value = std::strtoll(text, &end, 10);
++    if (end == text || *end != '\0' || value <= 0) {
++        return fallback;
++    }
++    return static_cast<u32>(std::min<long long>(value, capacity));
++}
++
++// MH4N_RECORD_THREAD: "1" (on always), "<first>-<last>" (decimal game frames, first <= last: on while the game's frame is in the window, both ends included) or
++// "alt:<frames>" (a positive decimal number: off for the first <frames> game frames, then on for <frames>, off for <frames>, ... so that one run holds many A/B
++// pairs of one scene). Unset, "" or "0": off. Anything else: off and `malformed` (the renderer says so once).
++struct Mode {
++    bool on = false, windowed = false, alternating = false, malformed = false;
++    u32 first = 0, last = 0, period = 0;
++};
++inline bool ParseDecimal(const char* text, u32& out) {
++    if (text == nullptr || *text < '0' || *text > '9') {
++        return false;
++    }
++    char* end = nullptr;
++    const long long value = std::strtoll(text, &end, 10);
++    if (end == text || value < 0 || value > 0xFFFFFFFFll) {
++        return false;
++    }
++    out = static_cast<u32>(value);
++    return true;
++}
++inline Mode ParseMode(const char* v) {
++    Mode m;
++    if (v == nullptr || v[0] == '\0' || (v[0] == '0' && v[1] == '\0')) {
++        return m;
++    }
++    const auto bad = [&m] {
++        m = Mode{};
++        m.malformed = true;
++        return m;
++    };
++    if (v[0] == '1' && v[1] == '\0') {
++        m.on = true;
++        return m;
++    }
++    if (std::strncmp(v, "alt:", 4) == 0) {
++        const char* number = v + 4;
++        char* end = nullptr;
++        u32 period = 0;
++        if (!ParseDecimal(number, period)) return bad();
++        end = nullptr;
++        (void)std::strtoll(number, &end, 10);
++        if (*end != '\0' || period == 0) return bad();
++        m.on = m.alternating = true;
++        m.period = period;
++        return m;
++    }
++    const char* dash = std::strchr(v, '-');
++    if (dash == nullptr || dash == v) return bad();
++    const std::string first_text(v, dash);
++    u32 first = 0, last = 0;
++    if (!ParseDecimal(first_text.c_str(), first) || first_text.find_first_not_of("0123456789") != std::string::npos) return bad();
++    const std::string last_text(dash + 1);
++    if (!ParseDecimal(last_text.c_str(), last) || last_text.find_first_not_of("0123456789") != std::string::npos || first > last) return bad();
++    m.on = m.windowed = true;
++    m.first = first;
++    m.last = last;
++    return m;
++}
++// Whether the draws go to the recording thread at this game frame
++inline bool Active(const Mode& m, u32 game_frame) {
++    if (!m.on) return false;
++    if (m.alternating) return (game_frame / m.period) % 2 == 1;
++    if (m.windowed) return game_frame >= m.first && game_frame <= m.last;
++    return true;
++}
++
++inline std::string Ms(u64 ns) {
++    return fmt::format("{:.2f}", static_cast<double>(ns) / 1e6);
++}
++
++// "breakdown record: ..." (totals over the window, and per game frame where that is a division by frames)
++inline std::string FormatLine(const Window& w, u32 vblanks, u64 game_frames) {
++    const auto per_frame = [&](u64 ns) { return game_frames != 0 ? Ms(ns / game_frames) : std::string("n/a"); };
++    std::string line = fmt::format("breakdown record: vblanks={} game_frames={} entries={} draws={} dynamics={}", vblanks, game_frames, w.entries, w.draws, w.dynamics);
++    line += fmt::format(" record_cpu_ms={} record_cpu_ms_per_frame={}", w.cpu_ns ? Ms(*w.cpu_ns) : std::string("n/a"),
++                        w.cpu_ns ? per_frame(*w.cpu_ns) : std::string("n/a"));
++    line += fmt::format(" busy_ms={} busy_ms_per_frame={}", Ms(w.busy_ns), per_frame(w.busy_ns));
++    line += fmt::format(" producer_wait_ms={} (n={}) consumer_wait_ms={} (n={}) peak_depth={}", Ms(w.producer_wait_ns), w.producer_waits, Ms(w.consumer_wait_ns),
++                        w.consumer_waits, w.peak_depth);
++    u64 drains = 0, blocked = 0, waited = 0;
++    for (size_t i = 0; i < kCauses; ++i) {
++        drains += w.drains[i];
++        blocked += w.drain_blocked[i];
++        waited += w.drain_wait_ns[i];
++    }
++    line += fmt::format(" drains={} drains_per_frame={} blocked={} drain_wait_ms={}", drains,
++                        game_frames != 0 ? fmt::format("{:.2f}", static_cast<double>(drains) / static_cast<double>(game_frames)) : std::string("n/a"), blocked, Ms(waited));
++    for (size_t i = 0; i < kCauses; ++i) {
++        line += fmt::format(" {}[n={} wait_ms={}]", CauseName(static_cast<Cause>(i)), w.drains[i], Ms(w.drain_wait_ns[i]));
++    }
++    line += fmt::format(" wakes={} wakes_per_frame={} batch={}", w.wakes,
++                        game_frames != 0 ? fmt::format("{:.2f}", static_cast<double>(w.wakes) / static_cast<double>(game_frames)) : std::string("n/a"), w.batch);
++    line += fmt::format(" mirror_mismatches={} errors={}", w.mirror_mismatches, w.errors);
++    return line;
++}
++
++// The registry the renderer's thread fills (the source: a function that reads and resets the counts) and display_mem.cpp asks at the end of a window.
++class Probe {
++public:
++    static Probe& Get() {
++        static Probe probe;
++        return probe;
++    }
++    void SetSource(std::function<Window()> source) {
++        std::lock_guard lock(mutex_);
++        source_ = std::move(source);
++    }
++    void ClearSource() {
++        std::lock_guard lock(mutex_);
++        source_ = nullptr;
++    }
++    // The window since the last call; none when no recording thread registered a source.
++    std::optional<Window> Take() {
++        std::lock_guard lock(mutex_);
++        if (!source_) {
++            return std::nullopt;
++        }
++        return source_();
++    }
++
++private:
++    std::mutex mutex_;
++    std::function<Window()> source_;
++};
++
++}  // namespace mh4n::record_probe
+diff --git a/native/include/mh4n/host_thread_cpu.h b/native/include/mh4n/host_thread_cpu.h
+index eeb0df6..b24fc3a 100644
+--- a/native/include/mh4n/host_thread_cpu.h
++++ b/native/include/mh4n/host_thread_cpu.h
+@@ -17,7 +17,8 @@
+ 
+ namespace mh4n::host_thread_cpu {
+ 
+-enum class Role : u32 { Scheduler, Render };
++// (S7-07, 0126) Record: the recording thread (record_worker.h)
++enum class Role : u32 { Scheduler, Render, Record };
+ 
+ class Registration {
+ public:
+diff --git a/native/src/common/host_thread_cpu.cpp b/native/src/common/host_thread_cpu.cpp
+index 820f0da..7c28094 100644
+--- a/native/src/common/host_thread_cpu.cpp
++++ b/native/src/common/host_thread_cpu.cpp
+@@ -55,7 +55,7 @@ struct Slot {
+     ThreadHandle handle{};
+ };
+ std::mutex g_mutex;  // Read holds it while it uses a handle; a Registration takes it to begin and to end
+-Slot g_slots[2];
++Slot g_slots[3];
+ u64 g_last_id = 0;
+ 
+ }  // namespace
+diff --git a/native/tests/record_queue_test.cpp b/native/tests/record_queue_test.cpp
+new file mode 100644
+index 0000000..be582ff
+--- /dev/null
++++ b/native/tests/record_queue_test.cpp
+@@ -0,0 +1,586 @@
++// mh4n/spsc_queue.h, mh4n/record_worker.h and mh4n/record_probe.h: the recording thread's queue, its thread and its line (MH4 Genesis S7-07, 0126, ADR-008).
++// Synthetic entries only (numbers): nothing from the game.
++#include <doctest/doctest.h>
++
++#include <atomic>
++#include <chrono>
++#include <cstring>
++#include <mutex>
++#include <string>
++#include <thread>
++#include <vector>
++
++#include "mh4n/host_thread_name.h"
++#include "mh4n/record_probe.h"
++#include "mh4n/record_worker.h"
++#include "mh4n/spsc_queue.h"
++
++using namespace mh4n;
++using namespace std::chrono_literals;
++
++namespace {
++
++struct Item {
++    u64 value = 0;
++    u64 pad[7] = {};
++};
++
++// Waits (up to 5 s) for `done` to be true
++template <typename F>
++bool Eventually(F&& done) {
++    const auto end = std::chrono::steady_clock::now() + 5s;
++    while (std::chrono::steady_clock::now() < end) {
++        if (done()) return true;
++        std::this_thread::sleep_for(1ms);
++    }
++    return done();
++}
++
++}  // namespace
++
++// ---- the queue --------------------------------------------------------------------------------------------------------------------
++
++TEST_CASE("spsc_queue: the entries come out in the order they went in, over many laps of a small ring") {
++    SpscQueue<Item> q(4);
++    constexpr u64 kCount = 20000;
++    std::vector<u64> seen;
++    seen.reserve(kCount);
++    std::thread consumer([&] {
++        while (Item* item = q.Next()) {
++            seen.push_back(item->value);
++            q.Done();
++        }
++    });
++    for (u64 i = 0; i < kCount; ++i) {
++        Item& slot = q.Claim();
++        slot.value = i * 3 + 1;
++        q.Publish();
++    }
++    q.Drain();
++    q.Close();
++    consumer.join();
++    REQUIRE(seen.size() == kCount);
++    bool in_order = true;
++    for (u64 i = 0; i < kCount; ++i) in_order = in_order && seen[i] == i * 3 + 1;
++    CHECK(in_order);
++    CHECK(q.Idle());
++    CHECK(q.TakeStats().published == kCount);
++}
++
++TEST_CASE("spsc_queue: a full queue holds the producer until the consumer finishes an entry, and the wait is counted") {
++    SpscQueue<Item> q(2, 0);
++    for (u64 i = 0; i < 2; ++i) {
++        q.Claim().value = i;
++        q.Publish();
++    }
++    CHECK(q.Depth() == 2);
++    std::atomic<bool> third_in{false};
++    std::thread producer([&] {
++        q.Claim().value = 2;  // no room: waits here
++        q.Publish();
++        third_in.store(true);
++    });
++    std::this_thread::sleep_for(60ms);
++    CHECK_FALSE(third_in.load());
++    Item* first = q.Next();
++    REQUIRE(first != nullptr);
++    CHECK(first->value == 0);
++    CHECK_FALSE(third_in.load());  // (taken is not finished: the slot is still in use)
++    q.Done();
++    CHECK(Eventually([&] { return third_in.load(); }));
++    producer.join();
++    const SpscQueue<Item>::Stats stats = q.TakeStats();
++    CHECK(stats.producer_waits >= 1);
++    CHECK(stats.producer_wait_ns >= 30'000'000);
++    CHECK(stats.peak_depth == 2);
++    for (u64 want = 1; want <= 2; ++want) {
++        Item* item = q.Next();
++        REQUIRE(item != nullptr);
++        CHECK(item->value == want);
++        q.Done();
++    }
++}
++
++TEST_CASE("spsc_queue: an empty queue holds the consumer until an entry is published, and the wait is counted") {
++    SpscQueue<Item> q(4, 0);
++    std::atomic<u64> got{0};
++    std::thread consumer([&] {
++        Item* item = q.Next();
++        if (item != nullptr) {
++            got.store(item->value);
++            q.Done();
++        }
++    });
++    std::this_thread::sleep_for(60ms);
++    CHECK(got.load() == 0);
++    q.Claim().value = 77;
++    q.Publish();
++    CHECK(Eventually([&] { return got.load() == 77; }));
++    consumer.join();
++    const SpscQueue<Item>::Stats stats = q.TakeStats();
++    CHECK(stats.consumer_waits >= 1);
++    CHECK(stats.consumer_wait_ns >= 30'000'000);
++}
++
++TEST_CASE("spsc_queue: Drain returns at once when nothing is queued, and only after the consumer has finished what is") {
++    SpscQueue<Item> q(8, 0);
++    q.Drain();  // (nothing: returns)
++    std::atomic<u64> finished{0};
++    std::thread consumer([&] {
++        while (q.Next() != nullptr) {
++            std::this_thread::sleep_for(10ms);  // (a slow draw)
++            finished.fetch_add(1);
++            q.Done();
++        }
++    });
++    for (u64 i = 0; i < 5; ++i) {
++        q.Claim().value = i;
++        q.Publish();
++    }
++    q.Drain();
++    CHECK(finished.load() == 5);  // every entry has run, not only been taken
++    CHECK(q.Idle());
++    CHECK(q.Depth() == 0);
++    q.Close();
++    consumer.join();
++}
++
++TEST_CASE("spsc_queue: Close lets the consumer finish what is queued, then Next answers null") {
++    SpscQueue<Item> q(4, 0);
++    for (u64 i = 0; i < 3; ++i) {
++        q.Claim().value = 10 + i;
++        q.Publish();
++    }
++    q.Close();
++    for (u64 i = 0; i < 3; ++i) {
++        Item* item = q.Next();
++        REQUIRE(item != nullptr);
++        CHECK(item->value == 10 + i);
++        q.Done();
++    }
++    CHECK(q.Next() == nullptr);
++    CHECK(q.Next() == nullptr);
++}
++
++TEST_CASE("spsc_queue: Close wakes a consumer that is waiting on an empty queue") {
++    SpscQueue<Item> q(4, 0);
++    std::atomic<bool> returned_null{false};
++    std::thread consumer([&] { returned_null.store(q.Next() == nullptr); });
++    std::this_thread::sleep_for(40ms);
++    q.Close();
++    consumer.join();
++    CHECK(returned_null.load());
++}
++
++TEST_CASE("spsc_queue: a slot is claimed and published once: the entries never overlap, and the peak depth is never above the capacity") {
++    SpscQueue<Item> q(3);
++    constexpr u64 kCount = 5000;
++    std::atomic<u64> sum{0};
++    std::thread consumer([&] {
++        while (Item* item = q.Next()) {
++            sum.fetch_add(item->value);
++            q.Done();
++        }
++    });
++    u64 expect = 0;
++    for (u64 i = 1; i <= kCount; ++i) {
++        Item& slot = q.Claim();
++        slot.value = i;
++        expect += i;
++        q.Publish();
++        if (i % 97 == 0) q.Drain();
++    }
++    q.Drain();
++    CHECK(sum.load() == expect);
++    q.Close();
++    consumer.join();
++    const SpscQueue<Item>::Stats stats = q.TakeStats();
++    CHECK(stats.peak_depth <= 3);
++    CHECK(stats.peak_depth >= 1);
++    CHECK(q.TakeStats().published == 0);  // (a window starts again)
++}
++
++// ---- the wakes of a parked consumer, batched (S7-07, 0130) ------------------------------------------------------------------------------
++
++namespace {
++// Starts a consumer on `q` that counts the entries it has finished and waits (up to 5 s) until it is parked on the empty queue
++struct ParkedConsumer {
++    SpscQueue<Item>& q;
++    std::atomic<u64> done{0};
++    std::thread thread;
++    explicit ParkedConsumer(SpscQueue<Item>& queue) : q(queue) {
++        thread = std::thread([this] {
++            while (q.Next() != nullptr) {
++                done.fetch_add(1);
++                q.Done();
++            }
++        });
++        Park();
++    }
++    void Park() { Eventually([&] { return q.ConsumerParked(); }); }
++    ~ParkedConsumer() {
++        q.Close();
++        thread.join();
++    }
++};
++void Put(SpscQueue<Item>& q, u64 n) {
++    for (u64 i = 0; i < n; ++i) {
++        q.Claim().value = i;
++        q.Publish();
++    }
++}
++}  // namespace
++
++TEST_CASE("spsc_queue: fewer than `batch` entries published to a parked consumer wake nobody, the batch-th wakes it once") {
++    SpscQueue<Item> q(16, 0, 4);
++    ParkedConsumer consumer(q);
++    REQUIRE(q.ConsumerParked());
++    q.TakeStats();
++    Put(q, 3);
++    std::this_thread::sleep_for(60ms);
++    CHECK(consumer.done.load() == 0);  // (it sleeps: three are below the batch)
++    CHECK(q.TakeStats().wakes == 0);
++    Put(q, 1);
++    CHECK(Eventually([&] { return consumer.done.load() == 4; }));
++    CHECK(q.TakeStats().wakes == 1);
++}
++
++TEST_CASE("spsc_queue: with a batch of 1 every publish to a parked consumer wakes it, as before") {
++    SpscQueue<Item> q(16, 0, 1);
++    ParkedConsumer consumer(q);
++    q.TakeStats();
++    Put(q, 1);
++    CHECK(Eventually([&] { return consumer.done.load() == 1; }));
++    CHECK(q.TakeStats().wakes >= 1);
++}
++
++TEST_CASE("spsc_queue: Drain wakes a consumer parked below the batch, and so does Close") {
++    {
++        SpscQueue<Item> q(16, 0, 8);
++        ParkedConsumer consumer(q);
++        Put(q, 3);
++        std::this_thread::sleep_for(40ms);
++        CHECK(consumer.done.load() == 0);
++        q.Drain();  // (must not wait for a wake that never comes)
++        CHECK(consumer.done.load() == 3);
++        CHECK(q.Idle());
++    }
++    {
++        SpscQueue<Item> q(16, 0, 8);
++        std::atomic<u64> done{0};
++        std::thread consumer([&] {
++            while (q.Next() != nullptr) {
++                done.fetch_add(1);
++                q.Done();
++            }
++        });
++        Eventually([&] { return q.ConsumerParked(); });
++        Put(q, 2);
++        q.Close();  // the consumer is told to finish what is published
++        consumer.join();
++        CHECK(done.load() == 2);
++    }
++}
++
++TEST_CASE("spsc_queue: a batch larger than the capacity cannot deadlock a full queue") {
++    SpscQueue<Item> q(4, 0, 1000);
++    ParkedConsumer consumer(q);
++    Put(q, 40);  // (the producer fills the queue with the consumer parked: the room must wake it)
++    q.Drain();
++    CHECK(consumer.done.load() == 40);
++}
++
++TEST_CASE("spsc_queue: random batches, bursts and drains deliver every entry once, in order") {
++    for (u32 batch : {1u, 3u, 8u, 100u}) {
++        SpscQueue<Item> q(8, 20, batch);
++        std::vector<u64> seen;
++        std::thread consumer([&] {
++            while (Item* item = q.Next()) {
++                seen.push_back(item->value);
++                q.Done();
++            }
++        });
++        u64 next = 0, rng = 12345 + batch;
++        for (int round = 0; round < 400; ++round) {
++            rng = rng * 6364136223846793005ull + 1442695040888963407ull;
++            const u64 burst = (rng >> 33) % 13;
++            for (u64 i = 0; i < burst; ++i) {
++                q.Claim().value = next++;
++                q.Publish();
++            }
++            if (((rng >> 20) & 3) == 0) {
++                q.Drain();
++                CHECK(seen.size() == next);
++            }
++            if (((rng >> 24) & 7) == 0) std::this_thread::sleep_for(1ms);  // (lets the consumer park)
++        }
++        q.Drain();
++        q.Close();
++        consumer.join();
++        REQUIRE(seen.size() == next);
++        bool in_order = true;
++        for (u64 i = 0; i < seen.size(); ++i) in_order = in_order && seen[i] == i;
++        CHECK(in_order);
++    }
++}
++
++TEST_CASE("record_worker: the batch reaches the queue, and the worker's Drain still finishes what is below it") {
++    std::atomic<u64> ran{0};
++    RecordWorker<Item> worker(16, [&](Item&) { ran.fetch_add(1); }, {}, {}, true, 0, 8);
++    std::this_thread::sleep_for(50ms);
++    for (u64 i = 0; i < 5; ++i) {
++        worker.Claim().value = i;
++        worker.Publish();
++    }
++    worker.Drain();
++    CHECK(ran.load() == 5);
++}
++
++TEST_CASE("record_probe: the line names the wakes and the batch") {
++    record_probe::Window w;
++    w.wakes = 321;
++    w.batch = 8;
++    const std::string line = record_probe::FormatLine(w, 60, 30);
++    CHECK(line.find("wakes=321") != std::string::npos);
++    CHECK(line.find("wakes_per_frame=10.70") != std::string::npos);
++    CHECK(line.find("batch=8") != std::string::npos);
++}
++
++TEST_CASE("record_probe: MH4N_RECORD_BATCH parses to a count clamped to the capacity, and anything else is the default") {
++    CHECK(record_probe::ParseBatch(nullptr, 128, 8) == 8);
++    CHECK(record_probe::ParseBatch("", 128, 8) == 8);
++    CHECK(record_probe::ParseBatch("16", 128, 8) == 16);
++    CHECK(record_probe::ParseBatch("1", 128, 8) == 1);
++    CHECK(record_probe::ParseBatch("1000", 128, 8) == 128);
++    CHECK(record_probe::ParseBatch("0", 128, 8) == 8);
++    CHECK(record_probe::ParseBatch("-3", 128, 8) == 8);
++    CHECK(record_probe::ParseBatch("x", 128, 8) == 8);
++    CHECK(record_probe::ParseBatch("4x", 128, 8) == 8);
++}
++
++// ---- the thread -------------------------------------------------------------------------------------------------------------------
++
++namespace {
++std::mutex g_names_mutex;
++std::vector<std::string> g_names;
++void RememberName(const char* name) {
++    std::lock_guard lock(g_names_mutex);
++    g_names.emplace_back(name);
++}
++}  // namespace
++
++TEST_CASE("record_worker: the entries run in order on a thread of its own, named mh4n-record, started by on_start first") {
++    {
++        std::lock_guard lock(g_names_mutex);
++        g_names.clear();
++    }
++    void (*old)(const char*) = g_thread_name_observer;
++    g_thread_name_observer = &RememberName;
++    std::vector<u64> ran;
++    std::thread::id run_thread, start_thread;
++    std::vector<std::string> order;
++    {
++        RecordWorker<Item> worker(
++            8,
++            [&](Item& item) {
++                run_thread = std::this_thread::get_id();
++                order.push_back("run");
++                ran.push_back(item.value);
++            },
++            [&] {
++                start_thread = std::this_thread::get_id();
++                order.push_back("start");
++            });
++        for (u64 i = 0; i < 50; ++i) {
++            worker.Claim().value = i;
++            worker.Publish();
++        }
++        worker.Drain();
++        CHECK(ran.size() == 50);
++    }
++    g_thread_name_observer = old;
++    CHECK(ran.size() == 50);
++    bool in_order = true;
++    for (u64 i = 0; i < ran.size(); ++i) in_order = in_order && ran[i] == i;
++    CHECK(in_order);
++    CHECK(run_thread != std::this_thread::get_id());
++    CHECK(start_thread == run_thread);
++    REQUIRE(order.size() == 51);
++    CHECK(order.front() == "start");
++    std::lock_guard lock(g_names_mutex);
++    REQUIRE(g_names.size() == 1);
++    CHECK(g_names[0] == "mh4n-record");
++}
++
++TEST_CASE("record_worker: Drain waits for the run of everything published, and Stop is idempotent and leaves no thread") {
++    std::atomic<u64> done{0};
++    std::atomic<bool> thread_over{false};
++    RecordWorker<Item> worker(
++        4, [&](Item&) { std::this_thread::sleep_for(5ms); done.fetch_add(1); }, [] {},
++        [&] { thread_over.store(true); });
++    for (u64 i = 0; i < 9; ++i) {
++        worker.Claim().value = i;
++        worker.Publish();
++    }
++    worker.Drain();
++    CHECK(done.load() == 9);
++    CHECK(worker.running());
++    worker.Stop();
++    CHECK_FALSE(worker.running());
++    CHECK(thread_over.load());  // (the thread's last act ran: it was joined, not left behind)
++    worker.Stop();              // (again: nothing)
++    CHECK_FALSE(worker.running());
++}
++
++TEST_CASE("record_worker: the destructor stops it after the queued entries have run") {
++    std::atomic<u64> done{0};
++    {
++        RecordWorker<Item> worker(16, [&](Item&) { std::this_thread::sleep_for(2ms); done.fetch_add(1); });
++        for (u64 i = 0; i < 10; ++i) {
++            worker.Claim().value = i;
++            worker.Publish();
++        }
++    }
++    CHECK(done.load() == 10);
++}
++
++TEST_CASE("record_worker: the busy time is the time the entries took to run, not the time it waited") {
++    RecordWorker<Item> worker(4, [&](Item&) { std::this_thread::sleep_for(20ms); });
++    std::this_thread::sleep_for(50ms);  // (waiting: not busy)
++    for (u64 i = 0; i < 3; ++i) {
++        worker.Claim().value = i;
++        worker.Publish();
++    }
++    worker.Drain();
++    const RecordWorker<Item>::Stats stats = worker.TakeStats();
++    CHECK(stats.entries == 3);
++    CHECK(stats.busy_ns >= 55'000'000);
++    CHECK(stats.busy_ns < 5'000'000'000ull);
++    CHECK(stats.consumer_wait_ns >= 30'000'000);
++}
++
++// ---- the line ---------------------------------------------------------------------------------------------------------------------
++
++TEST_CASE("record_probe: the line names what the recording thread did, per game frame, and each cause of a drain") {
++    record_probe::Window w;
++    w.entries = 6000;
++    w.draws = 5400;
++    w.dynamics = 600;
++    w.busy_ns = 600'000'000;
++    w.cpu_ns = 540'000'000;
++    w.producer_waits = 3;
++    w.producer_wait_ns = 1'500'000;
++    w.consumer_waits = 900;
++    w.consumer_wait_ns = 1'200'000'000;
++    w.peak_depth = 17;
++    w.drains[static_cast<size_t>(record_probe::Cause::Submit)] = 240;
++    w.drains[static_cast<size_t>(record_probe::Cause::Recorder)] = 30;
++    w.drain_wait_ns[static_cast<size_t>(record_probe::Cause::Submit)] = 12'000'000;
++    w.mirror_mismatches = 0;
++    w.errors = 0;
++    const std::string line = record_probe::FormatLine(w, 60, 30);
++    CHECK(line.rfind("breakdown record:", 0) == 0);
++    CHECK(line.find("vblanks=60") != std::string::npos);
++    CHECK(line.find("game_frames=30") != std::string::npos);
++    CHECK(line.find("entries=6000") != std::string::npos);
++    CHECK(line.find("draws=5400") != std::string::npos);
++    CHECK(line.find("record_cpu_ms=540.00") != std::string::npos);
++    CHECK(line.find("record_cpu_ms_per_frame=18.00") != std::string::npos);
++    CHECK(line.find("busy_ms=600.00") != std::string::npos);
++    CHECK(line.find("producer_wait_ms=1.50") != std::string::npos);
++    CHECK(line.find("consumer_wait_ms=1200.00") != std::string::npos);
++    CHECK(line.find("peak_depth=17") != std::string::npos);
++    CHECK(line.find("submit[n=240 wait_ms=12.00]") != std::string::npos);
++    CHECK(line.find("recorder[n=30 wait_ms=0.00]") != std::string::npos);
++    CHECK(line.find("mirror_mismatches=0") != std::string::npos);
++    CHECK(line.find("errors=0") != std::string::npos);
++    CHECK(line.find("drains_per_frame=9.00") != std::string::npos);
++}
++
++TEST_CASE("record_probe: no CPU reading and no game frames say n/a and divide by nothing") {
++    record_probe::Window w;
++    w.entries = 10;
++    const std::string line = record_probe::FormatLine(w, 60, 0);
++    CHECK(line.find("record_cpu_ms=n/a") != std::string::npos);
++    CHECK(line.find("record_cpu_ms_per_frame=n/a") != std::string::npos);
++    CHECK(line.find("drains_per_frame=n/a") != std::string::npos);
++}
++
++TEST_CASE("record_probe: the probe hands over what its source says once, and nothing without a source") {
++    record_probe::Probe& probe = record_probe::Probe::Get();
++    probe.ClearSource();
++    CHECK_FALSE(probe.Take().has_value());
++    int calls = 0;
++    probe.SetSource([&] {
++        ++calls;
++        record_probe::Window w;
++        w.entries = 42;
++        return w;
++    });
++    const std::optional<record_probe::Window> w = probe.Take();
++    REQUIRE(w.has_value());
++    CHECK(w->entries == 42);
++    CHECK(calls == 1);
++    probe.ClearSource();
++    CHECK_FALSE(probe.Take().has_value());
++}
++
++TEST_CASE("record_probe: the causes have names, each its own") {
++    std::vector<std::string> names;
++    for (size_t i = 0; i < record_probe::kCauses; ++i) {
++        names.emplace_back(record_probe::CauseName(static_cast<record_probe::Cause>(i)));
++        CHECK_FALSE(names.back().empty());
++    }
++    for (size_t i = 0; i < names.size(); ++i)
++        for (size_t j = i + 1; j < names.size(); ++j) CHECK(names[i] != names[j]);
++}
++
++// ---- MH4N_RECORD_THREAD: 1, a window, or alt:<frames> (S7-07, 0130) -------------------------------------------------------------------------
++
++TEST_CASE("record_probe: MH4N_RECORD_THREAD=1 is on always, and unset, empty and 0 are off") {
++    const record_probe::Mode one = record_probe::ParseMode("1");
++    CHECK(one.on);
++    CHECK_FALSE(one.windowed);
++    CHECK_FALSE(one.alternating);
++    for (const char* v : {static_cast<const char*>(nullptr), "", "0"}) {
++        const record_probe::Mode m = record_probe::ParseMode(v);
++        CHECK_FALSE(m.on);
++        CHECK_FALSE(m.malformed);
++    }
++    for (u32 frame : {0u, 1u, 7u, 100000u}) CHECK(record_probe::Active(one, frame));
++}
++
++TEST_CASE("record_probe: a window <first>-<last> is on while the game frame is in it, both ends included") {
++    const record_probe::Mode w = record_probe::ParseMode("100-200");
++    REQUIRE(w.on);
++    CHECK(w.windowed);
++    CHECK_FALSE(record_probe::Active(w, 99));
++    CHECK(record_probe::Active(w, 100));
++    CHECK(record_probe::Active(w, 150));
++    CHECK(record_probe::Active(w, 200));
++    CHECK_FALSE(record_probe::Active(w, 201));
++    CHECK(record_probe::ParseMode("200-100").malformed);
++}
++
++TEST_CASE("record_probe: alt:<frames> is off first and then on and off every <frames> game frames") {
++    const record_probe::Mode a = record_probe::ParseMode("alt:7");
++    REQUIRE(a.on);
++    CHECK(a.alternating);
++    CHECK_FALSE(a.windowed);
++    CHECK(a.period == 7);
++    for (u32 f = 0; f < 7; ++f) CHECK_FALSE(record_probe::Active(a, f));
++    for (u32 f = 7; f < 14; ++f) CHECK(record_probe::Active(a, f));
++    for (u32 f = 14; f < 21; ++f) CHECK_FALSE(record_probe::Active(a, f));
++    CHECK(record_probe::Active(a, 21));
++    CHECK(record_probe::Active(a, 7 * 1001));
++    CHECK_FALSE(record_probe::Active(a, 7 * 1000));
++}
++
++TEST_CASE("record_probe: a malformed value is off and says so") {
++    for (const char* v : {"alt:", "alt:0", "alt:-3", "alt:x", "alt:7x", "alt7", "2", "on", "10-", "-10", "a-b", "1-2-3", "ALT:7"}) {
++        const record_probe::Mode m = record_probe::ParseMode(v);
++        CHECK_FALSE(m.on);
++        CHECK(m.malformed);
++        CHECK_FALSE(record_probe::Active(m, 5));
++    }
++}
