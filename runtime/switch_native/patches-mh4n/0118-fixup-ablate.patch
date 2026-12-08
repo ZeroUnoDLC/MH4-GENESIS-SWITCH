@@ -1,0 +1,136 @@
+S7-07 / 0118 (new in this folder; applies after 0117): an ablation of the lighting fix-up's compute passes for the console, MH4N_FIXUP_ABLATE=q|f|qf|all. A MEASUREMENT, off by default: WITH IT ON THE LIGHTING IS WRONG.
+What. include/mh4n/fixup_work.h: Ablate, ParseAblate and AblatedGroups. native_gpu.cpp, RecordFixupPasses: q: each quaternion dispatch runs one workgroup; f: the flip dispatch runs one; qf: both; all: no dispatch and no barrier between them. The recording's prelude, the job records and tables the CPU writes, the barrier that ends the prelude and every draw stay as they are; the CPU fills each pull draw's indices first (MH4N_PULL_PREFILL=1's rule: zeros and the largest vertex first), so that the indices the passes did not write are vertices of the draw and not what the ring held before. A line at the start says which is on.
+Why. E175: the `compute` category is 13.1 ms in 14.7 dispatches in the village (0.45 ms a dispatch in the field, ~1.3 in the house), and 0116 shows on the PC how little they move (a village-like window: ~45 to 48 thousand vertices, ~130 to 138 thousand corners and ~9 MB by the model a frame: ~0.5 ms at the Tegra's ~20 GB/s). So the 13 ms are not the bytes. Either each dispatch costs a fixed amount (the program's code fetched, the uniforms staged, the barrier, the pipeline change), or a workgroup is slow (latency of its loads from the ring's memory, local memory), or the work is what costs. The ablation tells which with the same scene: `compute_ms` with `q` (14 dispatches of ONE workgroup each) is the per-dispatch cost, `all` (no dispatch) is what is left of the prelude, `off` (the default) is the whole; and `flip_ms` with `f`.
+How to turn off. Unset (the default); anything but q, f, qf or all is off.
+Verified (PC). Tests first, against stubs: fixup_work_test 1 of 13 cases failed (10 assertions), 13 of 13 pass (392; 14 of 14, 398, with the series). G2 at 1x, lavapipe, MH4N_GPU_WORK=60, 1300 frames each: q, f and all start, run and end with no error; with `all` the line says compute_n 0 (no dispatch, no barrier), with q and f it keeps the dispatches (one workgroup of each ablated pass) and `flip_ms` is the flip pass's. The image is wrong by design and is not compared; the CPU's prefill makes every index a vertex of its draw, so no draw reads past its vertices. With the series up to 0118 the default is untouched: the standing gates of 0116's header.
+NOT verified: the console.
+Section 7: src/gpu/native/native_gpu.cpp is 4u-native's (khorne-hub): this patch changes it (GPL-3.0-or-later with the additional terms of section 7, as the rest of that file); include/mh4n/fixup_work.h and tests/fixup_work_test.cpp are ours. The tree built from this folder is a MODIFIED version of khorne-hub's material, under GPL-3.0-or-later with the additional terms of section 7 (ADDITIONAL-TERMS in this folder): it is not the official version and it is not made or endorsed by khorne-hub. Checklist: README.md.
+--- a/native/include/mh4n/fixup_work.h
++++ b/native/include/mh4n/fixup_work.h
+@@ -166,6 +166,31 @@
+         w.uniforms_prev_q_invocations);
+ }
+ 
++// MH4N_FIXUP_ABLATE=q|f|qf|all (a MEASUREMENT, off by default: THE IMAGE IS WRONG): what a run leaves out of the passes' work while it keeps their
++// dispatches, the barrier and the CPU's work as they are, to tell on the console what the compute costs by its work and what by its being
++// there. q: each quaternion dispatch runs one workgroup; f: the flip dispatch runs one; qf: both; all: none of them is dispatched. The draws then
++// read quaternions and indices the passes did not write (the CPU fills the indices first, as MH4N_PULL_PREFILL=1 does, so every one is a vertex
++// of the draw): the lighting is wrong where the sign of a quaternion is, and triangles whose indices were not written are not drawn.
++enum class Ablate : u32 { Off, Quaternion, Flip, Both, All };
++inline Ablate ParseAblate(const char* text) {
++    if (text == nullptr) {
++        return Ablate::Off;
++    }
++    const std::string v(text);
++    return v == "q" ? Ablate::Quaternion : v == "f" ? Ablate::Flip : v == "qf" ? Ablate::Both : v == "all" ? Ablate::All : Ablate::Off;
++}
++// The workgroups a dispatch of `groups` runs under the ablation (`flip_pass`: it is the flip pass's, else a quaternion pass's): never more than it had
++inline u32 AblatedGroups(Ablate mode, bool flip_pass, u32 groups) {
++    switch (mode) {
++    case Ablate::Off: return groups;
++    case Ablate::Quaternion: return flip_pass ? groups : std::min(groups, 1u);
++    case Ablate::Flip: return flip_pass ? std::min(groups, 1u) : groups;
++    case Ablate::Both: return std::min(groups, 1u);
++    case Ablate::All: return 0;
++    }
++    return groups;
++}
++
+ // A 64-bit hash of bytes (for the identities: not a security hash; 8 bytes at a time, the length and the seed mixed in)
+ inline u64 HashBytes(const void* data, size_t size, u64 seed) {
+     constexpr u64 kMul = 0x9E3779B97F4A7C15ull;
+--- a/native/tests/fixup_work_test.cpp
++++ b/native/tests/fixup_work_test.cpp
+@@ -339,3 +339,26 @@
+         CHECK(FlipPerTriangle(in) == FlipPerCorner(in));
+     }
+ }
++
++TEST_CASE("fixup_work: the ablation switch names what a measurement run leaves out of the fix-up passes, and nothing by default") {
++    CHECK(fw::ParseAblate(nullptr) == fw::Ablate::Off);
++    CHECK(fw::ParseAblate("") == fw::Ablate::Off);
++    CHECK(fw::ParseAblate("0") == fw::Ablate::Off);
++    CHECK(fw::ParseAblate("junk") == fw::Ablate::Off);
++    CHECK(fw::ParseAblate("q") == fw::Ablate::Quaternion);
++    CHECK(fw::ParseAblate("f") == fw::Ablate::Flip);
++    CHECK(fw::ParseAblate("qf") == fw::Ablate::Both);
++    CHECK(fw::ParseAblate("all") == fw::Ablate::All);
++    // the groups a dispatch runs: Off all of them; a pass that is ablated one workgroup; All none
++    CHECK(fw::AblatedGroups(fw::Ablate::Off, false, 40) == 40);
++    CHECK(fw::AblatedGroups(fw::Ablate::Off, true, 40) == 40);
++    CHECK(fw::AblatedGroups(fw::Ablate::Quaternion, false, 40) == 1);
++    CHECK(fw::AblatedGroups(fw::Ablate::Quaternion, true, 40) == 40);
++    CHECK(fw::AblatedGroups(fw::Ablate::Flip, false, 40) == 40);
++    CHECK(fw::AblatedGroups(fw::Ablate::Flip, true, 40) == 1);
++    CHECK(fw::AblatedGroups(fw::Ablate::Both, false, 40) == 1);
++    CHECK(fw::AblatedGroups(fw::Ablate::Both, true, 40) == 1);
++    CHECK(fw::AblatedGroups(fw::Ablate::All, false, 40) == 0);
++    CHECK(fw::AblatedGroups(fw::Ablate::All, true, 40) == 0);
++    CHECK(fw::AblatedGroups(fw::Ablate::Quaternion, false, 0) == 0);  // never more than the pass had
++}
+--- a/native/src/gpu/native/native_gpu.cpp
++++ b/native/src/gpu/native/native_gpu.cpp
+@@ -2298,6 +2298,15 @@
+             // (MH4N_PULL_PREFILL=0|1: the vertex stage's indices filled on the CPU first, or not, on any device)
+             const char* prefill = std::getenv("MH4N_PULL_PREFILL");
+             pull_prefill_indices_ = prefill != nullptr ? *prefill == '1' : caps.vendor_id == kVendorArm;
++            if (FixupAblate() != fixup_work::Ablate::Off) {
++                pull_prefill_indices_ = true;  // (S7-07, 0118) the indices the passes do not write are then vertices of the draw, not what the ring held
++                MH4N_LOG(Info, kLog, "MH4N_FIXUP_ABLATE={}: A MEASUREMENT, the lighting is wrong: the fix-up passes run {}; the indices are filled on the CPU first",
++                         std::getenv("MH4N_FIXUP_ABLATE"),
++                         FixupAblate() == fixup_work::Ablate::Quaternion ? "one workgroup a quaternion dispatch"
++                         : FixupAblate() == fixup_work::Ablate::Flip     ? "one workgroup of the flip dispatch"
++                         : FixupAblate() == fixup_work::Ablate::Both     ? "one workgroup a dispatch"
++                                                                         : "no dispatch at all");
++            }
+             if (FlipPerTriangle()) {
+                 MH4N_LOG(Info, kLog, "MH4N_FLIP_PER_TRIANGLE=1: the flip pass runs one invocation a triangle (the same indices, a third of the invocations)");
+             }
+@@ -9018,12 +9027,17 @@
+     }
+     // (S7-07, 0117) MH4N_FLIP_PER_TRIANGLE=1: the flip pass runs one invocation a triangle (FlipPassGlsl(true)); the same indices, a third of the
+     // invocations.
++    // (S7-07, 0118) MH4N_FIXUP_ABLATE=q|f|qf|all: a measurement that leaves work out of the passes (fixup_work.h: THE IMAGE IS WRONG).
+     static bool FlipPerTriangle() {
+         static const bool on = [] {
+             const char* v = std::getenv("MH4N_FLIP_PER_TRIANGLE");
+             return v != nullptr && v[0] == '1' && v[1] == '\0';
+         }();
+         return on;
++    }
++    static fixup_work::Ablate FixupAblate() {
++        static const fixup_work::Ablate mode = fixup_work::ParseAblate(std::getenv("MH4N_FIXUP_ABLATE"));
++        return mode;
+     }
+     fixup_work::Job FixupProbe(const vertex::LoadedDraw& d, const pica::ShaderSetup& setup, u64 program) {
+         fixup_work::Job job;
+@@ -9187,18 +9201,25 @@
+             if (!offset) {
+                 break;
+             }
++            // (S7-07, 0118: MH4N_FIXUP_ABLATE leaves workgroups out, or all of the dispatches)
++            const u32 run = fixup_work::AblatedGroups(FixupAblate(), false, quaternion_dispatch_groups[k]);
++            if (run == 0) {
++                continue;
++            }
+             rec_->SetPipeline(*programs[k].first);
+             rec_->Bind(*fixup_set_, 0, std::span<const u32>(&*offset, 1));
+-            rec_->Dispatch(quaternion_dispatch_groups[k], 1, 1);
++            rec_->Dispatch(run, 1, 1);
+             ++quaternion_done;
+         }
+-        rec_->Barrier(rhi::Stage::ComputeShader, rhi::Stage::ComputeShader);  // the quaternions, written above
+-        if (const std::optional<u32> offset = params(flip_table)) {
++        if (FixupAblate() != fixup_work::Ablate::All) {
++            rec_->Barrier(rhi::Stage::ComputeShader, rhi::Stage::ComputeShader);  // the quaternions, written above
++        }
++        if (const std::optional<u32> offset = params(flip_table); offset && fixup_work::AblatedGroups(FixupAblate(), true, group) != 0) {
+             // (S7-07, 0116) the flip pass's time is its own on the probe's line (`flip`): the role is held to the end of this dispatch
+             rec_->MarkWork(static_cast<u32>(gpu_work::Cat::Flip));
+             rec_->SetPipeline(*flip_pass_);
+             rec_->Bind(*fixup_set_, 0, std::span<const u32>(&*offset, 1));
+-            rec_->Dispatch(group, 1, 1);
++            rec_->Dispatch(fixup_work::AblatedGroups(FixupAblate(), true, group), 1, 1);
+             rec_->MarkWork(static_cast<u32>(gpu_work::Cat::Draw));
+             ++flip_done;
+         }

@@ -1,0 +1,373 @@
+S7-07 / 0117 (new in this folder; applies after 0116): the flip pass of the lighting fix-up with one invocation a triangle instead of one a corner. MH4N_FLIP_PER_TRIANGLE=1, off by default, same indices and the same image.
+What. shader/vertex_shader.{h,cpp}: FlipPassGlsl(bool per_triangle = false). The default is the shader as it was. With per_triangle an invocation is the i-th triangle drawn of its job (its entry in the triangle table, or i), takes the three corners in the order the device assembles the topology for a geometry stage (as the corner version), reads its three vertices' numbers from the index list, the first vertex's quaternion ONCE and the other two's, and stores the three indices (vertex * 2, plus 1 where the dot product of the first's quaternion and that vertex's is negative: the same expression, operands in the same order) at indices + 3 i. include/mh4n/fixup_work.h: FlipUnits (a job's corners, or its triangles), and the probe's model of the pass in that mode (64 bytes read a triangle: its table entry, three indices, three quaternions). native_gpu.cpp: the switch (read once), the flip pass built from the chosen shader, and the workgroups of the flip pass's table (one per 64 triangles, not per 64 corners: a third of the table's words the CPU writes into the ring); a line at the start when it is on.
+Why. 0116 (the PC, a village-like window of the G2 run at 3x: per recording 249 jobs, 15 quaternion dispatches, 47.8 thousand vertices, 137.6 thousand corners): the flip pass runs three invocations a triangle and each of the two that compare reads the first vertex's quaternion again and its list entries again. One invocation a triangle runs a third of the invocations and workgroups and, in the model, reads about half the bytes. The console's share of the flip pass is not known (0116 gives `flip_ms`), so this is built behind a switch for one session to A/B, with the probe on.
+How to turn off. Unset (the default). It has to be exactly 1.
+Verified (PC). Tests first, against stubs: fixup_work_test 1 of 12 cases failed (4 assertions), 12 of 12 pass (373; 13 of 13, 379, with the series up to this patch); gpu_shader_test 1 of 50 cases failed (2 assertions), 50 of 50 (14195). The test of the equivalence is a C++ model of the old pass and of the new one over 300 random lists, strips and fans, with and without a table, with the same codes. Same image: G2 at 3x with MH4N_SCREEN_WAIT=1, shots f2300..f2351: the cut on gives 52 of 52 identical to S7-06p's p1 and to a default run; with the standing command of E168 (the display not waiting, nothing else running) 52 of 52 identical to p1, default and cut on; at 2x with FSR on (the default) 52 of 52 byte-identical (ppm) to a run from before the series (S7-07b's), and with the edge AA off (MH4N_AA=0) 52 of 52; the live changes with the cut on, aa off then on and fsr off then on at 2x, give 52 of 52 in both windows against those runs, and scale 2 to 3 at f1800 gives 52 of 52 against a run that started at 3x with the cut on. The control tells: the geometry stage (MH4N_LIGHTING_FIXUP=gs) gives 0 of 52 against the same baseline (350 to 770 of 864000 pixels differ a frame, up to 117 in a channel). What it removes (the probe of 0116, village-like windows, 3x, per game frame): flip workgroups 2284 to 864 (-62 %: a job takes ceil(triangles/64) instead of ceil(corners/64)), flip invocations 146 thousand to 55 thousand, the model's bytes the flip pass reads 5.6 MB to 2.9 MB (-49 %), and the words of its workgroup table the CPU writes into the ring -62 %. The quaternion passes and the number of dispatches (15) do not change. Console estimate: the flip pass is 1 dispatch of ~15 a frame; if its time followed its invocations it is at most ~0.9 ms (the mean dispatch of E175) and the cut would save at most ~0.5 ms of the 13.1; if what it costs is the dispatch, nothing. 0116's `flip_ms` says which.
+NOT verified: the console (the milliseconds; the flip pass is 1 dispatch of ~15 a frame, a share of the 13 ms that only `flip_ms` can say).
+Section 7: src/gpu/shader/vertex_shader.{h,cpp} and src/gpu/native/native_gpu.cpp are 4u-native's (khorne-hub; derived from Azahar in places): this patch changes them (GPL-3.0-or-later with the additional terms of section 7, as the rest of those files); tests/gpu_shader_test.cpp is khorne-hub's; include/mh4n/fixup_work.h and tests/fixup_work_test.cpp are ours. The tree built from this folder is a MODIFIED version of khorne-hub's material, under GPL-3.0-or-later with the additional terms of section 7 (ADDITIONAL-TERMS in this folder): it is not the official version and it is not made or endorsed by khorne-hub. Checklist: README.md.
+--- a/native/include/mh4n/fixup_work.h
++++ b/native/include/mh4n/fixup_work.h
+@@ -7,7 +7,8 @@
+ // E175 (the console, the village at 3x): the `compute` category is 13.1 ms of a 40.5 ms frame in 14.7 dispatches, and the PC (lavapipe) says nothing
+ // about those milliseconds. What the PC can say is how much work the dispatches are: that is this file's numbers.
+ //
+-// The passes (vertex_shader.h, native_gpu.cpp RecordFixupPasses), per recording, in its prelude:
++// The passes (vertex_shader.h, native_gpu.cpp RecordFixupPasses), per recording, in its prelude (with MH4N_FLIP_PER_TRIANGLE=1 the flip pass's
++// invocation is a triangle and takes its three corners: a third of the invocations, and the first vertex's quaternion read once):
+ //   quaternion pass  one dispatch per program (pipeline) of the recording; workgroups of kGroup (64) invocations, a workgroup is 64 vertices of ONE
+ //                    job: it loads the job's uniforms (kUniformBytes) into shared memory, runs the draw's vertex program for its vertex (reading the
+ //                    vertex's attributes from the vertex ring) and stores the quaternion (16 bytes);
+@@ -41,6 +42,7 @@
+ inline constexpr u64 kTableEntryBytes = 4;       // a workgroup's entry in the dispatch's table
+ inline constexpr u64 kQuaternionBytes = 16;      // a vertex's quaternion
+ inline constexpr u64 kCornerReadBytes = 44;      // what the flip pass reads for a corner (see above)
++inline constexpr u64 kTriangleReadBytes = 64;    // ... and for a triangle, when an invocation takes all three: 4 + 3 x 4 + 3 x 16
+ inline constexpr u64 kIndexBytes = 4;            // what it writes
+ 
+ inline constexpr u32 Groups(u32 invocations) {
+@@ -59,8 +61,14 @@
+     bool used_counted = false;
+     Same data_same = Same::None;      // the job's vertex data, index list and program only, against the jobs seen
+     Same uniforms_same = Same::None;  // ... its uniforms only
++    bool flip_per_triangle = false;  // (MH4N_FLIP_PER_TRIANGLE=1) the flip pass runs one invocation a triangle, not a corner
+     Same same = Same::None;
+ };
++
++// The flip pass's invocations a job needs: its corners, or its triangles
++inline constexpr u32 FlipUnits(u32 corners, bool per_triangle) {
++    return per_triangle ? corners / 3 : corners;  // (a job's corners are three a triangle)
++}
+ 
+ struct Window {
+     u64 jobs = 0, recordings = 0, q_dispatches = 0, f_dispatches = 0;
+@@ -78,7 +86,8 @@
+ class Account {
+ public:
+     void AddJob(const Job& job) {
+-        const u64 qg = Groups(job.range_vertices), fg = Groups(job.corners);
++        const u32 flip_units = FlipUnits(job.corners, job.flip_per_triangle);
++        const u64 qg = Groups(job.range_vertices), fg = Groups(flip_units);
+         ++w_.jobs;
+         w_.q_groups += qg;
+         w_.q_invocations += qg * kGroup;
+@@ -93,7 +102,8 @@
+         w_.f_corners += job.corners;
+         w_.q_read += u64{job.range_vertices} * job.stride_bytes + qg * (kUniformBytes + kJobRecordBytes + kTableEntryBytes);
+         w_.q_written += u64{job.range_vertices} * kQuaternionBytes;
+-        w_.f_read += u64{job.corners} * kCornerReadBytes + fg * (kJobRecordBytes + kTableEntryBytes);
++        w_.f_read += (job.flip_per_triangle ? u64{flip_units} * kTriangleReadBytes : u64{job.corners} * kCornerReadBytes) +
++                     fg * (kJobRecordBytes + kTableEntryBytes);
+         w_.f_written += u64{job.corners} * kIndexBytes;
+         const u64 qi = qg * kGroup, fi = fg * kGroup;
+         switch (job.same) {
+--- a/native/tests/fixup_work_test.cpp
++++ b/native/tests/fixup_work_test.cpp
+@@ -221,3 +221,121 @@
+     const auto at5 = [&](u32 n) -> s64 { return wild[n]; };
+     CHECK(fw::UsedVertices(3, fw::Topology::List, at5, 0, 4, scratch, &kept) == 1);
+ }
++
++TEST_CASE("fixup_work: a flip pass of one invocation a triangle runs a third of the invocations and reads about half the bytes") {
++    CHECK(fw::FlipUnits(300, false) == 300);
++    CHECK(fw::FlipUnits(300, true) == 100);
++    CHECK(fw::FlipUnits(0, true) == 0);
++    fw::Account account;
++    fw::Job job;
++    job.range_vertices = 100;
++    job.corners = 150;  // 50 triangles
++    job.stride_bytes = 32;
++    job.flip_per_triangle = true;
++    account.AddJob(job);
++    const fw::Window w = account.Take();
++    CHECK(w.f_groups == 1);
++    CHECK(w.f_invocations == 64);
++    CHECK(w.f_corners == 150);
++    // 50 triangles x (4 table + 3 x 4 indices + 3 x 16 quaternions = 64) + 1 group x (64 job record + 4 table entry)
++    CHECK(w.f_read == 50 * 64 + 1 * (64 + 4));
++    CHECK(w.f_written == 150 * 4);
++    // the same job a corner: 3 groups
++    job.flip_per_triangle = false;
++    account.AddJob(job);
++    CHECK(account.Take().f_groups == 3);
++}
++
++namespace {
++struct Rng {
++    u64 s;
++    u32 Next() {
++        s = s * 6364136223846793005ull + 1442695040888963407ull;
++        return static_cast<u32>(s >> 33);
++    }
++};
++struct FlipInput {
++    std::vector<u32> list;        // entries of the index list, as vertex numbers (the base added)
++    std::vector<float> quats;     // 4 a vertex
++    fw::Topology topology = fw::Topology::List;
++    std::vector<u32> table;       // the triangles drawn, in the topology (empty: all, in order)
++    u32 triangles = 0;            // drawn
++};
++float Dot(const FlipInput& in, u32 a, u32 b) {
++    float d = 0;
++    for (int i = 0; i < 4; ++i) d += in.quats[4 * a + i] * in.quats[4 * b + i];
++    return d;
++}
++void Corners(const FlipInput& in, u32 t, u32& first, u32& second, u32& third) {
++    first = 3 * t;
++    second = first + 1;
++    third = first + 2;
++    if (in.topology == fw::Topology::Strip) {
++        first = t;
++        second = (t & 1) == 0 ? t + 1 : t + 2;
++        third = (t & 1) == 0 ? t + 2 : t + 1;
++    } else if (in.topology == fw::Topology::Fan) {
++        first = t + 1;
++        second = t + 2;
++        third = 0;
++    }
++}
++// the flip pass as it was: an invocation a corner (vertex_shader.cpp, FlipPassGlsl())
++std::vector<u32> FlipPerCorner(const FlipInput& in) {
++    std::vector<u32> out(3 * in.triangles);
++    for (u32 i = 0; i < 3 * in.triangles; ++i) {
++        u32 t = i / 3, k = i - 3 * t;
++        if (!in.table.empty()) t = in.table[t];
++        u32 first, second, third;
++        Corners(in, t, first, second, third);
++        const u32 self_vertex = in.list[k == 0 ? first : (k == 1 ? second : third)];
++        const u32 first_vertex = k == 0 ? self_vertex : in.list[first];
++        u32 code = self_vertex << 1;
++        if (first_vertex != self_vertex && Dot(in, first_vertex, self_vertex) < 0.0f) code |= 1;
++        out[i] = code;
++    }
++    return out;
++}
++// ... and one an invocation a triangle (FlipPassGlsl(true))
++std::vector<u32> FlipPerTriangle(const FlipInput& in) {
++    std::vector<u32> out(3 * in.triangles);
++    for (u32 i = 0; i < in.triangles; ++i) {
++        u32 t = i;
++        if (!in.table.empty()) t = in.table[t];
++        u32 first, second, third;
++        Corners(in, t, first, second, third);
++        const u32 v0 = in.list[first], v1 = in.list[second], v2 = in.list[third];
++        u32 c0 = v0 << 1, c1 = v1 << 1, c2 = v2 << 1;
++        if (v1 != v0 && Dot(in, v0, v1) < 0.0f) c1 |= 1;
++        if (v2 != v0 && Dot(in, v0, v2) < 0.0f) c2 |= 1;
++        out[3 * i] = c0;
++        out[3 * i + 1] = c1;
++        out[3 * i + 2] = c2;
++    }
++    return out;
++}
++}  // namespace
++
++TEST_CASE("fixup_work: one invocation a triangle makes the codes one a corner makes, for lists, strips and fans, with and without a table") {
++    Rng rng{12345};
++    for (int round = 0; round < 300; ++round) {
++        FlipInput in;
++        const u32 vertices = 3 + rng.Next() % 40;
++        in.quats.resize(4 * vertices);
++        for (float& q : in.quats) q = static_cast<float>(static_cast<int>(rng.Next() % 2001) - 1000) / 1000.0f;
++        in.topology = static_cast<fw::Topology>(rng.Next() % 3);
++        const u32 entries = 3 + rng.Next() % 60;
++        in.list.resize(entries);
++        for (u32& v : in.list) v = rng.Next() % vertices;
++        const u32 drawable = in.topology == fw::Topology::List ? entries / 3 : entries - 2;
++        if (rng.Next() % 2 == 0) {
++            for (u32 t = 0; t < drawable; ++t) {
++                if (rng.Next() % 4 != 0) in.table.push_back(t);  // some triangles left out, as the renderer does with the flat ones
++            }
++            in.triangles = static_cast<u32>(in.table.size());
++        } else {
++            in.triangles = drawable;
++        }
++        CHECK(FlipPerTriangle(in) == FlipPerCorner(in));
++    }
++}
+--- a/native/src/gpu/shader/vertex_shader.h
++++ b/native/src/gpu/shader/vertex_shader.h
+@@ -369,8 +369,10 @@
+ TranslateResult GenerateVertexGlsl(const pica::ShaderSetup& setup, const VertexShaderConfig& config,
+                                    bool quaternion_compute = false);
+ 
+-// The flip pass's compute shader (see above): the same for every program.
+-std::string FlipPassGlsl();
++// The flip pass's compute shader (see above): the same for every program. (S7-07, 0116) `per_triangle`: an invocation a triangle drawn (the
++// i-th of the job's: its table's entry, or i) that stores its three corners' indices at indices + 3 i, the first vertex's quaternion read once,
++// instead of an invocation a corner: a third of the invocations, the same indices (MH4N_FLIP_PER_TRIANGLE=1).
++std::string FlipPassGlsl(bool per_triangle = false);
+ 
+ // Compiles Vulkan GLSL (#version 450) to SPIR-V 1.5 (Vulkan 1.2), a vertex stage or a compute stage. On failure
+ // `error` has glslang's log.
+--- a/native/src/gpu/shader/vertex_shader.cpp
++++ b/native/src/gpu/shader/vertex_shader.cpp
+@@ -492,7 +492,7 @@
+ 
+ } // namespace
+ 
+-std::string FlipPassGlsl() {
++std::string FlipPassGlsl(bool per_triangle) {
+     std::string out = "#version 450\n\n";
+     out += fmt::format("layout (local_size_x = {}) in;\n\n", kPullComputeGroup);
+     out += PassDataGlsl();
+@@ -527,16 +527,18 @@
+     return uint(int(value) + int(pull_words[job + kBaseVertex]));
+ }
+ 
+-void main() {
++)";
++    if (per_triangle) {
++        out += R"(void main() {
+     uint job = pass_params.x + kJobWords * pull_words[pass_params.y + gl_WorkGroupID.x];
+     uint i = (gl_WorkGroupID.x - pull_words[job + kFlipGroup]) * kGroup + gl_LocalInvocationIndex;
+-    if (i >= pull_words[job + kCornerCount]) {
++    if (i * 3u >= pull_words[job + kCornerCount]) {
+         return;
+     }
+-    // corner k of triangle t, in the order the device assembles the topology for a geometry stage
++    // triangle t drawn (the i-th of the job's), its three corners in the order the device assembles the topology for a geometry stage
+     uint form = pull_words[job + kIndexForm];
+     uint size = form & 3u, topology = (form >> 2u) & 3u;
+-    uint t = i / 3u, k = i - 3u * t;
++    uint t = i;
+     if ((form & kTable) != 0u) {
+         t = pull_words[pull_words[job + kTriangleTable] + t];
+     }
+@@ -550,6 +552,46 @@
+         second = t + 2u;
+         third = 0u;
+     }
++    uint v0 = VertexAt(job, size, first), v1 = VertexAt(job, size, second), v2 = VertexAt(job, size, third);
++    // the fixed geometry shader's test, against the triangle's first vertex, for the other two corners
++    vec4 q0 = Quaternion(job, v0);
++    uint code0 = v0 << 1u, code1 = v1 << 1u, code2 = v2 << 1u;
++    if (v1 != v0 && dot(q0, Quaternion(job, v1)) < 0.0) {
++        code1 |= 1u;
++    }
++    if (v2 != v0 && dot(q0, Quaternion(job, v2)) < 0.0) {
++        code2 |= 1u;
++    }
++    uint at = pull_words[job + kIndices] + 3u * i;
++    pull_words[at] = code0;
++    pull_words[at + 1u] = code1;
++    pull_words[at + 2u] = code2;
++}
++)";
++    } else {
++        out += R"(void main() {
++    uint job = pass_params.x + kJobWords * pull_words[pass_params.y + gl_WorkGroupID.x];
++    uint i = (gl_WorkGroupID.x - pull_words[job + kFlipGroup]) * kGroup + gl_LocalInvocationIndex;
++    if (i >= pull_words[job + kCornerCount]) {
++        return;
++    }
++    // corner k of triangle t, in the order the device assembles the topology for a geometry stage
++    uint form = pull_words[job + kIndexForm];
++    uint size = form & 3u, topology = (form >> 2u) & 3u;
++    uint t = i / 3u, k = i - 3u * t;
++    if ((form & kTable) != 0u) {
++        t = pull_words[pull_words[job + kTriangleTable] + t];
++    }
++    uint first = 3u * t, second = first + 1u, third = first + 2u;
++    if (topology == kStrip) {
++        first = t;
++        second = (t & 1u) == 0u ? t + 1u : t + 2u;
++        third = (t & 1u) == 0u ? t + 2u : t + 1u;
++    } else if (topology == kFan) {
++        first = t + 1u;
++        second = t + 2u;
++        third = 0u;
++    }
+     uint self_vertex = VertexAt(job, size, k == 0u ? first : (k == 1u ? second : third));
+     uint first_vertex = k == 0u ? self_vertex : VertexAt(job, size, first);
+     uint code = self_vertex << 1u;
+@@ -560,6 +602,7 @@
+     pull_words[pull_words[job + kIndices] + i] = code;
+ }
+ )";
++    }
+     return out;
+ }
+ 
+--- a/native/tests/gpu_shader_test.cpp
++++ b/native/tests/gpu_shader_test.cpp
+@@ -4685,6 +4685,20 @@
+     CHECK_FALSE(shader::GenerateVertexGlsl(d.setup, other, true).ok());
+ }
+ 
++TEST_CASE("the flip pass of one invocation a triangle is a shader of its own, compiles, and the default stays the one a corner") {
++    const std::string corner = shader::FlipPassGlsl();
++    const std::string triangle = shader::FlipPassGlsl(true);
++    CHECK(shader::FlipPassGlsl(false) == corner);
++    CHECK(triangle != corner);
++    CHECK(corner.find("if (i >= pull_words[job + kCornerCount]) {") != std::string::npos);
++    CHECK(triangle.find("if (i * 3u >= pull_words[job + kCornerCount]) {") != std::string::npos);
++    CHECK(triangle.find("local_size_x = 64") != std::string::npos);
++    std::vector<u32> spirv;
++    std::string error;
++    CHECK_MESSAGE(shader::CompileGlslToSpirv(triangle, spirv, error, nullptr, true), error);
++    CheckSpirvValid(spirv, "the flip pass, a triangle an invocation");
++}
++
+ // ================================================================================================
+ // Random straight-line programs (every instruction, random swizzles, masks and negations)
+ // ================================================================================================
+--- a/native/src/gpu/native/native_gpu.cpp
++++ b/native/src/gpu/native/native_gpu.cpp
+@@ -2298,6 +2298,9 @@
+             // (MH4N_PULL_PREFILL=0|1: the vertex stage's indices filled on the CPU first, or not, on any device)
+             const char* prefill = std::getenv("MH4N_PULL_PREFILL");
+             pull_prefill_indices_ = prefill != nullptr ? *prefill == '1' : caps.vendor_id == kVendorArm;
++            if (FlipPerTriangle()) {
++                MH4N_LOG(Info, kLog, "MH4N_FLIP_PER_TRIANGLE=1: the flip pass runs one invocation a triangle (the same indices, a third of the invocations)");
++            }
+             const char* touch_skip = std::getenv("MH4N_TOUCH_SKIP");
+             // (on every GPU: on an Adreno 830 at 3x the hidden touch screen's draws were 18 % of the GPU's cycles a frame)
+             touch_skip_enabled_.store(touch_skip != nullptr ? *touch_skip == '1' : true, std::memory_order_relaxed);
+@@ -8964,7 +8967,7 @@
+         flip_pass_failed_ = true;
+         std::vector<u32> spirv;
+         std::string error;
+-        if (!shader::CompileGlslToSpirv(shader::FlipPassGlsl(), spirv, error, nullptr, true)) {
++        if (!shader::CompileGlslToSpirv(shader::FlipPassGlsl(FlipPerTriangle()), spirv, error, nullptr, true)) {
+             MH4N_LOG(Error, kLog, "the flip pass does not compile: {}", error);
+             return false;
+         }
+@@ -9013,10 +9016,20 @@
+         }();
+         return on;
+     }
++    // (S7-07, 0117) MH4N_FLIP_PER_TRIANGLE=1: the flip pass runs one invocation a triangle (FlipPassGlsl(true)); the same indices, a third of the
++    // invocations.
++    static bool FlipPerTriangle() {
++        static const bool on = [] {
++            const char* v = std::getenv("MH4N_FLIP_PER_TRIANGLE");
++            return v != nullptr && v[0] == '1' && v[1] == '\0';
++        }();
++        return on;
++    }
+     fixup_work::Job FixupProbe(const vertex::LoadedDraw& d, const pica::ShaderSetup& setup, u64 program) {
+         fixup_work::Job job;
+         job.range_vertices = pull_job_.vertices;
+         job.corners = pull_job_.corners;
++        job.flip_per_triangle = FlipPerTriangle();
+         for (const vertex::VertexBuffer& b : d.buffers) {
+             job.stride_bytes += b.per_instance ? 0u : b.stride;
+         }
+@@ -9082,7 +9095,7 @@
+             }
+             it->second.push_back(j);
+             quaternion_groups += (job.vertices + kGroup - 1) / kGroup;
+-            flip_groups += (job.corners + kGroup - 1) / kGroup;
++            flip_groups += fixup_work::Groups(fixup_work::FlipUnits(job.corners, FlipPerTriangle()));  // (S7-07, 0117)
+         }
+         const u64 words = u64{shader::kPullJobWords} * pull_jobs_.size() + quaternion_groups + flip_groups;
+         rhi::Result<rhi::RingAllocation> alloc = vertex_ring_->Map(4 * words, 16);
+@@ -9114,7 +9127,7 @@
+         const u32 flip_table = jobs_word + table;
+         u32 group = 0;
+         for (u32 j = 0; j < pull_jobs_.size(); ++j) {
+-            const u32 n = (pull_jobs_[j].corners + kGroup - 1) / kGroup;
++            const u32 n = fixup_work::Groups(fixup_work::FlipUnits(pull_jobs_[j].corners, FlipPerTriangle()));  // (S7-07, 0117)
+             pull_jobs_[j].flip_group = group;
+             for (u32 g = 0; g < n; ++g) {
+                 out[table++] = j;

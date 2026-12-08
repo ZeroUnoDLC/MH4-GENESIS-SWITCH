@@ -62,6 +62,8 @@ if [ -z "${INSIDE:-}" ]; then
         -e MH4N_POLL_CACHE="${MH4N_POLL_CACHE:-}" -e MH4N_FLUSH_SKIP="${MH4N_FLUSH_SKIP:-}" \
         -e MH4N_GPU_PASSES="${MH4N_GPU_PASSES:-}" -e MH4N_AA_QUALITY="${MH4N_AA_QUALITY:-}" \
         -e MH4N_GPU_FRAMES="${MH4N_GPU_FRAMES:-}" -e MH4N_AA="${MH4N_AA:-}"         -e MH4N_PACE_LATE="${MH4N_PACE_LATE:-}" -e MH4N_PACE_SPIN_US="${MH4N_PACE_SPIN_US:-}" -e MH4N_PACE_ROWS="${MH4N_PACE_ROWS:-}" -e MH4N_GPU_WORK="${MH4N_GPU_WORK:-}" \
+        -e MH4N_FIXUP_IDENT="${MH4N_FIXUP_IDENT:-}" -e MH4N_FLIP_PER_TRIANGLE="${MH4N_FLIP_PER_TRIANGLE:-}" -e MH4N_FIXUP_ABLATE="${MH4N_FIXUP_ABLATE:-}" \
+        -e MH4N_LIGHTING_FIXUP="${MH4N_LIGHTING_FIXUP:-}" -e MH4N_RING_MEMORY="${MH4N_RING_MEMORY:-}" \
         -e MH4U_SINGLE_SCREEN="${MH4U_SINGLE_SCREEN:-}" -e MH4N_ONESCREEN_TRACE="${MH4N_ONESCREEN_TRACE:-}" \
         -e MH4N_ONESCREEN_NO_CUT="${MH4N_ONESCREEN_NO_CUT:-}" -e MH4U_WIDESCREEN="${MH4U_WIDESCREEN:-}" \
         -e MH4U_WIDE_RENDER="${MH4U_WIDE_RENDER:-}" -e MH4U_HUD_EDGES="${MH4U_HUD_EDGES:-}" \
@@ -141,6 +143,15 @@ stage_run() {
     [ -n "${MH4N_PACE_ROWS:-}" ] || unset MH4N_PACE_ROWS
     # S7-07 (0115): MH4N_GPU_WORK=<transfers> (the GPU's work by kind over every submission, one line a window); not asked for: not set inside
     [ -n "${MH4N_GPU_WORK:-}" ] || unset MH4N_GPU_WORK
+    # S7-07 (0116): MH4N_FIXUP_IDENT=1 (with MH4N_GPU_WORK: whether the fix-up's jobs repeat an earlier one), MH4N_FLIP_PER_TRIANGLE=1 (the flip pass runs one invocation
+    # a triangle) and MH4N_FIXUP_ABLATE=q|f|qf|all (a MEASUREMENT that leaves work out of the passes: the image is wrong); with MH4N_LIGHTING_FIXUP=gs|vs|off
+    # and MH4N_RING_MEMORY=host (existing switches of the renderer: the fix-up in a geometry stage; the rings in the host's cached memory); not asked for:
+    # not set inside (the defaults stand)
+    [ -n "${MH4N_FIXUP_IDENT:-}" ] || unset MH4N_FIXUP_IDENT
+    [ -n "${MH4N_FLIP_PER_TRIANGLE:-}" ] || unset MH4N_FLIP_PER_TRIANGLE
+    [ -n "${MH4N_FIXUP_ABLATE:-}" ] || unset MH4N_FIXUP_ABLATE
+    [ -n "${MH4N_LIGHTING_FIXUP:-}" ] || unset MH4N_LIGHTING_FIXUP
+    [ -n "${MH4N_RING_MEMORY:-}" ] || unset MH4N_RING_MEMORY
     # S7-06a: the port's one-screen mode (4u-native's single_screen; MH4U_SINGLE_SCREEN=1|on|off) and its two debug switches
     # (MH4N_ONESCREEN_TRACE=1, MH4N_ONESCREEN_NO_CUT=1); not asked for: not set inside, so the port's own default (off) stands
     [ -n "${MH4U_SINGLE_SCREEN:-}" ] || unset MH4U_SINGLE_SCREEN

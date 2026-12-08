@@ -1,0 +1,782 @@
+S7-07 / 0116 (new in this folder; applies after 0115): what the vertex fix-up's compute passes do, counted (jobs, dispatches, invocations, vertices run and used, corners, bytes), the flip pass's own time, and where the GPU reads the rings from. Measurement only; off unless MH4N_GPU_WORK=<VBlanks> is set (0115's switch).
+What. (1) include/mh4n/fixup_work.h (ours, pure): the accounting of the passes: Account (a window's jobs, recordings, dispatches, workgroups of 64 and the invocations they run, the vertices the quaternion pass runs against the ones the triangles drawn use, the corners the flip pass runs, and the bytes read and written by a MODEL: a vertex's whole stride, each workgroup's 1604 bytes of uniforms, job record and table entry, 16 a quaternion, 44 a corner, 4 an index), FormatFields (the fields appended to 0115's `gpu work:` line: fixup_jobs fixup_recs q_disp f_disp q_groups q_inv q_verts q_used q_used_of f_groups f_inv f_corners q_rd_mb q_wr_mb f_rd_mb f_wr_mb same_rec_* same_frame_* same_prev_* data_prev_* uni_prev_*), UsedVertices (the distinct vertices among the corners of the triangles with an area, for a list, a strip or a fan), HashBytes and JobMemo (MH4N_FIXUP_IDENT=1, with the probe on: whether a job has the same program, uniforms, vertex data and index list as an earlier job of the same recording, of the same frame (a top-screen transfer ends it) or of the frame before: the most any reuse of the passes' results could save; and the same for the job's vertex data, index list and program alone (data_prev_*) and for its uniforms alone (uni_prev_*), to tell which of them changes from one frame to the next). (2) gpu_work.h: a category `flip` (the flip pass's dispatch still counts under `compute_n`, but its time, a role set with Recorder::MarkWork, is its own: `flip_ms`, `flip_n`), so the line splits the quaternion passes (+ the barrier between) from the flip pass. (3) rhi.h, core/impl.h, core/buffers.cpp: Buffer::MemoryFlags() and MemoryType() (the VkMemoryPropertyFlags and the index of the buffer's memory type, from the allocator). (4) native_gpu.cpp: the probe's numbers per job (FixupProbe, when MH4N_GPU_WORK is on), per recording (RecordFixupPasses: the dispatches made) and per window (WorkLine); one line at the start saying which memory type the vertex ring and the vertex-stage uniform ring are in (VMA gives Upload-heap buffers HOST_ACCESS_SEQUENTIAL_WRITE: on a device with a host-visible cached type and a host-visible coherent one it picks the coherent, uncached one; MH4N_RING_MEMORY=host asks for the cached one).
+Why. E175 (the console, the village at 3x): the `compute` category is 13.1 ms of a 40.5 ms frame in 14.7 dispatches, 0.45 ms a dispatch in the field, 0.8-0.9 in the village, ~1.3 in the house, and its price falls 10-13 % with the memory 20 % faster; lavapipe's milliseconds say nothing about the Tegra. This gives the work in units the PC can show: what the dispatches are, how many invocations and bytes, whether they process more than the draws use, and whether they repeat work. And a number for the flip pass alone, to tell on the console which of the two passes the 13 ms are.
+What the dispatches are. The lighting fix-up of the lit draws (needs.fixup_gs: lighting enabled), in the vertex stage (MH4N_LIGHTING_FIXUP=auto picks `vs` on every GPU): the PICA's fixed geometry shader negates a vertex's quaternion when its dot product with the triangle's first vertex's is negative; the renderer does it before the draw in the recording's prelude: one quaternion-pass dispatch for each distinct vertex program (pipeline) of the recording's lit draws (64 invocations a workgroup, one vertex an invocation; each workgroup loads its job's uniforms into shared memory and a barrier, runs the draw's translated vertex program for its vertex and stores the quaternion, 16 bytes), a barrier, ONE flip-pass dispatch for all the jobs (one invocation a corner, 3 a triangle: reads the corner's vertex and the triangle's first from the index list, the two quaternions, and stores vertex * 2 + the sign bit, 4 bytes), and the submission's barrier from the prelude to every graphics stage. The draw then reads those indices and runs the vertex program again.
+Cost. Off: a null test and a flag per job. On: one pass over each job's indices (UsedVertices; a bitmap of the job's vertex range) and, with MH4N_FIXUP_IDENT=1, a hash of the job's uniforms, vertex data and index list (a few MB a frame: a PC measurement, not for the console's frame rate).
+How to turn off. MH4N_GPU_WORK unset (the default); MH4N_FIXUP_IDENT has to be exactly 1.
+Verified (PC). Tests first, against stubs: fixup_work_test 0 of 10 cases passed (54 of 64 assertions failed), then 10 of 10 (64); the data/uniform split came after: 2 of 11 cases failed (5 assertions), 11 of 11 pass (70); gpu_work_test (the `flip` category): 2 of 10 cases failed (3 assertions; the first stub did not compile), 10 of 10 (218). With the patch: gpu_backend_sync_test 33 of 33 (520), gpu_backend_core_test 57 of 57 (2115), mh4n_pipeline_key_link_check `ok`. G2 at 3x and at 2x, lavapipe, render thread on, MH4N_GPU_WORK=60 MH4N_FIXUP_IDENT=1 (45 windows each, the first 3 dropped; 29 of them look like the console's village: over 150 jobs a recording; unaccounted_ms 0.00 at 3x): per recording (one a game frame on the PC), median: 248 jobs, 15 quaternion dispatches and 1 flip (the console: 14.7 dispatches a frame, E175), 836 to 883 quaternion workgroups (44.8 to 47.8 thousand vertices run, 53.5 to 56.5 thousand invocations, 84 % of their lanes used) and 2135 to 2284 flip workgroups (128 to 138 thousand corners, 94 % of the lanes); by the model 8.2 MB read and 1.2 MB written, ~0.5 ms at the Tegra's ~20 GB/s against the 13.1 ms of E175. 2x and 3x give the same (the passes do not depend on the scale). Vertices used by the triangles drawn / vertices run: 99.97 %. Repeats: a job equal to an earlier one of its recording or of its frame: none; equal to one of the frame before: 0.0 % (and 0.1 % in the whole run); but its vertex data, index list and program alone are the frame before's in 98.9 % of the jobs (99.2 % of the quaternion invocations) and its uniforms alone in 0.0 %: the models are the same every frame, the uniforms (the camera, the bones) are not. On lavapipe the rings are in its one memory type (device-local, host-visible, host-coherent, host-cached); the console has two (E175's log: type 0 device-local host-visible cached, type 1 device-local host-visible coherent), and the line at the start says which the rings got. Standing gates with the series up to 0118: G1 svc 083bb72d, ipc 221f8e01, state 3263684a; 3x with the menu closed, 52 of 52 identical to S7-06p's p1.
+NOT verified: the console (the ms; which memory type the rings are in: the line at the start says it).
+Section 7: src/gpu/backend/{rhi.h,core/{impl.h,buffers.cpp}} and src/gpu/native/native_gpu.cpp are 4u-native's (khorne-hub; derived from Azahar in places), and include/mh4n/gpu_work.h and tests/gpu_work_test.cpp are ours: this patch changes them (GPL-3.0-or-later with the additional terms of section 7, as the rest of those files). include/mh4n/fixup_work.h and tests/fixup_work_test.cpp are new and ours. The tree built from this folder is a MODIFIED version of khorne-hub's material, under GPL-3.0-or-later with the additional terms of section 7 (ADDITIONAL-TERMS in this folder): it is not the official version and it is not made or endorsed by khorne-hub. Checklist: README.md.
+--- /dev/null
++++ b/native/include/mh4n/fixup_work.h
+@@ -0,0 +1,251 @@
++// (MH4 Genesis S7-07, 0116) What the lighting fix-up's compute passes do, counted: for every recording, the dispatches; for every job (a lit draw
++// that takes the fix-up in the vertex stage), the invocations the two passes run, the vertices the quaternion pass runs against the ones the draw
++// uses, the corners the flip pass runs, and the bytes they move (a model: see below); and, when asked, whether the job repeats another's (the
++// same program, uniforms, vertices and index list), which is the most any reuse of the passes' results could save. Off unless MH4N_GPU_WORK is
++// set (gpu_work.h): the numbers ride on its `gpu work:` line, per window, after the categories.
++//
++// E175 (the console, the village at 3x): the `compute` category is 13.1 ms of a 40.5 ms frame in 14.7 dispatches, and the PC (lavapipe) says nothing
++// about those milliseconds. What the PC can say is how much work the dispatches are: that is this file's numbers.
++//
++// The passes (vertex_shader.h, native_gpu.cpp RecordFixupPasses), per recording, in its prelude:
++//   quaternion pass  one dispatch per program (pipeline) of the recording; workgroups of kGroup (64) invocations, a workgroup is 64 vertices of ONE
++//                    job: it loads the job's uniforms (kUniformBytes) into shared memory, runs the draw's vertex program for its vertex (reading the
++//                    vertex's attributes from the vertex ring) and stores the quaternion (16 bytes);
++//   flip pass        one dispatch for all the jobs: an invocation a corner of a triangle drawn (3 a triangle): reads the corner's vertex and the
++//                    triangle's first vertex from the index list, the two quaternions, and stores the index with the sign bit (4 bytes).
++//
++// The byte counts are a MODEL, not a measurement: the quaternion pass reads a vertex's whole stride (the attributes the program does not use are
++// not read, so it is an upper bound), and each workgroup reads the uniforms, its job record and its table entry; the flip pass reads, per corner,
++// its table entry, its index and the first's, and two quaternions (4 + 4 + 4 + 32 = kCornerReadBytes, as if nothing were cached). The caches make the
++// DRAM's share smaller, never larger.
++#pragma once
++
++#include <algorithm>
++#include <array>
++#include <cstddef>
++#include <cstdint>
++#include <cstring>
++#include <string>
++#include <unordered_set>
++#include <vector>
++
++#include <fmt/format.h>
++
++#include "mh4n/types.h"
++
++namespace mh4n::fixup_work {
++
++inline constexpr u32 kGroup = 64;                // the invocations of a workgroup of both passes (shader::kPullComputeGroup)
++inline constexpr u64 kUniformBytes = 4 + 64 + 1536;  // what a quaternion workgroup loads of its job's uniforms: b, i[4], f[96] (1604 bytes)
++inline constexpr u64 kJobRecordBytes = 64;       // a job record (shader::kPullJobWords words)
++inline constexpr u64 kTableEntryBytes = 4;       // a workgroup's entry in the dispatch's table
++inline constexpr u64 kQuaternionBytes = 16;      // a vertex's quaternion
++inline constexpr u64 kCornerReadBytes = 44;      // what the flip pass reads for a corner (see above)
++inline constexpr u64 kIndexBytes = 4;            // what it writes
++
++inline constexpr u32 Groups(u32 invocations) {
++    return (invocations + kGroup - 1) / kGroup;
++}
++
++// How a job relates to the ones before it (only known when the identities are being hashed)
++enum class Same : u32 { None, InRecording, InFrame, PreviousFrame };
++enum class Topology : u32 { List, Strip, Fan };
++
++struct Job {
++    u32 range_vertices = 0;  // the vertices the quaternion pass runs (the draw's lowest to highest vertex number)
++    u32 used_vertices = 0;   // the distinct vertices of the triangles drawn (valid when used_counted)
++    u32 corners = 0;         // the flip pass's invocations needed: 3 a triangle drawn
++    u32 stride_bytes = 0;    // the bytes of a vertex over its bindings
++    bool used_counted = false;
++    Same data_same = Same::None;      // the job's vertex data, index list and program only, against the jobs seen
++    Same uniforms_same = Same::None;  // ... its uniforms only
++    Same same = Same::None;
++};
++
++struct Window {
++    u64 jobs = 0, recordings = 0, q_dispatches = 0, f_dispatches = 0;
++    u64 q_groups = 0, q_invocations = 0, q_vertices = 0, q_vertices_known = 0, q_used = 0, used_known_jobs = 0;
++    u64 f_groups = 0, f_invocations = 0, f_corners = 0;
++    u64 q_read = 0, q_written = 0, f_read = 0, f_written = 0;
++    // the jobs that repeat an earlier job (its invocations are what reusing that job's results would not run)
++    u64 same_recording_jobs = 0, same_recording_q_invocations = 0, same_recording_f_invocations = 0;
++    u64 same_frame_jobs = 0, same_frame_q_invocations = 0, same_frame_f_invocations = 0;
++    u64 same_previous_jobs = 0, same_previous_q_invocations = 0, same_previous_f_invocations = 0;
++    // ... and the jobs whose data alone, or whose uniforms alone, were a job of the frame before's
++    u64 data_prev_jobs = 0, data_prev_q_invocations = 0, uniforms_prev_jobs = 0, uniforms_prev_q_invocations = 0;
++};
++
++class Account {
++public:
++    void AddJob(const Job& job) {
++        const u64 qg = Groups(job.range_vertices), fg = Groups(job.corners);
++        ++w_.jobs;
++        w_.q_groups += qg;
++        w_.q_invocations += qg * kGroup;
++        w_.q_vertices += job.range_vertices;
++        if (job.used_counted) {
++            ++w_.used_known_jobs;
++            w_.q_used += job.used_vertices;
++            w_.q_vertices_known += job.range_vertices;
++        }
++        w_.f_groups += fg;
++        w_.f_invocations += fg * kGroup;
++        w_.f_corners += job.corners;
++        w_.q_read += u64{job.range_vertices} * job.stride_bytes + qg * (kUniformBytes + kJobRecordBytes + kTableEntryBytes);
++        w_.q_written += u64{job.range_vertices} * kQuaternionBytes;
++        w_.f_read += u64{job.corners} * kCornerReadBytes + fg * (kJobRecordBytes + kTableEntryBytes);
++        w_.f_written += u64{job.corners} * kIndexBytes;
++        const u64 qi = qg * kGroup, fi = fg * kGroup;
++        switch (job.same) {
++        case Same::InRecording:
++            ++w_.same_recording_jobs;
++            w_.same_recording_q_invocations += qi;
++            w_.same_recording_f_invocations += fi;
++            break;
++        case Same::InFrame:
++            ++w_.same_frame_jobs;
++            w_.same_frame_q_invocations += qi;
++            w_.same_frame_f_invocations += fi;
++            break;
++        case Same::PreviousFrame:
++            ++w_.same_previous_jobs;
++            w_.same_previous_q_invocations += qi;
++            w_.same_previous_f_invocations += fi;
++            break;
++        case Same::None: break;
++        }
++        if (job.data_same == Same::PreviousFrame) {
++            ++w_.data_prev_jobs;
++            w_.data_prev_q_invocations += qi;
++        }
++        if (job.uniforms_same == Same::PreviousFrame) {
++            ++w_.uniforms_prev_jobs;
++            w_.uniforms_prev_q_invocations += qi;
++        }
++    }
++    // A recording's prelude: its quaternion dispatches (one a program) and its flip dispatches (one, or none)
++    void AddRecording(u32 quaternion_dispatches, u32 flip_dispatches) {
++        ++w_.recordings;
++        w_.q_dispatches += quaternion_dispatches;
++        w_.f_dispatches += flip_dispatches;
++    }
++    Window Take() {
++        const Window out = w_;
++        w_ = Window{};
++        return out;
++    }
++
++private:
++    Window w_;
++};
++
++// The fields appended to the `gpu work:` line (a leading space each)
++inline std::string FormatFields(const Window& w) {
++    constexpr double kMb = 1024.0 * 1024.0;
++    return fmt::format(
++        " fixup_jobs={} fixup_recs={} q_disp={} f_disp={} q_groups={} q_inv={} q_verts={} q_used={} q_used_of={} f_groups={} f_inv={} f_corners={}"
++        " q_rd_mb={:.2f} q_wr_mb={:.2f} f_rd_mb={:.2f} f_wr_mb={:.2f}"
++        " same_rec_jobs={} same_rec_q_inv={} same_rec_f_inv={} same_frame_jobs={} same_frame_q_inv={} same_frame_f_inv={}"
++        " same_prev_jobs={} same_prev_q_inv={} same_prev_f_inv={}"
++        " data_prev_jobs={} data_prev_q_inv={} uni_prev_jobs={} uni_prev_q_inv={}",
++        w.jobs, w.recordings, w.q_dispatches, w.f_dispatches, w.q_groups, w.q_invocations, w.q_vertices, w.q_used, w.q_vertices_known,
++        w.f_groups, w.f_invocations, w.f_corners, static_cast<double>(w.q_read) / kMb, static_cast<double>(w.q_written) / kMb,
++        static_cast<double>(w.f_read) / kMb, static_cast<double>(w.f_written) / kMb, w.same_recording_jobs, w.same_recording_q_invocations,
++        w.same_recording_f_invocations, w.same_frame_jobs, w.same_frame_q_invocations, w.same_frame_f_invocations, w.same_previous_jobs,
++        w.same_previous_q_invocations, w.same_previous_f_invocations, w.data_prev_jobs, w.data_prev_q_invocations, w.uniforms_prev_jobs,
++        w.uniforms_prev_q_invocations);
++}
++
++// A 64-bit hash of bytes (for the identities: not a security hash; 8 bytes at a time, the length and the seed mixed in)
++inline u64 HashBytes(const void* data, size_t size, u64 seed) {
++    constexpr u64 kMul = 0x9E3779B97F4A7C15ull;
++    const auto mix = [](u64 h, u64 v) {
++        h ^= v + 0x9E3779B97F4A7C15ull + (h << 6) + (h >> 2);
++        h *= 0xFF51AFD7ED558CCDull;
++        return h ^ (h >> 32);
++    };
++    const u8* p = static_cast<const u8*>(data);
++    u64 h = seed * kMul ^ (size * 0xC2B2AE3D27D4EB4Full);
++    size_t i = 0;
++    for (; i + 8 <= size; i += 8) {
++        u64 v;
++        std::memcpy(&v, p + i, 8);
++        h = mix(h, v);
++    }
++    u64 tail = 0;
++    if (i < size) {
++        std::memcpy(&tail, p + i, size - i);
++    }
++    return mix(h, tail);
++}
++
++// The identities of the jobs seen: in this recording, in this frame (a screen transfer ends it) and in the frame before.
++class JobMemo {
++public:
++    Same Note(u64 identity) {
++        Same out = Same::None;
++        if (recording_.count(identity) != 0) {
++            out = Same::InRecording;
++        } else if (frame_.count(identity) != 0) {
++            out = Same::InFrame;
++        } else if (previous_.count(identity) != 0) {
++            out = Same::PreviousFrame;
++        }
++        recording_.insert(identity);
++        frame_.insert(identity);
++        return out;
++    }
++    void EndRecording() { recording_.clear(); }
++    void EndFrame() {
++        previous_ = std::move(frame_);
++        frame_.clear();
++        recording_.clear();
++    }
++
++private:
++    std::unordered_set<u64> recording_, frame_, previous_;
++};
++
++// The distinct vertices of the triangles a draw makes of `count` indices in a topology, among those numbered `first` .. `first + range - 1`:
++// `at(n)` is entry n's vertex number (the base vertex added). A triangle with two equal vertices has no area and draws nothing (the renderer
++// leaves it out of the passes' corners), so it names nothing. `kept`, if given, gets the triangles that remain. A vertex number outside the range
++// is not counted.
++template <class At>
++u32 UsedVertices(u32 count, Topology topology, At&& at, s64 first, u32 range, std::vector<u8>& scratch, u32* kept = nullptr) {
++    scratch.assign(range, 0);
++    u32 distinct = 0, triangles = 0;
++    const auto mark = [&](s64 v) {
++        const s64 r = v - first;
++        if (r >= 0 && r < static_cast<s64>(range) && scratch[static_cast<size_t>(r)] == 0) {
++            scratch[static_cast<size_t>(r)] = 1;
++            ++distinct;
++        }
++    };
++    const auto triangle = [&](u32 a, u32 b, u32 c) {
++        const s64 va = at(a), vb = at(b), vc = at(c);
++        if (va == vb || vb == vc || va == vc) {
++            return;
++        }
++        ++triangles;
++        mark(va);
++        mark(vb);
++        mark(vc);
++    };
++    switch (topology) {
++    case Topology::List:
++        for (u32 t = 0; 3 * t + 2 < count; ++t) triangle(3 * t, 3 * t + 1, 3 * t + 2);
++        break;
++    case Topology::Strip:
++        for (u32 t = 0; t + 2 < count; ++t) triangle(t, t + 1, t + 2);
++        break;
++    case Topology::Fan:
++        for (u32 t = 0; t + 2 < count; ++t) triangle(t + 1, t + 2, 0);
++        break;
++    }
++    if (kept != nullptr) {
++        *kept = triangles;
++    }
++    return distinct;
++}
++
++}  // namespace mh4n::fixup_work
+--- /dev/null
++++ b/native/tests/fixup_work_test.cpp
+@@ -0,0 +1,223 @@
++// mh4n/fixup_work.h: the accounting of the lighting fix-up's compute passes (MH4 Genesis S7-07, 0116). Pure; synthetic jobs.
++#include <doctest/doctest.h>
++
++#include <vector>
++
++#include "mh4n/fixup_work.h"
++
++using namespace mh4n;
++namespace fw = mh4n::fixup_work;
++
++TEST_CASE("fixup_work: a workgroup is 64 invocations and a job takes the groups it needs") {
++    CHECK(fw::Groups(0) == 0);
++    CHECK(fw::Groups(1) == 1);
++    CHECK(fw::Groups(64) == 1);
++    CHECK(fw::Groups(65) == 2);
++    CHECK(fw::Groups(1000) == 16);
++}
++
++TEST_CASE("fixup_work: a job counts its groups, its invocations, the vertices it runs and the ones the draw uses") {
++    fw::Account account;
++    fw::Job job;
++    job.range_vertices = 100;
++    job.used_vertices = 80;
++    job.used_counted = true;
++    job.corners = 150;
++    job.stride_bytes = 32;
++    account.AddJob(job);
++    const fw::Window w = account.Take();
++    CHECK(w.jobs == 1);
++    CHECK(w.q_groups == 2);
++    CHECK(w.q_invocations == 128);
++    CHECK(w.q_vertices == 100);
++    CHECK(w.q_used == 80);
++    CHECK(w.used_known_jobs == 1);
++    CHECK(w.f_groups == 3);
++    CHECK(w.f_invocations == 192);
++    CHECK(w.f_corners == 150);
++}
++
++TEST_CASE("fixup_work: the bytes are the model's: the vertex stride and each group's uniforms and job record, 16 a quaternion, 44 a corner") {
++    fw::Account account;
++    fw::Job job;
++    job.range_vertices = 100;
++    job.used_vertices = 80;
++    job.used_counted = true;
++    job.corners = 150;
++    job.stride_bytes = 32;
++    account.AddJob(job);
++    const fw::Window w = account.Take();
++    // quaternion pass: 100 vertices x 32 + 2 groups x (1604 uniforms + 64 job record + 4 table entry)
++    CHECK(w.q_read == 100 * 32 + 2 * (1604 + 64 + 4));
++    CHECK(w.q_written == 100 * 16);
++    // flip pass: 150 corners x 44 + 3 groups x (64 job record + 4 table entry)
++    CHECK(w.f_read == 150 * 44 + 3 * (64 + 4));
++    CHECK(w.f_written == 150 * 4);
++}
++
++TEST_CASE("fixup_work: a job whose used vertices were not counted does not enter the used sum") {
++    fw::Account account;
++    fw::Job a;
++    a.range_vertices = 10;
++    a.corners = 9;
++    fw::Job b = a;
++    b.used_vertices = 7;
++    b.used_counted = true;
++    account.AddJob(a);
++    account.AddJob(b);
++    const fw::Window w = account.Take();
++    CHECK(w.jobs == 2);
++    CHECK(w.used_known_jobs == 1);
++    CHECK(w.q_used == 7);
++    CHECK(w.q_vertices == 20);
++    CHECK(w.q_vertices_known == 10);
++}
++
++TEST_CASE("fixup_work: a recording counts its dispatches, and the window is taken empty") {
++    fw::Account account;
++    account.AddRecording(3, 1);
++    account.AddRecording(1, 1);
++    fw::Window w = account.Take();
++    CHECK(w.recordings == 2);
++    CHECK(w.q_dispatches == 4);
++    CHECK(w.f_dispatches == 2);
++    w = account.Take();
++    CHECK(w.recordings == 0);
++    CHECK(w.q_dispatches == 0);
++}
++
++TEST_CASE("fixup_work: the jobs that repeat another's are counted with the invocations they would have saved") {
++    fw::Account account;
++    fw::Job job;
++    job.range_vertices = 64;
++    job.corners = 128;
++    job.same = fw::Same::InRecording;
++    account.AddJob(job);
++    job.range_vertices = 65;
++    job.corners = 3;
++    job.same = fw::Same::InFrame;
++    account.AddJob(job);
++    job.range_vertices = 10;
++    job.corners = 10;
++    job.same = fw::Same::PreviousFrame;
++    account.AddJob(job);
++    job.same = fw::Same::None;
++    account.AddJob(job);
++    const fw::Window w = account.Take();
++    CHECK(w.jobs == 4);
++    CHECK(w.same_recording_jobs == 1);
++    CHECK(w.same_recording_q_invocations == 64);
++    CHECK(w.same_recording_f_invocations == 128);
++    CHECK(w.same_frame_jobs == 1);
++    CHECK(w.same_frame_q_invocations == 128);
++    CHECK(w.same_frame_f_invocations == 64);
++    CHECK(w.same_previous_jobs == 1);
++    CHECK(w.same_previous_q_invocations == 64);
++    CHECK(w.same_previous_f_invocations == 64);
++}
++
++TEST_CASE("fixup_work: the data and the uniforms of a job are told apart: which of them were the frame before's") {
++    fw::Account account;
++    fw::Job job;
++    job.range_vertices = 64;
++    job.corners = 3;
++    job.data_same = fw::Same::PreviousFrame;  // the same vertices and list as a job of the frame before, other uniforms
++    account.AddJob(job);
++    job.range_vertices = 65;
++    job.data_same = fw::Same::None;
++    job.uniforms_same = fw::Same::PreviousFrame;  // the same uniforms, other data
++    account.AddJob(job);
++    job.range_vertices = 10;
++    job.data_same = fw::Same::InRecording;  // (an earlier job of this recording is not the frame before)
++    job.uniforms_same = fw::Same::InFrame;
++    account.AddJob(job);
++    job.data_same = fw::Same::PreviousFrame;
++    job.uniforms_same = fw::Same::PreviousFrame;
++    account.AddJob(job);
++    const fw::Window w = account.Take();
++    CHECK(w.jobs == 4);
++    CHECK(w.data_prev_jobs == 2);
++    CHECK(w.data_prev_q_invocations == 64 + 64);
++    CHECK(w.uniforms_prev_jobs == 2);
++    CHECK(w.uniforms_prev_q_invocations == 128 + 64);
++    CHECK(w.same_previous_jobs == 0);  // (the whole job's identity is its own field)
++}
++
++TEST_CASE("fixup_work: the line names what it sums") {
++    fw::Account account;
++    account.AddRecording(2, 1);
++    fw::Job job;
++    job.range_vertices = 100;
++    job.used_vertices = 80;
++    job.used_counted = true;
++    job.corners = 150;
++    job.stride_bytes = 32;
++    account.AddJob(job);
++    const std::string text = fw::FormatFields(account.Take());
++    CHECK(text == " fixup_jobs=1 fixup_recs=1 q_disp=2 f_disp=1 q_groups=2 q_inv=128 q_verts=100 q_used=80 q_used_of=100 f_groups=3 f_inv=192 f_corners=150"
++                  " q_rd_mb=0.01 q_wr_mb=0.00 f_rd_mb=0.01 f_wr_mb=0.00"
++                  " same_rec_jobs=0 same_rec_q_inv=0 same_rec_f_inv=0 same_frame_jobs=0 same_frame_q_inv=0 same_frame_f_inv=0"
++                  " same_prev_jobs=0 same_prev_q_inv=0 same_prev_f_inv=0 data_prev_jobs=0 data_prev_q_inv=0 uni_prev_jobs=0 uni_prev_q_inv=0");
++}
++
++TEST_CASE("fixup_work: the hash of bytes tells equal bytes from different ones") {
++    const unsigned char a[5] = {1, 2, 3, 4, 5};
++    unsigned char b[5] = {1, 2, 3, 4, 5};
++    CHECK(fw::HashBytes(a, 5, 7) == fw::HashBytes(b, 5, 7));
++    CHECK(fw::HashBytes(a, 5, 7) != fw::HashBytes(a, 5, 8));
++    b[4] = 6;
++    CHECK(fw::HashBytes(a, 5, 7) != fw::HashBytes(b, 5, 7));
++    CHECK(fw::HashBytes(a, 4, 7) != fw::HashBytes(a, 5, 7));
++    std::vector<unsigned char> big(1000, 9), big2(1000, 9);
++    CHECK(fw::HashBytes(big.data(), big.size(), 1) == fw::HashBytes(big2.data(), big2.size(), 1));
++    big2[999] = 10;
++    CHECK(fw::HashBytes(big.data(), big.size(), 1) != fw::HashBytes(big2.data(), big2.size(), 1));
++}
++
++TEST_CASE("fixup_work: an identity is the same in the recording, in the frame, in the frame before, or new") {
++    fw::JobMemo memo;
++    CHECK(memo.Note(11) == fw::Same::None);
++    CHECK(memo.Note(11) == fw::Same::InRecording);
++    memo.EndRecording();
++    CHECK(memo.Note(11) == fw::Same::InFrame);   // another recording of the same frame
++    CHECK(memo.Note(22) == fw::Same::None);
++    memo.EndFrame();
++    memo.EndRecording();
++    CHECK(memo.Note(11) == fw::Same::PreviousFrame);
++    CHECK(memo.Note(22) == fw::Same::PreviousFrame);
++    CHECK(memo.Note(33) == fw::Same::None);
++    memo.EndFrame();  // the frame before is now {11, 22, 33}
++    CHECK(memo.Note(44) == fw::Same::None);
++    memo.EndFrame();  // ... and now {44}: two frames ago is not remembered
++    CHECK(memo.Note(11) == fw::Same::None);
++    CHECK(memo.Note(44) == fw::Same::PreviousFrame);
++}
++
++TEST_CASE("fixup_work: the used vertices are the distinct ones among the corners of the triangles with an area") {
++    std::vector<u8> scratch;
++    // a list of two triangles over vertices 10..15 (relative to 10: 0..5), the second reusing vertex 3
++    const s64 list[6] = {10, 11, 12, 13, 14, 12};
++    const auto at = [&](u32 n) -> s64 { return list[n]; };
++    u32 kept = 0;
++    CHECK(fw::UsedVertices(6, fw::Topology::List, at, 10, 6, scratch, &kept) == 5);  // 10 11 12 13 14 (15 is never named)
++    CHECK(kept == 2);
++    // a degenerate triangle (two equal vertices) draws nothing and names nothing
++    const s64 list2[6] = {10, 10, 12, 13, 14, 15};
++    const auto at2 = [&](u32 n) -> s64 { return list2[n]; };
++    CHECK(fw::UsedVertices(6, fw::Topology::List, at2, 10, 6, scratch, &kept) == 3);
++    CHECK(kept == 1);
++    // a strip of 5 indices is 3 triangles; the winding does not matter for the count
++    const s64 strip[5] = {0, 1, 2, 3, 3};
++    const auto at3 = [&](u32 n) -> s64 { return strip[n]; };
++    CHECK(fw::UsedVertices(5, fw::Topology::Strip, at3, 0, 4, scratch, &kept) == 4);
++    CHECK(kept == 2);  // (2,3,3) has two equal vertices
++    // a fan: the triangles (i+1, i+2, 0)
++    const s64 fan[4] = {7, 8, 9, 7};
++    const auto at4 = [&](u32 n) -> s64 { return fan[n]; };
++    CHECK(fw::UsedVertices(4, fw::Topology::Fan, at4, 7, 3, scratch, &kept) == 3);
++    CHECK(kept == 1);  // (8, 9, 7); the second, (9, 7, 7), is degenerate
++    // numbers outside the range are not counted (and do not crash)
++    const s64 wild[3] = {-5, 1, 99};
++    const auto at5 = [&](u32 n) -> s64 { return wild[n]; };
++    CHECK(fw::UsedVertices(3, fw::Topology::List, at5, 0, 4, scratch, &kept) == 1);
++}
+--- a/native/include/mh4n/gpu_work.h
++++ b/native/include/mh4n/gpu_work.h
+@@ -59,6 +59,7 @@
+     Snapshot,
+     Present,
+     Compose,
++    Flip,  // (S7-07, 0116) the vertex fix-up's flip pass, a role (Recorder::MarkWork): its dispatch still counts under Compute, its time is its own
+     Count
+ };
+ inline constexpr size_t kCats = static_cast<size_t>(Cat::Count);
+@@ -84,6 +85,7 @@
+     case Cat::Snapshot: return "snapshot";
+     case Cat::Present: return "present";
+     case Cat::Compose: return "compose";
++    case Cat::Flip: return "flip";
+     default: return "?";
+     }
+ }
+--- a/native/tests/gpu_work_test.cpp
++++ b/native/tests/gpu_work_test.cpp
+@@ -157,3 +157,25 @@
+     CHECK(line.find(" draw_ms=6.00 draw_n=0") != std::string::npos);
+     CHECK(line.find(" compose_ms=0.00 compose_n=0") != std::string::npos);
+ }
++
++TEST_CASE("gpu_work: the flip pass has a category of its own, which takes the time of the role and shows on the line") {
++    CHECK(std::string(gw::CatName(gw::Cat::Flip)) == "flip");
++    CHECK(gw::kCats == static_cast<size_t>(gw::Cat::Flip) + 1);
++    CHECK(!gw::MovesMemory(Idx(gw::Cat::Flip)));
++    gw::Totals totals;
++    gw::Submission a;
++    a.start_ns = 0;
++    a.end_ns = 10'000'000;
++    // the prelude: the quaternion passes (compute) for 3 ms, then the flip pass for 2 ms, then the main list's draws
++    a.marks = {{U(gw::Cat::Compute), 0, 1'000'000}, {U(gw::Cat::Flip), 0, 4'000'000}, {U(gw::Cat::Draw), 0, 6'000'000}};
++    a.ops[Idx(gw::Cat::Compute)] = {3, 0, 0};
++    totals.Add(a);
++    const gw::Window w = totals.Take();
++    CHECK(w.ns[Idx(gw::Cat::Compute)] == 3'000'000);
++    CHECK(w.ns[Idx(gw::Cat::Flip)] == 2'000'000);
++    CHECK(w.ns[Idx(gw::Cat::Draw)] == 5'000'000);
++    const std::string line = gw::FormatLine(w, 60);
++    CHECK(line.find(" compute_ms=3.00 compute_n=3") != std::string::npos);
++    CHECK(line.find(" flip_ms=2.00 flip_n=0") != std::string::npos);
++    CHECK(line.find(" flip_rd_mb") == std::string::npos);
++}
+--- a/native/src/gpu/backend/rhi.h
++++ b/native/src/gpu/backend/rhi.h
+@@ -495,6 +495,10 @@
+     void Invalidate(u64 offset, u64 size) const;
+     // (S7-07, 0105) Whether the buffer's memory is host-coherent: its Flush then has nothing to do and is not made. false for the Device heap.
+     bool Coherent() const;
++    // (S7-07, 0116) The memory the buffer is in: its Vulkan memory property flags (VkMemoryPropertyFlags bits: 1 device local, 2 host visible,
++    // 4 host coherent, 8 host cached) and the index of its memory type, for the log that says where the GPU reads a ring from.
++    u32 MemoryFlags() const;
++    u32 MemoryType() const;
+ 
+     Impl& impl() const { return *impl_; }
+ 
+--- a/native/src/gpu/backend/core/impl.h
++++ b/native/src/gpu/backend/core/impl.h
+@@ -306,6 +306,8 @@
+     BufferDesc desc;
+     u8* mapped = nullptr; // the whole buffer, for the Upload and Readback heaps
+     bool coherent = false; // (S7-07, 0105) the memory is host-coherent: Flush has nothing to do
++    u32 memory_flags = 0;  // (S7-07, 0116) the memory's VkMemoryPropertyFlags and its type's index (Buffer::MemoryFlags, MemoryType)
++    u32 memory_type = 0;
+ 
+     ::plume::VulkanBuffer* vulkan() const { return static_cast<::plume::VulkanBuffer*>(buffer.get()); }
+ };
+--- a/native/src/gpu/backend/core/buffers.cpp
++++ b/native/src/gpu/backend/core/buffers.cpp
+@@ -158,6 +158,12 @@
+ bool Buffer::Coherent() const {
+     return impl_->coherent;
+ }
++u32 Buffer::MemoryFlags() const {
++    return impl_->memory_flags;
++}
++u32 Buffer::MemoryType() const {
++    return impl_->memory_type;
++}
+ 
+ // MH4N_FLUSH_SKIP=0 (a measurement aid): the flush of coherent memory is asked of the allocator as before (which then returns at once)
+ static bool FlushSkipOn() {
+@@ -234,13 +240,15 @@
+     if (!desc.name.empty()) {
+         impl->buffer->setName(desc.name);
+     }
++    VkMemoryPropertyFlags memory_flags = 0;
++    vmaGetAllocationMemoryProperties(impl_->device->allocator, impl->vulkan()->allocation, &memory_flags);
++    impl->memory_flags = memory_flags;  // (S7-07, 0116)
++    impl->memory_type = impl->vulkan()->allocationInfo.memoryType;
+     if (desc.heap != Heap::Device) {
+         impl->mapped = static_cast<u8*>(impl->buffer->map());
+         if (impl->mapped == nullptr) {
+             return Error{fmt::format("buffer \"{}\" could not be mapped", desc.name)};
+         }
+-        VkMemoryPropertyFlags memory_flags = 0;
+-        vmaGetAllocationMemoryProperties(impl_->device->allocator, impl->vulkan()->allocation, &memory_flags);
+         impl->coherent = (memory_flags & VK_MEMORY_PROPERTY_HOST_COHERENT_BIT) != 0;
+     }
+     return std::make_shared<Buffer>(std::move(impl));
+--- a/native/src/gpu/native/native_gpu.cpp
++++ b/native/src/gpu/native/native_gpu.cpp
+@@ -52,6 +52,7 @@
+ #include "mh4n/ab_switches.h"
+ #include "mh4n/cpu_breakdown.h"
+ #include "mh4n/gpu_passes.h"
++#include "mh4n/fixup_work.h"
+ #include "mh4n/gpu_work.h"
+ #include "mh4n/pace_policy.h"
+ #include "mh4n/pace_probe.h"
+@@ -2521,6 +2522,17 @@
+             MH4N_LOG(Info, kLog, "{}", line);
+         }
+         MH4N_LOG(Info, kLog, "{}", VertexReuseInfoLine(vcache_bytes_, kVertexRingBytes));
++        if (gpu_work::Enabled()) {
++            // (S7-07, 0116) where the GPU reads the rings from, and the fix-up passes' numbers ride on the `gpu work:` line (fixup_work.h)
++            const auto where = [](const rhi::Buffer& b) {
++                const u32 f = b.MemoryFlags();
++                return fmt::format("type {}{}{}{}{}", b.MemoryType(), (f & 1u) != 0 ? " device-local" : "", (f & 2u) != 0 ? " host-visible" : "",
++                                   (f & 4u) != 0 ? " host-coherent" : "", (f & 8u) != 0 ? " host-cached" : "");
++            };
++            MH4N_LOG(Info, kLog, "GPU work: the rings' memory: vertices ({} MB) {}; vertex-stage uniforms {}; the fix-up passes' numbers (jobs, dispatches, invocations, vertices run and used, corners, bytes by a model{}) follow the categories on the line",
++                     (kVertexRingBytes + vcache_bytes_) >> 20, where(*vertex_ring_->GetBuffer()), where(*vs_ring_->GetBuffer()),
++                     FixupIdent() ? ", and the jobs that repeat an earlier one: MH4N_FIXUP_IDENT=1" : "");
++        }
+         staging_ring_ = std::move(*staging);
+         fragment_state_ = std::make_unique<fragment::FragmentState>(profile_, *registry_);
+         // MH4N_SHADERS_BEFORE=1 (a measurement aid): the fragment stages as before gpu5 for the whole run (what
+@@ -2644,6 +2656,9 @@
+         vertex_bytes_in_recording_ = 0;
+         dynamic_applied_ = false;
+         pull_jobs_.clear();
++        fixup_memo_.EndRecording();  // (S7-07, 0116)
++        fixup_memo_data_.EndRecording();
++        fixup_memo_uniforms_.EndRecording();
+     }
+ 
+     void FlushRecording() {
+@@ -4806,7 +4821,8 @@
+             return;
+         }
+         work_transfers_ = 0;
+-        MH4N_LOG(Info, kLog, "{}", gpu_work::FormatLine(backend_->TakeWorkTimes(), gpu_work::WindowVBlanks()));
++        MH4N_LOG(Info, kLog, "{}{}", gpu_work::FormatLine(backend_->TakeWorkTimes(), gpu_work::WindowVBlanks()),
++                 fixup_work::FormatFields(fixup_account_.Take()));  // (S7-07, 0116) ... and the fix-up passes' work
+     }
+ 
+     void PaceGpu(u64 ready) {
+@@ -5603,6 +5619,11 @@
+         FlushRecording();
+         PassesLine();  // (S7-07, 0106)
+         WorkLine();    // (S7-07, 0115)
++        if (picture) {
++            fixup_memo_.EndFrame();  // (S7-07, 0116) a game frame ends with its top screen's transfer
++            fixup_memo_data_.EndFrame();
++            fixup_memo_uniforms_.EndFrame();
++        }
+         entry->ready = last_submit_;
+         entry->valid = picture;
+         if (owed_check_entry_ == entry) {
+@@ -8027,6 +8048,9 @@
+         if (pull_draw) {
+             // its compute passes' job (RecordFixupPasses), with its PicaUniformData's word in the uniform ring
+             pull_job_.uniforms_word = static_cast<u32>(vs_alloc->offset / 4);
++            if (gpu_work::Enabled()) {
++                pull_job_.probe = FixupProbe(loaded, state.vs, vs_hash);
++            }
+             pull_jobs_.push_back(pull_job_);
+         }
+         desc.fragment_uniforms = *block;
+@@ -8979,6 +9003,66 @@
+         return 4 * (shader::kPullJobWords + groups);
+     }
+ 
++    // (S7-07, 0116) The probe's numbers for a pull draw's job (pull_job_, made from `d`): the vertices its quaternion pass runs and the ones its
++    // triangles use, its corners and the bytes of one vertex over its bindings; with MH4N_FIXUP_IDENT=1 also whether it repeats an earlier job
++    // (the same program, uniforms, vertex data and index list: fixup_work.h). Only called with MH4N_GPU_WORK on.
++    static bool FixupIdent() {
++        static const bool on = [] {
++            const char* v = std::getenv("MH4N_FIXUP_IDENT");
++            return v != nullptr && v[0] == '1' && v[1] == '\0';
++        }();
++        return on;
++    }
++    fixup_work::Job FixupProbe(const vertex::LoadedDraw& d, const pica::ShaderSetup& setup, u64 program) {
++        fixup_work::Job job;
++        job.range_vertices = pull_job_.vertices;
++        job.corners = pull_job_.corners;
++        for (const vertex::VertexBuffer& b : d.buffers) {
++            job.stride_bytes += b.per_instance ? 0u : b.stride;
++        }
++        const fixup_work::Topology topology = d.topology == vertex::Topology::TriangleStrip ? fixup_work::Topology::Strip
++                                              : d.topology == vertex::Topology::TriangleFan ? fixup_work::Topology::Fan
++                                                                                            : fixup_work::Topology::List;
++        const s64 base = pull_base_vertex_;
++        const auto count = [&](auto&& at) {
++            job.used_vertices = fixup_work::UsedVertices(d.count, topology, at, pull_low_, pull_job_.vertices, fixup_scratch_);
++            job.used_counted = true;
++        };
++        if (d.indices_deferred) {
++            count([&](u32 n) -> s64 { return s64{d.list[n]} + base; });
++        } else if (d.index_type == vertex::IndexType::None) {
++            count([](u32 n) -> s64 { return n; });
++        } else if (d.index_type == vertex::IndexType::U8) {
++            count([&](u32 n) -> s64 { return s64{d.index_data[n]} + base; });
++        } else if (d.index_type == vertex::IndexType::U16) {
++            const u16* index = reinterpret_cast<const u16*>(d.index_data.data());
++            count([&](u32 n) -> s64 { return s64{index[n]} + base; });
++        } else {
++            const u32* index = reinterpret_cast<const u32*>(d.index_data.data());
++            count([&](u32 n) -> s64 { return s64{index[n]} + base; });
++        }
++        if (FixupIdent()) {
++            shader::PicaUniformData uniforms;
++            shader::WritePicaUniformData(setup, &uniforms);
++            const u64 uniforms_hash = fixup_work::HashBytes(&uniforms, sizeof(uniforms), 0x756e69);  // (the uniforms alone)
++            u64 h = program;
++            for (const vertex::VertexBuffer& b : d.buffers) {
++                const u64 shape[4] = {b.stride, b.per_instance ? 1u : 0u, b.vertex_count, b.source_stride};
++                h = fixup_work::HashBytes(shape, sizeof(shape), h);
++                h = b.source != nullptr ? fixup_work::HashBytes(b.source, size_t{b.source_stride} * b.vertex_count, h)
++                                        : fixup_work::HashBytes(b.data.data(), b.data.size(), h);
++            }
++            h = d.indices_deferred ? fixup_work::HashBytes(d.list.data(), d.list.size_bytes(), h)
++                                   : fixup_work::HashBytes(d.index_data.data(), d.index_data.size(), h);
++            const s64 shape[5] = {pull_low_, base, d.count, static_cast<s64>(d.topology), pull_job_.vertices};
++            h = fixup_work::HashBytes(shape, sizeof(shape), h);  // (the program, the vertex data and the index list: the data)
++            job.data_same = fixup_memo_data_.Note(h);
++            job.uniforms_same = fixup_memo_uniforms_.Note(uniforms_hash);
++            job.same = fixup_memo_.Note(fixup_work::HashBytes(&uniforms_hash, sizeof(uniforms_hash), h));
++        }
++        return job;
++    }
++
+     // The compute passes of the recording's pull draws (vertex_shader.h), into its prelude: the job records and the
+     // workgroup tables in the vertex ring, one quaternion pass a program, then one flip pass for all.
+     void RecordFixupPasses() {
+@@ -9084,6 +9168,7 @@
+             trace_.events.push_back(fmt::format("prelude fix-up: {} draws, {} programs, {} + {} groups", pull_jobs_.size(),
+                                                 programs.size(), quaternion_groups, flip_groups));
+         }
++        u32 quaternion_done = 0, flip_done = 0;  // (S7-07, 0116) the dispatches made
+         for (size_t k = 0; k < programs.size(); ++k) {
+             const std::optional<u32> offset = params(quaternion_tables[k]);
+             if (!offset) {
+@@ -9092,14 +9177,25 @@
+             rec_->SetPipeline(*programs[k].first);
+             rec_->Bind(*fixup_set_, 0, std::span<const u32>(&*offset, 1));
+             rec_->Dispatch(quaternion_dispatch_groups[k], 1, 1);
++            ++quaternion_done;
+         }
+         rec_->Barrier(rhi::Stage::ComputeShader, rhi::Stage::ComputeShader);  // the quaternions, written above
+         if (const std::optional<u32> offset = params(flip_table)) {
++            // (S7-07, 0116) the flip pass's time is its own on the probe's line (`flip`): the role is held to the end of this dispatch
++            rec_->MarkWork(static_cast<u32>(gpu_work::Cat::Flip));
+             rec_->SetPipeline(*flip_pass_);
+             rec_->Bind(*fixup_set_, 0, std::span<const u32>(&*offset, 1));
+             rec_->Dispatch(group, 1, 1);
++            rec_->MarkWork(static_cast<u32>(gpu_work::Cat::Draw));
++            ++flip_done;
+         }
+         rec_->EndPrelude();
++        if (gpu_work::Enabled()) {
++            for (const PullJob& job : pull_jobs_) {
++                fixup_account_.AddJob(job.probe);
++            }
++            fixup_account_.AddRecording(quaternion_done, flip_done);
++        }
+         pull_jobs_.clear();
+     }
+ 
+@@ -9528,6 +9624,10 @@
+     // MH4N_OWED_CHECK: the snapshots taken, the old way's copy of the one being checked, its entry, the totals
+     u64 owed_checks_ = 0, owed_compared_ = 0, owed_differ_ = 0;
+     u32 passes_transfers_ = 0;  // (S7-07, 0106) screen transfers since the last "gpu passes:" line
++    fixup_work::Account fixup_account_;  // (S7-07, 0116) the fix-up passes' work, counted (MH4N_GPU_WORK): the window's
++    fixup_work::JobMemo fixup_memo_;     // ... and the identities of the jobs seen (MH4N_FIXUP_IDENT=1): the whole job, its data alone, its uniforms alone
++    fixup_work::JobMemo fixup_memo_data_, fixup_memo_uniforms_;
++    std::vector<u8> fixup_scratch_;
+     u32 work_transfers_ = 0;    // (S7-07, 0115) ... and since the last "gpu work:" line
+     u32 owed_logs_ = 0;  // (TakeOwed's lines: the first 32)
+     std::shared_ptr<rhi::Image> owed_check_;
+@@ -9612,6 +9712,7 @@
+         u32 list_form = 0;    // its index list's size and topology (kPullJobIndexForm)
+         s32 base_vertex = 0;  // ... and what is added to each index
+         u32 table_word = 0;   // its triangle table's word
++        fixup_work::Job probe{};  // (S7-07, 0116) what the probe counts of it (only with MH4N_GPU_WORK)
+     };
+     PullJob pull_job_;                // the draw's, while it is made
+     std::vector<PullJob> pull_jobs_;  // the recording's
