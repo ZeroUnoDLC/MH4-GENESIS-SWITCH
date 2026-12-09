@@ -1,0 +1,191 @@
+S7-07 / 0140 (new in this folder; applies after 0139): VcDrop by pages, from 4u-native 381d0f07 (MH4N_VC_PAGES), against our vertex_reuse.h (0094).
+What. VertexReuseTable lists each entry (buffers and pull lists) under the 4 KB pages of guest memory it copies, once (Fill; an entry listed again only if its range changed), and Drop visits the entries under the range's pages only; a range with more pages than there are entries is looked at the old way. SetPagesOn(bool) for the switch; the counter drop_visits (vcache_drop_visits in the frame counters) says how many entries a Drop looked at. ADAPTED: upstream's is in native_gpu.cpp (VcRange/VcIndex); ours is in the pure table, so the test runs it. Test: gpu_vertex_reuse_test (2 cases: the same entries let go as looking at all of them over 3 random seeds and 80 drops, a fraction of the visits, one page, past 4 GB, an entry let go and made again listed once; red against a stub that visits everything: 6 asserts failed).
+Why. ADR-009 option C: the game flushes a few ranges a frame and each one looked at every entry, 500-odd (6.5 % of the Moto's renderer in a quest).
+How to turn off. MH4N_VC_PAGES=0 (or MH4N_RENDER2=0, MH4N_SMALL_CUTS=0 / alt:<frames>): every entry looked at. Same entries let go.
+NOT verified: the console.
+Section 7: the files named here are ours; no 4u-native file is touched. The tree built from this folder is a MODIFIED version of khorne-hub's material, under GPL-3.0-or-later with the additional terms of section 7 (ADDITIONAL-TERMS in this folder): it is not the official version and it is not made or endorsed by khorne-hub. Checklist: README.md.
+
+diff --git a/native/src/gpu/native/vertex_reuse.h b/native/src/gpu/native/vertex_reuse.h
+index 5385572..b601ab6 100644
+--- a/native/src/gpu/native/vertex_reuse.h
++++ b/native/src/gpu/native/vertex_reuse.h
+@@ -129,6 +129,7 @@ struct VertexReuseListKeyHash {
+ struct VertexReuseCounters {
+     u64 hits = 0, hit_bytes = 0, misses = 0, copy_bytes = 0, drops = 0, resets = 0;
+     u64 list_hits = 0, list_misses = 0;
++    u64 drop_visits = 0;  // (S7-07, 0140) the entries Drop looked at (all of them without the pages index; the ones under the range's pages with it)
+     u64 ring_copy_bytes = 0;
+     u64 copied_bytes() const { return ring_copy_bytes + copy_bytes; }  // every byte the CPU copied for the GPU's vertex buffers
+     u64 saved_bytes() const { return hit_bytes; }                      // the bytes the draws used without copying them
+@@ -158,6 +159,10 @@ public:
+         u32 kept = 0;       // the triangles the table names (set by ListKept when the list was made)
+     };
+ 
++    // (S7-07, 0140; 4u-native 381d0f07's, MH4N_VC_PAGES=0: Drop looks at every entry, as before) Every entry is listed under the 4 KB pages of guest memory it copies, once
++    // (Index), so that Drop looks at the entries under the range's pages only: the game flushes a few ranges a frame, and each one looked at every entry of both tables, 500-odd,
++    // 6.5 % of the Moto's renderer in a quest. A range with more pages than there are entries is looked at the old way.
++    void SetPagesOn(bool on) { pages_on_ = on; }
+     void SetCapacity(u64 bytes) { capacity_ = bytes; }
+     u64 capacity() const { return capacity_; }
+     u64 next() const { return next_; }
+@@ -176,7 +181,7 @@ public:
+         c_.copy_bytes += bytes;
+         const u64 at = next_;
+         next_ += room;
+-        e = Entry{paddr, static_cast<u32>(std::min<u64>(guest_bytes, 0xFFFFFFFFu)), at, spot, 0, true};
++        Fill(e, paddr, static_cast<u32>(std::min<u64>(guest_bytes, 0xFFFFFFFFu)), at, spot);
+         return {false, at};
+     }
+ 
+@@ -190,7 +195,7 @@ public:
+         ++c_.list_misses;
+         const u64 at = next_;
+         next_ += room;
+-        e = Entry{paddr, bytes, at, spot, 0, true};
++        Fill(e, paddr, bytes, at, spot);
+         return {false, at, 0};
+     }
+     void ListKept(const VertexReuseListKey& key, u32 kept) { lists_[key].kept = kept; }
+@@ -198,8 +203,25 @@ public:
+     // Guest memory [begin, begin + size) was written: the copies of it are not used again (their room stays taken until Reset)
+     void Drop(u32 begin, u64 size) {
+         const u64 end = u64{begin} + size;
++        const u64 first_page = begin >> 12, last_page = size == 0 ? first_page : (end - 1) >> 12;
++        if (pages_on_ && last_page - first_page + 1 <= buffers_.size() + lists_.size()) {
++            if (size == 0) return;
++            for (u64 page = first_page; page <= last_page; ++page) {
++                const auto it = pages_.find(static_cast<u32>(page));
++                if (it == pages_.end()) continue;
++                for (Entry* e : it->second) {
++                    ++c_.drop_visits;
++                    if (e->valid && u64{e->paddr} < end && begin < u64{e->paddr} + e->bytes) {
++                        e->valid = false;
++                        ++c_.drops;
++                    }
++                }
++            }
++            return;
++        }
+         const auto drop = [&](auto& map) {
+             for (auto& [key, e] : map) {
++                ++c_.drop_visits;
+                 if (e.valid && u64{e.paddr} < end && begin < u64{e.paddr} + e.bytes) {
+                     e.valid = false;
+                     ++c_.drops;
+@@ -214,6 +236,7 @@ public:
+     void Reset() {
+         buffers_.clear();
+         lists_.clear();
++        pages_.clear();
+         next_ = 0;
+         ++c_.resets;
+     }
+@@ -230,10 +253,24 @@ private:
+         u64 spot = 0;              // VertexReuseSpot of the guest memory when it was copied
+         u32 kept = 0;              // (a list) the triangles its table names
+         bool valid = false;
++        u32 indexed_paddr = 0, indexed_bytes = 0;  // (S7-07, 0140) the range listed in pages_ (0 bytes: not listed)
+     };
++    // An entry made (or made again) for a copy: its fields, and its place in the pages once (an entry's range does not change: the same key, the same memory; one that
++    // did is listed under its new pages too, the old ones' pointer only costing a look)
++    void Fill(Entry& e, u32 paddr, u32 bytes, u64 at, u64 spot) {
++        e.paddr = paddr, e.bytes = bytes, e.offset = at, e.spot = spot, e.kept = 0, e.valid = true;
++        if (bytes != 0 && (e.indexed_bytes != bytes || e.indexed_paddr != paddr)) {
++            e.indexed_paddr = paddr, e.indexed_bytes = bytes;
++            for (u64 page = paddr >> 12; page <= (u64{paddr} + bytes - 1) >> 12; ++page) {
++                pages_[static_cast<u32>(page)].push_back(&e);
++            }
++        }
++    }
+     u64 capacity_ = 0, next_ = 0;
++    bool pages_on_ = true;
+     std::unordered_map<VertexReuseKey, Entry, VertexReuseKeyHash> buffers_;
+     std::unordered_map<VertexReuseListKey, Entry, VertexReuseListKeyHash> lists_;
++    std::unordered_map<u32, std::vector<Entry*>> pages_;  // (S7-07, 0140) both tables' entries by guest page (their addresses hold: node-based maps, cleared together)
+     VertexReuseCounters c_;
+ };
+ 
+diff --git a/native/tests/gpu_vertex_reuse_test.cpp b/native/tests/gpu_vertex_reuse_test.cpp
+index 151684f..bc62ce4 100644
+--- a/native/tests/gpu_vertex_reuse_test.cpp
++++ b/native/tests/gpu_vertex_reuse_test.cpp
+@@ -318,3 +318,79 @@ TEST_CASE("vertex_reuse/with_the_switch_off_every_byte_is_copied_and_none_saved"
+     CHECK(Field(VertexReuseCounterFields(t.counters(), 0), "vtx_saved_kb") == 0);
+     CHECK(Field(VertexReuseCounterFields(t.counters(), 0), "vtx_copied_kb") == 97);  // 100000 / 1024 = 97.6
+ }
++
++// ---- Drop by pages (S7-07, 0140; 4u-native 381d0f07's MH4N_VC_PAGES) ----------------------------------------------------------------
++
++namespace {
++// 300 buffers of 4 KB-ish at consecutive pages, and 100 lists after them
++void Fill(VertexReuseTable& t) {
++    for (u32 i = 0; i < 300; ++i) {
++        t.Buffer(KeyOf(0x1000 + i * 0x2000, 100, 16, 12), 0x08000000 + i * 0x1000, 1200, 0xAA00 + i, 2048, 1600);
++    }
++    for (u32 i = 0; i < 100; ++i) {
++        const VertexReuseListKey k{Fake(0x90000000u + i * 64), 40, 1, 0};
++        t.List(k, 0x0A000000 + i * 0x800, 80, 0xBB00 + i, 512);
++    }
++}
++}  // namespace
++
++TEST_CASE("vertex_reuse/Drop_by_pages_lets_go_the_same_entries_as_looking_at_all_of_them_and_looks_at_few") {
++    for (const u32 seed : {1u, 2u, 3u}) {
++        VertexReuseTable on, off;
++        on.SetPagesOn(true);
++        off.SetPagesOn(false);
++        Fill(on);
++        Fill(off);
++        u32 x = seed * 2654435761u;
++        for (int i = 0; i < 80; ++i) {
++            x = x * 1664525u + 1013904223u;
++            const u32 begin = (x & 1) ? 0x08000000 + ((x >> 3) % 0x130000) : 0x0A000000 + ((x >> 3) % 0x40000);
++            const u64 size = (x >> 20) % 0x6000;  // (0 too: nothing to drop)
++            on.Drop(begin, size);
++            off.Drop(begin, size);
++            CHECK(on.counters().drops == off.counters().drops);
++        }
++        // the same entries are let go: a buffer's miss or hit at the same spot
++        u32 hits_on = 0, hits_off = 0;
++        for (u32 i = 0; i < 300; ++i) {
++            hits_on += on.Buffer(KeyOf(0x1000 + i * 0x2000, 100, 16, 12), 0x08000000 + i * 0x1000, 1200, 0xAA00 + i, 2048, 1600).hit;
++            hits_off += off.Buffer(KeyOf(0x1000 + i * 0x2000, 100, 16, 12), 0x08000000 + i * 0x1000, 1200, 0xAA00 + i, 2048, 1600).hit;
++        }
++        for (u32 i = 0; i < 100; ++i) {
++            const VertexReuseListKey k{Fake(0x90000000u + i * 64), 40, 1, 0};
++            hits_on += on.List(k, 0x0A000000 + i * 0x800, 80, 0xBB00 + i, 512).hit;
++            hits_off += off.List(k, 0x0A000000 + i * 0x800, 80, 0xBB00 + i, 512).hit;
++        }
++        CHECK(hits_on == hits_off);
++        CHECK(on.counters().drop_visits < off.counters().drop_visits / 4);
++    }
++}
++
++TEST_CASE("vertex_reuse/Drop_by_pages_one_page_visits_the_entries_of_that_page_and_everything_past_4_GB_works") {
++    VertexReuseTable t;
++    t.SetPagesOn(true);
++    Fill(t);
++    t.Drop(0x08000000 + 5 * 0x1000 + 10, 4);  // inside buffer 5 only (its 1200 bytes start at the page's start)
++    CHECK(t.counters().drops == 1);
++    CHECK(t.counters().drop_visits <= 2);
++    t.Drop(0x08000000 + 5 * 0x1000 + 1200, 64);  // past buffer 5's end
++    CHECK(t.counters().drops == 1);
++    // a range with more pages than there are entries is looked at the old way (every entry): the whole memory
++    t.Drop(0, 0xFFFFFFFFull);
++    CHECK(t.counters().drops == 400);  // (the one dropped before, and every other entry)
++    // begin + size past 2^32
++    VertexReuseTable w;
++    w.SetPagesOn(true);
++    w.Buffer(KeyOf(0x5000), 0xFFFFFFC0u, 0x40, 1, 1024, 64);
++    w.Drop(0xFFFFFFF0u, 0x100);
++    CHECK(w.counters().drops == 1);
++    // a buffer let go and made again is listed once under its pages: dropping it twice drops it twice, visits it once each time
++    VertexReuseTable r;
++    r.SetPagesOn(true);
++    for (int i = 0; i < 5; ++i) {
++        r.Buffer(KeyOf(0x6000), 0x08100000, 100, 7, 512, 100);
++        r.Drop(0x08100000, 4);
++    }
++    CHECK(r.counters().drops == 5);
++    CHECK(r.counters().drop_visits == 5);
++}

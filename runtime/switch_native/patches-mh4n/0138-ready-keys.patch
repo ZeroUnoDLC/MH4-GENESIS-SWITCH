@@ -1,0 +1,318 @@
+S7-07 / 0138 (new in this folder; applies after 0137): the ready-keys table, from 4u-native 381d0f07 (render2: MH4N_READY_KEYS).
+What. gpu/native/ready_keys.h (class ReadyKeys: 4096 slots of ready pipeline handles by the hash of their keys, upstream's ready_keys_ moved out for a test; a check mode keeps each key whole), PipelineKey::HashWith (Hash() with the fragment key's hash given: the same value), DrawDesc::ready and the composer taking it (no key made, no provider asked), and fragment::OwedChanges (upstream's fix of a failed Prepare: owed_key_change_/owed_block_change_: what a Prepare that failed after storing a new key told nobody is reported by the next one); the renderer's use (PrepareAccelerated, FragmentKeyHash by the fragment key's serial ready_frag_serial_, bumped at every fragment-key change and at Invalidate; desc.ready for an accelerated draw whose targets are the ones PrepareAccelerated was told of; DrawTextOutline clears it) is in 0142. ADAPTED: our PrepareAccelerated already has 0102's KeyIs memo for the key of the draw before; the table is used for the other keys, and the draw before's slot is found by the hash kept with it (no key built for it). MH4N_READY_KEYS_CHECK=1 compares each slot hit with the whole key and, for each draw with a ready handle, the key the composer would make against the one the handle was found for (ready_key_mismatches, ready_desc_mismatches; zero is the check; a mismatch drops the handle). Tests: gpu_ready_keys_test.cpp (4 cases: the table, the check mode, HashWith equals Hash, OwedChanges; red against stubs: 4 failed).
+Why. ADR-009 option C. Our 0101/0102 already skip the key for the draw before: the table saves the provider's lookup and the key's comparison for the draws that alternate between keys.
+How to turn off. MH4N_READY_KEYS=0 (or MH4N_RENDER2=0, MH4N_SMALL_CUTS=0 / alt:<frames>): as before. Same bytes.
+NOT verified: the console.
+Section 7: src/gpu/native/{compose.h,compose.cpp,pipeline_key.h}, src/gpu/fragment/state.{h,cpp} are 4u-native's (khorne-hub): this patch adds or changes them, the composer's ready handle, HashWith and the owed changes TAKEN from 381d0f07 and adapted to our tree (GPL-3.0-or-later with the additional terms of section 7, as the rest of those files). The tree built from this folder is a MODIFIED version of khorne-hub's material, under GPL-3.0-or-later with the additional terms of section 7 (ADDITIONAL-TERMS in this folder): it is not the official version and it is not made or endorsed by khorne-hub. Checklist: README.md.
+
+diff --git a/native/src/gpu/native/ready_keys.h b/native/src/gpu/native/ready_keys.h
+new file mode 100644
+index 0000000..fd68a44
+--- /dev/null
++++ b/native/src/gpu/native/ready_keys.h
+@@ -0,0 +1,66 @@
++// The ready pipelines by the hash of their keys (MH4 Genesis S7-07, 0138; 4u-native 381d0f07's render2, native_gpu.cpp: the ready_keys_ table of PrepareAccelerated, moved here so a test
++// can run it). A pipeline never leaves the provider, so a key once ready is ready for good: the draw's handle is taken from here without the provider's lock, its table's hash of
++// the whole key and its comparisons of 400-odd bytes. 4096 slots, the slot of a hash by its mixed bits; a hash that is in the slot's `sig` is the key's (the 64-bit hash of the
++// whole key, the fragment part included, collides with another key's once in 2^64: MH4N_READY_KEYS_CHECK=1 keeps each key whole too and counts the draws whose hash finds a slot of
++// another key, ready_key_mismatches). MH4N_READY_KEYS=0: not used, as before.
++#pragma once
++
++#include <cstddef>
++#include <vector>
++
++#include "mh4n/types.h"
++
++namespace mh4n::gpu::native {
++
++template <typename Key, typename Handle>
++class ReadyKeys {
++public:
++    static constexpr size_t kSlots = 4096;
++
++    explicit ReadyKeys(bool check = false) : slots_(kSlots), keys_(check ? kSlots : 0) {}
++
++    static size_t SlotOf(u64 sig) { return static_cast<size_t>((sig ^ (sig >> 29)) & (kSlots - 1)); }
++
++    // The slot's handle when `sig` is the one stored there; with the check on, and `key` given, the whole key is compared first (a different one: counted, and nothing found)
++    Handle* Find(u64 sig, const Key* key = nullptr) {
++        Slot& s = slots_[SlotOf(sig)];
++        if (!s.valid || s.sig != sig) return nullptr;
++        if (!keys_.empty() && key != nullptr) {
++            ++checks_;
++            if (!(keys_[SlotOf(sig)] == *key)) {
++                ++mismatches_;
++                return nullptr;
++            }
++        }
++        return &s.handle;
++    }
++
++    // `handle` kept for `sig` (taking the slot of whatever was there)
++    Handle* Store(u64 sig, Handle handle, const Key* key = nullptr) {
++        const size_t i = SlotOf(sig);
++        Slot& s = slots_[i];
++        s.sig = sig;
++        s.handle = std::move(handle);
++        s.valid = true;
++        if (!keys_.empty() && key != nullptr) keys_[i] = *key;
++        return &s.handle;
++    }
++
++    // the whole key kept for `sig`'s slot (check mode only; null otherwise)
++    const Key* KeyAt(u64 sig) const { return keys_.empty() ? nullptr : &keys_[SlotOf(sig)]; }
++    bool checks_on() const { return !keys_.empty(); }
++    u64 checks() const { return checks_; }
++    u64 mismatches() const { return mismatches_; }
++
++private:
++    struct Slot {
++        u64 sig = 0;
++        Handle handle{};
++        bool valid = false;
++    };
++    std::vector<Slot> slots_;
++    std::vector<Key> keys_;
++    u64 checks_ = 0, mismatches_ = 0;
++};
++
++}  // namespace mh4n::gpu::native
+diff --git a/native/src/gpu/native/pipeline_key.h b/native/src/gpu/native/pipeline_key.h
+index 0f7715b..edeeb41 100644
+--- a/native/src/gpu/native/pipeline_key.h
++++ b/native/src/gpu/native/pipeline_key.h
+@@ -166,7 +166,11 @@ struct PipelineKey {
+     rhi::Format color_format = rhi::Format::Undefined;
+     rhi::Format depth_format = rhi::Format::Undefined;
+ 
+-    u64 Hash() const {
++    u64 Hash() const { return HashWith(fragment.kind == FragmentKind::Specialised ? fragment::HashKey(fragment.key) : 0); }
++
++    // (S7-07, 0138; 4u-native 381d0f07's) Hash() with the fragment key's own hash given (the renderer keeps it by the fragment key's serial, and a draw's key is told from the
++    // others without the 280 bytes hashed again): the same value as Hash() when `fragment_hash` is HashKey(fragment.key) for a specialised key (0 for a fallback: not used).
++    u64 HashWith(u64 fragment_hash) const {
+         u64 h = HashCombine(0x504B4559ull, static_cast<u64>(pass), static_cast<u64>(vertex.kind), vertex.program);
+         h = HashCombine(h, vertex.input.binding_count, vertex.input.attribute_count);
+         for (u32 i = 0; i < vertex.input.binding_count; ++i) {
+@@ -177,7 +181,7 @@ struct PipelineKey {
+             h = HashCombine(h, a.location, a.binding, static_cast<u64>(a.format), a.offset);
+         }
+         h = HashCombine(h, static_cast<u64>(fixup), static_cast<u64>(fragment.kind), static_cast<u64>(fragment.uber));
+-        h = HashCombine(h, fragment.kind == FragmentKind::Specialised ? fragment::HashKey(fragment.key) : 0);
++        h = HashCombine(h, fragment.kind == FragmentKind::Specialised ? fragment_hash : 0);
+         h = HashFixedFunctionState(h, state);
+         return HashCombine(h, static_cast<u64>(topology), static_cast<u64>(color_format), static_cast<u64>(depth_format));
+     }
+diff --git a/native/src/gpu/native/compose.h b/native/src/gpu/native/compose.h
+index b449c14..b9f4c7e 100644
+--- a/native/src/gpu/native/compose.h
++++ b/native/src/gpu/native/compose.h
+@@ -125,6 +125,9 @@ struct DrawDesc {
+     // The draw takes the key's fallback (`PipelineKey::AsFallback`, the ubershader) and not its own pipeline: N2-16's
+     // fallback (ii), a translated draw whose pipeline is still being built, shaded on the CPU meanwhile.
+     bool fallback_only = false;
++    // (S7-07, 0138; 4u-native 381d0f07's render2) The key's own pipeline, ready, when the caller already has it for exactly this draw's key (the renderer's ready keys,
++    // PrepareAccelerated): the composer takes it as it is, without making the key or asking the provider again.
++    const PipelineHandle* ready = nullptr;
+ 
+     // ---- the pass ----
+     rhi::TargetPassDesc target;          // Normal: the attachments and area (the draw continues with load)
+diff --git a/native/src/gpu/native/compose.cpp b/native/src/gpu/native/compose.cpp
+index b9ed924..6af5856 100644
+--- a/native/src/gpu/native/compose.cpp
++++ b/native/src/gpu/native/compose.cpp
+@@ -456,7 +456,7 @@ rhi::Result<DrawResult> DrawComposer::Prepare(const DrawDesc& d, PreparedDraw& p
+         return *built;
+     };
+     bool same_as_last = false;
+-    if (im.last.handle) {
++    if (d.ready == nullptr && im.last.handle) {  // (S7-07, 0138: with the ready pipeline given, no key is made)
+         if (memo == shader::VsMemoMode::Off) {
+             same_as_last = im.last.key == key_of();
+         } else if (d.fallback_only) {
+@@ -472,8 +472,9 @@ rhi::Result<DrawResult> DrawComposer::Prepare(const DrawDesc& d, PreparedDraw& p
+     }
+     // The draw before mostly had the same key: its handle again, without the provider's hash and table (not a fallback:
+     // that one is asked for again, so the key's own pipeline is taken as soon as it is built).
+-    rhi::Result<PipelineHandle> handle = same_as_last && !im.last.handle->fallback ? rhi::Result<PipelineHandle>(*im.last.handle)
+-                                                                                    : provider_.Lookup(key_of());
++    rhi::Result<PipelineHandle> handle = d.ready != nullptr ? rhi::Result<PipelineHandle>(*d.ready)
++                                         : same_as_last && !im.last.handle->fallback ? rhi::Result<PipelineHandle>(*im.last.handle)
++                                                                                      : provider_.Lookup(key_of());
+     if (!handle.ok()) {
+         return Err(handle.error());
+     }
+@@ -483,7 +484,7 @@ rhi::Result<DrawResult> DrawComposer::Prepare(const DrawDesc& d, PreparedDraw& p
+         out.skipped = true;
+         return out;
+     }
+-    if (!im.last.handle || !same_as_last) {
++    if (d.ready == nullptr && (!im.last.handle || !same_as_last)) {
+         im.last.key = key_of();
+         im.last.handle = *handle;
+     }
+diff --git a/native/src/gpu/fragment/state.h b/native/src/gpu/fragment/state.h
+index acf37e1..ea44ed7 100644
+--- a/native/src/gpu/fragment/state.h
++++ b/native/src/gpu/fragment/state.h
+@@ -20,6 +20,25 @@
+ 
+ namespace mh4n::gpu::fragment {
+ 
++// (S7-07, 0138; 4u-native 381d0f07's render2 review) A Prepare that failed after it stored a new key or wrote the block (its table upload: the draw is dropped) told nobody: the
++// next Prepare reports the change, so the renderer's fragment serial moves on and the key's hash, its pipeline and the block are made from what the block holds now.
++class OwedChanges {
++public:
++    void Failed(bool key_changed, bool block_changed) {
++        key_ = key_ || key_changed;
++        block_ = block_ || block_changed;
++    }
++    // A Prepare that went through: its own changes joined with the owed ones, which are paid then
++    void Pay(bool& key_changed, bool& block_changed) {
++        key_changed = key_changed || key_;
++        block_changed = block_changed || block_;
++        key_ = block_ = false;
++    }
++
++private:
++    bool key_ = false, block_ = false;
++};
++
+ class FragmentState {
+ public:
+     explicit FragmentState(const DeviceProfile& profile);
+@@ -53,6 +72,7 @@ private:
+     FragmentBlock block_{};
+     Needs needs_{};
+     bool first_ = true;
++    OwedChanges owed_;  // (S7-07, 0138)
+     u64 key_extractions_ = 0;
+     u64 draws_ = 0;
+ };
+diff --git a/native/src/gpu/fragment/state.cpp b/native/src/gpu/fragment/state.cpp
+index 6ebc523..390fc67 100644
+--- a/native/src/gpu/fragment/state.cpp
++++ b/native/src/gpu/fragment/state.cpp
+@@ -58,12 +58,14 @@ rhi::Result<FragmentState::Prepared> FragmentState::Prepare(const pica::PicaStat
+     if (rings != nullptr) {
+         rhi::Result<UploadSummary> uploaded = UploadTables(state, *rings, block_, dirty, features_);
+         if (!uploaded.ok()) {
++            owed_.Failed(out.key_changed, out.key_changed || dirty.changed || first_);  // (S7-07, 0138: the key and the block are stored: the next Prepare tells the change)
+             return rhi::Error{uploaded.error()};
+         }
+         out.tables_uploaded = uploaded->uploaded;
+     }
+ 
+     out.block_changed = dirty.changed || first_;
++    owed_.Pay(out.key_changed, out.block_changed);
+     first_ = false;
+     return out;
+ }
+diff --git a/native/tests/gpu_ready_keys_test.cpp b/native/tests/gpu_ready_keys_test.cpp
+new file mode 100644
+index 0000000..22bb4bf
+--- /dev/null
++++ b/native/tests/gpu_ready_keys_test.cpp
+@@ -0,0 +1,102 @@
++// (MH4 Genesis S7-07, 0138) The ready-keys table (gpu/native/ready_keys.h; 4u-native 381d0f07's render2: PrepareAccelerated keeps the pipelines it found ready by the hash of
++// their keys), the key's hash with the fragment part given (PipelineKey::HashWith) and the changes a failed Prepare owes (fragment::OwedChanges).
++#include <doctest/doctest.h>
++
++#include <string>
++
++#include "gpu/fragment/state.h"
++#include "gpu/native/pipeline_key.h"
++#include "gpu/native/ready_keys.h"
++
++using namespace mh4n;
++using namespace mh4n::gpu::native;
++namespace fragment = mh4n::gpu::fragment;
++
++namespace {
++struct Handle {
++    int id = 0;
++};
++}  // namespace
++
++TEST_CASE("ReadyKeys: a stored key is found by its hash, and another hash in the same slot finds nothing") {
++    ReadyKeys<std::string, Handle> t;
++    CHECK(t.Find(0x1357924680ACEBDFull) == nullptr);
++    Handle* h = t.Store(0x1357924680ACEBDFull, Handle{7}, nullptr);
++    REQUIRE(h != nullptr);
++    CHECK(h->id == 7);
++    CHECK(t.Find(0x1357924680ACEBDFull) == h);
++    CHECK(t.Find(0x1357924680ACEBDFull)->id == 7);
++    CHECK(t.Find(0x1357924680ACEBDEull) == nullptr);  // (another hash)
++    // two hashes in one slot: the second takes the slot, the first is found no more
++    const u64 a = 0x00000000000000AAull;
++    const u64 b = a + (u64{ReadyKeys<std::string, Handle>::kSlots} << 29);  // (the slot index mixes the hash's bits; whichever slot b has, a store of a then b never finds a for b)
++    t.Store(a, Handle{1}, nullptr);
++    CHECK(t.Find(a) != nullptr);
++    CHECK(t.Find(b) == nullptr);
++    t.Store(b, Handle{2}, nullptr);
++    CHECK(t.Find(b) != nullptr);
++    CHECK(t.Find(b)->id == 2);
++    // the slot for any hash is inside the table
++    for (u64 i = 0; i < 20000; ++i) {
++        const u64 s = i * 0x9E3779B97F4A7C15ull;
++        CHECK(t.SlotOf(s) < ReadyKeys<std::string, Handle>::kSlots);
++    }
++}
++
++TEST_CASE("ReadyKeys: in check mode a hash that finds a slot is compared with the whole key, and a different key is counted and refused") {
++    ReadyKeys<std::string, Handle> t(true);
++    const std::string key = "the key";
++    t.Store(42, Handle{1}, &key);
++    CHECK(t.Find(42, &key) != nullptr);
++    CHECK(t.checks() == 1);
++    CHECK(t.mismatches() == 0);
++    const std::string other = "another key under the same hash";
++    CHECK(t.Find(42, &other) == nullptr);
++    CHECK(t.checks() == 2);
++    CHECK(t.mismatches() == 1);
++    CHECK(t.Find(43, &key) == nullptr);  // (no slot: nothing to check)
++    CHECK(t.checks() == 2);
++    // without the check mode nothing is compared or counted
++    ReadyKeys<std::string, Handle> plain;
++    plain.Store(42, Handle{1}, nullptr);
++    CHECK(plain.Find(42, &other) != nullptr);
++    CHECK(plain.checks() == 0);
++}
++
++TEST_CASE("PipelineKey::HashWith: the same value as Hash() when given the fragment key's own hash, and told by it") {
++    PipelineKey k;
++    k.fragment.kind = FragmentKind::Specialised;
++    reinterpret_cast<unsigned char*>(&k.fragment.key)[0] ^= 1;  // (some fragment key that is not the default)
++    CHECK(k.Hash() == k.HashWith(fragment::HashKey(k.fragment.key)));
++    CHECK(k.HashWith(1) != k.HashWith(2));
++    PipelineKey fallback;  // (a fallback's hash has no fragment part: the given one is not used)
++    fallback.fragment.kind = FragmentKind::Uber;
++    CHECK(fallback.Hash() == fallback.HashWith(0));
++    CHECK(fallback.HashWith(5) == fallback.HashWith(0));
++}
++
++TEST_CASE("OwedChanges: what a failed Prepare changed is reported by the next one that goes through, once") {
++    fragment::OwedChanges owed;
++    bool key = false, block = false;
++    owed.Pay(key, block);
++    CHECK_FALSE(key);
++    CHECK_FALSE(block);
++    owed.Failed(true, false);   // (the key was stored and the table upload failed)
++    owed.Failed(false, true);
++    key = block = false;
++    owed.Pay(key, block);       // (the next Prepare found nothing changed itself)
++    CHECK(key);
++    CHECK(block);
++    key = block = false;
++    owed.Pay(key, block);       // (paid once)
++    CHECK_FALSE(key);
++    CHECK_FALSE(block);
++    owed.Failed(false, true);   // (a block change alone owes no key change)
++    key = block = false;
++    owed.Pay(key, block);
++    CHECK_FALSE(key);
++    CHECK(block);
++    key = true, block = false;  // (its own changes stay)
++    owed.Pay(key, block);
++    CHECK(key);
++}

@@ -2,6 +2,12 @@
 
 **Estado:** aceptada por el director el 2026-12-07 (opción A con los recortes de C, con el diseño de abajo), después de la [sesión 10](../testing/s7-07-consola-10.md) ([E185](../EXPERIMENTOS.md)) y de revisar las bases y los emuladores. Se construye en el undécimo bloque de S7-07, apagada por defecto. La condición de revisión está al final.
 
+**Nota del 8 de diciembre (undécimo bloque, [E186](../EXPERIMENTOS.md)).** Construido, apagado por defecto. Cuatro cosas respecto del diseño:
+- **La pantalla táctil oculta.** El *renderer* se salta sus dibujos, pero el código del autor los corría igual en el frente. Ahora el frente decide qué turnos se dejan fuera y el *renderer* sigue esa decisión, así que no pueden decidir distinto. Es nuestro cambio más grande al código del autor (punto 4).
+- **No hay `alt:<cuadros>`** (punto 6). El frente va hasta dos cuadros adelante, y cambiarlo en marcha pediría pasar el estado interno del decodificador de un hilo al otro. La sesión lleva dos arranques en frío.
+- **La prueba de la imagen** usa el modo de prueba del autor (`MH4N_PICA_AHEAD_SYNC=1`), sin el hilo del *renderer*. Con ese hilo, las capturas no se repiten entre corridas ni con el frente apagado.
+- **La cuenta queda en ~18 ms** (~55 cuadros/s). En la PC, repetir los dibujos cuesta lo que se ahorra al no leer las listas, así que sólo queda la ruta de la CPU.
+
 **Contexto.**
 - La meta de S7-07 es 2× a 60 cuadros/s en portátil, con la CPU a 1020 MHz. Con el segundo hilo de grabación ([ADR-008](ADR-008-segundo-hilo-de-grabacion.md)) encendido, 2× en el campo va a 42–44 cuadros/s. El hilo del *renderer* gasta **~21,5 ms por cuadro** y 60 pide 16,7: **faltan ~5 ms**.
 - Las dos piezas más grandes de ese hilo en el campo, según E185:

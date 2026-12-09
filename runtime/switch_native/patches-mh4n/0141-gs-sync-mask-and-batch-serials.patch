@@ -1,0 +1,391 @@
+S7-07 / 0141 (new in this folder; applies after 0140): the geometry unit's written floats (SyncGsUniforms by a mask) and the batch serials, from xx-native f231f56 (khorne-hub's MHXX port, same family as 4u-native).
+What. ShaderSetup::floats_written_mask (set by every write to uniform_f: the one-word path, the batch, the vertex unit's mirrored write; all set at the INIT state), the CPU runner's SyncGsUniforms visiting only the written floats when no float data register was written in the draw (MH4N_GS_SYNC_MASK; CpuVertexRunner::SetGsSyncMask; counter gs_float_visits), and ShaderSetup::UpdateProgramCodeRange/UpdateSwizzleDataRange taking ONE serial for a batch of words that changed some, as the uniforms' batch does, not one a word (MH4N_BATCH_SERIALS; ADAPTED to our 0073 fast upload; the same words, flags and sizes). The mask crosses the front's wire (pica_front.cpp: SetupHead::floats_written, ORed into the mirror's, cleared by the front when its CPU path is off). gpu_pica_fast_test's serial count now says: the fast path takes one serial for a batch, the reference one a word. Tests: gpu_pica_test (marks, batch serials; red against stubs: 7 asserts), gpu_cpuvertex_test (the output of the masked sync equals comparing all the floats, and its visits: red against a stub).
+Why. ADR-009 option C (xx-native's small cuts).
+How to turn off. MH4N_GS_SYNC_MASK=0, MH4N_BATCH_SERIALS=0 (or MH4N_RENDER2=0, MH4N_SMALL_CUTS=0 / alt:<frames>). Same bytes.
+NOT verified: the console.
+Section 7: src/gpu/pica/{state.h,state.cpp,command_processor.cpp}, src/gpu/cpuvertex/cpu_vertex.{h,cpp} are 4u-native's (khorne-hub): this patch adds or changes them, the written-floats mask and the batch serials TAKEN from xx-native f231f56 and adapted to our tree (GPL-3.0-or-later with the additional terms of section 7, as the rest of those files). The tree built from this folder is a MODIFIED version of khorne-hub's material, under GPL-3.0-or-later with the additional terms of section 7 (ADDITIONAL-TERMS in this folder): it is not the official version and it is not made or endorsed by khorne-hub. Checklist: README.md.
+
+diff --git a/native/src/gpu/pica/state.h b/native/src/gpu/pica/state.h
+index 000072a..8b52ede 100644
+--- a/native/src/gpu/pica/state.h
++++ b/native/src/gpu/pica/state.h
+@@ -98,6 +98,11 @@ struct ShaderSetup {
+     u64 swizzle_serial = 0;
+     u64 uniforms_serial = 0;  // the same for the uniforms (bool, int and float)
+     static u64 NextSerial();
++    // (S7-07, 0141; xx-native f231f56's MH4N_GS_SYNC_MASK) The float uniforms written since the CPU path last brought the geometry unit's over (bit i: uniform_f[i]; a superset of those
++    // whose value changed): every write to uniform_f sets its bit, the CPU runner's SyncGsUniforms reads and clears the geometry unit's (cpu_vertex.cpp). Mutable: the runner sees
++    // the state as const.  STUB: never marked
++    mutable std::array<u64, 2> floats_written_mask{~0ull, ~0ull};
++    void MarkFloatWritten(u32 index) { floats_written_mask[index >> 6] |= 1ull << (index & 63); }
+ 
+     void WriteUniformBoolReg(u32 value);
+     // The loop over the 16 flags that WriteUniformBoolReg was (S7-05, 0073): the reference, for MH4N_GX_FAST=0 and for the tests.
+diff --git a/native/src/gpu/pica/state.cpp b/native/src/gpu/pica/state.cpp
+index c304868..8ab66db 100644
+--- a/native/src/gpu/pica/state.cpp
++++ b/native/src/gpu/pica/state.cpp
+@@ -10,6 +10,8 @@
+ // Copyright 2014 Tony Wasserka (vector_math.h, second notice block)
+ #include <atomic>
+ #include "gpu/pica/state.h"
++#include "mh4n/render2.h"
++#include "mh4n/small_cuts.h"
+ 
+ #include <algorithm>
+ #include <bit>
+@@ -128,6 +130,7 @@ std::optional<u32> ShaderSetup::WriteUniformFloatReg(u32& index_reg, u32 value)
+     }
+ 
+     const Vec4f prev = std::exchange(uniform_f[index], uniform);
++    MarkFloatWritten(index);  // (S7-07, 0141)
+     uniforms_dirty |= !(prev == uniform);
+     if (!(prev == uniform)) uniforms_serial = NextSerial();
+     index_reg = WithBits(index_reg, 0, 7, index + 1);
+@@ -158,6 +161,7 @@ ShaderSetup::WriteUniformFloatRegRange(u32& index_reg, std::span<const u32> valu
+         }
+ 
+         const Vec4f prev = std::exchange(uniform_f[index], uniform);
++        MarkFloatWritten(index);  // (S7-07, 0141)
+         changed |= !(prev == uniform);
+         index_reg = WithBits(index_reg, 0, 7, index + 1);
+ 
+@@ -182,6 +186,14 @@ u64 ShaderSetup::NextSerial() {
+     return serial.fetch_add(1, std::memory_order_relaxed) + 1;
+ }
+ 
++namespace {
++// (S7-07, 0141; xx-native f231f56's MH4N_BATCH_SERIALS, on unless 0 or MH4N_RENDER2=0) a batch of program or swizzle words that changes some takes one new serial for all of them, as
++// the uniforms' batch does (nothing reads the serial before the batch ends), not one a word changed: the same words, flags and sizes.
++bool BatchSerials() {
++    return small_cuts::On(small_cuts::Cut::BatchSerials);  // (0139: the umbrella too)
++}
++}  // namespace
++
+ void ShaderSetup::UpdateProgramCode(u32 offset, u32 value) {
+     u32& inst = program_code[offset];
+     if (inst == value) {
+@@ -202,15 +214,22 @@ void ShaderSetup::UpdateProgramCodeRange(u32 offset, std::span<const u32> values
+         // (S7-05, 0073) Something differs: update the words that do here, each compared once (the reference compared the whole run
+         // with memcmp and then every word again inside UpdateProgramCode, a call each)
+         u32* code = program_code.data() + offset;
++        const bool batch = BatchSerials();  // (S7-07, 0141; xx-native f231f56's MH4N_BATCH_SERIALS: the batch takes one serial, not one a word that changed)
++        bool changed = false;
+         for (u32 i = 0; i < values.size(); ++i) {
+             if (code[i] == values[i]) {
+                 continue;
+             }
+             code[i] = values[i];
+             program_dirty = true;
+-            program_serial = NextSerial();
++            if (batch) {
++                changed = true;
++            } else {
++                program_serial = NextSerial();
++            }
+             biggest_program_size = std::max(biggest_program_size, offset + i + 1);
+         }
++        if (changed) program_serial = NextSerial();
+         return;
+     }
+     for (u32 i = 0; i < values.size(); ++i) {
+@@ -245,6 +264,19 @@ void ShaderSetup::UpdateSwizzleDataRange(u32 offset, std::span<const u32> values
+         std::memcmp(swizzle_data.data() + offset, values.data(), values.size_bytes()) == 0) {
+         return;
+     }
++    if (offset + values.size() <= swizzle_data.size() && BatchSerials()) {  // (S7-07, 0141)
++        bool changed = false;
++        u32* words = swizzle_data.data() + offset;
++        for (u32 i = 0; i < values.size(); ++i) {
++            if (words[i] == values[i]) continue;
++            words[i] = values[i];
++            changed = true;
++            swizzle_dirty = true;
++            biggest_swizzle_size = std::max(biggest_swizzle_size, offset + i + 1);
++        }
++        if (changed) swizzle_serial = NextSerial();
++        return;
++    }
+     for (u32 i = 0; i < values.size(); ++i) {
+         UpdateSwizzleData(offset + i, values[i]);
+     }
+diff --git a/native/src/gpu/pica/command_processor.cpp b/native/src/gpu/pica/command_processor.cpp
+index 20ce080..73132fd 100644
+--- a/native/src/gpu/pica/command_processor.cpp
++++ b/native/src/gpu/pica/command_processor.cpp
+@@ -93,6 +93,7 @@ void LoadShaderSetup(ShaderSetup& setup, std::span<const u8> block) {
+     setup.program_serial = ShaderSetup::NextSerial();
+     setup.swizzle_serial = ShaderSetup::NextSerial();
+     setup.uniforms_serial = ShaderSetup::NextSerial();
++    setup.floats_written_mask = {~0ull, ~0ull};  // (S7-07, 0141: nothing taken yet)
+     for (u32 i = 0; i < kNumFloatUniforms; ++i) {
+         for (u32 c = 0; c < 4; ++c) {
+             setup.uniform_f[i].c[c] = LoadFloat(p + 32780 + 16 * i + 4 * c);
+@@ -656,6 +657,7 @@ void CommandProcessor::HandleSpecialReg(u32 id, u32 value, bool& stop_requested)
+         const auto index = unit.WriteUniformFloatReg(regs[base + reg::kShaderUniformIndex], value);
+         if (mirror && index) {
+             s.gs.uniform_f[*index] = s.vs.uniform_f[*index];
++            s.gs.MarkFloatWritten(*index);  // (S7-07, 0141)
+             s.gs.uniforms_serial = ShaderSetup::NextSerial();  // (a value of the geometry unit's may have changed)
+         }
+     } else if (InRange(rel, reg::kShaderProgramData, 8)) {
+@@ -774,6 +776,7 @@ void CommandProcessor::HandleSpecialRegBatch(u32 id, std::span<const u32> values
+             for (u32 i = 0; i < range->count; ++i) {
+                 const u32 idx = range->first_index + i;
+                 s.gs.uniform_f[idx] = s.vs.uniform_f[idx];
++                s.gs.MarkFloatWritten(idx);  // (S7-07, 0141)
+             }
+             s.gs.uniforms_serial = ShaderSetup::NextSerial();  // (a value of the geometry unit's may have changed)
+         }
+diff --git a/native/src/gpu/cpuvertex/cpu_vertex.h b/native/src/gpu/cpuvertex/cpu_vertex.h
+index fbe5f11..d1626e4 100644
+--- a/native/src/gpu/cpuvertex/cpu_vertex.h
++++ b/native/src/gpu/cpuvertex/cpu_vertex.h
+@@ -196,6 +196,7 @@ struct Counters {
+     // (S7-07, 0133) the output vertices made of a buffered vertex of the geometry emitter (a conversion: the output map's scatter, the colour's abs and saturate), and
+     // those that were copies of one made for an earlier primitive (the sink cache); conversions + copies = the geometry shader's vertices_out
+     u64 sink_conversions = 0, sink_copies = 0;
++    u64 gs_float_visits = 0;  // (S7-07, 0141) the geometry unit's float uniforms SyncGsUniforms looked at (96 a sync without MH4N_GS_SYNC_MASK; the written ones with it)
+ };
+ 
+ struct OutputStream {
+@@ -220,6 +221,8 @@ public:
+     // cache converts a buffered vertex of the geometry emitter once however many primitives carry it, the plan scatters by a table made at each run's start
+     void SetSinkCache(bool on);
+     void SetSinkPlan(bool on);
++    void SetGsSyncMask(bool on);  // (S7-07, 0141; xx-native f231f56's MH4N_GS_SYNC_MASK, on by default) SyncGsUniforms visits only the float uniforms written since its last sync
++
+     void SetTimingProbe(bool on);  // (S7-07, 0124) MH4N_VTX_PROBE: Counters::probe_* are filled (three clock reads a draw); off: not read
+     // (S7-07, 0133) MH4N_CPU_PATH_PROBE: what the draw Run ran last was, for the probe that counts how often the same inputs come again: a hash of the geometry
+     // shader's program (0 when the draw has none) and a hash of everything the run read (the programs' uniforms and registers, the vertex data and the indices).
+diff --git a/native/src/gpu/cpuvertex/cpu_vertex.cpp b/native/src/gpu/cpuvertex/cpu_vertex.cpp
+index dbb6a90..6737844 100644
+--- a/native/src/gpu/cpuvertex/cpu_vertex.cpp
++++ b/native/src/gpu/cpuvertex/cpu_vertex.cpp
+@@ -14,8 +14,10 @@
+ // Copyright 2017-2025 Citra Emulator Project / Azahar Emulator Project (regs_pipeline.h, regs_shader.h)
+ // Copyright 2017-2026 Citra Emulator Project / Azahar Emulator Project (regs_rasterizer.h)
+ #include "gpu/cpuvertex/cpu_vertex.h"
++#include "mh4n/render2.h"
+ 
+ #include <algorithm>
++#include <bit>
+ #include <array>
+ #include <chrono>
+ #include <cmath>
+@@ -275,6 +277,7 @@ struct CpuVertexRunner::Impl final : public VertexSink {
+     // The geometry unit's uniforms as the command processor last showed them: the pipeline and the
+     // game write the same storage in Azahar, here the game's writes arrive through the PicaState.
+     bool gs_synced = false;
++    bool gs_sync_mask = Render2On("MH4N_GS_SYNC_MASK");  // (S7-07, 0141)
+     u64 gs_uniforms_serial = 0;  // SyncGsUniforms: the geometry unit's ShaderSetup::uniforms_serial it saw last
+     std::array<pica::Vec4f, 96> shadow_f{};
+     std::array<bool, 16> shadow_b{};
+@@ -417,12 +420,30 @@ void CpuVertexRunner::Impl::SyncGsUniforms(const pica::PicaState& s) {
+     for (u32 k = 0; k < 8 && !floats_written; ++k) {
+         floats_written = s.dirty.Test(reg::kGs + reg::kShaderUniformData + k);
+     }
+-    for (std::size_t i = 0; i < gs_uniforms.f.size(); ++i) {
++    // (S7-07, 0141; xx-native f231f56's MH4N_GS_SYNC_MASK, on unless 0) only the floats written since the last sync can differ from the values seen then
++    // (ShaderSetup::floats_written_mask); the others are skipped, the same values as comparing all of them
++    const auto sync_float = [&](std::size_t i) {
++        ++counters.gs_float_visits;
+         if (floats_written || !(g.uniform_f[i] == shadow_f[i])) {
+             gs_uniforms.f[i] = ToVec4(g.uniform_f[i]);
+         }
+         shadow_f[i] = g.uniform_f[i];
++    };
++    if (floats_written || !gs_sync_mask) {
++        for (std::size_t i = 0; i < gs_uniforms.f.size(); ++i) {
++            sync_float(i);
++        }
++    } else {
++        for (std::size_t w = 0; w < g.floats_written_mask.size(); ++w) {
++            for (u64 bits = g.floats_written_mask[w]; bits != 0; bits &= bits - 1) {
++                const std::size_t i = w * 64 + static_cast<std::size_t>(std::countr_zero(bits));
++                if (i < gs_uniforms.f.size()) {
++                    sync_float(i);
++                }
++            }
++        }
+     }
++    g.floats_written_mask = {0, 0};  // (mutable: the next sync takes those written after this one)
+     gs_synced = true;
+ }
+ 
+@@ -834,6 +855,10 @@ void CpuVertexRunner::SetSinkPlan(bool on) {
+     impl_->sink_plan = on;
+ }
+ 
++void CpuVertexRunner::SetGsSyncMask(bool on) {
++    impl_->gs_sync_mask = on;
++}
++
+ void CpuVertexRunner::SetTimingProbe(bool on) {
+     impl_->timing = on;
+ }
+diff --git a/native/tests/gpu_pica_test.cpp b/native/tests/gpu_pica_test.cpp
+index 541da00..d8ebb7b 100644
+--- a/native/tests/gpu_pica_test.cpp
++++ b/native/tests/gpu_pica_test.cpp
+@@ -1660,3 +1660,64 @@ TEST_CASE("the capture player's register check sees one entry per gas data word"
+     CHECK(result.ExitStatus() == 1);
+     std::filesystem::remove(bad);
+ }
++
++
++// ---- (S7-07, 0141) the geometry unit's float uniforms written since the CPU path last took them (xx-native f231f56's floats_written_mask) and the batch serials ----
++
++TEST_CASE("the float uniforms written are marked, by the one-word path, by a batch, and by the vertex unit's mirrored write") {
++    // A fresh unit has every bit set (nothing was taken yet); the CPU path's sync clears them.
++    Rig rig;
++    CHECK(rig.cp.state().gs.floats_written_mask[0] == ~0ull);
++    CHECK(rig.cp.state().gs.floats_written_mask[1] == ~0ull);
++    rig.cp.state().gs.floats_written_mask = {0, 0};  // (mutable)
++    rig.cp.state().vs.floats_written_mask = {0, 0};
++    // the geometry unit (0x280): index register 0x290, data 0x291. Index 5 in float32 mode (bit 31), then four words: one uniform at c5 (w first).
++    rig.Run(List().Write(0x290, 5 | (1u << 31)).Multi(0x291, {0x3F800000, 0x40000000, 0x40400000, 0x40800000}, false));
++    const auto& gs = rig.cp.state().gs.floats_written_mask;
++    CHECK(gs[0] == (1ull << 5));
++    CHECK(gs[1] == 0);
++    // a batch through the data register's group form: c70, c71 (bit 6 of the second word)
++    rig.Run(List().Write(0x290, 70 | (1u << 31)).Multi(0x291, {1, 2, 3, 4, 5, 6, 7, 8}, false));
++    CHECK(gs[0] == (1ull << 5));
++    CHECK(gs[1] == ((1ull << 6) | (1ull << 7)));
++    // the vertex unit's write (0x2B0: index 0x2C0, data 0x2C1) is mirrored into the geometry unit while it is not exclusive and use_gs is off
++    rig.cp.state().vs.floats_written_mask = {0, 0};
++    rig.cp.state().gs.floats_written_mask = {0, 0};
++    rig.Run(List().Write(0x2C0, 9 | (1u << 31)).Multi(0x2C1, {1, 2, 3, 4}, false));
++    CHECK(rig.cp.state().vs.floats_written_mask[0] == (1ull << 9));
++    CHECK(rig.cp.state().gs.floats_written_mask[0] == (1ull << 9));
++}
++
++TEST_CASE("a batch of program words that changes some takes one serial, and the same words as one a word") {
++    // (xx-native f231f56's MH4N_BATCH_SERIALS) NextSerial() hands out consecutive numbers: the serial one call after a batch is told by how many were taken in between.
++    ShaderSetup batch;
++    const u64 before = ShaderSetup::NextSerial();
++    batch.UpdateProgramCodeRange(0, std::vector<u32>{1, 2, 3, 0, 5});  // four words change (the one equal to 0 does not)
++    const u64 after = ShaderSetup::NextSerial();
++    CHECK(batch.program_dirty);
++    CHECK(batch.biggest_program_size == 5);
++    CHECK(batch.program_serial != 0);
++    CHECK(after - before == 2);  // one for the batch, and `after` itself
++    // a batch that changes the first words only: the size is up to the last changed
++    ShaderSetup partial;
++    partial.UpdateProgramCodeRange(0, std::vector<u32>{7, 0, 0, 0});
++    CHECK(partial.biggest_program_size == 1);
++    // the same for the swizzle table
++    ShaderSetup sw;
++    const u64 b2 = ShaderSetup::NextSerial();
++    sw.UpdateSwizzleDataRange(10, std::vector<u32>{4, 5, 6});
++    const u64 a2 = ShaderSetup::NextSerial();
++    CHECK(sw.swizzle_dirty);
++    CHECK(sw.biggest_swizzle_size == 13);
++    CHECK(a2 - b2 == 2);
++    // the reference: one a word
++    ShaderSetup ref;
++    const u64 b3 = ShaderSetup::NextSerial();
++    ref.UpdateProgramCodeRangeReference(0, std::vector<u32>{1, 2, 3, 0, 5});
++    const u64 a3 = ShaderSetup::NextSerial();
++    CHECK(a3 - b3 == 5);
++    // an unchanged batch takes none
++    const u64 b4 = ShaderSetup::NextSerial();
++    batch.UpdateProgramCodeRange(0, std::vector<u32>{1, 2, 3, 0, 5});
++    CHECK(ShaderSetup::NextSerial() - b4 == 1);
++}
+diff --git a/native/tests/gpu_pica_fast_test.cpp b/native/tests/gpu_pica_fast_test.cpp
+index d35c3ee..a5f74e2 100644
+--- a/native/tests/gpu_pica_fast_test.cpp
++++ b/native/tests/gpu_pica_fast_test.cpp
+@@ -366,7 +366,10 @@ TEST_CASE("gx fast: the program upload does what the memcmp and the word-by-word
+         CHECK(a.program_dirty == b.program_dirty);
+         CHECK(a.biggest_program_size == b.biggest_program_size);
+         CHECK((a.program_serial != serial_a) == (b.program_serial != serial_b));
+-        CHECK(probe1 - probe0 == probe2 - probe1);  // one serial for each word that changed, as before
++        // (S7-07, 0141; xx-native f231f56's MH4N_BATCH_SERIALS, on) the reference takes one serial for each word that changed; the fast path one for the batch, as the uniforms'
++        // batch does (nothing reads the serial before the batch ends): the same words, flags and sizes, as checked above
++        const u64 fast_taken = probe1 - probe0 - 1, reference_taken = probe2 - probe1 - 1;
++        CHECK(fast_taken == (reference_taken == 0 ? 0u : 1u));
+     }
+ }
+ 
+diff --git a/native/tests/gpu_cpuvertex_test.cpp b/native/tests/gpu_cpuvertex_test.cpp
+index 21e0e52..96da2ef 100644
+--- a/native/tests/gpu_cpuvertex_test.cpp
++++ b/native/tests/gpu_cpuvertex_test.cpp
+@@ -2790,3 +2790,75 @@ TEST_CASE("the scatter plan: the output vertices of any output map are the refer
+         CHECK(std::memcmp(reference.data(), planned.data(), reference.size() * sizeof(OutputVertex)) == 0);
+     }
+ }
++
++
++// ---- (S7-07, 0141) SyncGsUniforms by the written floats (xx-native f231f56's MH4N_GS_SYNC_MASK) ----
++
++namespace {
++// The command processor with the runner at Draw time, on the processor's own live state (as the renderer has it: the runner clears the written floats it took)
++struct LiveRig {
++    struct Backend final : pica::Backend {
++        gpu::Host* host = nullptr;
++        CpuVertexRunner* runner = nullptr;
++        std::vector<std::vector<std::array<float, 4>>> positions;
++        void Draw(const pica::DrawCall& call) override {
++            REQUIRE(runner->Run(*host, call, RunMode::Full) == RunStatus::Ok);
++            std::vector<std::array<float, 4>> p;
++            for (const OutputVertex& v : runner->output().vertices) p.push_back(Pos(v));
++            positions.push_back(std::move(p));
++        }
++    };
++    CaptureHost host;
++    CpuVertexRunner runner;
++    Backend backend;
++    pica::CommandProcessor proc;
++    LiveRig(bool mask) : proc(host, backend) {
++        backend.host = &host;
++        backend.runner = &runner;
++        runner.SetGsSyncMask(mask);
++    }
++    void Submit(const CmdList& list) {
++        const std::vector<u8> bytes = list.Bytes();
++        REQUIRE(host.WriteBoth(kFcram + 0x1000, bytes.data(), static_cast<u32>(bytes.size())));
++        proc.ProcessCmdList(kFcram + 0x1000, static_cast<u32>(bytes.size()));
++    }
++};
++}  // namespace
++
++TEST_CASE("SyncGsUniforms by the written floats gives the output of comparing all of them, and looks at the written ones only") {
++    Program gs;
++    gs << SetEmit(0, 0, 0) << A(ADD, O(0), C(0), V(0), gs.Full()) << kEmit
++       << SetEmit(1, 0, 0) << A(ADD, O(0), C(1), V(0), gs.Full()) << kEmit
++       << SetEmit(2, 1, 0) << A(ADD, O(0), C(2), V(0), gs.Full()) << kEmit << kEnd;
++    LiveRig masked(true), full(false);
++    for (LiveRig* rig : {&masked, &full}) {
++        rig->host.WriteBoth(kBase, FloatBytes({{10, 20, 5, 1}}).data(), 16);
++        CmdList l;
++        ConfigureGs(l, GsConfig{}, PassVs(1), gs);
++        l.Uniforms(kGs, 0, {{-1, -1, 0, 0}, {1, -1, 0, 0}, {-1, 1, 0, 0}});
++        l.Write(0x228, 1).Write(0x22A, 0).Write(0x22E, 0);  // a point
++        rig->Submit(l);                                      // draw 0: everything is taken
++        CmdList again;
++        again.Write(0x22E, 0);                               // draw 1: nothing written
++        rig->Submit(again);
++        CmdList one;
++        one.Write(kGs + 0x00, 0x0001);                       // draw 2: a bool uniform (a sync that is not the early return, with no float written: the mask is empty)
++        one.Write(0x22E, 0);
++        rig->Submit(one);
++        CmdList two;
++        two.Uniforms(kGs, 0, {{-2, -2, 0, 0}}).Uniforms(kGs, 2, {{-3, 3, 0, 0}});  // draw 3: c0 and c2 (a data register written: the floats are all taken, as before)
++        two.Write(0x22E, 0);
++        rig->Submit(two);
++    }
++    REQUIRE(masked.backend.positions.size() == 4);
++    REQUIRE(full.backend.positions.size() == 4);
++    for (size_t i = 0; i < 4; ++i) {
++        CAPTURE(i);
++        CHECK(masked.backend.positions[i] == full.backend.positions[i]);
++    }
++    CHECK(masked.backend.positions[3][0] == std::array<float, 4>{8, 18, 5, 1});  // (c0 changed to (-2, -2): the point + it)
++    // draw 0: every float (the first sync); draw 1: the early return (nothing written); draw 2: the bool alone: all 96 without the mask, none with it (nothing was written);
++    // draw 3: floats written by their data register: all 96 in both
++    CHECK(full.runner.counters().gs_float_visits == 3 * 96);
++    CHECK(masked.runner.counters().gs_float_visits == 2 * 96);
++}

@@ -1,0 +1,230 @@
+S7-07 / 0136 (new in this folder; applies after 0135): the breakdown's `front:` line and the CPU-path probe's cadence.
+What. include/mh4n/front_probe.h (Window, FormatLine, the registry display_mem.cpp asks): once a MH4N_CPU_BREAKDOWN window, `front: vblanks= game_frames= cpu_ms/f= decode_ms/f= cpu_path_ms/f= commands/f= draws/f= cpu_path_draws/f= pica_write_waits/f= pica_write_wait_ms/f= take_waits/f= take_wait_ms/f= replay_ms/f= replay_us/draw=`: the front thread's CPU, its decode and CPU-path time, its waits for a GX write, the renderer's waits for an outcome, and what the renderer's replay costs without the draws themselves. The line says where the CPU path's time is: with the front's CPU path the renderer's `draws[... cpu_path_ms]` reads 0 and the time is in `cpu_path_ms/f` here. display_mem.cpp prints it. Also: cpu_path_probe.h's Cadence (0132's `cpu path:` line was written at every frame counter taken, a game frame, half of them empty; it comes once a MH4N_GPU_COUNTERS window now: native_gpu.cpp, 0142). Tests: front_probe_test.cpp (3 cases), cpu_path_probe_test.cpp (a case for the cadence).
+WHAT THE FRONT'S cpu_path_ms COVERS: the run, the triangle assembly and the register and noting work (the assembler's register writes, the runner told of the draws it does not run) of EVERY draw the front decodes; the renderer's cpu_path_ms covered runner.Run alone, of the draws that took the path. They are not the same measure (the line says so). Why. ADR-009 point 5: what is measured is not lost when the work moves threads.
+How to turn off. Nothing is printed without the front and MH4N_CPU_BREAKDOWN; the clocks the front line needs are read only with MH4N_CPU_BREAKDOWN.
+NOT verified: the console.
+Section 7: front_probe.h, cpu_path_probe.h and the tests are ours; display_mem.cpp is 4u-native's (khorne-hub): this patch changes it (GPL-3.0-or-later with the additional terms of section 7, as the rest of that file). The tree built from this folder is a MODIFIED version of khorne-hub's material, under GPL-3.0-or-later with the additional terms of section 7 (ADDITIONAL-TERMS in this folder): it is not the official version and it is not made or endorsed by khorne-hub. Checklist: README.md.
+
+diff --git a/native/include/mh4n/front_probe.h b/native/include/mh4n/front_probe.h
+new file mode 100644
+index 0000000..3214682
+--- /dev/null
++++ b/native/include/mh4n/front_probe.h
+@@ -0,0 +1,73 @@
++// (MH4 Genesis S7-07, 0136) The breakdown's `front:` line: what the PICA front (gpu/native/pica_front.h, ADR-009) did in a window of MH4N_CPU_BREAKDOWN and what the
++// renderer's replay of its outcomes cost. The renderer fills a Window from the front's counters (native_gpu.cpp) and display_mem.cpp prints the line at the end of a
++// breakdown window; nothing is counted or printed without the front. Pure: tests/front_probe_test.cpp checks the line with synthetic numbers.
++//
++// Where the CPU path's time is: with the front's CPU path (MH4N_PICA_AHEAD_CPU) the renderer's `draws[... cpu_path_ms]` reads 0, as the path runs on the front's thread;
++// its time is `cpu_path_ms/f` of this line. It is NOT the same measure: it is taken around the runner's run, the triangle assembly and the register and noting work (the assembler's
++// register writes, the runner told of the draws it does not run) of EVERY draw the front decodes, where the renderer's cpu_path_ms was runner.Run alone, of the draws that took the path.
++#pragma once
++
++#include <functional>
++#include <mutex>
++#include <optional>
++#include <string>
++
++#include <fmt/format.h>
++
++#include "mh4n/types.h"
++
++namespace mh4n::front_probe {
++
++struct Window {
++    u64 cpu_ns = 0;          // the decoding thread's CPU time (host_thread_cpu::Role::Pica)
++    u64 decode_ns = 0;       // wall time in the command processor, for every command it decoded (the CPU path inside included)
++    u64 cpu_path_ns = 0;     // ... of it, the CPU path's: the runner's run and the assembly
++    u64 commands = 0;        // commands (lists and registers) decoded
++    u64 draws = 0;           // draws the renderer replayed
++    u64 cpu_path_draws = 0;  // ... of them, with the CPU path's triangles
++    u64 write_waits = 0, write_wait_ns = 0;  // the decoding thread's waits for a GX write (pica_write_waits)
++    u64 take_waits = 0, take_wait_ns = 0;    // the renderer's waits for an outcome the front had not finished
++    u64 replay_ns = 0;       // the renderer's replay of outcomes, without the draws themselves: the state copied into the mirror
++};
++
++inline std::string FormatLine(const Window& w, u32 vblanks, u64 game_frames) {
++    const double f = game_frames != 0 ? static_cast<double>(game_frames) : 1.0;
++    const auto ms = [&](u64 ns) { return static_cast<double>(ns) / 1e6 / f; };
++    const auto per = [&](u64 n) { return static_cast<double>(n) / f; };
++    const double replay_us_draw = w.draws != 0 ? static_cast<double>(w.replay_ns) / 1e3 / static_cast<double>(w.draws) : 0.0;
++    return fmt::format(
++        "front: vblanks={} game_frames={} cpu_ms/f={:.3f} decode_ms/f={:.3f} cpu_path_ms/f={:.3f} commands/f={:.1f} draws/f={:.1f} cpu_path_draws/f={:.1f} "
++        "pica_write_waits/f={:.2f} pica_write_wait_ms/f={:.3f} take_waits/f={:.2f} take_wait_ms/f={:.3f} replay_ms/f={:.3f} replay_us/draw={:.2f} "
++        "(the CPU path's time is in this line: the renderer's draws[... cpu_path_ms] reads 0 while it runs on the front's thread; cpu_path_ms/f here covers the run, the triangle assembly and the register and noting work of EVERY draw, "
++        "where the renderer's cpu_path_ms covered only runner.Run: the two are not the same measure)",
++        vblanks, game_frames, ms(w.cpu_ns), ms(w.decode_ns), ms(w.cpu_path_ns), per(w.commands), per(w.draws), per(w.cpu_path_draws), per(w.write_waits),
++        ms(w.write_wait_ns), per(w.take_waits), ms(w.take_wait_ns), ms(w.replay_ns), replay_us_draw);
++}
++
++// The registry the renderer fills (a source that reads and resets the counts) and display_mem.cpp asks at the end of a window
++class Probe {
++public:
++    static Probe& Get() {
++        static Probe probe;
++        return probe;
++    }
++    void SetSource(std::function<Window()> source) {
++        std::lock_guard lock(mutex_);
++        source_ = std::move(source);
++    }
++    void ClearSource() {
++        std::lock_guard lock(mutex_);
++        source_ = nullptr;
++    }
++    std::optional<Window> Take() {
++        std::lock_guard lock(mutex_);
++        if (!source_) return std::nullopt;
++        return source_();
++    }
++
++private:
++    std::mutex mutex_;
++    std::function<Window()> source_;
++};
++
++}  // namespace mh4n::front_probe
+diff --git a/native/include/mh4n/cpu_path_probe.h b/native/include/mh4n/cpu_path_probe.h
+index 040c04a..7ecc24f 100644
+--- a/native/include/mh4n/cpu_path_probe.h
++++ b/native/include/mh4n/cpu_path_probe.h
+@@ -173,6 +173,23 @@ inline std::string FormatLine(const Window& w) {
+     return line;
+ }
+ 
++// (S7-07, 0136) 0132's line was written at every frame counter taken (a game frame, half of them empty); it comes once a window now: every `window` calls of Tick
++// (the window of MH4N_GPU_COUNTERS, or of MH4N_CPU_BREAKDOWN when only that is on; 0 or 1: every call)
++class Cadence {
++public:
++    bool Tick(u32 window) {
++        ++calls_;
++        if (window <= 1 || calls_ >= window) {
++            calls_ = 0;
++            return true;
++        }
++        return false;
++    }
++
++private:
++    u32 calls_ = 0;
++};
++
+ // MH4N_CPU_PATH_PROBE=1 (exactly)
+ inline bool SwitchOn(const char* v) {
+     return v != nullptr && v[0] == '1' && v[1] == '\0';
+diff --git a/native/src/display_mem/display_mem.cpp b/native/src/display_mem/display_mem.cpp
+index 4d2b93a..3710a9e 100644
+--- a/native/src/display_mem/display_mem.cpp
++++ b/native/src/display_mem/display_mem.cpp
+@@ -6,6 +6,7 @@
+ #include "display_mem/display_mem.h"
+ #include "mh4n/core_probe.h"
+ #include "mh4n/cpu_breakdown.h"
++#include "mh4n/front_probe.h"
+ #include "mh4n/vtx_probe.h"
+ 
+ #include <algorithm>
+@@ -240,6 +241,10 @@ void DisplayMemGpu::BreakdownEnd() {
+     if (const std::optional<record_probe::Window> record = record_probe::Probe::Get().Take()) {
+         MH4N_LOG(Info, kLog, "{}", record_probe::FormatLine(*record, window.vblanks, frames));
+     }
++    // (S7-07, 0136) the PICA front's line, when the renderer registered a source: the decoding thread's CPU, decode and CPU-path ms, its waits, the replay's cost
++    if (const std::optional<front_probe::Window> front = front_probe::Probe::Get().Take()) {
++        MH4N_LOG(Info, kLog, "{}", front_probe::FormatLine(*front, window.vblanks, frames));
++    }
+     size_t seen = 0;
+     const std::vector<cpu_breakdown::ProgramEntry> top = cpu_breakdown::ProgramStats::Get().Take(8, &seen);
+     MH4N_LOG(Info, kLog, "{}", cpu_breakdown::FormatPrograms(top, seen));
+diff --git a/native/tests/front_probe_test.cpp b/native/tests/front_probe_test.cpp
+new file mode 100644
+index 0000000..b4af9a2
+--- /dev/null
++++ b/native/tests/front_probe_test.cpp
+@@ -0,0 +1,66 @@
++// (MH4 Genesis S7-07, 0136) The breakdown's `front:` line (mh4n/front_probe.h): what the PICA front's thread and the renderer's replay cost a window.
++#include <doctest/doctest.h>
++
++#include <string>
++
++#include "mh4n/front_probe.h"
++
++using namespace mh4n;
++namespace fp = mh4n::front_probe;
++
++namespace {
++bool Has(const std::string& s, const char* part) { return s.find(part) != std::string::npos; }
++}  // namespace
++
++TEST_CASE("front_probe: the line gives the thread's CPU, its decode and CPU-path time, its waits and the replay, per game frame") {
++    fp::Window w;
++    w.cpu_ns = 30'000'000;       // over 10 game frames: 3 ms a frame
++    w.decode_ns = 20'000'000;    // 2 ms
++    w.cpu_path_ns = 8'000'000;   // 0.8 ms
++    w.commands = 40;
++    w.draws = 3000;
++    w.cpu_path_draws = 500;
++    w.write_waits = 20;
++    w.write_wait_ns = 5'000'000;
++    w.take_waits = 7;
++    w.take_wait_ns = 14'000'000;
++    w.replay_ns = 6'000'000;     // 3000 draws: 2 us a draw
++    const std::string line = fp::FormatLine(w, 60, 10);
++    CHECK(Has(line, "front: vblanks=60 game_frames=10"));
++    CHECK(Has(line, "cpu_ms/f=3.000"));
++    CHECK(Has(line, "decode_ms/f=2.000"));
++    CHECK(Has(line, "cpu_path_ms/f=0.800"));
++    CHECK(Has(line, "draws/f=300.0"));
++    CHECK(Has(line, "cpu_path_draws/f=50.0"));
++    CHECK(Has(line, "pica_write_waits/f=2.00"));
++    CHECK(Has(line, "pica_write_wait_ms/f=0.500"));
++    CHECK(Has(line, "take_waits/f=0.70"));
++    CHECK(Has(line, "take_wait_ms/f=1.400"));
++    CHECK(Has(line, "replay_ms/f=0.600"));
++    CHECK(Has(line, "replay_us/draw=2.00"));
++    CHECK(Has(line, "the CPU path's time is in this line"));
++    CHECK(Has(line, "cpu_path_ms/f here covers the run, the triangle assembly and the register and noting work of EVERY draw"));  // (not what the renderer's cpu_path_ms was: only runner.Run)  // (the renderer's draws[... cpu_path_ms] reads 0 while it runs here)
++}
++
++TEST_CASE("front_probe: a window with no game frame or no draw divides by nothing") {
++    const std::string line = fp::FormatLine(fp::Window{}, 60, 0);
++    CHECK(Has(line, "game_frames=0"));
++    CHECK(Has(line, "replay_us/draw=0.00"));
++    CHECK_FALSE(Has(line, "nan"));
++    CHECK_FALSE(Has(line, "inf"));
++}
++
++TEST_CASE("front_probe: the registry gives the window of its source once, and nothing without one") {
++    fp::Probe& p = fp::Probe::Get();
++    CHECK_FALSE(p.Take().has_value());
++    p.SetSource([] {
++        fp::Window w;
++        w.cpu_ns = 5;
++        return w;
++    });
++    const std::optional<fp::Window> w = p.Take();
++    REQUIRE(w.has_value());
++    CHECK(w->cpu_ns == 5);
++    p.ClearSource();
++    CHECK_FALSE(p.Take().has_value());
++}
+diff --git a/native/tests/cpu_path_probe_test.cpp b/native/tests/cpu_path_probe_test.cpp
+index a6750e9..ff38abf 100644
+--- a/native/tests/cpu_path_probe_test.cpp
++++ b/native/tests/cpu_path_probe_test.cpp
+@@ -148,3 +148,16 @@ TEST_CASE("cpu_path_probe: the switch is exactly 1") {
+     CHECK(std::string(cp::ReasonName(cp::Reason::GeometryShader)) == "gs");
+     CHECK(std::string(cp::ReasonName(cp::Reason::Fallback)) == "fallback");
+ }
++
++TEST_CASE("cpu_path_probe: the line comes once a window of N frame counters taken, not at every one (0132 printed it every game frame)") {
++    cp::Cadence c;
++    int lines = 0;
++    for (int i = 1; i <= 120; ++i) lines += c.Tick(60) ? 1 : 0;
++    CHECK(lines == 2);
++    cp::Cadence d;  // (a window of 1, or none given: every call)
++    CHECK(d.Tick(1));
++    CHECK(d.Tick(0));
++    cp::Cadence e;  // (the first line is at the end of the first window, not before)
++    for (int i = 1; i < 60; ++i) CHECK_FALSE(e.Tick(60));
++    CHECK(e.Tick(60));
++}

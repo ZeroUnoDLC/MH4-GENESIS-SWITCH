@@ -1,0 +1,869 @@
+S7-07 / 0139 (new in this folder; applies after 0138): the backend's per-draw cuts, the image barriers without the compute stage, the texture cache's work timer, the sampler cache's GetRaw, RowsOf without a Target, and the umbrella switch of the small cuts. From 4u-native 381d0f07 (render2, render4).
+What. (1) Backend: fast_thread (the thread's state without a thread_local, MH4N_FAST_THREAD; kept off for a thread that acts for another, 0126), set shape ids (SetShapeId/SetShapesId: the recorder compares numbers, not slot vectors; the dynamic-slot count made with the set), touched marks in Acquire (MH4N_TOUCHED_MARKS) and PrepareUse's early-out for an image the recorder already took (MH4N_PREPARED_FAST). (2) Image barriers: core::ImageBarrierComputeStage(): the compute stage is not among the destination stages of the image barriers and of the attachmentless pass's barrier (the readback keeps its own barrier, its comment now says not to narrow it); MH4N_IMAGE_COMPUTE=1 puts it back; GPU-side. (3) SamplerCache::GetRaw (MH4N_RECENT_SAMPLERS), CacheStats::work_ns and the WorkTimer (a hit reads no clock; the renderer takes its decode time from it: MH4N_TEXTURE_WORK_TIMER), gpu/native/dirty_rows.h (MarkDirty's rows without a Target made for RowsOf). Upstream's coherent-memory skip and the vertex cache's tail room are in our tree already (0105, 0094). (4) include/mh4n/small_cuts.h: MH4N_SMALL_CUTS=0|1|alt:<game frames> turns the small cuts of this block (0137-0141) off and on together at a recording's start, over each cut's own switch; the renderer sets it (0142) and logs `small cuts: on|off at game frame N`. Tests: gpu_backend_core_test (set shape ids: red 1 case/7 asserts against a stub; image barriers: red 1 against a stub), gpu_sampling_test (GetRaw, red), gpu_texture_test (work_ns, red), gpu_dirty_rows_test (red against a stub: 5 asserts), small_cuts_test (3 cases, red against a stub).
+Why. ADR-009 option C. On the Switch the thread_local is cheap: fast_thread is expected to gain ~nothing there (it is for Android's emulated TLS).
+How to turn off. Each cut's own switch =0; MH4N_RENDER2=0 all of them; MH4N_SMALL_CUTS=0 or alt:<frames> together. Same bytes.
+NOT verified: the console.
+Section 7: src/gpu/backend/**, src/gpu/fragment/sampling/sampling.{h,cpp}, src/gpu/texture/cache.{h,cpp} are 4u-native's (khorne-hub): this patch adds or changes them, the per-draw cuts, the barriers, GetRaw and the work timer TAKEN from 381d0f07 and adapted to our tree (GPL-3.0-or-later with the additional terms of section 7, as the rest of those files). The tree built from this folder is a MODIFIED version of khorne-hub's material, under GPL-3.0-or-later with the additional terms of section 7 (ADDITIONAL-TERMS in this folder): it is not the official version and it is not made or endorsed by khorne-hub. Checklist: README.md.
+
+diff --git a/native/include/mh4n/small_cuts.h b/native/include/mh4n/small_cuts.h
+new file mode 100644
+index 0000000..27c4e41
+--- /dev/null
++++ b/native/include/mh4n/small_cuts.h
+@@ -0,0 +1,89 @@
++// The small cuts of block 11 under one switch (MH4 Genesis S7-07, 0139). Each cut keeps its upstream switch (4u-native 381d0f07's, xx-native f231f56's: MH4N_TARGET_INDEX,
++// MH4N_READY_KEYS, MH4N_VC_PAGES, MH4N_GS_SYNC_MASK, MH4N_BATCH_SERIALS, MH4N_FAST_THREAD, MH4N_PREPARED_FAST, MH4N_TOUCHED_MARKS, MH4N_RECENT_SAMPLERS, MH4N_TEXTURE_WORK_TIMER,
++// and MH4N_IMAGE_COMPUTE=1 for the barriers, which puts the compute stage back), read once; MH4N_RENDER2=0 turns them off together, as upstream has it. On top of them, one umbrella
++// for the console's A/B in one run: MH4N_SMALL_CUTS=0 (all off), 1 or unset (each as its own switch says), alt:<game frames> (all off for the first <frames> game frames, then on for
++// <frames>, off, ...). The renderer sets the umbrella at a recording's start (a frame boundary of the renderer's thread; the other threads read it as an atomic: a cut
++// that flips while a thread is in the middle of a draw takes effect at that thread's next use of it). Every cut keeps the same bytes whichever way it goes, so a flip does not
++// change a picture; the cuts' state that is kept either way (the targets' spans, the vertex reuse's pages, the written floats' mask, the images' marks) is kept while they are off.
++#pragma once
++
++#include <atomic>
++#include <cstdlib>
++
++#include "mh4n/record_probe.h"
++#include "mh4n/render2.h"
++#include "mh4n/types.h"
++
++namespace mh4n::small_cuts {
++
++enum class Cut : u32 {
++    TargetIndex,
++    ReadyKeys,
++    VcPages,
++    GsSyncMask,
++    BatchSerials,
++    FastThread,
++    PreparedFast,
++    TouchedMarks,
++    RecentSamplers,
++    TextureWorkTimer,
++    ImageBarriers,  // the image barriers without the compute stage (on = without; MH4N_IMAGE_COMPUTE=1 is its own switch's off)
++    Count
++};
++inline constexpr u32 kCuts = static_cast<u32>(Cut::Count);
++
++inline const char* Name(Cut c) {
++    switch (c) {
++    case Cut::TargetIndex: return "MH4N_TARGET_INDEX";
++    case Cut::ReadyKeys: return "MH4N_READY_KEYS";
++    case Cut::VcPages: return "MH4N_VC_PAGES";
++    case Cut::GsSyncMask: return "MH4N_GS_SYNC_MASK";
++    case Cut::BatchSerials: return "MH4N_BATCH_SERIALS";
++    case Cut::FastThread: return "MH4N_FAST_THREAD";
++    case Cut::PreparedFast: return "MH4N_PREPARED_FAST";
++    case Cut::TouchedMarks: return "MH4N_TOUCHED_MARKS";
++    case Cut::RecentSamplers: return "MH4N_RECENT_SAMPLERS";
++    case Cut::TextureWorkTimer: return "MH4N_TEXTURE_WORK_TIMER";
++    case Cut::ImageBarriers: return "MH4N_IMAGE_COMPUTE";
++    default: return "?";
++    }
++}
++
++inline constexpr bool Combine(bool individual, bool umbrella) {
++    return individual && umbrella;
++}
++
++// A cut's own switch, from the environment (once)
++inline bool Individual(Cut c) {
++    if (c == Cut::ImageBarriers) {
++        const char* v = std::getenv("MH4N_IMAGE_COMPUTE");
++        return !(v != nullptr && *v == '1');
++    }
++    return Render2On(Name(c));
++}
++
++inline std::atomic<bool>& UmbrellaFlag() {
++    static std::atomic<bool> flag{true};
++    return flag;
++}
++inline void SetUmbrella(bool on) { UmbrellaFlag().store(on, std::memory_order_relaxed); }
++inline bool Umbrella() { return UmbrellaFlag().load(std::memory_order_relaxed); }
++
++// Whether cut `c` is on now: its own switch (read once each) and the umbrella
++inline bool On(Cut c) {
++    static const bool own[kCuts] = {Individual(Cut::TargetIndex),   Individual(Cut::ReadyKeys),     Individual(Cut::VcPages),         Individual(Cut::GsSyncMask),
++                                    Individual(Cut::BatchSerials),  Individual(Cut::FastThread),    Individual(Cut::PreparedFast),    Individual(Cut::TouchedMarks),
++                                    Individual(Cut::RecentSamplers), Individual(Cut::TextureWorkTimer), Individual(Cut::ImageBarriers)};
++    return Combine(own[static_cast<u32>(c)], Umbrella());
++}
++
++// MH4N_SMALL_CUTS: unset or 1, on always; 0, off; alt:<frames>. Anything malformed is off (record_probe's rules).
++using Mode = record_probe::Mode;
++inline Mode ParseUmbrella(const char* v) {
++    return record_probe::ParseSwitchDefaultOn(v);
++}
++inline bool UmbrellaAt(const Mode& m, u32 game_frame) {
++    return record_probe::Active(m, game_frame);
++}
++
++}  // namespace mh4n::small_cuts
+diff --git a/native/src/gpu/backend/core/impl.h b/native/src/gpu/backend/core/impl.h
+index d1c7dcb..79da484 100644
+--- a/native/src/gpu/backend/core/impl.h
++++ b/native/src/gpu/backend/core/impl.h
+@@ -15,6 +15,8 @@
+ #include <vector>
+ 
+ #include "gpu/backend/core/policy.h"
++#include "mh4n/render2.h"
++#include "mh4n/small_cuts.h"
+ #include "gpu/backend/core/ring_flush.h"
+ #include "gpu/backend/rhi.h"
+ #include "gpu/backend/vulkan_access.h"
+@@ -63,6 +65,7 @@ struct ThreadState {
+     u32 open_count = 0;    // recorders begun on the thread and neither submitted nor dropped
+     u64 next_sequence = 0; // the sequence number of the next recorder the thread begins
+     u64 last_submitted_sequence = 0; // the highest sequence number of a submitted recorder
++    std::atomic<size_t> id_hash{0};  // (S7-07, 0139; 4u-native 381d0f07's) std::hash of the thread's id, for Backend::Impl::fast_thread (ThisThreadState); atomic: a thread that acts for this one reads it while this one's slow path writes it
+ };
+ 
+ struct PendingFence {
+@@ -152,6 +155,10 @@ struct Backend::Impl : std::enable_shared_from_this<Backend::Impl> {
+     // The owner rule.
+     std::mutex thread_mutex;
+     std::unordered_map<std::thread::id, ThreadState> threads;  // (entries are never erased: their addresses hold)
++    // (S7-07, 0139; 4u-native 381d0f07's) the entry of the thread that asked ThisThreadState last: the renderer, nearly always; read without a lock or a thread-local (an
++    // emulated one on Android before API 29: a function call per access, two a call, at every ring commit and image use of every draw). An entry's `id` never changes once it
++    // is published here. MH4N_FAST_THREAD=0 (or MH4N_RENDER2=0): the thread-local way only.
++    std::atomic<ThreadState*> fast_thread{nullptr};
+     // A number no other backend of the process had (OpenRecorderOfThisThread's cache tells backends apart by it, as a
+     // new backend can come at the address of one destroyed).
+     const u64 serial = [] {
+@@ -209,6 +216,12 @@ inline ThreadCache& ThisThreadCache() {
+ }
+ 
+ inline ThreadState* ThisThreadState(Backend::Impl& backend) {
++    const bool fast_on = small_cuts::On(small_cuts::Cut::FastThread);  // (S7-07, 0139; 0139: the umbrella too)
++    if (ThreadState* fast = fast_on ? backend.fast_thread.load(std::memory_order_acquire) : nullptr;
++        fast != nullptr && fast->id_hash.load(std::memory_order_relaxed) == std::hash<std::thread::id>{}(std::this_thread::get_id()) &&
++        ThisThreadCache().acting_serial != backend.serial) {
++        return fast;
++    }
+     ThreadCache& cache = ThisThreadCache();
+     if (cache.serial != backend.serial) {
+         std::lock_guard lock(backend.thread_mutex);
+@@ -218,6 +231,10 @@ inline ThreadState* ThisThreadState(Backend::Impl& backend) {
+         }
+         cache.serial = backend.serial;
+         cache.state = &it->second;
++        it->second.id_hash.store(std::hash<std::thread::id>{}(it->first), std::memory_order_relaxed);
++    }
++    if (cache.state != nullptr && cache.state->id_hash.load(std::memory_order_relaxed) == std::hash<std::thread::id>{}(std::this_thread::get_id())) {
++        backend.fast_thread.store(cache.state, std::memory_order_release);  // (its own entry, not the owner's it acts for)
+     }
+     return cache.state;
+ }
+@@ -391,6 +408,8 @@ struct BindingSet::Impl {
+     std::shared_ptr<Backend::Impl> backend;
+     std::unique_ptr<::plume::RenderDescriptorSet> set;
+     BindingSetDesc desc;
++    u32 shape_id = 0;       // (S7-07, 0139) SetShapeId(desc)
++    u32 dynamic_count = 0;  // (S7-07, 0139) its UniformBufferDynamic slots
+ };
+ 
+ struct Pipeline::Impl {
+@@ -399,8 +418,15 @@ struct Pipeline::Impl {
+     std::unique_ptr<::plume::RenderPipeline> pipeline; // destroyed before the layout
+     bool compute = false;
+     std::vector<BindingSetDesc> sets;
++    u32 sets_id = 0;                 // (S7-07, 0139) SetShapesId(sets)
++    std::vector<u32> set_shape_ids;  // (S7-07, 0139) SetShapeId of each
+ };
+ 
++// (S7-07, 0139; 4u-native 381d0f07's) A number for each distinct set shape, and one for each distinct list of them (a pipeline's), the same for equal ones in the whole
++// process: the recorder compares these instead of the shapes' slot vectors (at every set bound and every pipeline change of every draw).
++u32 SetShapeId(const BindingSetDesc& desc);
++u32 SetShapesId(const std::vector<BindingSetDesc>& sets);
++
+ // ---- Functions the other modules use -------------------------------------------------------------
+ 
+ // The owner-rule checks exist only with MH4N_RHI_CHECKS.
+@@ -431,6 +457,13 @@ std::unique_ptr<::plume::RenderCommandList> TakeCommandList(Backend::Impl& backe
+ // `attachmentless_pass` and records the memory barrier that makes the pass's storage writes visible to what follows (N2-12).
+ void AttachmentlessPassEnded(Recorder::Impl& recorder);
+ 
++// (S7-07, 0139; 4u-native 381d0f07's render4) The compute stage among the destination stages of the image barriers (targets/layouts.cpp's ImageBarrier) and of the attachmentless
++// pass's barrier: 0, or VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT with MH4N_IMAGE_COMPUTE=1 (an A/B aid). No compute shader of the renderer touches one of its images except the
++// readback's, which orders the image's earlier writes before its dispatch with a barrier of its own (readback.cpp); the compute stage stays in their sources.
++// ImageComputeStageOf(value): what MH4N_IMAGE_COMPUTE's value gives (the test's).
++VkPipelineStageFlags ImageComputeStageOf(const char* value);
++VkPipelineStageFlags ImageBarrierComputeStage();
++
+ // A binding set of the given shape. `buffers_only` is what Backend::CreateBindingSet passes: a shape with
+ // images, samplers or texel buffers is refused there and made through here by the targets module.
+ Result<std::shared_ptr<BindingSet>> MakeBindingSet(const std::shared_ptr<Backend::Impl>& backend,
+diff --git a/native/src/gpu/backend/core/pipelines.cpp b/native/src/gpu/backend/core/pipelines.cpp
+index 2f0f549..71a1160 100644
+--- a/native/src/gpu/backend/core/pipelines.cpp
++++ b/native/src/gpu/backend/core/pipelines.cpp
+@@ -1,4 +1,8 @@
+ // Binding sets and pipelines (N2-26).
++#include <algorithm>
++#include <mutex>
++#include <vector>
++
+ #include <fmt/format.h>
+ 
+ #include "gpu/backend/core/impl.h"
+@@ -76,6 +80,8 @@ Result<std::shared_ptr<BindingSet>> MakeBindingSet(const std::shared_ptr<Backend
+     auto impl = std::make_unique<BindingSet::Impl>();
+     impl->backend = backend;
+     impl->desc = desc;
++    impl->shape_id = SetShapeId(desc);  // (S7-07, 0139)
++    impl->dynamic_count = static_cast<u32>(std::count_if(desc.slots.begin(), desc.slots.end(), [](const BindingSlot& s) { return s.type == BindingType::UniformBufferDynamic; }));
+     impl->set = backend->device_owner->createDescriptorSet(
+         ::plume::RenderDescriptorSetDesc(ranges.data(), static_cast<uint32_t>(ranges.size())));
+     if (impl->set == nullptr || static_cast<::plume::VulkanDescriptorSet*>(impl->set.get())->vk == VK_NULL_HANDLE) {
+@@ -86,6 +92,29 @@ Result<std::shared_ptr<BindingSet>> MakeBindingSet(const std::shared_ptr<Backend
+ 
+ } // namespace core
+ 
++// (S7-07, 0139; 4u-native 381d0f07's)
++u32 SetShapeId(const BindingSetDesc& desc) {
++    static std::mutex mutex;
++    static std::vector<BindingSetDesc> known;
++    std::lock_guard lock(mutex);
++    for (size_t i = 0; i < known.size(); ++i) {
++        if (known[i] == desc) return static_cast<u32>(i + 1);
++    }
++    known.push_back(desc);
++    return static_cast<u32>(known.size());
++}
++
++u32 SetShapesId(const std::vector<BindingSetDesc>& sets) {
++    static std::mutex mutex;
++    static std::vector<std::vector<BindingSetDesc>> known;
++    std::lock_guard lock(mutex);
++    for (size_t i = 0; i < known.size(); ++i) {
++        if (known[i] == sets) return static_cast<u32>(i + 1);
++    }
++    known.push_back(sets);
++    return static_cast<u32>(known.size());
++}
++
+ // ---- BindingSet ----------------------------------------------------------------------------------
+ 
+ BindingSet::BindingSet(std::unique_ptr<Impl> impl) : impl_(std::move(impl)) {}
+@@ -283,6 +312,8 @@ Result<std::shared_ptr<Pipeline>> Backend::CreateGraphicsPipeline(const Graphics
+     auto impl = std::make_unique<Pipeline::Impl>();
+     impl->backend = impl_->shared_from_this();
+     impl->sets = desc.sets;
++    impl->sets_id = SetShapesId(desc.sets);  // (S7-07, 0139)
++    for (const BindingSetDesc& s : desc.sets) impl->set_shape_ids.push_back(SetShapeId(s));
+     impl->layout = core::MakePipelineLayout(backend, desc.sets);
+     if (impl->layout == nullptr) {
+         return Error{where + "the pipeline layout could not be made"};
+@@ -321,6 +352,8 @@ Result<std::shared_ptr<Pipeline>> Backend::CreateComputePipeline(const ComputePi
+     impl->backend = impl_->shared_from_this();
+     impl->compute = true;
+     impl->sets = desc.sets;
++    impl->sets_id = SetShapesId(desc.sets);  // (S7-07, 0139)
++    for (const BindingSetDesc& s : desc.sets) impl->set_shape_ids.push_back(SetShapeId(s));
+     impl->layout = core::MakePipelineLayout(backend, desc.sets);
+     if (impl->layout == nullptr) {
+         return Error{where + "the pipeline layout could not be made"};
+diff --git a/native/src/gpu/backend/core/recorder.cpp b/native/src/gpu/backend/core/recorder.cpp
+index 1d9e7f9..e260183 100644
+--- a/native/src/gpu/backend/core/recorder.cpp
++++ b/native/src/gpu/backend/core/recorder.cpp
+@@ -6,6 +6,7 @@
+ #include <fmt/format.h>
+ 
+ #include "gpu/backend/core/impl.h"
++#include "mh4n/small_cuts.h"
+ #include "gpu/backend/core/submit_spans.h"
+ #include "mh4n/cpu_breakdown.h"
+ #include "mh4n/assert.h"
+@@ -117,11 +118,22 @@ void AttachmentlessPassBarrier(Recorder::Impl& r) {
+     barrier.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER;
+     barrier.srcAccessMask = VK_ACCESS_MEMORY_WRITE_BIT;
+     barrier.dstAccessMask = VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT;
+-    vkCmdPipelineBarrier(r.vulkan_list()->vk, kStages, kStages, 0, 1, &barrier, 0, nullptr, 0, nullptr);
++    // (S7-07, 0139) the destination without the compute stage (sources keep it): the next recording's pull-draw passes need not wait here; MH4N_IMAGE_COMPUTE=1 puts it back
++    const VkPipelineStageFlags dst = (kStages & ~VkPipelineStageFlags{VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT}) | core::ImageBarrierComputeStage();
++    vkCmdPipelineBarrier(r.vulkan_list()->vk, kStages, dst, 0, 1, &barrier, 0, nullptr, 0, nullptr);
+ }
+ 
+ } // namespace
+ 
++VkPipelineStageFlags core::ImageComputeStageOf(const char* v) {
++    return v != nullptr && *v == '1' ? VkPipelineStageFlags{VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT} : VkPipelineStageFlags{0};
++}
++
++VkPipelineStageFlags core::ImageBarrierComputeStage() {
++    // (0139) the barriers without the compute stage are a small cut: off (umbrella) puts it back, as MH4N_IMAGE_COMPUTE=1 does
++    return small_cuts::On(small_cuts::Cut::ImageBarriers) ? VkPipelineStageFlags{0} : VkPipelineStageFlags{VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT};
++}
++
+ void core::AttachmentlessPassEnded(Recorder::Impl& r) {
+     if (r.attachmentless_pass) {
+         r.attachmentless_pass = false;
+@@ -283,7 +295,7 @@ void Recorder::SetPipeline(const Pipeline& pipeline) {
+         return;  // bound already (a pipeline stays bound in the command buffer across passes)
+     }
+     cpu_breakdown::NoteCmd(cpu_breakdown::Cmd::Pipeline, true);
+-    if (p.compute || r.pipeline == nullptr || r.pipeline->compute || !(r.pipeline->sets == p.sets)) {
++    if (p.compute || r.pipeline == nullptr || r.pipeline->compute || r.pipeline->sets_id != p.sets_id) {  // (S7-07, 0139: ids)
+         r.bound_sets = {};  // (sets are kept by a pipeline with the same set shapes only)
+     }
+     r.vulkan_list()->setPipeline(p.pipeline.get());
+@@ -299,7 +311,7 @@ void Recorder::Bind(const BindingSet& set, u32 index) {
+     MH4N_DRIVER(Bind);
+     Impl& r = *impl_;
+     RHI_REQUIRE(r.pipeline != nullptr, "Bind before SetPipeline");
+-    RHI_REQUIRE(index < r.pipeline->sets.size() && r.pipeline->sets[index] == set.Desc(),
++    RHI_REQUIRE(index < r.pipeline->set_shape_ids.size() && r.pipeline->set_shape_ids[index] == set.impl().shape_id,
+                 "the binding set's shape differs from the pipeline's set {}", index);
+     ::plume::RenderDescriptorSet* plume_set = set.impl().set.get();
+     if (r.pipeline->compute) {
+@@ -323,13 +335,9 @@ void Recorder::Bind(const BindingSet& set, u32 index, std::span<const u32> dynam
+     MH4N_DRIVER(Bind);
+     Impl& r = *impl_;
+     RHI_REQUIRE(r.pipeline != nullptr, "Bind before SetPipeline");
+-    RHI_REQUIRE(index < r.pipeline->sets.size() && r.pipeline->sets[index] == set.Desc(),
++    RHI_REQUIRE(index < r.pipeline->set_shape_ids.size() && r.pipeline->set_shape_ids[index] == set.impl().shape_id,
+                 "the binding set's shape differs from the pipeline's set {}", index);
+-    RHI_REQUIRE(static_cast<size_t>(std::count_if(set.Desc().slots.begin(), set.Desc().slots.end(),
+-                                                  [](const BindingSlot& s) {
+-                                                      return s.type == BindingType::UniformBufferDynamic;
+-                                                  })) == dynamic_offsets.size(),
+-                "one dynamic offset per UniformBufferDynamic slot");
++    RHI_REQUIRE(set.impl().dynamic_count == dynamic_offsets.size(), "one dynamic offset per UniformBufferDynamic slot");  // (S7-07, 0139: counted when the set was made)
+     ::plume::VulkanCommandList* list = r.vulkan_list();
+     const ::plume::VulkanPipelineLayout* layout =
+         r.pipeline->compute ? list->activeComputePipelineLayout : list->activeGraphicsPipelineLayout;
+diff --git a/native/src/gpu/backend/targets/impl.h b/native/src/gpu/backend/targets/impl.h
+index f6d3ca2..dfc4563 100644
+--- a/native/src/gpu/backend/targets/impl.h
++++ b/native/src/gpu/backend/targets/impl.h
+@@ -74,6 +74,7 @@ struct Image::Impl {
+     // Record-time state, touched only by the owning thread.
+     bool dirty = false;                       // the GPU wrote it since the last visibility barrier
+     Recorder::Impl* open_pass_in = nullptr;   // the recorder whose open pass has this image as an attachment
++    std::atomic<u64> touched_mark{0};                     // (S7-07, 0139; 4u-native 381d0f07's) the RecorderTargetsData::mark of the last recorder that touched it
+ 
+     std::shared_ptr<Image> feedback_twin;     // made once by FeedbackCopy and kept
+ };
+@@ -105,6 +106,13 @@ struct RecorderTargetsData {
+     bool pass_open = false;
+     TargetPass pass;
+     std::vector<TouchedImage> touched;
++    // (S7-07, 0139) this recorder's own number: an image whose touched_mark is this one is in `touched` (Acquire looked for it there at every use, every image sampled by
++    // every draw against every image touched so far)
++    u64 mark = NextMark();
++    static u64 NextMark() {
++        static std::atomic<u64> next{1};
++        return next.fetch_add(1, std::memory_order_relaxed);
++    }
+     std::vector<std::shared_ptr<Buffer>> staging;  // kept until the recorder's submission has passed
+ };
+ 
+diff --git a/native/src/gpu/backend/targets/bindings.cpp b/native/src/gpu/backend/targets/bindings.cpp
+index 6a2ef24..75f25fa 100644
+--- a/native/src/gpu/backend/targets/bindings.cpp
++++ b/native/src/gpu/backend/targets/bindings.cpp
+@@ -11,6 +11,8 @@
+ #include <fmt/format.h>
+ 
+ #include "gpu/backend/targets/impl.h"
++#include "mh4n/render2.h"
++#include "mh4n/small_cuts.h"
+ #include "mh4n/cpu_breakdown.h"
+ 
+ namespace mh4n::gpu::rhi {
+@@ -52,6 +54,14 @@ Result<void> PrepareUse(Image::Impl& image) {
+     Backend::Impl& backend = *image.backend;
+     const std::thread::id thread = EffectiveThread(backend);  // (S7-07, 0126: the thread an ActingScope acts for, if any)
+     Recorder::Impl* recorder = OpenRecorder(backend, thread);
++    // (S7-07, 0139; 4u-native 381d0f07's, MH4N_PREPARED_FAST) An image this recorder took already (Acquire: its owner settled, a hand-over taken), in GENERAL with no write
++    // since its last barrier and not an attachment of the recorder's pass: nothing more is owed, without the owner lock twice and Acquire's and Normalize's work (every
++    // image of every texture set bound by every draw). 0: the whole way every time, as before.
++    const bool fast = small_cuts::On(small_cuts::Cut::PreparedFast);  // (0139: the umbrella too)
++    if (fast && recorder != nullptr && image.touched_mark == Data(*recorder).mark && image.open_pass_in != recorder && !image.dirty &&
++        image.vulkan()->textureLayout == ::plume::RenderTextureLayout::GENERAL) {
++        return Result<void>{};
++    }
+     if (image.open_pass_in != nullptr && image.open_pass_in == recorder) {
+         if (recorder->in_pass) {
+             return Error{"the image is an attachment of the open pass: sample the twin FeedbackCopy returns"};
+diff --git a/native/src/gpu/backend/targets/layouts.cpp b/native/src/gpu/backend/targets/layouts.cpp
+index d345883..7a75573 100644
+--- a/native/src/gpu/backend/targets/layouts.cpp
++++ b/native/src/gpu/backend/targets/layouts.cpp
+@@ -8,6 +8,8 @@
+ #include <fmt/format.h>
+ 
+ #include "gpu/backend/targets/impl.h"
++#include "mh4n/render2.h"
++#include "mh4n/small_cuts.h"
+ 
+ namespace mh4n::gpu::rhi::targets {
+ 
+@@ -60,10 +62,16 @@ VkPipelineStageFlags VkStagesOf(::plume::RenderBarrierStages stages, bool geomet
+     return flags;
+ }
+ 
+-constexpr VkPipelineStageFlags kImageStages = VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT | VK_PIPELINE_STAGE_EARLY_FRAGMENT_TESTS_BIT |
+-                                              VK_PIPELINE_STAGE_LATE_FRAGMENT_TESTS_BIT |
+-                                              VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT | VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT |
+-                                              VK_PIPELINE_STAGE_TRANSFER_BIT | VK_PIPELINE_STAGE_HOST_BIT;
++// (S7-07, 0139; 4u-native 381d0f07's render4) The compute stage is not among the destination stages (core::ImageBarrierComputeStage: MH4N_IMAGE_COMPUTE=1 puts it back, an A/B
++// aid): no compute shader of the renderer reads or writes one of its images (the pull draws' passes read and write buffers), and the one that does, the readback's, orders the
++// image's earlier writes and this transition before its dispatch with a barrier of its own (readback.cpp). With the compute stage in, each image barrier made the next compute
++// work wait for the fragment work before it: the next recording's pull-draw passes (its prelude) waited for the frame's last post-processing pass, and that recording's draws
++// for those passes, so on a tiler the next frame's vertex and tiling work could not run beside the post-processing's fragment work.
++VkPipelineStageFlags ImageStages() {
++    return VkPipelineStageFlags{VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT | VK_PIPELINE_STAGE_EARLY_FRAGMENT_TESTS_BIT | VK_PIPELINE_STAGE_LATE_FRAGMENT_TESTS_BIT |
++                                VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT | VK_PIPELINE_STAGE_HOST_BIT} |
++           core::ImageBarrierComputeStage();
++}
+ 
+ // One barrier for `images` into `layout`: the source is what plume's would be (every stage the textures' last barriers
+ // named), the destination the stages that touch images. The textures keep plume's bookkeeping: their layout, and ALL as
+@@ -102,7 +110,7 @@ void ImageBarrier(Recorder::Impl& recorder, std::span<Image::Impl* const> images
+         image->dirty = false;
+     }
+     if (barriers.empty()) return;
+-    vkCmdPipelineBarrier(list->vk, source, kImageStages, 0, 0, nullptr, 0, nullptr, static_cast<uint32_t>(barriers.size()),
++    vkCmdPipelineBarrier(list->vk, source, ImageStages(), 0, 0, nullptr, 0, nullptr, static_cast<uint32_t>(barriers.size()),
+                          barriers.data());
+ }
+ 
+@@ -189,11 +197,13 @@ void Acquire(Recorder::Impl& recorder, Image::Impl& image) {
+             }
+         });
+     }
+-    const bool known = std::any_of(data.touched.begin(), data.touched.end(),
+-                                   [&](const TouchedImage& t) { return t.image == &image; });
++    const bool marks = small_cuts::On(small_cuts::Cut::TouchedMarks);  // (S7-07, 0139; 0: looked for in the list, as before; 0139: the umbrella too)
++    const bool known = marks ? image.touched_mark == data.mark
++                             : std::any_of(data.touched.begin(), data.touched.end(), [&](const TouchedImage& t) { return t.image == &image; });
+     if (!known) {
+         ::plume::VulkanTexture* texture = image.vulkan();
+         data.touched.push_back(TouchedImage{&image, texture->textureLayout, texture->barrierStages, image.dirty});
++        image.touched_mark = data.mark;
+     }
+ 
+     // The owner rule, clause 1 and the receiving half of clause 2.
+diff --git a/native/src/gpu/backend/readback/readback.cpp b/native/src/gpu/backend/readback/readback.cpp
+index f55a7d3..fe6317d 100644
+--- a/native/src/gpu/backend/readback/readback.cpp
++++ b/native/src/gpu/backend/readback/readback.cpp
+@@ -300,8 +300,11 @@ Result<void> Backend::ReadbackToGuest(const Image& image, Rect rect, PicaFormat
+     // a pass left attached at Submit is in plume's attachment layout until this barrier.
+     targets::Acquire(recorder.impl(), img);
+     targets::Normalize(recorder.impl(), img);
+-    // The output buffer is reused: what an earlier readback's pass wrote to it is ordered before this pass's writes (the layer
+-    // sees the host read of the earlier one only as a barrier on that submission, not as a dependency for this one).
++    // (S7-07, 0139) This barrier orders before the pass's dispatch (its texelFetch of the image, its writes of the output buffer) every earlier write: the image's (its draws,
++    // copies, clears: the image barriers, Normalize's above included, leave the compute stage out of their destination, so this is the one dependency between them and this
++    // pass's reads, and it also orders Normalize's transition before them, by its source of every command) and the output buffer's (it is reused: what an earlier readback's
++    // pass wrote to it; the layer sees the host read of the earlier one only as a barrier on that submission, not as a dependency for this one). Do not narrow its source or its
++    // access masks.
+     VkMemoryBarrier reuse = {};
+     reuse.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER;
+     reuse.srcAccessMask = VK_ACCESS_MEMORY_WRITE_BIT;
+diff --git a/native/src/gpu/fragment/sampling/sampling.h b/native/src/gpu/fragment/sampling/sampling.h
+index 5e4efc5..9c504cd 100644
+--- a/native/src/gpu/fragment/sampling/sampling.h
++++ b/native/src/gpu/fragment/sampling/sampling.h
+@@ -105,6 +105,9 @@ public:
+     explicit SamplerCache(std::shared_ptr<rhi::Backend> backend) : backend_(std::move(backend)) {}
+ 
+     rhi::Result<std::shared_ptr<rhi::Sampler>> Get(const SamplerParams& params);
++    // (S7-07, 0139; 4u-native 381d0f07's GetRaw, MH4N_RECENT_SAMPLERS) The same sampler, as the cache's own pointer (it keeps every sampler it made): the last few asked
++    // for are answered without the map's search and the shared pointer's two atomic operations (every texture of every draw).
++    rhi::Result<const rhi::Sampler*> GetRaw(const SamplerParams& params);
+ 
+     size_t size() const { return samplers_.size(); }
+     u64 creates() const { return creates_; }
+@@ -113,6 +116,11 @@ public:
+ private:
+     std::shared_ptr<rhi::Backend> backend_;
+     std::map<SamplerParams, std::shared_ptr<rhi::Sampler>> samplers_;
++    struct Recent {
++        SamplerParams params;
++        const rhi::Sampler* sampler = nullptr;
++    };
++    std::array<Recent, 4> recent_{};  // (GetRaw's, most recent first)
+     u64 creates_ = 0;
+     u64 hits_ = 0;
+ };
+diff --git a/native/src/gpu/fragment/sampling/sampling.cpp b/native/src/gpu/fragment/sampling/sampling.cpp
+index 275d23b..a4091cb 100644
+--- a/native/src/gpu/fragment/sampling/sampling.cpp
++++ b/native/src/gpu/fragment/sampling/sampling.cpp
+@@ -51,6 +51,8 @@
+ #include "gpu/fragment/feature.h"
+ #include "gpu/fragment/generator.h"
+ #include "gpu/fragment/regs.h"
++#include "mh4n/render2.h"
++#include "mh4n/small_cuts.h"
+ 
+ namespace mh4n::gpu::fragment {
+ namespace {
+@@ -379,6 +381,31 @@ SamplerParams SamplerKeyOf(const SamplerParams& wanted, const rhi::Capabilities&
+     return key;
+ }
+ 
++// (S7-07, 0139; 4u-native 381d0f07's, MH4N_RECENT_SAMPLERS)
++rhi::Result<const rhi::Sampler*> SamplerCache::GetRaw(const SamplerParams& wanted) {
++    if (!small_cuts::On(small_cuts::Cut::RecentSamplers)) {  // (0: the map searched every time; 0139: the umbrella too)
++        rhi::Result<std::shared_ptr<rhi::Sampler>> got = Get(wanted);
++        if (!got.ok()) return rhi::Error{got.error()};
++        return got->get();
++    }
++    for (size_t i = 0; i < recent_.size(); ++i) {
++        if (recent_[i].sampler != nullptr && recent_[i].params == wanted) {
++            const Recent hit = recent_[i];
++            for (size_t j = i; j > 0; --j) recent_[j] = recent_[j - 1];
++            recent_[0] = hit;
++            ++hits_;
++            return hit.sampler;
++        }
++    }
++    rhi::Result<std::shared_ptr<rhi::Sampler>> got = Get(wanted);
++    if (!got.ok()) {
++        return rhi::Error{got.error()};
++    }
++    for (size_t j = recent_.size() - 1; j > 0; --j) recent_[j] = recent_[j - 1];
++    recent_[0] = Recent{wanted, got->get()};
++    return got->get();
++}
++
+ rhi::Result<std::shared_ptr<rhi::Sampler>> SamplerCache::Get(const SamplerParams& wanted) {
+     const rhi::Capabilities& caps = backend_->Caps();
+     const SamplerParams key = SamplerKeyOf(wanted, caps);
+diff --git a/native/src/gpu/texture/cache.h b/native/src/gpu/texture/cache.h
+index c333a22..28bf2a3 100644
+--- a/native/src/gpu/texture/cache.h
++++ b/native/src/gpu/texture/cache.h
+@@ -97,6 +97,7 @@ struct CacheStats {
+     u64 repixels = 0;   // pixels decoded again for an image made again (Pixels)
+     u64 swept = 0;      // entries let go after a long time unused (Sweep)
+     u64 spot_bytes = 0; // the bytes the spot and rolling checks hashed
++    u64 work_ns = 0;    // (S7-07, 0139; 4u-native 381d0f07's) the time Get spent reading memory: the spot checks, hashes and decodes (a hit: none)
+ };
+ 
+ // The content hash of a texture's bytes: XXH3 of all of them, or for one bigger than the spot check hashes whole, XXH3 of
+diff --git a/native/src/gpu/texture/cache.cpp b/native/src/gpu/texture/cache.cpp
+index fa18398..8331bcb 100644
+--- a/native/src/gpu/texture/cache.cpp
++++ b/native/src/gpu/texture/cache.cpp
+@@ -1,6 +1,7 @@
+ #include "gpu/texture/cache.h"
+ 
+ #include <algorithm>
++#include <chrono>
+ #include <string>
+ 
+ // XXH3 is vendored (native/third_party/xxhash, BSD-2-Clause) and used only here, as the cache's
+@@ -79,6 +80,18 @@ void TextureCache::Forget(Entries::iterator it) {
+     entries_.erase(it);
+ }
+ 
++namespace {
++// (S7-07, 0139; 4u-native 381d0f07's) The time of what follows it in its scope, added to `into` (CacheStats::work_ns): only the lookups that read memory are timed, a hit
++// reads no clock (the renderer timed every lookup, twice a texture a draw).
++struct WorkTimer {
++    u64& into;
++    std::chrono::steady_clock::time_point begin = std::chrono::steady_clock::now();
++    ~WorkTimer() {
++        into += static_cast<u64>(std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - begin).count());
++    }
++};
++}  // namespace
++
+ const CachedTexture* TextureCache::Get(const CacheKey& key) {
+     if (!IsValidSize(key.width, key.height) || !IsValidFormat(static_cast<u32>(key.format))) {
+         ++stats_.failures;
+@@ -89,6 +102,7 @@ const CachedTexture* TextureCache::Get(const CacheKey& key) {
+     auto it = entries_.find(key);
+     bool checked_now = false;  // (verify mode: whether a stale hit is one the spot check missed just now)
+     if (it != entries_.end() && !it->second.maybe_changed && config_.spot_check && it->second.spot_frame != frame_) {
++        const WorkTimer timer{stats_.work_ns};  // (S7-07, 0139)
+         CachedTexture& texture = it->second;
+         texture.spot_frame = frame_;
+         checked_now = true;
+@@ -138,6 +152,7 @@ const CachedTexture* TextureCache::Get(const CacheKey& key) {
+         return &it->second;
+     }
+ 
++    const WorkTimer timer{stats_.work_ns};  // (S7-07, 0139: a hit above read no clock)
+     const u8* memory = host_.PhysicalPointer(key.paddr, static_cast<u32>(bytes));
+     if (memory == nullptr) {
+         ++stats_.failures;
+diff --git a/native/src/gpu/native/dirty_rows.h b/native/src/gpu/native/dirty_rows.h
+new file mode 100644
+index 0000000..72a1be6
+--- /dev/null
++++ b/native/src/gpu/native/dirty_rows.h
+@@ -0,0 +1,28 @@
++// The guest rows a draw rectangle covers in a target (MH4 Genesis S7-07, 0139; the arithmetic of the renderer's MarkDirty, which 4u-native 381d0f07 split out so that RowsOf needs
++// no Target made and destroyed for it: 2 % of the Moto's renderer). The rectangle is in image pixels at `scale`; the image is upside down against guest memory, and the rows are
++// whole rows of tiles (8). {0, 0} when the rectangle covers none.
++#pragma once
++
++#include <algorithm>
++#include <utility>
++
++#include "gpu/backend/rhi.h"
++#include "mh4n/types.h"
++
++namespace mh4n::gpu::native {
++
++inline std::pair<u32, u32> DirtyRows(u32 height, const rhi::Rect& scissor, u32 scale) {
++    if (scissor.width == 0 || scissor.height == 0 || scale == 0) {
++        return {0, 0};
++    }
++    const u32 top = static_cast<u32>(std::max(scissor.y, 0)) / scale;
++    const u32 bottom = (static_cast<u32>(std::max(scissor.y, 0)) + scissor.height + scale - 1) / scale;
++    const u32 first = height > bottom ? (height - bottom) / 8 * 8 : 0;
++    const u32 last = std::min(height, (height > top ? height - top + 7 : 0) / 8 * 8);
++    if (first >= last) {
++        return {0, 0};
++    }
++    return {first, last};
++}
++
++}  // namespace mh4n::gpu::native
+diff --git a/native/tests/gpu_backend_core_test.cpp b/native/tests/gpu_backend_core_test.cpp
+index 2e8489c..f11aff7 100644
+--- a/native/tests/gpu_backend_core_test.cpp
++++ b/native/tests/gpu_backend_core_test.cpp
+@@ -239,6 +239,37 @@ std::optional<Capabilities> CapsWith(CapabilityMask mask, std::vector<std::strin
+ 
+ // ---- the mask's text (no device) --------------------------------------------------------------------------------
+ 
++TEST_CASE("set_shape_ids: equal shapes share a number, others have their own, and a list of shapes is told by its order") {
++    // (S7-07, 0139; 4u-native 381d0f07's) the recorder compares these numbers instead of the shapes' slot vectors
++    BindingSetDesc a = StorageAndUniform(), a2 = StorageAndUniform(), b;
++    b.slots = {{0, BindingType::StorageBuffer}};
++    BindingSetDesc c = a;
++    c.slots.push_back({2, BindingType::UniformBufferDynamic});
++    const u32 ia = SetShapeId(a);
++    CHECK(ia != 0);
++    CHECK(SetShapeId(a2) == ia);
++    CHECK(SetShapeId(b) != ia);
++    CHECK(SetShapeId(c) != ia);
++    CHECK(SetShapeId(c) != SetShapeId(b));
++    CHECK(SetShapeId(b) == SetShapeId(b));
++    const u32 ab = SetShapesId({a, b});
++    CHECK(ab != 0);
++    CHECK(SetShapesId({a2, b}) == ab);
++    CHECK(SetShapesId({b, a}) != ab);
++    CHECK(SetShapesId({a}) != ab);
++    CHECK(SetShapesId({}) != ab);
++    CHECK(SetShapesId({a, b, c}) != ab);
++}
++
++TEST_CASE("a binding set and a pipeline carry the ids of their shapes") {
++    auto backend = test::RequireBackend();
++    if (!backend) return;
++    Result<std::shared_ptr<BindingSet>> set = backend->CreateBindingSet(StorageAndUniform());
++    REQUIRE_MESSAGE(set.ok(), set.error());
++    CHECK((*set)->impl().shape_id == SetShapeId(StorageAndUniform()));
++    CHECK((*set)->impl().dynamic_count == 0);
++}
++
+ TEST_CASE("mask/parse") {
+     CHECK(CapabilityMask::Parse("").value().bits == 0);
+     CHECK(CapabilityMask::Parse("  ").value().bits == 0);
+@@ -2570,3 +2601,13 @@ TEST_CASE("acting/two_threads_attaching_rings_to_one_recorder_at_once_lose_no_ho
+     // (a lost hook leaves a span unstamped, and a ring that wraps over it fails: 60 rounds of 64 bytes wrap a ring of 256 bytes fifteen times)
+     CHECK(failures.load() == 0);
+ }
++
++TEST_CASE("image_barriers: the compute stage is among the destination stages only with MH4N_IMAGE_COMPUTE=1") {
++    // (S7-07, 0139; 4u-native 381d0f07's render4)
++    CHECK(core::ImageComputeStageOf(nullptr) == 0);
++    CHECK(core::ImageComputeStageOf("") == 0);
++    CHECK(core::ImageComputeStageOf("0") == 0);
++    CHECK(core::ImageComputeStageOf("2") == 0);
++    CHECK(core::ImageComputeStageOf("1") == VkPipelineStageFlags{VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT});
++    CHECK(core::ImageBarrierComputeStage() == core::ImageComputeStageOf(std::getenv("MH4N_IMAGE_COMPUTE")));
++}
+diff --git a/native/tests/gpu_sampling_test.cpp b/native/tests/gpu_sampling_test.cpp
+index 82227ea..1e6dc4b 100644
+--- a/native/tests/gpu_sampling_test.cpp
++++ b/native/tests/gpu_sampling_test.cpp
+@@ -1291,6 +1291,42 @@ TEST_CASE("sampling/the_sampler_follows_the_filter_wrap_and_lod_registers_by_the
+     CHECK(q.lod_min == 2);
+ }
+ 
++TEST_CASE("sampling/GetRaw_gives_the_caches_own_sampler_for_equal_values_and_another_for_other_ones") {
++    auto backend = test::RequireBackend();
++    if (!backend) return;
++    sampling::SamplerCache cache(backend);
++    sampling::SamplerParams a;
++    a.mag_filter = 1;
++    auto shared = cache.Get(a);
++    REQUIRE_MESSAGE(shared.ok(), shared.error());
++    for (int i = 0; i < 3; ++i) {  // (the recent ones, in whatever order they come)
++        auto raw = cache.GetRaw(a);
++        REQUIRE_MESSAGE(raw.ok(), raw.error());
++        CHECK(*raw == shared->get());
++    }
++    sampling::SamplerParams b = a;
++    b.min_filter = 1;
++    auto other = cache.GetRaw(b);
++    REQUIRE(other.ok());
++    CHECK(*other != shared->get());
++    CHECK(*other == cache.Get(b)->get());
++    CHECK(*cache.GetRaw(a) == shared->get());
++    // more different ones than the recent list holds: each still its own
++    std::vector<const rhi::Sampler*> seen;
++    for (u32 f = 0; f < 6; ++f) {
++        sampling::SamplerParams p = a;
++        p.lod_max = f;
++        auto r = cache.GetRaw(p);
++        REQUIRE(r.ok());
++        seen.push_back(*r);
++    }
++    for (u32 f = 0; f < 6; ++f) {
++        sampling::SamplerParams p = a;
++        p.lod_max = f;
++        CHECK(*cache.GetRaw(p) == seen[f]);
++    }
++}
++
+ TEST_CASE("sampling/sampler_objects_are_made_on_first_use_and_cached_by_value") {
+     auto backend = test::RequireBackend();
+     if (!backend) return;
+diff --git a/native/tests/gpu_texture_test.cpp b/native/tests/gpu_texture_test.cpp
+index 8a91c9d..5aa5c42 100644
+--- a/native/tests/gpu_texture_test.cpp
++++ b/native/tests/gpu_texture_test.cpp
+@@ -753,6 +753,20 @@ void PlaceI8(gpu_capture::CaptureHost& host, u32 paddr, const Bytes& tile) {
+ }
+ } // namespace
+ 
++TEST_CASE("the cache times only the lookups that read memory: work_ns grows on a miss and a hit adds nothing") {
++    gpu_capture::CaptureHost host;
++    PlaceI8(host, kFcram + 0x1000, PatternTile(64));
++    TextureCache cache(host, {.spot_check = false});
++    const CacheKey key{kFcram + 0x1000, Format::I8, 8, 8};
++    CHECK(cache.stats().work_ns == 0);
++    REQUIRE(cache.Get(key) != nullptr);
++    const u64 after_miss = cache.stats().work_ns;
++    CHECK(after_miss > 0);
++    for (int i = 0; i < 5; ++i) REQUIRE(cache.Get(key) != nullptr);
++    CHECK(cache.stats().hits >= 5);
++    CHECK(cache.stats().work_ns == after_miss);
++}
++
+ TEST_CASE("the cache decodes once, rehashes only after a notification, and decodes again only on a change") {
+     gpu_capture::CaptureHost host;
+     const Bytes tile = PatternTile(64);
+diff --git a/native/tests/gpu_dirty_rows_test.cpp b/native/tests/gpu_dirty_rows_test.cpp
+new file mode 100644
+index 0000000..bdaa95f
+--- /dev/null
++++ b/native/tests/gpu_dirty_rows_test.cpp
+@@ -0,0 +1,51 @@
++// (MH4 Genesis S7-07, 0139) The guest rows a draw rectangle covers in a target (gpu/native/dirty_rows.h; 4u-native 381d0f07's RowsOf without a Target made and destroyed for it).
++// The rows are worked out by hand from the layout: the image is upside down against guest memory (row 0 of memory is the image's bottom), the rows are in whole rows of tiles (8).
++#include <doctest/doctest.h>
++
++#include "gpu/native/dirty_rows.h"
++
++using namespace mh4n;
++using mh4n::gpu::native::DirtyRows;
++namespace rhi = mh4n::gpu::rhi;
++
++namespace {
++rhi::Rect R(s32 x, s32 y, u32 w, u32 h) {
++    rhi::Rect r;
++    r.x = x, r.y = y, r.width = w, r.height = h;
++    return r;
++}
++}  // namespace
++
++TEST_CASE("DirtyRows: a rectangle in image rows maps to the guest rows in whole tiles, from the bottom") {
++    // 240 rows, scale 1: the image rows 0..16 (the top 16 of the picture) are the guest rows 224..240
++    CHECK(DirtyRows(240, R(0, 0, 64, 16), 1) == std::pair<u32, u32>{224, 240});
++    // the whole image
++    CHECK(DirtyRows(240, R(0, 0, 400, 240), 1) == std::pair<u32, u32>{0, 240});
++    // one row at image row 100: top = 100, bottom = 101; first = (240 - 101) / 8 * 8 = 136; last = (240 - 100 + 7) / 8 * 8 = 144
++    CHECK(DirtyRows(240, R(0, 100, 10, 1), 1) == std::pair<u32, u32>{136, 144});
++    // at scale 2 the image has 480 rows for 240: the same rectangle is half the guest rows (top = 50, bottom = (200 + 4 + 1) / 2 = 102)
++    CHECK(DirtyRows(240, R(0, 200, 10, 4), 2) == std::pair<u32, u32>{136, 144});
++    // a rectangle with no area, a scale of 0
++    CHECK(DirtyRows(240, R(0, 0, 0, 5), 1) == std::pair<u32, u32>{0, 0});
++    CHECK(DirtyRows(240, R(0, 0, 5, 0), 1) == std::pair<u32, u32>{0, 0});
++    CHECK(DirtyRows(240, R(0, 0, 5, 5), 0) == std::pair<u32, u32>{0, 0});
++    // a rectangle under the image's end gives none; a negative y counts from 0
++    CHECK(DirtyRows(240, R(0, 300, 5, 5), 1) == std::pair<u32, u32>{0, 0});
++    CHECK(DirtyRows(240, R(0, -20, 5, 8), 1) == std::pair<u32, u32>{232, 240});
++}
++
++TEST_CASE("DirtyRows: whatever the rectangle, the rows are tiles, inside the target, first before last, or none") {
++    for (u32 height : {8u, 64u, 240u, 400u}) {
++        for (u32 scale : {1u, 2u, 3u}) {
++            for (s32 y = -4; y < static_cast<s32>(height * scale) + 4; y += 7) {
++                for (u32 h : {1u, 5u, 33u, 500u}) {
++                    const auto rows = DirtyRows(height, R(0, y, 9, h), scale);
++                    if (rows.first == 0 && rows.second == 0) continue;
++                    CHECK(rows.first % 8 == 0);
++                    CHECK(rows.first < rows.second);
++                    CHECK(rows.second <= height);
++                }
++            }
++        }
++    }
++}
+diff --git a/native/tests/small_cuts_test.cpp b/native/tests/small_cuts_test.cpp
+new file mode 100644
+index 0000000..1d6f57f
+--- /dev/null
++++ b/native/tests/small_cuts_test.cpp
+@@ -0,0 +1,46 @@
++// (MH4 Genesis S7-07, 0139) The umbrella switch of the small cuts (mh4n/small_cuts.h): MH4N_SMALL_CUTS=0|1|alt:<frames> turns every small cut of block 11 off or on together at a frame
++// boundary, over each cut's own switch (a cut whose own switch is 0 stays off whatever the umbrella says).
++#include <doctest/doctest.h>
++
++#include <cstring>
++
++#include "mh4n/small_cuts.h"
++
++using namespace mh4n;
++namespace sc = mh4n::small_cuts;
++
++TEST_CASE("small_cuts: a cut is on when its own switch and the umbrella are") {
++    CHECK(sc::Combine(true, true));
++    CHECK_FALSE(sc::Combine(true, false));
++    CHECK_FALSE(sc::Combine(false, true));
++    CHECK_FALSE(sc::Combine(false, false));
++}
++
++TEST_CASE("small_cuts: the umbrella turns every cut off and on again, and each cut has its own name") {
++    for (u32 i = 0; i < sc::kCuts; ++i) {
++        CHECK(std::strlen(sc::Name(static_cast<sc::Cut>(i))) > 4);
++        CHECK(std::strncmp(sc::Name(static_cast<sc::Cut>(i)), "MH4N_", 5) == 0);
++    }
++    CHECK(sc::Umbrella());  // (on by default)
++    bool on_before[sc::kCuts];
++    for (u32 i = 0; i < sc::kCuts; ++i) on_before[i] = sc::On(static_cast<sc::Cut>(i));
++    sc::SetUmbrella(false);
++    CHECK_FALSE(sc::Umbrella());
++    for (u32 i = 0; i < sc::kCuts; ++i) CHECK_FALSE(sc::On(static_cast<sc::Cut>(i)));
++    sc::SetUmbrella(true);
++    for (u32 i = 0; i < sc::kCuts; ++i) CHECK(sc::On(static_cast<sc::Cut>(i)) == on_before[i]);
++}
++
++TEST_CASE("small_cuts: the umbrella's mode follows the frames as the other A/B switches do") {
++    // MH4N_SMALL_CUTS unset: on always; 0: off; alt:<frames>: off for the first <frames> game frames, then on, and so on
++    CHECK(sc::UmbrellaAt(sc::ParseUmbrella(nullptr), 12345));
++    CHECK_FALSE(sc::UmbrellaAt(sc::ParseUmbrella("0"), 5));
++    CHECK(sc::UmbrellaAt(sc::ParseUmbrella("1"), 5));
++    const auto alt = sc::ParseUmbrella("alt:300");
++    CHECK_FALSE(sc::UmbrellaAt(alt, 0));
++    CHECK_FALSE(sc::UmbrellaAt(alt, 299));
++    CHECK(sc::UmbrellaAt(alt, 300));
++    CHECK(sc::UmbrellaAt(alt, 599));
++    CHECK_FALSE(sc::UmbrellaAt(alt, 600));
++    CHECK(sc::UmbrellaAt(alt, 900));
++}

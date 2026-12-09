@@ -1,0 +1,207 @@
+S7-07 / 0137 (new in this folder; applies after 0136): the sorted index of the renderer's targets, from 4u-native 381d0f07 (MH4N_TARGET_INDEX).
+What. gpu/native/target_index.h (class TargetSpans): the upstream's EnsureTargetSpans, ForTargetsAt and ForTargetsOverlapping, moved out of the renderer's class so that a test can run them against the loop they replace; the renderer's use (FindTarget, WriteBackOverlapping, UseTarget's overlap loop, TargetAsTexture, the shadow-map check of DrawImpl) is in 0142. ADAPTED to our tree: TargetAsTexture keeps our touch-turn skip (0070), and of two targets drawn as late the first in the list's order wins as the loop had it. Test: gpu_target_index_test.cpp, the spans against the linear loops over 40 random sets of targets (ties in address, ends past 4 GB, the list growing between queries, nested visits), 4,804 assertions (red against a stub: 2,983 failed).
+Why. ADR-009 option C: our tree had ~26 linear loops over the targets; the draws' five hottest looked at every target several times a draw.
+How to turn off. MH4N_TARGET_INDEX=0 (or MH4N_RENDER2=0, or MH4N_SMALL_CUTS=0 / alt:<frames>, 0139): every target looked at, as before. Same bytes either way.
+NOT verified: the console.
+Section 7: the files named here are ours; no 4u-native file is touched. The tree built from this folder is a MODIFIED version of khorne-hub's material, under GPL-3.0-or-later with the additional terms of section 7 (ADDITIONAL-TERMS in this folder): it is not the official version and it is not made or endorsed by khorne-hub. Checklist: README.md.
+
+diff --git a/native/src/gpu/native/target_index.h b/native/src/gpu/native/target_index.h
+new file mode 100644
+index 0000000..7deebb2
+--- /dev/null
++++ b/native/src/gpu/native/target_index.h
+@@ -0,0 +1,84 @@
++// The renderer's targets by guest address (MH4 Genesis S7-07, 0137; from 4u-native 381d0f07, khorne-hub, native_gpu.cpp: EnsureTargetSpans, ForTargetsAt and
++// ForTargetsOverlapping, MH4N_TARGET_INDEX, moved here out of the renderer's class so that a test can run them against the loop they replace).
++//
++// Every draw looked at every target several times (its colour and depth targets found, the targets under them, the shadow maps, each texture's target and the targets
++// over its memory). Targets are only ever added and a target's address and size never change, so they are kept sorted by address, made again when one is added.
++#pragma once
++
++#include <algorithm>
++#include <vector>
++
++#include "mh4n/types.h"
++
++namespace mh4n::gpu::native {
++
++class TargetSpans {
++public:
++    // A target's place: its address and its size (the end, begin + bytes, may pass 4 GB in a u64)
++    struct Extent {
++        u32 paddr = 0;
++        u64 bytes = 0;
++    };
++
++    // The spans made again when the list has a number of targets other than the ones they were made of; `at(i)` gives target i's Extent
++    template <typename At>
++    void Ensure(size_t count, At&& at) {
++        if (made_of_ == count) return;
++        spans_.clear();
++        for (u32 i = 0; i < count; ++i) {
++            const Extent e = at(i);
++            spans_.push_back(Span{e.paddr, u64{e.paddr} + e.bytes, i});
++        }
++        std::sort(spans_.begin(), spans_.end(), [](const Span& a, const Span& b) { return a.begin != b.begin ? a.begin < b.begin : a.index < b.index; });
++        end_max_.resize(spans_.size());
++        u64 m = 0;
++        wraps_ = false;
++        for (size_t i = 0; i < spans_.size(); ++i) {
++            m = std::max(m, spans_[i].end);
++            end_max_[i] = m;
++            wraps_ = wraps_ || spans_[i].end > 0xFFFFFFFFull;
++        }
++        made_of_ = count;
++    }
++
++    // `f(index)` for each target at exactly `paddr`, in index order
++    template <typename F>
++    void ForAt(u32 paddr, F&& f) {
++        auto it = std::lower_bound(spans_.begin(), spans_.end(), paddr, [](const Span& s, u32 v) { return s.begin < v; });
++        for (; it != spans_.end() && it->begin == paddr; ++it) {
++            f(it->index);
++        }
++    }
++
++    // `f(index)` for each target with `overlaps(index)` true (Target::Overlaps(begin, end): u32 arithmetic), in the order of the list (what each does may depend on the
++    // ones before it: a write-back over another's memory). The candidates are the spans that begin before `end`; the ones before a span none of which ends past `begin`
++    // are not looked at, unless a span's u32 end wraps (Overlaps then judges its own way: every candidate is looked at).
++    template <typename Overlaps, typename F>
++    void ForOverlapping(u32 begin, u32 end, Overlaps&& overlaps, F&& f) {
++        std::vector<u32> hits;
++        hits.swap(hits_);  // (a nested call gets its own)
++        hits.clear();
++        const auto upto = std::lower_bound(spans_.begin(), spans_.end(), end, [](const Span& s, u32 v) { return s.begin < v; });
++        for (size_t j = static_cast<size_t>(upto - spans_.begin()); j-- > 0;) {
++            if (end_max_[j] <= begin && !wraps_) break;
++            if (overlaps(spans_[j].index)) hits.push_back(spans_[j].index);
++        }
++        std::sort(hits.begin(), hits.end());
++        for (const u32 i : hits) f(i);
++        hits.swap(hits_);
++    }
++
++private:
++    struct Span {
++        u32 begin = 0;
++        u64 end = 0;    // (begin + bytes, which may pass 4 GB in u64)
++        u32 index = 0;  // in the list
++    };
++    std::vector<Span> spans_;
++    std::vector<u64> end_max_;  // the largest end of the spans up to each one
++    bool wraps_ = false;        // a target's end passes 4 GB (Overlaps' u32 sum wraps: never seen)
++    size_t made_of_ = 0;        // the count of targets when made
++    std::vector<u32> hits_;     // (ForOverlapping's list, kept from call to call)
++};
++
++}  // namespace mh4n::gpu::native
+diff --git a/native/tests/gpu_target_index_test.cpp b/native/tests/gpu_target_index_test.cpp
+new file mode 100644
+index 0000000..529c204
+--- /dev/null
++++ b/native/tests/gpu_target_index_test.cpp
+@@ -0,0 +1,104 @@
++// (MH4 Genesis S7-07, 0137) The renderer's targets by guest address (gpu/native/target_index.h; 4u-native 381d0f07's ForTargetsAt and ForTargetsOverlapping, MH4N_TARGET_INDEX):
++// what each call visits is what the loop over every target visits, in the same order where the order is the loop's.
++#include <doctest/doctest.h>
++
++#include <algorithm>
++#include <random>
++#include <vector>
++
++#include "gpu/native/target_index.h"
++
++using namespace mh4n;
++using mh4n::gpu::native::TargetSpans;
++
++namespace {
++
++struct T {
++    u32 paddr = 0;
++    u32 bytes = 0;
++    // Target::Overlaps: u32 arithmetic, as the renderer's targets have it
++    bool Overlaps(u32 begin, u32 end) const { return paddr < end && begin < paddr + bytes; }
++};
++
++std::vector<u32> LinearAt(const std::vector<T>& ts, u32 paddr) {
++    std::vector<u32> out;
++    for (u32 i = 0; i < ts.size(); ++i) {
++        if (ts[i].paddr == paddr) out.push_back(i);
++    }
++    return out;
++}
++
++std::vector<u32> LinearOverlapping(const std::vector<T>& ts, u32 begin, u32 end) {
++    std::vector<u32> out;
++    for (u32 i = 0; i < ts.size(); ++i) {
++        if (ts[i].Overlaps(begin, end)) out.push_back(i);
++    }
++    return out;
++}
++
++void Ensure(TargetSpans& spans, const std::vector<T>& ts) {
++    spans.Ensure(ts.size(), [&](size_t i) { return TargetSpans::Extent{ts[i].paddr, u64{ts[i].bytes}}; });
++}
++
++}  // namespace
++
++TEST_CASE("TargetSpans: the targets at an address are the loop's, in its order, and the ones that overlap a range are the loop's, in its order") {
++    std::mt19937 rng(12);
++    for (int round = 0; round < 40; ++round) {
++        std::vector<T> ts;
++        TargetSpans spans;
++        const u32 n = 1 + rng() % 40;
++        for (u32 i = 0; i < n; ++i) {
++            // a few distinct addresses (ties), sizes from a tile to a screen, and now and then one that ends past 4 GB
++            T t;
++            t.paddr = (rng() % 3 == 0 ? 0xFFFFE000u : 0x18000000u) + (rng() % 12) * 0x1000;
++            t.bytes = 0x1000 + (rng() % 100) * 0x1000;
++            ts.push_back(t);
++            if (i % 7 == 0) {  // (the list grows between queries: the index is made again)
++                Ensure(spans, ts);
++            }
++        }
++        Ensure(spans, ts);
++        for (int q = 0; q < 60; ++q) {
++            const u32 paddr = (rng() % 2 ? 0xFFFFE000u : 0x18000000u) + (rng() % 14) * 0x1000;
++            std::vector<u32> got;
++            spans.ForAt(paddr, [&](u32 i) { got.push_back(i); });
++            CHECK(got == LinearAt(ts, paddr));  // (ascending index among equal addresses: the loop's order)
++            const u32 begin = paddr, end = paddr + 0x1000 * (1 + rng() % 90);
++            std::vector<u32> over;
++            spans.ForOverlapping(begin, end, [&](u32 i) { return ts[i].Overlaps(begin, end); }, [&](u32 i) { over.push_back(i); });
++            CHECK(over == LinearOverlapping(ts, begin, end));
++        }
++    }
++}
++
++TEST_CASE("TargetSpans: a visit that asks the index again gets its own list") {
++    std::vector<T> ts;
++    for (u32 i = 0; i < 6; ++i) ts.push_back(T{0x18000000u + i * 0x1000, 0x3000});
++    TargetSpans spans;
++    Ensure(spans, ts);
++    std::vector<u32> outer, inner_first;
++    spans.ForOverlapping(0x18000000u, 0x18006000u, [&](u32 i) { return ts[i].Overlaps(0x18000000u, 0x18006000u); }, [&](u32 i) {
++        outer.push_back(i);
++        if (outer.size() == 1) {
++            spans.ForOverlapping(0x18000000u, 0x18001000u, [&](u32 j) { return ts[j].Overlaps(0x18000000u, 0x18001000u); }, [&](u32 j) { inner_first.push_back(j); });
++        }
++    });
++    CHECK(outer == LinearOverlapping(ts, 0x18000000u, 0x18006000u));
++    CHECK(inner_first == LinearOverlapping(ts, 0x18000000u, 0x18001000u));
++}
++
++TEST_CASE("TargetSpans: a range ahead of every target, or past all of them, visits none, and no target at all is fine") {
++    TargetSpans empty;
++    empty.Ensure(0, [](size_t) { return TargetSpans::Extent{}; });
++    int n = 0;
++    empty.ForAt(0x18000000u, [&](u32) { ++n; });
++    empty.ForOverlapping(0, 0xFFFFFFFFu, [](u32) { return true; }, [&](u32) { ++n; });
++    CHECK(n == 0);
++    std::vector<T> ts = {T{0x18100000u, 0x1000}, T{0x18200000u, 0x1000}};
++    TargetSpans spans;
++    Ensure(spans, ts);
++    spans.ForOverlapping(0x18000000u, 0x18100000u, [&](u32 i) { return ts[i].Overlaps(0x18000000u, 0x18100000u); }, [&](u32) { ++n; });
++    spans.ForOverlapping(0x18300000u, 0x18400000u, [&](u32 i) { return ts[i].Overlaps(0x18300000u, 0x18400000u); }, [&](u32) { ++n; });
++    CHECK(n == 0);
++}

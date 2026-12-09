@@ -1,0 +1,1178 @@
+S7-07 / 0142 (new in this folder; applies after 0141): the renderer's side of the PICA front and of the small cuts, in native_gpu.cpp.
+What. The front's wiring as 4u-native 381d0f07 has it (EnsureFront: made at the queue's first command when MH4N_PICA_AHEAD=1; Execute and WriteReg take a replayed outcome (ReplayAhead) instead of decoding; ReadReg from the mirror; LoadInitState/TakeRegisterWrites through the front's idle processor; Ahead/AheadDone/AheadReg; CpuReasonOf/NoteRunner and the Draw branches that take the front's CPU-path triangles, in the draw and in the held-draw join; pica_write_waits/pica_write_wait_us), ADAPTED: our CPU-path counters (0133's sink counters, 0124's timing probe) come from the front's CpuResult; SetUpRunner (the code library's compiled programs and the probe switch, now a function the front's runner uses too) and SetSinkSwitches(runner, tell); 0132's probe counts on whichever thread runs the path (NoteCpuPathOf, under a lock) and prints once a window (Cadence); pica_front_draws (a counter that proves the front ran: the draws replayed), the front's breakdown window (TakeFrontWindow: the replay's cost without the draws, front_probe.h), MH4N_PICA_FRONT_CHECK's calls (Begin, Triangles, Tag for a draw left out). The small cuts' use: the targets' spans (FindTarget, WriteBackOverlapping, UseTarget, TargetAsTexture, the shadow-map check), PrepareAccelerated's ready keys and DrawDesc::ready, GetRaw, RowsOf, the texture work timer, VcDrop's pages switch, the GS mask switch for the front's runner, and UpdateSmallCuts (MH4N_SMALL_CUTS). The hidden touch screen's turn (review round): the display transfer's Execute takes the front's decision for it (TakeTouchDecision: always, so the outcomes stay in step; SYNC mode pushes it first); NoteScreenTransfer follows it (the target the touch screen's transfer reads, hidden, and FollowCarried for what is left out; where its own computation differs it counts pica_touch_turn_differs and goes by the front's); a draw the front left out is never joined or run on the renderer's own runner (pica_touch_draw_disagree counts the draws where the two sides disagree about it: 0 by construction, and the draw would be dropped); transfers before the renderer is ready count in the turns' bookkeeping too (top_transfers_, alternations: the touch-duty aid has the same phase with the front and without it; before this the front counted from its first transfer and the renderer from its first draw); the front reads bottom_1x through an atomic copy. NOT BUILT: `alt:<frames>` for MH4N_PICA_AHEAD. It cannot be switched safely between two lists: the queue's caller pushes each command to the front when it queues it, up to two frames before the renderer runs it, so a switch is decided on the caller's thread while the renderer's processor is behind; off to on needs the renderer's processor state (its CommandProcessor internals: the delay generator, the list state, the sequence numbers) copied into the front's once every earlier command has run, and on to off the reverse, with the front blocked at the marker meanwhile. The session uses two cold starts for the front (or MH4N_PICA_AHEAD_SYNC for an A/B of decoding, not of the thread).
+Why. ADR-009.
+How to turn off. MH4N_PICA_AHEAD unset: exactly today's renderer (the new calls are `front_on_`/pointer tests: a branch on a false atomic per command, null checks per draw). The small cuts: see 0137-0141.
+NOT verified: the console.
+Section 7: src/gpu/native/native_gpu.cpp are 4u-native's (khorne-hub): this patch adds or changes them, the front's wiring and the cuts' use TAKEN from 381d0f07 (1.0.2.6) as in its ng.diff and adapted to our patches 0073, 0094, 0099, 0100, 0101, 0102, 0119, 0124, 0126-0134 (GPL-3.0-or-later with the additional terms of section 7, as the rest of those files). The tree built from this folder is a MODIFIED version of khorne-hub's material, under GPL-3.0-or-later with the additional terms of section 7 (ADDITIONAL-TERMS in this folder): it is not the official version and it is not made or endorsed by khorne-hub. Checklist: README.md.
+
+diff --git a/native/src/gpu/native/native_gpu.cpp b/native/src/gpu/native/native_gpu.cpp
+index 8c5e0b5..26b9f28 100644
+--- a/native/src/gpu/native/native_gpu.cpp
++++ b/native/src/gpu/native/native_gpu.cpp
+@@ -20,6 +20,11 @@
+ //
+ // `--gpu native` (N2-08). See native_gpu.h for the order of a draw and what the render targets are.
+ #include "gpu/native/native_gpu.h"
++#include "gpu/native/pica_front.h"
++#include "gpu/native/pica_front_check.h"
++#include "gpu/native/ready_keys.h"
++#include "gpu/native/dirty_rows.h"
++#include "gpu/native/target_index.h"
+ 
+ #include <algorithm>
+ #include <atomic>
+@@ -50,9 +55,12 @@
+ #include "gpu/backend/state/state.h"
+ #include "gpu/backend/vulkan_access.h"
+ #include "gpu/cpuvertex/cpu_vertex.h"
++#include "mh4n/render2.h"
+ #include "mh4n/ab_switches.h"
+ #include "mh4n/cpu_breakdown.h"
+ #include "mh4n/gpu_passes.h"
++#include "mh4n/front_probe.h"
++#include "mh4n/small_cuts.h"
+ #include "mh4n/vtx_probe.h"
+ #include "mh4n/cpu_path_probe.h"
+ #if defined(__GLIBC__)
+@@ -899,12 +907,13 @@ struct RecordEntry {
+     bool constants_from_alpha = false;
+ };
+ 
+-class Impl final : public NativeGpu, public pica::Backend, public ScaledScreens, public live::LiveGraphicsControl {
++class Impl final : public NativeGpu, public pica::Backend, public ScaledScreens, public live::LiveGraphicsControl, public AheadGpu {
+ public:
+     Impl(Host& host, const NativeOptions& options)
+         : host_(host), options_(options), gx_(host), processor_(host, *this), registry_(&fragment::FeatureRegistry::Global()),
+           scale_(std::clamp<u32>(options.scale, 1, kMaxScale)), async_(options.async_screens),
+           bottom_1x_(bottom1x::Applies(options.bottom_1x, std::clamp<u32>(options.scale, 1, kMaxScale), options.bottom_1x_from)) {
++        bottom_1x_front_.store(bottom_1x_, std::memory_order_relaxed);  // (S7-07, 0143)
+         processor_.SetRegisterWriteLog(options.register_write_log);
+         scale_public_.store(scale_);
+         live_applied_.scale = scale_;  // (what runs before the renderer reads its environment: the members' defaults; Current() is right from the start)
+@@ -927,6 +936,7 @@ public:
+     }
+ 
+     ~Impl() override {
++        front_probe::Probe::Get().ClearSource();  // (S7-07, 0136)
+         LogMemoStats();
+         if (check_thread_.joinable()) {  // (the pipeline check, over before the backend is let go here)
+             check_thread_.join();
+@@ -960,12 +970,38 @@ public:
+             ApplyLive();
+         }
+         live_after_transfer_ = (command.words[0] & 0xFF) == static_cast<u32>(gx::CommandId::DisplayTransfer);
++        if (live_after_transfer_) TakeTouchDecision(command);  // (S7-07, 0143)
++        if (live_after_transfer_ && !renderer_ready_) {
++            // (S7-07, 0143) The transfers before the renderer is ready (before the first draw) count in the turns' bookkeeping too, as the front counts them from its first: the touch-duty aid's
++            // phase (top_transfers_) and the alternations are the same with the front and without it
++            const u32* w = command.words;
++            const bool touch = (w[4] & 0xFFFF) == 240 && (w[4] >> 16) == 320;
++            if (!touch) ++top_transfers_;
++            transfer_alternations_ = touch != last_transfer_touch_ ? std::min<u32>(transfer_alternations_ + 1, 1000) : 0;
++            last_transfer_touch_ = touch;
++        }
+         if ((command.words[0] & 0xFF) == 1) {  // SubmitCmdList
+-            const u32 vaddr = command.words[1];
+-            const u32 paddr = vaddr == 0 ? 0 : host_.VirtualToPhysical(vaddr).value_or(vaddr);
+             pacing::Mark(pacing::kRenderListIn, command.words[2] / 4);
+             const u64 draws_before = frame_.draws;
+-            processor_.SubmitGxCmdList(paddr, command.words[2]);
++            if (!ahead_note_told_) {  // (S7-07, 0135: asked for with no queue: said once, at the first list)
++                ahead_note_told_ = true;
++                static const char* const asked = std::getenv("MH4N_PICA_AHEAD");
++                if (const char* note = AheadNotRunningNote(asked != nullptr && *asked == '1', front_on_.load(std::memory_order_acquire) || AheadSyncTest())) {
++                    MH4N_LOG(Info, kLog, "{}", note);
++                }
++            }
++            if (front_on_.load(std::memory_order_acquire) && !AheadSyncTest()) {
++                ReplayAhead();  // (render2: decoded already, on the decoding thread)
++            } else {
++                const u32 vaddr = command.words[1];
++                const u32 paddr = vaddr == 0 ? 0 : host_.VirtualToPhysical(vaddr).value_or(vaddr);
++                if (AheadSyncTest() && EnsureFront()) {
++                    front_->PushList(paddr, command.words[2]);  // (the test's way: decoded there now, then replayed)
++                    ReplayAhead();
++                } else {
++                    processor_.SubmitGxCmdList(paddr, command.words[2]);
++                }
++            }
+             FlushRecording();
+             pacing::Mark(pacing::kRenderListOut, static_cast<u32>(frame_.draws - draws_before));
+             return;
+@@ -1013,6 +1049,7 @@ public:
+             if (AbFrames() != 0 && fragment_state_ != nullptr && AbOffFor("shaders") != fragment::ShadersAsBefore()) {
+                 fragment::SetShadersAsBefore(AbOffFor("shaders"));
+                 fragment_state_->Invalidate();
++                ++ready_frag_serial_;  // (S7-07, 0138: FragmentKeyHash's key is another)
+             }
+             if (AbFrames() != 0) {  // (opt101's cuts; "opt101": all of them at once)
+                 const bool all = AbOffFor("opt101");
+@@ -1207,7 +1244,14 @@ public:
+             const u32 index = (addr - pica::kGpuMmioBase) / 4;
+             if (index >= pica::kExternalRegs) {
+                 if (index - pica::kExternalRegs < pica::kNumRegs) {
+-                    processor_.WriteHardwareRegister(index - pica::kExternalRegs, value);
++                    if (front_on_.load(std::memory_order_acquire) && !AheadSyncTest()) {
++                        ReplayAhead();  // (render2: decoded already, on the decoding thread)
++                    } else if (AheadSyncTest() && EnsureFront()) {
++                        front_->PushRegister(index - pica::kExternalRegs, value);
++                        ReplayAhead();
++                    } else {
++                        processor_.WriteHardwareRegister(index - pica::kExternalRegs, value);
++                    }
+                 }
+                 return;
+             }
+@@ -1241,7 +1285,8 @@ public:
+         if (window == pica::kGpuMmioBase || window == pica::kGpuMmioBase + 0x1000) {
+             const u32 index = (addr - pica::kGpuMmioBase) / 4;
+             if (index >= pica::kExternalRegs) {
+-                return index - pica::kExternalRegs < pica::kNumRegs ? processor_.state().regs[index - pica::kExternalRegs] : 0;
++                const auto& regs = front_on_.load(std::memory_order_acquire) ? mirror_.regs : processor_.state().regs;
++                return index - pica::kExternalRegs < pica::kNumRegs ? regs[index - pica::kExternalRegs] : 0;
+             }
+         }
+         return gx_.ReadReg(addr);
+@@ -1438,6 +1483,7 @@ public:
+         const bool one_x = bottom1x::Applies(options_.bottom_1x, scale, options_.bottom_1x_from);
+         if (one_x != bottom_1x_) {
+             bottom_1x_ = one_x;
++            bottom_1x_front_.store(one_x, std::memory_order_relaxed);  // (S7-07, 0143: the front's decisions read it)
+             if (!one_x) {  // (the touch screen's turn is drawn at the scale again: its private 1x targets are let go)
+                 for (std::unique_ptr<Target>* slot : {&touch1x_color_, &touch1x_depth_}) {
+                     if (*slot != nullptr) {
+@@ -1602,6 +1648,12 @@ public:
+                 }
+             }
+         }
++        // (S7-07, 0143) With the front on, the turn is the front's (it decided it in the order of the commands, and did not run the CPU path of the draws this turn leaves out):
++        // the target the touch screen's transfer reads is the one it found, and what is left out is what it left out
++        if (carried_.valid) {
++            if (touch_source_ != carried_.d.source) ++touch_turn_differs_;
++            touch_source_ = carried_.d.source;
++        }
+         // (1.0.2) A touch screen's transfer that reads the target whose draws its turn left out writes the top screen's
+         // picture to that framebuffer (the target still held it), not the touch screen's: the display shows nothing of
+         // it (ScreenLeftOut), and the transfer draws no picture of it (DrawScaledScreen, with the turn's own decision:
+@@ -1623,13 +1675,18 @@ public:
+                          output);
+             }
+         }
+-        const bool hidden = touch_forced_hidden_ || TouchDutyHidden() ||
+-                            (touch_skip_enabled_.load(std::memory_order_relaxed) && !touch_shown_.load(std::memory_order_relaxed));
++        const bool own_hidden = touch_forced_hidden_ || TouchDutyHidden() ||
++                                (touch_skip_enabled_.load(std::memory_order_relaxed) && !touch_shown_.load(std::memory_order_relaxed));
++        const bool hidden = carried_.valid ? carried_.d.hidden : own_hidden;
++        if (carried_.valid && own_hidden != hidden) ++touch_turn_differs_;
+         if (!touch) touch_turn_hidden_ = hidden;  // (the touch screen's transfer that ends the turn goes by it)
+         // (S7-05, 0070) The turn that follows a top screen's transfer: left out when the touch screen is hidden (as always), or drawn
+         // at 1x into its own image when --gpu-bottom-1x applies (mh4n/bottom_1x.h). Hidden wins.
+-        const bottom1x::Turn turn =
+-            bottom1x::TurnAfterTopTransfer(bottom_1x_, hidden, touch, transfer_alternations_, touch_source_);
++        bottom1x::Turn turn = bottom1x::TurnAfterTopTransfer(bottom_1x_, hidden, touch, transfer_alternations_, touch_source_);
++        if (carried_.valid) {  // (the touch screen's draws are left out exactly when the front left them out)
++            if ((turn == bottom1x::Turn::LeftOut) != (carried_.d.turn == bottom1x::Turn::LeftOut)) ++touch_turn_differs_;
++            turn = FollowCarried(carried_.d.turn, turn);
++        }
+         touch_phase_ = turn == bottom1x::Turn::LeftOut;
+         touch1x_phase_ = turn == bottom1x::Turn::OneX;
+         if (!touch) touch_turn_1x_ = touch1x_phase_;  // (the touch screen's transfer that ends the turn goes by it, like the hidden one)
+@@ -1899,6 +1956,12 @@ public:
+     void LoadInitState(const InitState& init) override {
+         FlushHeldCpuDraw();
+         processor_.LoadInitState(init);
++        inline_state_.store(true, std::memory_order_release);
++        if (PicaFront* front = front_.get()) {  // (render2: the decoding thread's processor too, and the mirror)
++            front->IdleProcessor().LoadInitState(init);
++            mirror_ = front->IdleProcessor().state();
++            front->StateReplaced();
++        }
+         // The GPU register block (the external registers) belongs to the GX engine; the three trigger words are written
+         // with their trigger bits cleared so that loading a state starts no fill or transfer.
+         const auto gpu_regs = init.Block(InitBlock::GpuRegs);
+@@ -1922,7 +1985,85 @@ public:
+         }
+     }
+ 
+-    std::optional<std::vector<RegisterWrite>> TakeRegisterWrites() override { return processor_.TakeRegisterWrites(); }
++    std::optional<std::vector<RegisterWrite>> TakeRegisterWrites() override {
++        if (front_on_.load(std::memory_order_acquire)) return front_->IdleProcessor().TakeRegisterWrites();
++        return processor_.TakeRegisterWrites();
++    }
++
++    // ---- (render2) AheadGpu: the command lists decoded ahead (pica_front.h) ----
++    u64 Ahead(const GxCommand& command) override {
++        const u32 id = command.words[0] & 0xFF;
++        if (id == 1) {  // SubmitCmdList
++            if (!EnsureFront()) {
++                return 0;
++            }
++            const u32 vaddr = command.words[1];
++            const u32 paddr = vaddr == 0 ? 0 : host_.VirtualToPhysical(vaddr).value_or(vaddr);
++            front_->PushList(paddr, command.words[2]);
++            return 0;
++        }
++        // A command that writes guest memory (RequestDma, MemoryFill, DisplayTransfer, TextureCopy): the lists after it,
++        // decoded ahead, wait for it to have run on this thread where they read what it writes (a list it copied, a
++        // CPU-path draw's vertices). Its ranges: GxCommandRanges's (all memory when an address is not physical).
++        if ((id != 0 && id != 2 && id != 3 && id != 4) || !EnsureFront()) {
++            return 0;
++        }
++        GxRanges ranges;
++        const bool known = GxCommandRanges(command, &ranges);
++        const u64 token = front_->PushWrite(std::move(ranges.writes), !known);
++        if (id == static_cast<u32>(gx::CommandId::DisplayTransfer)) {
++            PushTransferToFront(command);  // (S7-07, 0143: the hidden touch screen's turn is decided in the order of the commands)
++        }
++        return token;
++    }
++    // (S7-07, 0143) A display transfer told to the front: whether it is the touch screen's (output 240x320) and where it reads
++    void PushTransferToFront(const GxCommand& command) {
++        const u32* w = command.words;
++        gx::TransferRegs regs;
++        regs.input_address = GxPhysical(w[1]) >> 3;
++        regs.output_size = w[4];
++        front_->PushTransfer(regs.OutputWidth() == 240 && regs.OutputHeight() == 320, regs.InputAddress());
++    }
++    // The renderer's thread, at a display transfer's Execute while the front decodes: the decision the front carried for it (taken always, so that the outcomes stay in step)
++    void TakeTouchDecision(const GxCommand& command) {
++        carried_ = Carried{};
++        if (AheadSyncTest()) {
++            if (!EnsureFront()) return;
++            PushTransferToFront(command);
++        } else if (!front_on_.load(std::memory_order_acquire)) {
++            return;
++        }
++        std::unique_ptr<PicaFront::Outcome> o = front_->Take();
++        PicaFront::Replay(*o, mirror_, replay_list_serial_, std::function<void(const pica::DrawCall&, const PicaFront::CpuResult&)>{}, std::function<void(Interrupt, u64)>{},
++                          [this](const TouchDecision& d) {
++                              carried_.valid = true;
++                              carried_.d = d;
++                          });
++        front_->Recycle(std::move(o));
++        if (carried_.valid && !renderer_ready_) {  // (NoteScreenTransfer is not run before the renderer is ready: the turn is the front's all the same)
++            touch_phase_ = carried_.d.turn == bottom1x::Turn::LeftOut;
++            touch_source_ = carried_.d.source;
++        }
++    }
++    struct Carried {
++        bool valid = false;
++        TouchDecision d;
++    };
++    Carried carried_;
++    u64 touch_turn_differs_ = 0;      // transfers whose own decision (targets_, the live inputs when the renderer looked) was not the front's: it goes by the front's
++    u64 touch_draw_disagree_ = 0;     // draws the renderer would leave out and the front ran, or that it would draw and the front left out (the second are dropped): 0 by construction
++    void AheadDone(u64 token) override {
++        if (front_ != nullptr) {
++            front_->WriteDone(token);
++        }
++    }
++    void AheadReg(u32 addr, u32 value) override {
++        const u32 window = addr & 0xFFFFF000;
++        if (window != pica::kGpuMmioBase && window != pica::kGpuMmioBase + 0x1000) return;
++        const u32 index = (addr - pica::kGpuMmioBase) / 4;
++        if (index < pica::kExternalRegs || index - pica::kExternalRegs >= pica::kNumRegs || !EnsureFront()) return;
++        front_->PushRegister(index - pica::kExternalRegs, value);
++    }
+ 
+     void WriteBackColorBuffers() override {
+         FlushHeldCpuDraw();
+@@ -1936,8 +2077,16 @@ public:
+         if (renderer_ready_) {
+             CountComposer();  // (per frame, not per draw: the composer's and the provider's counters add up until taken)
+         }
+-        if (CpuPathProbeOn()) {
+-            MH4N_LOG(Info, kLog, "{}", cpu_path_probe::FormatLine(cpu_probe_.Take()));  // (S7-07, 0134)
++        if (CpuPathProbeOn()) {  // (S7-07, 0134; 0136: once a window of frame counters, as MH4N_GPU_COUNTERS or MH4N_CPU_BREAKDOWN give it, not at every one)
++            static const u32 window = [] {
++                const char* v = std::getenv("MH4N_GPU_COUNTERS");
++                const int n = v != nullptr ? std::atoi(v) : 0;
++                return n > 0 ? static_cast<u32>(n) : cpu_breakdown::WindowFrames();
++            }();
++            if (cpu_probe_cadence_.Tick(window)) {
++                std::lock_guard<std::mutex> lock(cpu_probe_mutex_);
++                MH4N_LOG(Info, kLog, "{}", cpu_path_probe::FormatLine(cpu_probe_.Take()));
++            }
+         }
+         if (PrepProbeOn()) LogDrainSites();
+         std::vector<Counter> out = PeekCounters();
+@@ -1975,6 +2124,12 @@ public:
+         std::vector<Counter> out;
+         auto add = [&](const std::string& name, u64 value) { out.push_back(Counter{name, value}); };
+         add("native_draws", frame_.draws);
++        if (ready_keys_.checks() != 0) {  // (S7-07, 0138: MH4N_READY_KEYS_CHECK, since the start)
++            add("ready_key_checks", ready_keys_.checks());
++            add("ready_key_mismatches", ready_keys_.mismatches());
++            add("ready_desc_checks", ready_desc_checks_);
++            add("ready_desc_mismatches", ready_desc_mismatches_);
++        }
+         add("native_draws_dropped", frame_.dropped);
+         add("cpu_path_draws", frame_.cpu_path_draws);
+         add("cpu_path_unhandled", frame_.cpu_path_unhandled);
+@@ -2064,6 +2219,7 @@ public:
+         add("touch_skipped", frame_.touch_skipped);
+         // (S7-06p, 0094) the vertex buffers' reuse: bytes copied for the GPU and bytes saved, and the table's own counters
+         for (const auto& [name, value] : VertexReuseCounterFields(vertex_reuse_.counters(), vertex_reuse_.entries())) add(name, value);
++        add("vcache_drop_visits", vertex_reuse_.counters().drop_visits);  // (S7-07, 0140: the entries Drop looked at: MH4N_VC_PAGES=0 looks at all of them)
+         add("touch1x_draws", frame_.touch1x_draws);  // (S7-05, 0070) draws of the touch screen's turn into its 1x image
+         add("touch1x_pictures", frame_.touch1x_pictures);  // the touch screen's pictures made from it (1x pictures)
+         add("touch1x_loads", frame_.touch1x_loads);  // times a 1x target was brought up to guest memory (a load)
+@@ -2151,6 +2307,16 @@ public:
+             add("pica_native_checked", checked.runs);
+             add("pica_native_differences", checked.differences);
+         }
++        if (front_on_ && front_ != nullptr) {  // (render2: the decoding thread's waits for a GX write since the last line)
++            const u64 waits = front_->write_waits(), ns = front_->write_wait_ns();
++            add("pica_front_draws", front_draws_total_ - front_draws_told_);  // (S7-07, 0136: the draws the renderer took from the front: non-zero proves it ran)
++            front_draws_told_ = front_draws_total_;
++            add("pica_touch_turn_differs", touch_turn_differs_);  // (S7-07, 0143, since the start: the front's turn was not the renderer's own computation; it goes by the front's)
++            add("pica_touch_draw_disagree", touch_draw_disagree_);  // (0 by construction)
++            add("pica_write_waits", waits - front_waits_last_);
++            add("pica_write_wait_us", (ns - front_wait_ns_last_) / 1000);
++            front_waits_last_ = waits, front_wait_ns_last_ = ns;
++        }
+         add("cpu_held", frame_.cpu_held);
+         add("cpu_joined", frame_.cpu_joined);
+         add("loads", frame_.loads);
+@@ -2197,7 +2363,8 @@ public:
+             return;
+         }
+         const u64 start = NowUs();
+-        DrawImpl(draw);
++        const rhi::Result<DrawResult> result = DrawImpl(draw);
++        if (check_log_ != nullptr && !result.ok()) check_log_->Tag(result.error().c_str());  // (S7-07, 0135: a draw left out says why on its line)
+         frame_.draw_us += NowUs() - start;
+     }
+ 
+@@ -2550,6 +2717,7 @@ private:
+                                              backend_->Caps().max_storage_buffer_range);
+         vcache_base_ = kVertexRingBytes;
+         vertex_reuse_.SetCapacity(vcache_bytes_);
++        vertex_reuse_.SetPagesOn(small_cuts::On(small_cuts::Cut::VcPages));  // (S7-07, 0140; 4u-native 381d0f07's: Drop by the 4 KB pages; MH4N_VC_PAGES=0: every entry)
+         rhi::Result<std::unique_ptr<rhi::Ring>> vertex_ring =
+             backend_->CreateRing(kVertexRingBytes, rhi::BufferUsage::Vertex | rhi::BufferUsage::Index | rhi::BufferUsage::Storage,
+                                  "native vertices", vcache_bytes_);
+@@ -2653,6 +2821,14 @@ private:
+         // The PICA programs the code library carries compiled (tools/pica_native.py): the CPU path runs them instead of
+         // interpreting. MH4N_PICA_NATIVE=off: the interpreter only; =check: both, compared run by run (counted); (S7-07, 0101) =simple: only
+         // the programs that the library carried before 0101 (the shaders that have a geometry shader, and no program counter), the rest interpreted.
++        SetUpRunner(runner_, true);  // (S7-07, 0142: the same for the front's runner, PicaFront)
++        renderer_ready_ = true;
++        return true;
++    }
++
++    // (S7-07, 0142) The CPU path's runner given the code library's compiled PICA programs and the timing probe's switch: the renderer's own (EnsureRenderer, `renderer`
++    // true: it logs and takes `native_check_`) and the front's (PicaFront's constructor calls it through the setup it is given, on the thread that constructs it).
++    void SetUpRunner(cpuvertex::CpuVertexRunner& runner, bool renderer) {
+         const char* native_mode = std::getenv("MH4N_PICA_NATIVE");
+         const std::string pica_native = native_mode != nullptr ? native_mode : "on";
+         if (pica_native != "off") {
+@@ -2660,7 +2836,8 @@ private:
+                 unsigned count = 0, version = 0;
+                 const PicaNativeEntry* entries = table(&count, &version);
+                 if (version == PICA_NATIVE_VERSION && entries != nullptr) {
+-                    native_check_ = pica_native == "check";
++                    const bool check = pica_native == "check";
++                    if (renderer) native_check_ = check;
+                     const bool simple = pica_native == "simple";
+                     std::vector<PicaNativeEntry> kept;
+                     unsigned flow = 0, vs_only = 0;
+@@ -2671,19 +2848,34 @@ private:
+                             kept.push_back(entries[i]);
+                         }
+                     }
+-                    runner_.SetNativePrograms(kept.data(), static_cast<u32>(kept.size()), native_check_);
+-                    runner_.SetTimingProbe(vtx_probe::SwitchOn(std::getenv("MH4N_VTX_PROBE")));  // (S7-07, 0124)
+-                    MH4N_LOG(Info, kLog, "the code library has {} PICA programs compiled ({} with loops, jumps or calls, {} of shaders with no geometry shader){}{}",
++                    runner.SetNativePrograms(kept.data(), static_cast<u32>(kept.size()), check);
++                    runner.SetTimingProbe(vtx_probe::SwitchOn(std::getenv("MH4N_VTX_PROBE")));  // (S7-07, 0124)
++                    if (renderer) MH4N_LOG(Info, kLog, "the code library has {} PICA programs compiled ({} with loops, jumps or calls, {} of shaders with no geometry shader){}{}",
+                              count, flow, vs_only, simple ? ": MH4N_PICA_NATIVE=simple leaves those to the interpreter" : "",
+-                             native_check_ ? " (each run checked against the interpreter)" : "");
+-                } else {
++                             check ? " (each run checked against the interpreter)" : "");
++                } else if (renderer) {
+                     MH4N_LOG(Warning, kLog, "the code library's compiled PICA programs are version {}, not {}: interpreted",
+                              version, PICA_NATIVE_VERSION);
+                 }
+             }
+         }
+-        renderer_ready_ = true;
+-        return true;
++    }
++
++    // (S7-07, 0139) MH4N_SMALL_CUTS=0|1|alt:<frames> (small_cuts.h): the small cuts of block 11 together, at a recording's start (a frame boundary); the line says when it flips
++    small_cuts::Mode small_cuts_mode_ = small_cuts::ParseUmbrella(std::getenv("MH4N_SMALL_CUTS"));
++    int small_cuts_state_ = -1;
++    void UpdateSmallCuts() {
++        const bool now = small_cuts::UmbrellaAt(small_cuts_mode_, pacing::g_game_frame.load(std::memory_order_relaxed));
++        if (static_cast<int>(now) == small_cuts_state_) {
++            return;
++        }
++        small_cuts_state_ = now ? 1 : 0;
++        small_cuts::SetUmbrella(now);
++        vertex_reuse_.SetPagesOn(small_cuts::On(small_cuts::Cut::VcPages));  // (the one cut whose state the renderer holds)
++        if (small_cuts_mode_.alternating || small_cuts_mode_.windowed || small_cuts_mode_.malformed || !now) {
++            MH4N_LOG(Info, kLog, "small cuts: {} at game frame {}{}", now ? "on" : "off", pacing::g_game_frame.load(std::memory_order_relaxed),
++                     small_cuts_mode_.malformed ? " (MH4N_SMALL_CUTS malformed: off)" : "");
++        }
+     }
+ 
+     // ---- the recording thread (S7-07, 0126, ADR-008) ----
+@@ -2902,6 +3094,7 @@ private:
+         }
+         composer_->BeginRecording(*rec_);
+         UpdateRecordMode();  // (S7-07, 0126) the draws of this recording go to the recording thread, or not
++        UpdateSmallCuts();  // (S7-07, 0139) MH4N_SMALL_CUTS: the small cuts all on or all off, switched at a recording's start
+         uniform_ring_->BeginRecording();
+         ++recording_serial_;
+         if (trace_.active) {
+@@ -3004,12 +3197,49 @@ private:
+ 
+     // ---- targets ----
+     Target* FindTarget(bool depth, u32 paddr, u32 format, u32 width, u32 height) {
+-        for (auto& t : targets_) {
+-            if (t->depth == depth && t->paddr == paddr && t->format == format && t->width == width && t->height == height) {
+-                return t.get();
++        Target* found = nullptr;  // (the first in targets_' order, as the loop over all of them found it)
++        u32 found_index = ~0u;
++        ForTargetsAt(paddr, [&](Target& t, u32 index) {
++            if (t.depth == depth && t.format == format && t.width == width && t.height == height && index < found_index) {
++                found = &t;
++                found_index = index;
++            }
++        });
++        return found;
++    }
++
++    // ---- (S7-07, 0137; 4u-native 381d0f07's, MH4N_TARGET_INDEX) the targets by guest address (target_index.h) ----
++    // Targets are only ever added (GetTarget) and a target's address and size never change: kept sorted by address, made again when one is added.
++    TargetSpans target_spans_;
++    static bool TargetIndexOn() {  // MH4N_TARGET_INDEX=0 (or MH4N_RENDER2=0): every target looked at, as before
++        return small_cuts::On(small_cuts::Cut::TargetIndex);  // (0139: the umbrella too)
++    }
++    void EnsureTargetSpans() {
++        target_spans_.Ensure(targets_.size(), [&](size_t i) { return TargetSpans::Extent{targets_[i]->paddr, u64{targets_[i]->bytes}}; });
++    }
++    // `f(target, index)` for each target at exactly `paddr` (in no particular order).
++    template <typename F>
++    void ForTargetsAt(u32 paddr, F&& f) {
++        if (!TargetIndexOn()) {
++            for (u32 i = 0; i < targets_.size(); ++i) {
++                if (targets_[i]->paddr == paddr) f(*targets_[i], i);
+             }
++            return;
+         }
+-        return nullptr;
++        EnsureTargetSpans();
++        target_spans_.ForAt(paddr, [&](u32 i) { f(*targets_[i], i); });
++    }
++    // `f(target)` for each target with Overlaps(begin, end) true, in targets_' order (what each does may depend on the ones before it: a write-back over another's memory).
++    template <typename F>
++    void ForTargetsOverlapping(u32 begin, u32 end, F&& f) {
++        if (!TargetIndexOn()) {
++            for (size_t i = 0; i < targets_.size(); ++i) {
++                if (targets_[i]->Overlaps(begin, end)) f(*targets_[i]);
++            }
++            return;
++        }
++        EnsureTargetSpans();
++        target_spans_.ForOverlapping(begin, end, [&](u32 i) { return targets_[i]->Overlaps(begin, end); }, [&](u32 i) { f(*targets_[i]); });
+     }
+ 
+     // `shadow`: the target must be a shadow source (N2-12). A shadow source also serves the ordinary draws into it (the game clears
+@@ -3390,13 +3620,7 @@ private:
+     // A draw into `t` covers `scissor` (image pixels at `scale`; image row r is guest row height - 1 - r): those guest
+     // rows, in whole rows of tiles, join its dirty rows.
+     static void MarkDirty(Target& t, const rhi::Rect& scissor, u32 scale) {
+-        if (scissor.width == 0 || scissor.height == 0 || scale == 0) {
+-            return;
+-        }
+-        const u32 top = static_cast<u32>(std::max(scissor.y, 0)) / scale;
+-        const u32 bottom = (static_cast<u32>(std::max(scissor.y, 0)) + scissor.height + scale - 1) / scale;
+-        const u32 first = t.height > bottom ? (t.height - bottom) / 8 * 8 : 0;
+-        const u32 last = std::min(t.height, (t.height > top ? t.height - top + 7 : 0) / 8 * 8);
++        const auto [first, last] = DirtyRows(t.height, scissor, scale);  // (S7-07, 0139: dirty_rows.h)
+         if (first >= last) {
+             return;
+         }
+@@ -3420,16 +3644,14 @@ private:
+     }
+ 
+     void WriteBackOverlapping(u32 paddr, u32 size, bool stale) {
+-        for (auto& t : targets_) {
+-            if (t->Overlaps(paddr, paddr + size)) {
+-                if (DirtyOverlaps(*t, paddr, paddr + size)) {
+-                    WriteBack(*t);
+-                }
+-                if (stale) {
+-                    MarkStale(*t, paddr, paddr + size);
+-                }
++        ForTargetsOverlapping(paddr, paddr + size, [&](Target& t) {
++            if (DirtyOverlaps(t, paddr, paddr + size)) {
++                WriteBack(t);
+             }
+-        }
++            if (stale) {
++                MarkStale(t, paddr, paddr + size);
++            }
++        });
+         for (Target* t : {touch1x_color_.get(), touch1x_depth_.get()}) {  // (0070: the touch screen's 1x targets)
+             if (t != nullptr && t->Overlaps(paddr, paddr + size)) {
+                 if (DirtyOverlaps(*t, paddr, paddr + size)) {
+@@ -3471,13 +3693,15 @@ private:
+         const u32 end = last >= t->height ? t->paddr + t->bytes : t->paddr + (last + 7) / 8 * tile_row;
+         const CauseScope cause(*this, WritebackCause::Overlap);
+         const StaleWhy why(*this, "another target drawn over it");
+-        for (auto& other : targets_) {
+-            if (other.get() != t && first < last && other->Overlaps(begin, end)) {
+-                if (DirtyOverlaps(*other, begin, end)) {
+-                    WriteBack(*other);  // what it drew lies under this use
++        if (first < last) {
++            ForTargetsOverlapping(begin, end, [&](Target& other) {
++                if (&other != t) {
++                    if (DirtyOverlaps(other, begin, end)) {
++                        WriteBack(other);  // what it drew lies under this use
++                    }
++                    MarkStale(other, begin, end);
+                 }
+-                MarkStale(*other, begin, end);
+-            }
++            });
+         }
+         Refresh(*t, first, last);
+         return t;
+@@ -3540,10 +3764,7 @@ private:
+     // The guest rows a draw rectangle (image pixels at `scale`) covers in a target of `height` rows, in whole rows of
+     // tiles (MarkDirty's rows).
+     static std::pair<u32, u32> RowsOf(u32 height, const rhi::Rect& scissor, u32 scale) {
+-        Target probe;
+-        probe.height = height;
+-        MarkDirty(probe, scissor, scale);
+-        return {probe.dirty_first, probe.dirty_last};
++        return DirtyRows(height, scissor, scale);  // (S7-07, 0139: no Target made and destroyed for it)
+     }
+ 
+     // Another target's newer tiles (its dirty rows) that lie in `dst`'s memory, copied image to image: the same tile
+@@ -4745,10 +4966,16 @@ private:
+         return on;
+     }
+     cpu_path_probe::Probe cpu_probe_;
++    std::mutex cpu_probe_mutex_;      // (S7-07, 0142: the front's thread notes, the renderer's takes the window)
++    cpu_path_probe::Cadence cpu_probe_cadence_;  // (S7-07, 0136)
+     // (called right after the draw's output was assembled, `triangles` of it; `begin_ns` is the clock at the run's start; the shader runs counted before it)
+     void NoteCpuPath(const pica::DrawCall& draw, cpuvertex::CpuReason reason, bool fallback, u64 begin_ns, u64 vs_before, u64 gs_before, size_t triangles) {
++        NoteCpuPathOf(runner_, draw, reason, fallback, begin_ns, vs_before, gs_before, triangles);
++    }
++    // (S7-07, 0142) ... of the runner that ran the draw: the renderer's, or the front's on its thread (the probe is kept under a lock: the window is taken on the renderer's)
++    void NoteCpuPathOf(cpuvertex::CpuVertexRunner& runner, const pica::DrawCall& draw, cpuvertex::CpuReason reason, bool fallback, u64 begin_ns, u64 vs_before, u64 gs_before, size_t triangles) {
+         const u64 end_ns = cpu_breakdown::SteadyNs();
+-        const cpuvertex::Counters& c = runner_.counters();
++        const cpuvertex::Counters& c = runner.counters();
+         cpu_path_probe::DrawNote n;
+         switch (reason) {
+         case cpuvertex::CpuReason::GeometryShader: n.reason = cpu_path_probe::Reason::GeometryShader; break;
+@@ -4757,10 +4984,10 @@ private:
+         default: n.reason = cpu_path_probe::Reason::Fallback; break;
+         }
+         if (fallback) n.reason = cpu_path_probe::Reason::Fallback;
+-        const cpuvertex::CpuVertexRunner::ProbeInfo info = runner_.ProbeLast(draw);
++        const cpuvertex::CpuVertexRunner::ProbeInfo info = runner.ProbeLast(draw);
+         n.program = info.gs_program;
+         n.in_hash = info.inputs;
+-        const cpuvertex::OutputStream& out = runner_.output();
++        const cpuvertex::OutputStream& out = runner.output();
+         u64 h = 0xCBF29CE484222325ull;
+         const u8* bytes = reinterpret_cast<const u8*>(out.vertices.data());
+         const size_t count = out.vertices.size() * sizeof(cpuvertex::OutputVertex);
+@@ -4778,6 +5005,7 @@ private:
+         n.vertices_out = static_cast<u32>(out.vertices.size());
+         n.triangles = static_cast<u32>(triangles);
+         n.ns = end_ns - begin_ns;
++        std::lock_guard<std::mutex> lock(cpu_probe_mutex_);
+         cpu_probe_.Note(pacing::g_game_frame.load(std::memory_order_relaxed), n);
+     }
+     // (S7-07, 0134) MH4N_PREP_PROBE=1: where the renderer's thread waits for the recording thread, by section (needs MH4N_GPU_COUNTERS and MH4N_CPU_BREAKDOWN)
+@@ -6592,15 +6820,19 @@ private:
+             }
+         }
+         std::array<const texture::CachedTexture*, 6> decoded{};
+-        const auto decode_start = std::chrono::steady_clock::now();
++        // (S7-07, 0139; 4u-native 381d0f07's, MH4N_TEXTURE_WORK_TIMER=0: as before) the cache's own time reading memory, CacheStats::work_ns: a hit reads no clock (the renderer
++        // timed every lookup, twice a texture a draw)
++        const bool work_timer = small_cuts::On(small_cuts::Cut::TextureWorkTimer);  // (0139: the umbrella too)
++        const u64 work_before = work_timer ? texture_cache_->stats().work_ns : 0;
++        const auto decode_start = work_timer ? std::chrono::steady_clock::time_point{} : std::chrono::steady_clock::now();
+         for (size_t i = 0; i < faces.size(); ++i) {
+             decoded[i] = texture_cache_->Get(key.faces[i]);
+             if (decoded[i] == nullptr) {
+                 return nullptr;
+             }
+         }
+-        const u64 decode_us = static_cast<u64>(
+-            std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() - decode_start).count());
++        const u64 decode_us = work_timer ? (texture_cache_->stats().work_ns - work_before) / 1000
++                                         : static_cast<u64>(std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() - decode_start).count());
+         texture_spent_us_ += decode_us;
+         frame_.decode_us += decode_us;
+         if (decode_us >= 2000 && slow_decodes_told_ < 40) {  // (which textures take long: the first 40)
+@@ -6819,17 +7051,18 @@ private:
+         // (Impl::touch1x_color_), not the shared target in targets_, which holds the top screen's picture: a draw of the turn that
+         // samples its own target (MH4U's touch screen does it once a frame: a ping-pong draw) reads the 1x image.
+         const bool touch_turn = touch1x_phase_ && pica::BitsOf(state.regs[kRegColorAddress], 0, 28) * 8 == touch_source_;
+-        for (auto& t : targets_) {
+-            if (touch_turn && t->paddr == touch_source_) {
+-                continue;
++        u32 found_index = ~0u;
++        ForTargetsAt(ref.paddr, [&](Target& t, u32 index) {  // (S7-07, 0137: the targets at the texture's address only)
++            if (touch_turn && t.paddr == touch_source_) {
++                return;
+             }
+-            // (not a shadow map: its image holds what the shadow-write pass stored, not the texels of its memory)
+-            if (!t->depth && !t->shadow && !t->stale && t->paddr == ref.paddr && t->width == ref.width &&
+-                t->height == ref.height &&
+-                static_cast<u32>(ref.format) == t->format && (found == nullptr || t->drawn > found->drawn)) {
+-                found = t.get();
++            // (not a shadow map: its image holds what the shadow-write pass stored, not the texels of its memory; of two drawn as late, the first in targets_' order, as the loop over all of them took it)
++            if (!t.depth && !t.shadow && !t.stale && t.width == ref.width && t.height == ref.height && static_cast<u32>(ref.format) == t.format &&
++                (found == nullptr || t.drawn > found->drawn || (t.drawn == found->drawn && index < found_index))) {
++                found = &t;
++                found_index = index;
+             }
+-        }
++        });
+         const Target* const touch = touch1x_color_.get();
+         const bool from_touch_turn = found == nullptr && touch_turn && touch != nullptr && !touch->stale && touch->paddr == ref.paddr &&
+                                      touch->width == ref.width && touch->height == ref.height &&
+@@ -7021,7 +7254,7 @@ private:
+     std::optional<rhi::Rect> CoveredBox(const SelfDraw& s, const Target& t) {
+         const pica::PicaState& state = *s.draw->state;
+         if (s.ff->cull != rhi::CullMode::None || (state.regs[shader::reg::kClipEnable] & 1u) != 0 ||
+-            cpuvertex::CpuPathReason(*s.draw, assembler_.IsEmpty()) != cpuvertex::CpuReason::None) {
++            CpuReasonOf(*s.draw) != cpuvertex::CpuReason::None) {
+             return std::nullopt;
+         }
+         const rhi::Rect box = s.geometry->scissor;
+@@ -7739,7 +7972,7 @@ private:
+                 sampler_params.anisotropy = hd_aniso_;
+             }
+         }
+-        rhi::Result<std::shared_ptr<rhi::Sampler>> sampler = samplers_->Get(sampler_params);
++        rhi::Result<const rhi::Sampler*> sampler = samplers_->GetRaw(sampler_params);  // (S7-07, 0139: no shared pointer copied)
+         if (!sampler.ok()) {
+             MH4N_LOG(Error, kLog, "sampler: {}", sampler.error());
+             ++frame_.texture_unavailable;
+@@ -7754,7 +7987,7 @@ private:
+         }
+         binding.image = image;
+         binding.view = rhi::ImageView::Sampled;
+-        binding.sampler = sampler->get();
++        binding.sampler = *sampler;
+         return binding;
+     }
+ 
+@@ -7897,10 +8130,17 @@ private:
+         const auto& regs = state.regs;
+         ++frame_.draws;
+ 
+-        // The primitive assembler applies the draw's register side effects first, whatever happens to the draw.
++        // The primitive assembler applies the draw's register side effects first, whatever happens to the draw. (render2: a
++        // draw decoded ahead with its CPU path had its CPU path's triangles assembled by the decoding thread's assembler,
++        // pica_front.h; this one, kept configured, then only assembles an accelerated draw's stand-in, which takes it empty
++        // and leaves it so)
+         assembler_.ApplyRegisterWrites(state);
++        ready_handle_ = nullptr;  // (S7-07, 0138)
++        if (check_log_ != nullptr) check_log_->Begin(draw, static_cast<u32>(CpuReasonOf(draw)));  // (S7-07, 0135: MH4N_PICA_FRONT_CHECK)
+         if (held_.active) {
++            if (check_log_ != nullptr) check_log_->Crumb('h');
+             if (JoinHeldCpuDraw(draw, state)) {
++                if (check_log_ != nullptr) check_log_->Crumb('J');
+                 return DrawResult{};
+             }
+             FlushHeldCpuDraw();
+@@ -7931,10 +8171,10 @@ private:
+         bool into_shadow_map = (pica::BitsOf(regs[fragment::freg::kFragmentOperation], 0, 2) ==
+                                 static_cast<u32>(fragment::regenum::FragmentOperationMode::Shadow));
+         bool into_known_shadow_map = false;  // (an ordinary draw over the whole of a shadow source: its clear)
+-        for (const auto& t : targets_) {
+-            into_shadow_map |= t->shadow && !t->depth && t->paddr == color_address;
+-            into_known_shadow_map |= t->shadow && !t->depth && t->paddr == color_address && t->width == width && t->height == height;
+-        }
++        ForTargetsAt(color_address, [&](Target& t, u32) {  // (S7-07, 0137)
++            into_shadow_map |= t.shadow && !t.depth;
++            into_known_shadow_map |= t.shadow && !t.depth && t.width == width && t.height == height;
++        });
+         // (S7-05, 0070) The touch screen's turn, drawn at 1x into its own image (--gpu-bottom-1x): the draws into the target its transfer
+         // reads, in the turn after a top screen's transfer (NoteScreenTransfer). Not a shadow map's.
+         const bool into_touch1x = touch1x_phase_ && color_address == touch_source_ && !into_shadow_map;
+@@ -7943,9 +8183,10 @@ private:
+ 
+         bool runner_saw = false;
+         auto drop = [&](const char* why) -> rhi::Result<DrawResult> {
++            if (check_log_ != nullptr) check_log_->Tag(why);  // (S7-07, 0135)
+             ++frame_.dropped;
+             if (!runner_saw) {
+-                runner_.NoteDraw(draw);
++                NoteRunner(draw);
+                 runner_saw = true;
+             }
+             return rhi::Error{why};
+@@ -7965,6 +8206,7 @@ private:
+             }
+         };
+         if (touch_phase_ && color_address == touch_source_) {  // the hidden touch screen's turn (NoteScreenTransfer)
++            if (ahead_cpu_ != nullptr && ahead_cpu_->ran) ++touch_draw_disagree_;  // (the front ran a draw left out here: a wasted run; 0 by construction)
+             // Left out before its fragment state is prepared (a third or more of the draws while the touch screen is hidden):
+             // what changed with it is kept for the next draw that is prepared, since the processor clears the flags after
+             // every draw (PicaState::ClearDirty)
+@@ -7977,7 +8219,7 @@ private:
+             touch_proctex_ = static_cast<u8>(touch_proctex_ | state.proctex.table_dirty);
+             touch_pending_ = true;
+             if (!runner_saw) {
+-                runner_.NoteDraw(draw);
++                NoteRunner(draw);
+                 runner_saw = true;
+             }
+             ++frame_.touch_skipped;
+@@ -8017,6 +8259,7 @@ private:
+         const fragment::Needs needs = fragment_state_->needs();
+         // (what follows from the key alone, again only when it changed: the texture units its shader reads, its stubs)
+         if (prepared->key_changed || !key_memo_valid_) {
++            ++ready_frag_serial_;  // (S7-07, 0138: the fragment key's changes, FragmentKeyHash)
+             units_read_ = UnitsRead(key);
+             stub_count_ = fragment::StubbedFeatures(key, *registry_, stub_names_);
+             key_memo_valid_ = true;
+@@ -8037,7 +8280,7 @@ private:
+         }
+         if ((shadow_write || into_known_shadow_map) && !shadows) {
+             if (!runner_saw) {
+-                runner_.NoteDraw(draw);
++                NoteRunner(draw);
+                 runner_saw = true;
+             }
+             if (!shadows_off_told_) {
+@@ -8079,6 +8322,7 @@ private:
+             // a texture past the budget is being decoded on another thread: left out this time, as a draw whose pipeline is
+             // not built yet (its picture held, HoldIncomplete)
+             texture_pending_ = false;
++            if (check_log_ != nullptr) check_log_->Crumb('T');
+             DrawResult skipped;
+             skipped.skipped = true;
+             ++skipped_draws_;
+@@ -8096,7 +8340,7 @@ private:
+             into += now - vp_lap;
+             vp_lap = now;
+         };
+-        const cpuvertex::CpuReason cpu_reason = cpuvertex::CpuPathReason(draw, assembler_.IsEmpty());
++        const cpuvertex::CpuReason cpu_reason = CpuReasonOf(draw);
+         bool use_cpu = cpu_reason != cpuvertex::CpuReason::None;
+         frame_.cpu_gs += cpu_reason == cpuvertex::CpuReason::GeometryShader;
+         frame_.cpu_immediate += cpu_reason == cpuvertex::CpuReason::Immediate;
+@@ -8158,6 +8402,7 @@ private:
+                                                                    depth_address != 0 && wants_depth, depth_format, pull_draw,
+                                                                    big);
+             if (readiness == PipelineReadiness::Pending) {
++                if (check_log_ != nullptr) check_log_->Crumb('P');
+                 // (neither its pipeline nor the fallback is built yet: left out this time, before any vertex work; the
+                 // provider's workers build them)
+                 DrawResult skipped;
+@@ -8186,7 +8431,33 @@ private:
+         rhi::IndexType index_type = rhi::IndexType::U16;
+         rhi::Topology topology = rhi::Topology::TriangleList;
+ 
+-        if (use_cpu) {
++        if (check_log_ != nullptr) check_log_->Crumb(use_cpu ? (ahead_cpu_ != nullptr ? 'a' : 'c') : 'n');
++        if (use_cpu && ahead_cpu_ != nullptr && ahead_cpu_->left_out && !cpu_fallback) {
++            ++touch_draw_disagree_;  // (the front left it out as the hidden touch screen's, and here it would be drawn: never, as the turn is the front's; if it is, it is dropped)
++            return drop("the front left the draw out as the hidden touch screen's");
++        }
++        if (use_cpu && ahead_cpu_ != nullptr && ahead_cpu_->ran && !cpu_fallback) {
++            // (render2) run on the decoding thread already: its outcome and triangles (pica_front.h)
++            runner_saw = true;
++            frame_.cpu_vertices += ahead_cpu_->vertices;
++            frame_.cpu_path_draws += ahead_cpu_->draws;
++            frame_.cpu_path_unhandled += ahead_cpu_->unhandled;
++            frame_.cpu_path_load_failed += ahead_cpu_->load_failed;
++            if (ahead_cpu_->status != cpuvertex::RunStatus::Ok) {
++                return drop(ahead_cpu_->status == cpuvertex::RunStatus::LoadFailed ? "the CPU path did not run the draw: load failed" : "the CPU path did not run the draw: unhandled");
++            }
++            frame_.cpu_sink_conversions += ahead_cpu_->sink_conversions;  // (S7-07, 0142: the counters of 0133 and the probe of 0124, from the thread that ran it)
++            frame_.cpu_sink_copies += ahead_cpu_->sink_copies;
++            if (vprobe) {
++                ++frame_.vtxp.cpu_draws;
++                frame_.vtxp.run_setup_us += (ahead_cpu_->probe_setup_ns + 500) / 1000;
++                frame_.vtxp.run_prep_us += (ahead_cpu_->probe_prep_ns + 500) / 1000;
++                frame_.vtxp.run_loop_us += (ahead_cpu_->probe_loop_ns + 500) / 1000;
++                frame_.vtxp.run_vs_us += (ahead_cpu_->probe_vs_ns + 500) / 1000;
++                frame_.vtxp.run_gs_us += (ahead_cpu_->probe_gs_ns + 500) / 1000;
++            }
++            batch_.Assign(ahead_cpu_->triangles, ahead_cpu_->count);
++        } else if (use_cpu) {
+             const u64 cpu_start = NowUs();
+             const bool cpu_probe = CpuPathProbeOn();
+             const u64 cpu_probe_begin = cpu_probe ? cpu_breakdown::SteadyNs() : 0;
+@@ -8207,14 +8478,14 @@ private:
+                 frame_.vtxp.run_gs_us += (c.probe_gs_ns - seen_cpu_.probe_gs_ns + 500) / 1000;
+             }
+             frame_.cpu_vertices += c.vertices - seen_cpu_.vertices;
+-        frame_.cpu_sink_conversions += c.sink_conversions - seen_cpu_.sink_conversions;
+-        frame_.cpu_sink_copies += c.sink_copies - seen_cpu_.sink_copies;
++            frame_.cpu_sink_conversions += c.sink_conversions - seen_cpu_.sink_conversions;
++            frame_.cpu_sink_copies += c.sink_copies - seen_cpu_.sink_copies;
+             frame_.cpu_path_draws += c.draws - seen_cpu_.draws;
+             frame_.cpu_path_unhandled += c.unhandled - seen_cpu_.unhandled;
+             frame_.cpu_path_load_failed += c.load_failed - seen_cpu_.load_failed;
+             seen_cpu_ = c;
+             if (status != cpuvertex::RunStatus::Ok) {
+-                return drop("the CPU path did not run the draw");
++                return drop(status == cpuvertex::RunStatus::LoadFailed ? "the CPU path did not run the draw: load failed" : "the CPU path did not run the draw: unhandled");
+             }
+             batch_.Clear();
+             assembler_.SubmitStream(runner_.output(), [&](const cpuvertex::OutputVertex& a, const cpuvertex::OutputVertex& b,
+@@ -8223,6 +8494,9 @@ private:
+                 assembler_.Reset();  // the accelerated draw it stands for leaves the assembler as it found it: empty
+             }
+             if (cpu_probe) NoteCpuPath(draw, cpu_reason, cpu_fallback, cpu_probe_begin, cpu_vs_before, cpu_gs_before, batch_.VertexCount() / 3);
++        }
++        if (use_cpu) {
++            if (check_log_ != nullptr) check_log_->Triangles(batch_.Data(), batch_.VertexCount());  // (S7-07, 0135)
+             if (batch_.Empty()) {
+                 return drop("the CPU path made no triangle");
+             }
+@@ -8256,7 +8530,7 @@ private:
+                 frame_.vtxp.cpu_upload_bytes += batch_.VertexCount() * cpuvertex::kHardwareVertexStride;
+             }
+         } else {
+-            runner_.NoteDraw(draw);
++            NoteRunner(draw);
+             runner_saw = true;
+             if (!pull_draw) {
+                 loader_->PackIndices(loaded);  // (a list LoadInto left as read)
+@@ -8677,6 +8951,17 @@ private:
+             DrawTextOutline(desc);
+         }
+         FragStatsTag(key, color, depth);
++        // (S7-07, 0138) the ready pipeline PrepareAccelerated found for this draw's key, when the key the composer would make is that one: an accelerated draw whose targets are the
++        // ones PrepareAccelerated was told of
++        desc.ready = !use_cpu && ready_handle_ != nullptr && (color != nullptr) == (color_address != 0) && (depth != nullptr) == (depth_address != 0 && wants_depth) ? ready_handle_ : nullptr;
++        if (desc.ready != nullptr && ready_keys_.checks_on()) {  // (MH4N_READY_KEYS_CHECK: the key the composer would make for this draw is the one the handle was found ready for)
++            const PipelineKey* kept = last_ready_sig_valid_ ? ready_keys_.KeyAt(last_ready_sig_) : nullptr;
++            ++ready_desc_checks_;
++            if (kept == nullptr || !(composer_->KeyOf(desc) == *kept)) {
++                if (++ready_desc_mismatches_ <= 8) MH4N_LOG(Warning, kLog, "MH4N_READY_KEYS_CHECK: the draw's own key is not the one its ready handle was found for ({} of {} checks)", ready_desc_mismatches_, ready_desc_checks_);
++                desc.ready = nullptr;
++            }
++        }
+         rhi::Result<DrawResult> result = DrawOrAblate(desc);
+         FragStatsTag();
+         if (pingpong && result.ok() && !result->skipped) {
+@@ -8930,13 +9215,36 @@ private:
+                 return false;
+             }
+         }
+-        const cpuvertex::CpuReason reason = cpuvertex::CpuPathReason(draw, assembler_.IsEmpty());
++        const cpuvertex::CpuReason reason = CpuReasonOf(draw);
+         if (reason == cpuvertex::CpuReason::None) {
+             return false;
+         }
+         if (vertex_bytes_in_recording_ > kVertexRingBytes / 4) {
+             return false;  // (the held batch is uploaded without EnsureRoom)
+         }
++        if (ahead_cpu_ != nullptr && ahead_cpu_->left_out) {
++            return false;  // (S7-07, 0143: the front did not run it: it is not a draw to join)
++        }
++        if (ahead_cpu_ != nullptr && ahead_cpu_->ran) {
++            // (render2) run on the decoding thread already (pica_front.h)
++            frame_.cpu_vertices += ahead_cpu_->vertices;
++            frame_.cpu_path_draws += ahead_cpu_->draws;
++            frame_.cpu_path_unhandled += ahead_cpu_->unhandled;
++            frame_.cpu_path_load_failed += ahead_cpu_->load_failed;
++            frame_.cpu_gs += reason == cpuvertex::CpuReason::GeometryShader;
++            frame_.cpu_immediate += reason == cpuvertex::CpuReason::Immediate;
++            frame_.cpu_refused += reason == cpuvertex::CpuReason::Refused;
++            if (ahead_cpu_->status != cpuvertex::RunStatus::Ok) {
++                if (check_log_ != nullptr) check_log_->Tag(ahead_cpu_->status == cpuvertex::RunStatus::LoadFailed ? "joined: load failed" : "joined: unhandled");
++                ++frame_.dropped;  // (as the draw would be alone)
++                return true;
++            }
++            if (check_log_ != nullptr) check_log_->Triangles(ahead_cpu_->triangles, ahead_cpu_->count);  // (S7-07, 0135)
++            held_.batch.Append(ahead_cpu_->triangles, ahead_cpu_->count);
++            vertex_bytes_in_recording_ += u64{ahead_cpu_->count} * cpuvertex::kHardwareVertexStride;
++            ++frame_.cpu_joined;
++            return true;
++        }
+         const u64 cpu_start = NowUs();
+         const bool cpu_probe = CpuPathProbeOn();
+         const u64 cpu_probe_begin = cpu_probe ? cpu_breakdown::SteadyNs() : 0;
+@@ -8964,12 +9272,14 @@ private:
+         frame_.cpu_immediate += reason == cpuvertex::CpuReason::Immediate;
+         frame_.cpu_refused += reason == cpuvertex::CpuReason::Refused;
+         if (status != cpuvertex::RunStatus::Ok) {
++            if (check_log_ != nullptr) check_log_->Tag(status == cpuvertex::RunStatus::LoadFailed ? "joined: load failed" : "joined: unhandled");
+             ++frame_.dropped;  // (as the draw would be alone)
+             return true;
+         }
+         const size_t before = held_.batch.VertexCount();
+         assembler_.SubmitStream(runner_.output(), [&](const cpuvertex::OutputVertex& a, const cpuvertex::OutputVertex& b,
+                                                       const cpuvertex::OutputVertex& v) { held_.batch.AddTriangle(a, b, v); });
++        if (check_log_ != nullptr) check_log_->Triangles(held_.batch.Data() + before, held_.batch.VertexCount() - before);  // (S7-07, 0135)
+         vertex_bytes_in_recording_ += (held_.batch.VertexCount() - before) * cpuvertex::kHardwareVertexStride;
+         if (cpu_probe) NoteCpuPath(draw, reason, false, cpu_probe_begin, cpu_vs_before, cpu_gs_before, (held_.batch.VertexCount() - before) / 3);
+         if (VtxProbeOn()) frame_.vtxp.join_us += NowUs() - cpu_start;
+@@ -8983,6 +9293,7 @@ private:
+     // always (8 ways, a whole pixel: the 3DS's letters, a pixel apart, ran into one dark blot on the quest counter's panel)
+     void DrawTextOutline(const DrawDesc& desc) {
+         DrawDesc o = desc;
++        o.ready = nullptr;  // (S7-07, 0138: its own key: another blend)
+         o.state.blend_enabled = true;
+         o.state.src_color = rhi::BlendFactor::Zero, o.state.dst_color = rhi::BlendFactor::OneMinusSrcAlpha;
+         o.state.src_alpha = rhi::BlendFactor::Zero, o.state.dst_alpha = rhi::BlendFactor::One;
+@@ -9436,15 +9747,46 @@ private:
+             return fallback;
+         };
+         // The key of the draw before, found ready then, is ready still (a pipeline never leaves the provider): no lookup.
++        // (S7-07, 0138; 4u-native 381d0f07's render2, MH4N_READY_KEYS=0: as before) The keys found ready are also kept by their hash (the fragment key's part by its serial): a key once
++        // ready is ready for good, and the draw's handle is taken from the table without the provider's lock, its hash of the whole key and its comparisons of 400-odd bytes. The
++        // composer is given the handle (DrawDesc::ready). The draw before's slot is used first (the key of the memo above: no hash made).
++        ready_handle_ = nullptr;
+         PipelineReadiness readiness = PipelineReadiness::Ready;
+         const bool is_last = last_ready_valid_ && (memo == shader::VsMemoMode::On ? same_as_last : own_key() == last_ready_key_);
+-        if (!is_last) {
++        const bool keys_on = ReadyKeysOn();
++        if (is_last) {
++            if (keys_on && last_ready_sig_valid_) {  // (the slot of the key before, if no other key took it since)
++                if (ReadyKeyHandle* h = ready_keys_.Find(last_ready_sig_)) ready_handle_ = h;
++            }
++        } else {
+             const PipelineKey& own = own_key();
+-            readiness = provider_->Prepare(own, fallback_key());
+-            last_ready_valid_ = readiness == PipelineReadiness::Ready;
+-            if (last_ready_valid_) last_ready_key_ = own;
+-            if (readiness == PipelineReadiness::Pending && big) {
+-                provider_->Hurry(own);  // (its picture is held until it is built: before the small draws' keys)
++            u64 sig = 0;
++            if (keys_on) {
++                sig = own.HashWith(FragmentKeyHash(key, ready_frag_serial_));
++                if (ReadyKeyHandle* h = ready_keys_.Find(sig, ready_keys_.checks_on() ? &own : nullptr)) {
++                    ready_handle_ = h;
++                    last_ready_valid_ = true;
++                    last_ready_key_ = own;
++                    last_ready_sig_ = sig;
++                    last_ready_sig_valid_ = true;
++                }
++            }
++            if (ready_handle_ == nullptr) {
++                readiness = provider_->Prepare(own, fallback_key());
++                last_ready_valid_ = readiness == PipelineReadiness::Ready;
++                last_ready_sig_valid_ = false;
++                if (last_ready_valid_) last_ready_key_ = own;
++                if (readiness == PipelineReadiness::Pending && big) {
++                    provider_->Hurry(own);  // (its picture is held until it is built: before the small draws' keys)
++                }
++                if (keys_on && readiness == PipelineReadiness::Ready) {
++                    rhi::Result<PipelineHandle> handle = provider_->Lookup(own);
++                    if (handle.ok() && !handle->fallback && !handle->pending && handle->pipeline != nullptr) {
++                        ready_handle_ = ready_keys_.Store(sig, *handle, ready_keys_.checks_on() ? &own : nullptr);
++                        last_ready_sig_ = sig;
++                        last_ready_sig_valid_ = true;
++                    }
++                }
+             }
+         }
+         if (!pull || readiness == PipelineReadiness::Failed || readiness == PipelineReadiness::Pending) {
+@@ -9992,10 +10334,140 @@ private:
+     u64 spot_check_ns_ = 0;  // the texture cache's last NextFrame (MH4N_SPOT_CHECK_MIN_US)
+     gx::GxEngine gx_;
+     pica::CommandProcessor processor_;
++    // (render2) the command lists decoded ahead (pica_front.h): the decoding thread, made at the queue's first command
++    // (AheadGpu; never without the queue), and the processor's state as each replayed draw saw it
++    std::unique_ptr<PicaFront> front_;
++    // (S7-07, 0135) MH4N_PICA_FRONT_CHECK=<file>: one line per draw, its state and the CPU path's triangles hashed (pica_front_check.h); null when off
++    std::unique_ptr<pica_front_check::Log> check_log_ = [] {
++        const std::string path = pica_front_check::PathFromEnv(std::getenv("MH4N_PICA_FRONT_CHECK"));
++        const char* parts = std::getenv("MH4N_PICA_FRONT_CHECK_PARTS");  // (=1: each line carries the hashes of the state's parts)
++        return path.empty() ? nullptr : std::make_unique<pica_front_check::Log>(path, parts != nullptr && parts[0] == '1');
++    }();
++    std::once_flag front_once_;
++    std::atomic<bool> front_on_{false};
++    bool ahead_note_told_ = false;
++    std::atomic<bool> inline_state_{false};  // (LoadInitState before any command: decoded on the renderer thread for good)
++    pica::PicaState mirror_;
++    u32 replay_list_serial_ = 0;
++    mutable u64 front_waits_last_ = 0, front_wait_ns_last_ = 0;  // (PeekCounters)
++    // (render2) the draw being replayed's CPU path, when the decoding thread ran it (PicaFront::CpuResult; null otherwise)
++    const PicaFront::CpuResult* ahead_cpu_ = nullptr;
++    cpuvertex::CpuReason CpuReasonOf(const pica::DrawCall& draw) const {
++        return ahead_cpu_ != nullptr ? ahead_cpu_->reason : cpuvertex::CpuPathReason(draw, assembler_.IsEmpty());
++    }
++    // the runner told of a draw it does not run (its view of the geometry unit's uniforms): the decoding thread's, when it
++    // has the CPU path
++    void NoteRunner(const pica::DrawCall& draw) {
++        if (ahead_cpu_ == nullptr) {
++            runner_.NoteDraw(draw);
++        }
++    }
++    // The queue's caller's thread: the decoding thread made once, if MH4N_PICA_AHEAD (or MH4N_RENDER2) is not 0. Its first
++    // command is the queue's first one, so it decodes every command the renderer gets.
++    bool EnsureFront() {
++        // (off unless MH4N_PICA_AHEAD=1: on a Moto g06 the quest lost 1.5-5 FPS with it, the renderer sent to the small
++        // cores more often; docs/research/mhxx-perf.md, Round 5)
++        static const bool on = [] {
++            const char* v = std::getenv("MH4N_PICA_AHEAD");
++            return Render2On(nullptr) && ((v != nullptr && *v == '1') || AheadSyncTest());
++        }();
++        // (not once the renderer's own processor has a state the decoding thread's would not: a loaded INIT state)
++        if (!on || (!front_on_.load(std::memory_order_acquire) && inline_state_.load(std::memory_order_acquire))) return false;
++        std::call_once(front_once_, [this] {
++            front_ = std::make_unique<PicaFront>(host_, options_.register_write_log, [this](cpuvertex::CpuVertexRunner& runner, bool first) {
++                if (first) {
++                    SetUpRunner(runner, false);  // (S7-07, 0142: the renderer's own setup, here for the front's runner)
++                }
++                SetSinkSwitches(runner, false);  // (0133's switches, taken at each command the front decodes)
++            }, [this](const pica::DrawCall& d, cpuvertex::CpuVertexRunner& runner, cpuvertex::CpuReason reason, u64 begin_ns, u64 vs_before, u64 gs_before, size_t triangles) {
++                if (CpuPathProbeOn()) NoteCpuPathOf(runner, d, reason, false, begin_ns, vs_before, gs_before, triangles);  // (S7-07, 0142: counted on the thread that ran the path)
++            }, [this] {  // (S7-07, 0143) what the hidden touch screen's turns read of the renderer: the live inputs, and whether the 1x turn applies
++                PicaFront::TouchEnv env;
++                env.inputs.forced_hidden = touch_forced_hidden_;
++                env.inputs.skip_enabled = touch_skip_enabled_.load(std::memory_order_relaxed);
++                env.inputs.shown = touch_shown_.load(std::memory_order_relaxed);
++                env.inputs.duty_n = touch_duty_.first;
++                env.inputs.duty_w = touch_duty_.second;
++                env.bottom_1x = bottom_1x_front_.load(std::memory_order_relaxed);
++                return env;
++            });
++            mirror_ = processor_.state();  // (the processor's state so far: what the decoding thread's starts from)
++            front_on_.store(true, std::memory_order_release);
++            MH4N_LOG(Info, kLog, "the command lists are decoded ahead, on a thread of their own");
++            if (cpu_breakdown::Enabled()) front_probe::Probe::Get().SetSource([this] { return TakeFrontWindow(); });  // (S7-07, 0136)
++        });
++        return true;
++    }
++    // MH4N_PICA_AHEAD_SYNC=1 (a test, the runner without the queue): every command decoded on the decoding thread and
++    // replayed at once, so a deterministic run checks the replay's draws against the renderer's own decoding
++    static bool AheadSyncTest() {
++        static const bool on = [] {
++            const char* v = std::getenv("MH4N_PICA_AHEAD_SYNC");
++            return v != nullptr && *v == '1';
++        }();
++        return on;
++    }
++    // The renderer thread: the next decoded command's draws and interrupts, in order
++    void ReplayAhead() {
++        const bool timing = cpu_breakdown::Enabled();  // (S7-07, 0136: the replay's own cost, the draws themselves left out)
++        const u64 replay_begin = timing ? cpu_breakdown::SteadyNs() : 0;
++        std::unique_ptr<PicaFront::Outcome> o = front_->Take();
++        const u64 take_end = timing ? cpu_breakdown::SteadyNs() : 0;
++        u64 in_draws = 0;
++        const bool ok = PicaFront::Replay(
++            *o, mirror_, replay_list_serial_,
++            [this, timing, &in_draws](const pica::DrawCall& call, const PicaFront::CpuResult& cpu) {
++                ahead_cpu_ = cpu.present ? &cpu : nullptr;
++                const u64 draw_begin = timing ? cpu_breakdown::SteadyNs() : 0;
++                Draw(call);
++                ++replay_draws_;  // (always: the counter pica_front_draws proves the front ran)
++                replay_cpu_draws_ += cpu.ran ? 1 : 0;
++                ++front_draws_total_;
++                if (timing) in_draws += cpu_breakdown::SteadyNs() - draw_begin;
++                ahead_cpu_ = nullptr;
++            },
++            [this](Interrupt id, u64 delay) { host_.SignalInterrupt(id, delay); });
++        if (!ok) {
++            MH4N_LOG(Error, kLog, "a command decoded ahead could not be replayed (outcome {})", o->seq);
++        }
++        front_->Recycle(std::move(o));
++        if (timing) {
++            const u64 end = cpu_breakdown::SteadyNs();
++            replay_ns_ += (end - take_end) - in_draws;  // (the waits for the front are the front's line: take_wait_ms)
++            (void)replay_begin;
++        }
++    }
++    u64 front_draws_total_ = 0; mutable u64 front_draws_told_ = 0;  // (draws replayed since the start, and as told by the last counters line)
++    u64 replay_ns_ = 0, replay_draws_ = 0, replay_cpu_draws_ = 0;  // (S7-07, 0136) the renderer's replay, since the last front line
++    std::optional<host_thread_cpu::Reading> front_cpu_last_;
++    // The window of the breakdown's front line (display_mem.cpp asks at the end of a window, on the renderer's thread)
++    front_probe::Window TakeFrontWindow() {
++        front_probe::Window w;
++        if (front_ == nullptr) return w;
++        const PicaFront::Timing t = front_->TakeTiming();
++        w.decode_ns = t.decode_ns;
++        w.cpu_path_ns = t.cpu_path_ns;
++        w.commands = t.commands;
++        w.take_waits = t.take_waits;
++        w.take_wait_ns = t.take_wait_ns;
++        w.draws = std::exchange(replay_draws_, 0);
++        w.cpu_path_draws = std::exchange(replay_cpu_draws_, 0);
++        w.replay_ns = std::exchange(replay_ns_, 0);
++        const u64 waits = front_->write_waits(), ns = front_->write_wait_ns();
++        w.write_waits = waits - front_line_waits_last_;
++        w.write_wait_ns = ns - front_line_wait_ns_last_;
++        front_line_waits_last_ = waits, front_line_wait_ns_last_ = ns;
++        const std::optional<host_thread_cpu::Reading> now = host_thread_cpu::Read(host_thread_cpu::Role::Pica);
++        if (now && front_cpu_last_ && now->id == front_cpu_last_->id && now->ns >= front_cpu_last_->ns) w.cpu_ns = now->ns - front_cpu_last_->ns;
++        front_cpu_last_ = now;
++        return w;
++    }
++    u64 front_line_waits_last_ = 0, front_line_wait_ns_last_ = 0;
+     const fragment::FeatureRegistry* registry_;
+     u32 scale_;  // the internal resolution, 1 to kMaxScale (the renderer thread's; changed live at a frame boundary: ApplyLive)
+     std::atomic<u32> scale_public_{1};  // the same, for the display GPU's thread (ScreenScale)
+     const bool async_;  // --async-screens
++    std::atomic<bool> bottom_1x_front_{false};  // (S7-07, 0143) bottom_1x_ for the front's thread
+     bool bottom_1x_;  // (S7-05, 0070) --gpu-bottom-1x on, and the internal scale has reached --gpu-bottom-1x-from
+     bool skip_blit_ = false;  // the next display transfer the engine runs is not blitted (TryAsyncTransfer)
+     WritebackCause writeback_cause_ = WritebackCause::Other;
+@@ -10107,6 +10579,30 @@ private:
+     PipelineKey last_ready_key_{};  // the last key PrepareAccelerated found ready (a pipeline never leaves the provider)
+     shader::VsConfigMemo vs_memo_{shader::VsMemoModeFromEnv()};  // (S7-07, 0102) the vertex shader config of the draw before, and the keys it makes
+     bool last_ready_valid_ = false;
++    // (S7-07, 0138) the keys found ready by their hash (ready_keys.h), the handle of the draw being prepared when its key is one of them (DrawDesc::ready), the fragment key's
++    // changes so far (FragmentKeyHash) and the hash of the key before's slot
++    using ReadyKeyHandle = PipelineHandle;
++    ReadyKeys<PipelineKey, PipelineHandle> ready_keys_{[] {
++        const char* v = std::getenv("MH4N_READY_KEYS_CHECK");  // (=1: each slot keeps its whole key too, and a draw whose hash finds a slot is compared with it in full; a different
++        return v != nullptr && *v == '1';                      //  key is counted: ready_key_mismatches)
++    }()};
++    const PipelineHandle* ready_handle_ = nullptr;
++    u64 ready_frag_serial_ = 1;
++    u64 fragment_hash_serial_ = 0, fragment_hash_ = 0;
++    u64 last_ready_sig_ = 0;
++    u64 ready_desc_checks_ = 0, ready_desc_mismatches_ = 0;
++    bool last_ready_sig_valid_ = false;
++    u64 FragmentKeyHash(const fragment::FragmentKey& key, u64 serial) {
++        if (serial == 0) return fragment::HashKey(key);
++        if (serial != fragment_hash_serial_) {
++            fragment_hash_ = fragment::HashKey(key);
++            fragment_hash_serial_ = serial;
++        }
++        return fragment_hash_;
++    }
++    static bool ReadyKeysOn() {
++        return small_cuts::On(small_cuts::Cut::ReadyKeys);  // (0139: the umbrella too)
++    }
+     // the draw path's lists, kept from draw to draw so that a draw allocates none (BindTextures, BindUnit, DrawImpl)
+     std::vector<texture::TextureRef> draw_refs_;
+     std::vector<const texture::TextureRef*> unit_faces_;
+@@ -10254,16 +10750,19 @@ private:
+     record_probe::Mode sink_cache_mode_ = record_probe::ParseSwitchDefaultOn(std::getenv("MH4N_SINK_CACHE"));
+     record_probe::Mode sink_plan_mode_ = record_probe::ParseSwitchDefaultOn(std::getenv("MH4N_SINK_PLAN"));
+     bool sink_told_ = false;
+-    void SetSinkSwitches() {
++    // (S7-07, 0142) `runner`: the renderer's or the front's (on its thread); only the renderer's tells (the modes are read, not written)
++    void SetSinkSwitches(cpuvertex::CpuVertexRunner& runner, bool tell) {
+         const u32 frame = pacing::g_game_frame.load(std::memory_order_relaxed);
+-        runner_.SetSinkCache(record_probe::Active(sink_cache_mode_, frame));
+-        runner_.SetSinkPlan(record_probe::Active(sink_plan_mode_, frame));
+-        if (!sink_told_) {
++        runner.SetSinkCache(record_probe::Active(sink_cache_mode_, frame));
++        runner.SetSinkPlan(record_probe::Active(sink_plan_mode_, frame));
++        runner.SetGsSyncMask(small_cuts::On(small_cuts::Cut::GsSyncMask));  // (S7-07, 0139: the geometry unit's written floats, a small cut)
++        if (tell && !sink_told_) {
+             sink_told_ = true;
+             const auto text = [](const record_probe::Mode& m) { return m.malformed ? "off (malformed)" : m.alternating ? "alternating" : m.windowed ? "in a window" : m.on ? "on" : "off"; };
+             MH4N_LOG(Info, kLog, "cpu path output vertices: cache {}, plan {}", text(sink_cache_mode_), text(sink_plan_mode_));
+         }
+     }
++    void SetSinkSwitches() { SetSinkSwitches(runner_, true); }
+     static constexpr u64 kRecordSpinUsDefault = 0;  // (MH4N_RECORD_SPIN_US: how long a wait of the queue spins before it parks)
+     record_probe::SpinMode record_spin_;
+     u64 record_spin_now_ = ~0ull;  // the spin in use (microseconds); ~0: not set yet

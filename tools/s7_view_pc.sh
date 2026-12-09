@@ -69,6 +69,7 @@ if [ -z "${INSIDE:-}" ]; then
         -e MH4N_CORE_PROBE="${MH4N_CORE_PROBE:-}" -e MH4N_VTX_PROBE="${MH4N_VTX_PROBE:-}" -e MH4N_DRAW_ABLATE="${MH4N_DRAW_ABLATE:-}" -e MH4N_RECORD_THREAD="${MH4N_RECORD_THREAD:-}" -e MH4N_RECORD_BATCH="${MH4N_RECORD_BATCH:-}" \
         -e MH4N_RECORD_SPIN_US="${MH4N_RECORD_SPIN_US:-}" -e MH4N_SINK_CACHE="${MH4N_SINK_CACHE:-}" -e MH4N_SINK_PLAN="${MH4N_SINK_PLAN:-}" \
         -e MH4N_PREP_PROBE="${MH4N_PREP_PROBE:-}" -e MH4N_CPU_PATH_PROBE="${MH4N_CPU_PATH_PROBE:-}" \
+        -e MH4N_PICA_AHEAD="${MH4N_PICA_AHEAD:-}" -e MH4N_PICA_AHEAD_CPU="${MH4N_PICA_AHEAD_CPU:-}" -e MH4N_PICA_AHEAD_SYNC="${MH4N_PICA_AHEAD_SYNC:-}" -e MH4N_PICA_CPUS="${MH4N_PICA_CPUS:-}" -e MH4N_PICA_FRONT_CHECK="${MH4N_PICA_FRONT_CHECK:-}" -e MH4N_PICA_FRONT_CHECK_PARTS="${MH4N_PICA_FRONT_CHECK_PARTS:-}" -e MH4N_SMALL_CUTS="${MH4N_SMALL_CUTS:-}" -e MH4N_TARGET_INDEX="${MH4N_TARGET_INDEX:-}" -e MH4N_READY_KEYS="${MH4N_READY_KEYS:-}" -e MH4N_READY_KEYS_CHECK="${MH4N_READY_KEYS_CHECK:-}" -e MH4N_VC_PAGES="${MH4N_VC_PAGES:-}" -e MH4N_GS_SYNC_MASK="${MH4N_GS_SYNC_MASK:-}" -e MH4N_BATCH_SERIALS="${MH4N_BATCH_SERIALS:-}" -e MH4N_FAST_THREAD="${MH4N_FAST_THREAD:-}" -e MH4N_PREPARED_FAST="${MH4N_PREPARED_FAST:-}" -e MH4N_TOUCHED_MARKS="${MH4N_TOUCHED_MARKS:-}" -e MH4N_RECENT_SAMPLERS="${MH4N_RECENT_SAMPLERS:-}" -e MH4N_TEXTURE_WORK_TIMER="${MH4N_TEXTURE_WORK_TIMER:-}" -e MH4N_IMAGE_COMPUTE="${MH4N_IMAGE_COMPUTE:-}" -e MH4N_RENDER2="${MH4N_RENDER2:-}" -e MH4N_PIPELINE_WAIT="${MH4N_PIPELINE_WAIT:-}" \
         -e MH4U_SINGLE_SCREEN="${MH4U_SINGLE_SCREEN:-}" -e MH4N_ONESCREEN_TRACE="${MH4N_ONESCREEN_TRACE:-}" \
         -e MH4N_ONESCREEN_NO_CUT="${MH4N_ONESCREEN_NO_CUT:-}" -e MH4U_WIDESCREEN="${MH4U_WIDESCREEN:-}" \
         -e MH4U_WIDE_RENDER="${MH4U_WIDE_RENDER:-}" -e MH4U_HUD_EDGES="${MH4U_HUD_EDGES:-}" \
@@ -185,6 +186,30 @@ stage_run() {
     [ -n "${MH4N_SINK_PLAN:-}" ] || unset MH4N_SINK_PLAN
     [ -n "${MH4N_PREP_PROBE:-}" ] || unset MH4N_PREP_PROBE
     [ -n "${MH4N_CPU_PATH_PROBE:-}" ] || unset MH4N_CPU_PATH_PROBE
+    # S7-07 (0135-0142): the PICA front (MH4N_PICA_AHEAD=1 decodes the command lists ahead on a thread of its own, off by default; needs --render-thread on; MH4N_PICA_AHEAD_CPU=0 keeps
+    # the CPU path on the renderer; MH4N_PICA_AHEAD_SYNC=1 the test mode of the runner without the queue; MH4N_PICA_FRONT_CHECK=<file> the per-draw log of the front's check, with
+    # MH4N_PICA_FRONT_CHECK_PARTS=1 each part of the state's hash) and the small cuts (MH4N_SMALL_CUTS=0|alt:<frames> all together; each cut's own switch: =0 off); not asked for: not set inside
+    [ -n "${MH4N_PICA_AHEAD:-}" ] || unset MH4N_PICA_AHEAD
+    [ -n "${MH4N_PICA_AHEAD_CPU:-}" ] || unset MH4N_PICA_AHEAD_CPU
+    [ -n "${MH4N_PICA_AHEAD_SYNC:-}" ] || unset MH4N_PICA_AHEAD_SYNC
+    [ -n "${MH4N_PICA_CPUS:-}" ] || unset MH4N_PICA_CPUS
+    [ -n "${MH4N_PICA_FRONT_CHECK:-}" ] || unset MH4N_PICA_FRONT_CHECK
+    [ -n "${MH4N_PICA_FRONT_CHECK_PARTS:-}" ] || unset MH4N_PICA_FRONT_CHECK_PARTS
+    [ -n "${MH4N_SMALL_CUTS:-}" ] || unset MH4N_SMALL_CUTS
+    [ -n "${MH4N_TARGET_INDEX:-}" ] || unset MH4N_TARGET_INDEX
+    [ -n "${MH4N_READY_KEYS:-}" ] || unset MH4N_READY_KEYS
+    [ -n "${MH4N_READY_KEYS_CHECK:-}" ] || unset MH4N_READY_KEYS_CHECK
+    [ -n "${MH4N_VC_PAGES:-}" ] || unset MH4N_VC_PAGES
+    [ -n "${MH4N_GS_SYNC_MASK:-}" ] || unset MH4N_GS_SYNC_MASK
+    [ -n "${MH4N_BATCH_SERIALS:-}" ] || unset MH4N_BATCH_SERIALS
+    [ -n "${MH4N_FAST_THREAD:-}" ] || unset MH4N_FAST_THREAD
+    [ -n "${MH4N_PREPARED_FAST:-}" ] || unset MH4N_PREPARED_FAST
+    [ -n "${MH4N_TOUCHED_MARKS:-}" ] || unset MH4N_TOUCHED_MARKS
+    [ -n "${MH4N_RECENT_SAMPLERS:-}" ] || unset MH4N_RECENT_SAMPLERS
+    [ -n "${MH4N_TEXTURE_WORK_TIMER:-}" ] || unset MH4N_TEXTURE_WORK_TIMER
+    [ -n "${MH4N_IMAGE_COMPUTE:-}" ] || unset MH4N_IMAGE_COMPUTE
+    [ -n "${MH4N_RENDER2:-}" ] || unset MH4N_RENDER2
+    [ -n "${MH4N_PIPELINE_WAIT:-}" ] || unset MH4N_PIPELINE_WAIT
     # S7-06a: the port's one-screen mode (4u-native's single_screen; MH4U_SINGLE_SCREEN=1|on|off) and its two debug switches
     # (MH4N_ONESCREEN_TRACE=1, MH4N_ONESCREEN_NO_CUT=1); not asked for: not set inside, so the port's own default (off) stands
     [ -n "${MH4U_SINGLE_SCREEN:-}" ] || unset MH4U_SINGLE_SCREEN
