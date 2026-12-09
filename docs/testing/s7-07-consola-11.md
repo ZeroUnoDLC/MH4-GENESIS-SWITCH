@@ -1,6 +1,6 @@
 # S7-07, sesión de consola 11: ¿cuánto gana el frente de PICA?
 
-Estado: **pendiente**. Guía del 8 de diciembre para la única sesión del undécimo bloque de S7-07 ([E186](../EXPERIMENTOS.md), [ADR-009](../decisions/ADR-009-frente-de-pica.md)).
+Estado: **hecha** (8 de diciembre; [E187](../EXPERIMENTOS.md)). **La imagen, bien.** **El frente cumple el ADR-009:** a 2× en el campo, `render_cpu` baja 4,6 ms (20,5 → 15,8) y los cuadros/s suben de 45 a 48. Ninguna escena pierde cuadros/s. **Los recortes ganan ~2 ms** en el campo. Con todo encendido, 2× va a ~50 cuadros/s; el *renderer* espera al frente ~3,4 ms por cuadro, y eso es casi todo lo que falta para 60. Guía del 8 de diciembre para la única sesión del undécimo bloque de S7-07 ([E186](../EXPERIMENTOS.md), [ADR-009](../decisions/ADR-009-frente-de-pica.md)).
 
 En la [sesión 10](s7-07-consola-10.md) ([E185](../EXPERIMENTOS.md)), 2× en el campo quedó en 42–44 cuadros/s. Para 60 faltan ~5 ms de CPU. El undécimo bloque trae dos cosas:
 

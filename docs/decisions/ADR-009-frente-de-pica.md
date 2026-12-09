@@ -8,6 +8,8 @@
 - **La prueba de la imagen** usa el modo de prueba del autor (`MH4N_PICA_AHEAD_SYNC=1`), sin el hilo del *renderer*. Con ese hilo, las capturas no se repiten entre corridas ni con el frente apagado.
 - **La cuenta queda en ~18 ms** (~55 cuadros/s). En la PC, repetir los dibujos cuesta lo que se ahorra al no leer las listas, así que sólo queda la ruta de la CPU.
 
+**Nota del 8 de diciembre ([sesión 11](../testing/s7-07-consola-11.md), [E187](../EXPERIMENTOS.md)).** **Se cumplen las condiciones:** a 2× en el campo, `render_cpu` baja 4,6 ms, ninguna escena pierde cuadros/s y el director vio la imagen bien. El bloque siguiente deja el frente encendido por defecto en Horizon (punto 6). Con los recortes, 2× va a ~50 cuadros/s. Lo que más falta para 60 es la espera del *renderer* al frente, ~3,4 ms por cuadro, con más de medio núcleo libre entre el 0 y el 1. El punto 7 pedía la misma prioridad que el *renderer*, y en Horizon eso puede ser justamente el problema: hay que medirlo.
+
 **Contexto.**
 - La meta de S7-07 es 2× a 60 cuadros/s en portátil, con la CPU a 1020 MHz. Con el segundo hilo de grabación ([ADR-008](ADR-008-segundo-hilo-de-grabacion.md)) encendido, 2× en el campo va a 42–44 cuadros/s. El hilo del *renderer* gasta **~21,5 ms por cuadro** y 60 pide 16,7: **faltan ~5 ms**.
 - Las dos piezas más grandes de ese hilo en el campo, según E185:
