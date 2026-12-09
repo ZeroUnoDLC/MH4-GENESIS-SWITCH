@@ -1,0 +1,781 @@
+S7-07 / 0144 (new in this folder; applies after 0143): the front's outcome in chunks, MH4N_PICA_CHUNK.
+What. gpu/native/pica_front.{h,cpp}: PicaFront::Run published an outcome only after the WHOLE command (a full command list) and the renderer took one outcome a command, so it could not replay draw 1 while the front decoded draw 300 (E187: the renderer waited 3.4 ms a game frame, about once a frame, for a front that was busy decoding, not starved). Now the outcome is cut before the draw that would pass N (Draw()): each chunk is an Outcome with the command's `seq`, its `chunk` index, `last`, its `draws` and `has_registers`; the registers record is in the LAST chunk only; a transfer's or a register write's outcome is one chunk (the last); no empty chunk follows a command that ends exactly at N. Buffers are sized for a chunk (about 8 KB a draw, 64 KB to 1 MB) and the spare pool is capped (24 buffers and 4 MB for chunks; 8 as before for whole outcomes); the peak of the bytes of the outcomes published and not yet recycled is counted (TakePeakBytes) and the `front:` line says `chunks/f=` and `outcome_peak_kb=`. native_gpu.cpp: ReplayAhead takes, replays and recycles chunks until it has replayed the one with `last` (TakeTouchDecision follows `last` too); the draws go through Draw() as before, so no flush, join or recording boundary is made at a chunk's end (the held-draw join and the recording thread's batching do not see it). pica_chunk.h: MH4N_PICA_CHUNK=<draws> (0: the whole command; unset: 32), alt:<frames>[:<draws>] (the whole command for the first <frames> game frames, then <draws> (32) for <frames>, ...; the renderer sets it at a recording's start and logs `pica chunk: <N>|whole at game frame G`; the front reads it when it STARTS a command, so a command keeps the size it began with and the switch is safe live: the renderer only follows `last`), malformed: the whole command and a warning. MH4N_PICA_AHEAD_SYNC=1 works with chunks (the renderer takes them as the front publishes them). Default 32, from the PC sweep of 16/32/64/128 (heavy G2 windows at 2x, RT on, front on, whole vs N in the same run): the renderer's wait for the front per game frame fell from 0.68-0.93 ms (whole) to 0.14 (N=16), 0.18 (32), 0.24 (64) and 0.31 ms (128), with `Take` calls a frame 42.5, 22.9, 12.8 and 8: 32 keeps 75 % of the gain (16: 82 %) at about half the Takes of 16, and 16 has the largest peak of outcome bytes (9.0 MB against 6.9); the replay's cost a draw stays 0.5 us. Tests: gpu_pica_front_test.cpp (6 cases: the chunks of a list for N=1, 3, 7, 8 and 100 give the whole outcome's draws, state, CPU triangles, interrupts and registers; `last`, seq, index, draws and the registers' place; whole commands; a renderer that takes chunk k while the front decodes k+1; the size flips only at a command boundary; buffers, spare pool and peak), pica_chunk_test.cpp (4 cases), front_probe_test.cpp (a case). Red first: 6 + 4 + 1 test cases failed against the stubs.
+Why. The wait is structural (decode_ms is wall, cpu_ms the thread's CPU, and they are equal: the front decodes, it is not starved), and replaying earlier needs the outcome earlier.
+How to turn off. MH4N_PICA_CHUNK=0 (the whole command, as before).
+Verified (PC): the tests; the sweep above; the 3x gate (G2 village, menu closed, --render-thread off, the display waiting, 52 shots against S7-06p's p1) is 52/52 in the PC defaults with the recording thread on, front on (MH4N_PICA_AHEAD_SYNC=1) with MH4N_PICA_CHUNK=0, 32 and alt:7 (switching inside the captured frames), with the console's ring path forced, with the small cuts off, with the recording thread off, and with MH4N_PICA_PLACE=both and MH4N_SAMPLER=1000 (no-ops on the PC); the live toggles (scale, AA, FSR, with and without the specialised upright pass) 6/6 52/52; G1 deterministic svc 083bb72d, ipc 221f8e01, state 3263684a; ThreadSanitizer (front with chunks and alt, recording thread, renderer, a live scale change): no race of ours; the front checker over G2: no state difference in 465,201 draws between chunk 0, chunk 32 and front off, and CPU-triangle differences (100-136 between chunk 0 and 32) inside the run-to-run noise of two runs of the SAME configuration (263-267: the CPU path's reason depends on pipeline-build timing even with MH4N_PIPELINE_WAIT=1)
+NOT verified: the console (the PC renderer waited 0.7 ms a frame, not 3.4).
+Section 7: pica_chunk.h and the tests are ours; src/gpu/native/pica_front.{h,cpp} (from 381d0f07, 4u-native), native_gpu.cpp and display_mem.cpp's line are 4u-native's (khorne-hub): this patch changes them (GPL-3.0-or-later with the additional terms of section 7, as the rest of those files). The tree built from this folder is a MODIFIED version of khorne-hub's material, under GPL-3.0-or-later with the additional terms of section 7 (ADDITIONAL-TERMS in this folder): it is not the official version and it is not made or endorsed by khorne-hub. Checklist: README.md.
+
+diff --git a/native/include/mh4n/front_probe.h b/native/include/mh4n/front_probe.h
+index 3214682..d036196 100644
+--- a/native/include/mh4n/front_probe.h
++++ b/native/include/mh4n/front_probe.h
+@@ -28,6 +28,8 @@ struct Window {
+     u64 write_waits = 0, write_wait_ns = 0;  // the decoding thread's waits for a GX write (pica_write_waits)
+     u64 take_waits = 0, take_wait_ns = 0;    // the renderer's waits for an outcome the front had not finished
+     u64 replay_ns = 0;       // the renderer's replay of outcomes, without the draws themselves: the state copied into the mirror
++    u64 chunks = 0;          // (S7-07, 0144) the outcomes published: the chunks of the commands (pica_front.h: Outcome)
++    u64 peak_bytes = 0;      // ... the peak of the bytes of those published and not yet replayed
+ };
+ 
+ inline std::string FormatLine(const Window& w, u32 vblanks, u64 game_frames) {
+@@ -37,11 +39,11 @@ inline std::string FormatLine(const Window& w, u32 vblanks, u64 game_frames) {
+     const double replay_us_draw = w.draws != 0 ? static_cast<double>(w.replay_ns) / 1e3 / static_cast<double>(w.draws) : 0.0;
+     return fmt::format(
+         "front: vblanks={} game_frames={} cpu_ms/f={:.3f} decode_ms/f={:.3f} cpu_path_ms/f={:.3f} commands/f={:.1f} draws/f={:.1f} cpu_path_draws/f={:.1f} "
+-        "pica_write_waits/f={:.2f} pica_write_wait_ms/f={:.3f} take_waits/f={:.2f} take_wait_ms/f={:.3f} replay_ms/f={:.3f} replay_us/draw={:.2f} "
++        "pica_write_waits/f={:.2f} pica_write_wait_ms/f={:.3f} take_waits/f={:.2f} take_wait_ms/f={:.3f} replay_ms/f={:.3f} replay_us/draw={:.2f} chunks/f={:.1f} outcome_peak_kb={} "
+         "(the CPU path's time is in this line: the renderer's draws[... cpu_path_ms] reads 0 while it runs on the front's thread; cpu_path_ms/f here covers the run, the triangle assembly and the register and noting work of EVERY draw, "
+         "where the renderer's cpu_path_ms covered only runner.Run: the two are not the same measure)",
+         vblanks, game_frames, ms(w.cpu_ns), ms(w.decode_ns), ms(w.cpu_path_ns), per(w.commands), per(w.draws), per(w.cpu_path_draws), per(w.write_waits),
+-        ms(w.write_wait_ns), per(w.take_waits), ms(w.take_wait_ns), ms(w.replay_ns), replay_us_draw);
++        ms(w.write_wait_ns), per(w.take_waits), ms(w.take_wait_ns), ms(w.replay_ns), replay_us_draw, per(w.chunks), w.peak_bytes / 1024);
+ }
+ 
+ // The registry the renderer fills (a source that reads and resets the counts) and display_mem.cpp asks at the end of a window
+diff --git a/native/include/mh4n/pica_chunk.h b/native/include/mh4n/pica_chunk.h
+new file mode 100644
+index 0000000..c13bc56
+--- /dev/null
++++ b/native/include/mh4n/pica_chunk.h
+@@ -0,0 +1,89 @@
++// (MH4 Genesis S7-07, 0144) MH4N_PICA_CHUNK: how many draws of a command the PICA front (gpu/native/pica_front.h, ADR-009) puts in one outcome before it publishes it. The pure parts:
++// the switch's parse, the alternation and the log line (tests/pica_chunk_test.cpp).
++//
++// Why: the front published an outcome only at the end of a command, a whole command list, and the renderer took one outcome per command, so it could not replay draw 1 while the front
++// decoded draw 300. E187's field 2x had the renderer waiting 3.4 ms a frame (about one wait a frame) for a front that was busy, not starved. In chunks the renderer replays the first N
++// draws while the front goes on with the next ones. The draws, their order, the state each sees and the interrupts' order are the same as with one outcome: only where the outcome is cut.
++//
++// MH4N_PICA_CHUNK=<draws>: a decimal number of draws (0: the whole command, as before); unset or empty: kDefaultDraws; alt:<frames>[:<draws>]: the whole command for the first <frames> game
++// frames, then <draws> (the default when left out) for <frames>, the whole command, ... so that one run holds many A/B pairs of one scene. The front reads the size when it starts a command and the
++// renderer only follows each chunk's `last` flag, so the size can change at any moment: the command that is being decoded keeps the size it began with. Anything else: the whole command, and `malformed`.
++#pragma once
++
++#include <cstdlib>
++#include <cstring>
++#include <string>
++
++#include <fmt/format.h>
++
++#include "mh4n/types.h"
++
++namespace mh4n::pica_chunk {
++
++inline constexpr u32 kDefaultDraws = 32;
++inline constexpr u32 kMaxDraws = 100000;
++
++struct Mode {
++    u32 draws = kDefaultDraws;  // the chunk's draws (0: whole); of an alternating mode, the size of its chunked phase
++    bool alternating = false, malformed = false;
++    u32 period = 0;
++};
++
++namespace detail {
++// A decimal number made of digits only, 0 to kMaxDraws (for the frames of alt: 1 and up)
++inline bool Number(const char* begin, const char* end, u32& out) {
++    if (begin == end || end - begin > 9) return false;
++    u64 v = 0;
++    for (const char* p = begin; p != end; ++p) {
++        if (*p < '0' || *p > '9') return false;
++        v = v * 10 + static_cast<u64>(*p - '0');
++    }
++    if (v > 0xFFFFFFFFull) return false;
++    out = static_cast<u32>(v);
++    return true;
++}
++}  // namespace detail
++
++inline Mode Parse(const char* text, u32 fallback = kDefaultDraws) {
++    Mode m;
++    m.draws = fallback;
++    if (text == nullptr || *text == '\0') return m;
++    const auto bad = [&m] {
++        m = Mode{};
++        m.draws = 0;
++        m.malformed = true;
++        return m;
++    };
++    const char* const end = text + std::strlen(text);
++    if (std::strncmp(text, "alt:", 4) == 0) {
++        const char* period_begin = text + 4;
++        const char* colon = static_cast<const char*>(std::memchr(period_begin, ':', static_cast<size_t>(end - period_begin)));
++        const char* period_end = colon != nullptr ? colon : end;
++        u32 period = 0;
++        if (!detail::Number(period_begin, period_end, period) || period == 0) return bad();
++        if (colon != nullptr) {
++            u32 draws = 0;
++            if (!detail::Number(colon + 1, end, draws) || draws > kMaxDraws) return bad();
++            m.draws = draws;
++        }
++        m.alternating = true;
++        m.period = period;
++        return m;
++    }
++    u32 draws = 0;
++    if (!detail::Number(text, end, draws) || draws > kMaxDraws) return bad();
++    m.draws = draws;
++    return m;
++}
++
++// The size to use at this game frame: the plain one, or 0 in the first phase of an alternating one (and every other) and `draws` in the others
++inline u32 DrawsAt(const Mode& m, u32 game_frame) {
++    if (m.alternating) return (game_frame / m.period) % 2 == 1 ? m.draws : 0;
++    return m.draws;
++}
++
++inline std::string Line(u32 draws, u32 game_frame) {
++    return draws == 0 ? fmt::format("pica chunk: whole at game frame {}", game_frame) : fmt::format("pica chunk: {} at game frame {}", draws, game_frame);
++}
++
++}  // namespace mh4n::pica_chunk
+diff --git a/native/src/gpu/native/native_gpu.cpp b/native/src/gpu/native/native_gpu.cpp
+index 1d0659d..7dfad0c 100644
+--- a/native/src/gpu/native/native_gpu.cpp
++++ b/native/src/gpu/native/native_gpu.cpp
+@@ -23,6 +23,7 @@
+ #include "gpu/native/pica_front.h"
+ #include "gpu/native/pica_front_check.h"
+ #include "mh4n/pica_front_mode.h"
++#include "mh4n/pica_chunk.h"
+ #include "gpu/native/ready_keys.h"
+ #include "gpu/native/dirty_rows.h"
+ #include "gpu/native/target_index.h"
+@@ -2035,13 +2036,17 @@ public:
+         } else if (!front_on_.load(std::memory_order_acquire)) {
+             return;
+         }
+-        std::unique_ptr<PicaFront::Outcome> o = front_->Take();
+-        PicaFront::Replay(*o, mirror_, replay_list_serial_, std::function<void(const pica::DrawCall&, const PicaFront::CpuResult&)>{}, std::function<void(Interrupt, u64)>{},
+-                          [this](const TouchDecision& d) {
+-                              carried_.valid = true;
+-                              carried_.d = d;
+-                          });
+-        front_->Recycle(std::move(o));
++        for (;;) {  // (S7-07, 0144: a transfer's outcome is one chunk, the last; the loop follows `last` all the same)
++            std::unique_ptr<PicaFront::Outcome> o = front_->Take();
++            PicaFront::Replay(*o, mirror_, replay_list_serial_, std::function<void(const pica::DrawCall&, const PicaFront::CpuResult&)>{}, std::function<void(Interrupt, u64)>{},
++                              [this](const TouchDecision& d) {
++                                  carried_.valid = true;
++                                  carried_.d = d;
++                              });
++            const bool last = o->last;
++            front_->Recycle(std::move(o));
++            if (last) break;
++        }
+         if (carried_.valid && !renderer_ready_) {  // (NoteScreenTransfer is not run before the renderer is ready: the turn is the front's all the same)
+             touch_phase_ = carried_.d.turn == bottom1x::Turn::LeftOut;
+             touch_source_ = carried_.d.source;
+@@ -3097,6 +3102,7 @@ private:
+         composer_->BeginRecording(*rec_);
+         UpdateRecordMode();  // (S7-07, 0126) the draws of this recording go to the recording thread, or not
+         UpdateSmallCuts();  // (S7-07, 0139) MH4N_SMALL_CUTS: the small cuts all on or all off, switched at a recording's start
++        UpdateChunkMode();  // (S7-07, 0144) MH4N_PICA_CHUNK=alt:<frames>: the front's chunk size, read by it at its next command
+         uniform_ring_->BeginRecording();
+         ++recording_serial_;
+         if (trace_.active) {
+@@ -10382,6 +10388,16 @@ private:
+         std::call_once(told, [&] { MH4N_LOG(Info, kLog, "{}", d.line); });
+         return d;
+     }
++    // (S7-07, 0144) MH4N_PICA_CHUNK (pica_chunk.h): the draws after which the front publishes an outcome. Read once; an alternating mode is applied by the renderer at a recording's start
++    // (UpdateChunkMode), the front reads the size when it starts its next command.
++    const pica_chunk::Mode chunk_mode_ = pica_chunk::Parse(std::getenv("MH4N_PICA_CHUNK"));
++    void UpdateChunkMode() {
++        if (!chunk_mode_.alternating || !front_on_.load(std::memory_order_acquire)) return;
++        const u32 frame = pacing::g_game_frame.load(std::memory_order_relaxed), draws = pica_chunk::DrawsAt(chunk_mode_, frame);
++        if (draws == front_->chunk_draws()) return;
++        front_->SetChunkDraws(draws);
++        MH4N_LOG(Info, kLog, "{}", pica_chunk::Line(draws, frame));
++    }
+     // The queue's caller's thread: the decoding thread made once, if MH4N_PICA_AHEAD (or MH4N_RENDER2) is not 0. Its first
+     // command is the queue's first one, so it decodes every command the renderer gets.
+     bool EnsureFront() {
+@@ -10408,6 +10424,12 @@ private:
+                 env.bottom_1x = bottom_1x_front_.load(std::memory_order_relaxed);
+                 return env;
+             });
++            if (chunk_mode_.malformed) MH4N_LOG(Warning, kLog, "pica chunk: MH4N_PICA_CHUNK={} is none of <draws> and alt:<frames>[:<draws>]: the whole command", std::getenv("MH4N_PICA_CHUNK"));
++            {
++                const u32 frame = pacing::g_game_frame.load(std::memory_order_relaxed), draws = pica_chunk::DrawsAt(chunk_mode_, frame);
++                front_->SetChunkDraws(draws);
++                MH4N_LOG(Info, kLog, "{}", pica_chunk::Line(draws, frame));  // (S7-07, 0144)
++            }
+             mirror_ = processor_.state();  // (the processor's state so far: what the decoding thread's starts from)
+             front_on_.store(true, std::memory_order_release);
+             MH4N_LOG(Info, kLog, "the command lists are decoded ahead, on a thread of their own");
+@@ -10427,31 +10449,35 @@ private:
+     // The renderer thread: the next decoded command's draws and interrupts, in order
+     void ReplayAhead() {
+         const bool timing = cpu_breakdown::Enabled();  // (S7-07, 0136: the replay's own cost, the draws themselves left out)
+-        const u64 replay_begin = timing ? cpu_breakdown::SteadyNs() : 0;
+-        std::unique_ptr<PicaFront::Outcome> o = front_->Take();
+-        const u64 take_end = timing ? cpu_breakdown::SteadyNs() : 0;
+-        u64 in_draws = 0;
+-        const bool ok = PicaFront::Replay(
+-            *o, mirror_, replay_list_serial_,
+-            [this, timing, &in_draws](const pica::DrawCall& call, const PicaFront::CpuResult& cpu) {
+-                ahead_cpu_ = cpu.present ? &cpu : nullptr;
+-                const u64 draw_begin = timing ? cpu_breakdown::SteadyNs() : 0;
+-                Draw(call);
+-                ++replay_draws_;  // (always: the counter pica_front_draws proves the front ran)
+-                replay_cpu_draws_ += cpu.ran ? 1 : 0;
+-                ++front_draws_total_;
+-                if (timing) in_draws += cpu_breakdown::SteadyNs() - draw_begin;
+-                ahead_cpu_ = nullptr;
+-            },
+-            [this](Interrupt id, u64 delay) { host_.SignalInterrupt(id, delay); });
+-        if (!ok) {
+-            MH4N_LOG(Error, kLog, "a command decoded ahead could not be replayed (outcome {})", o->seq);
+-        }
+-        front_->Recycle(std::move(o));
+-        if (timing) {
+-            const u64 end = cpu_breakdown::SteadyNs();
+-            replay_ns_ += (end - take_end) - in_draws;  // (the waits for the front are the front's line: take_wait_ms)
+-            (void)replay_begin;
++        // (S7-07, 0144) A command's outcome comes in chunks (PicaFront::Outcome): taken, replayed and given back one after the other until the one with `last`. Nothing of the draws' own
++        // logic sees a chunk's end: no flush, join or recording boundary is made here, the draws go through Draw() as they did out of one outcome.
++        for (;;) {
++            std::unique_ptr<PicaFront::Outcome> o = front_->Take();
++            const u64 take_end = timing ? cpu_breakdown::SteadyNs() : 0;
++            u64 in_draws = 0;
++            const bool ok = PicaFront::Replay(
++                *o, mirror_, replay_list_serial_,
++                [this, timing, &in_draws](const pica::DrawCall& call, const PicaFront::CpuResult& cpu) {
++                    ahead_cpu_ = cpu.present ? &cpu : nullptr;
++                    const u64 draw_begin = timing ? cpu_breakdown::SteadyNs() : 0;
++                    Draw(call);
++                    ++replay_draws_;  // (always: the counter pica_front_draws proves the front ran)
++                    replay_cpu_draws_ += cpu.ran ? 1 : 0;
++                    ++front_draws_total_;
++                    if (timing) in_draws += cpu_breakdown::SteadyNs() - draw_begin;
++                    ahead_cpu_ = nullptr;
++                },
++                [this](Interrupt id, u64 delay) { host_.SignalInterrupt(id, delay); });
++            if (!ok) {
++                MH4N_LOG(Error, kLog, "a command decoded ahead could not be replayed (outcome {}, chunk {})", o->seq, o->chunk);
++            }
++            const bool last = o->last;
++            front_->Recycle(std::move(o));
++            if (timing) {
++                const u64 end = cpu_breakdown::SteadyNs();
++                replay_ns_ += (end - take_end) - in_draws;  // (the waits for the front are the front's line: take_wait_ms)
++            }
++            if (last) break;
+         }
+     }
+     u64 front_draws_total_ = 0; mutable u64 front_draws_told_ = 0;  // (draws replayed since the start, and as told by the last counters line)
+@@ -10467,6 +10493,8 @@ private:
+         w.commands = t.commands;
+         w.take_waits = t.take_waits;
+         w.take_wait_ns = t.take_wait_ns;
++        w.chunks = t.chunks;  // (S7-07, 0144)
++        w.peak_bytes = front_->TakePeakBytes();
+         w.draws = std::exchange(replay_draws_, 0);
+         w.cpu_path_draws = std::exchange(replay_cpu_draws_, 0);
+         w.replay_ns = std::exchange(replay_ns_, 0);
+diff --git a/native/src/gpu/native/pica_front.cpp b/native/src/gpu/native/pica_front.cpp
+index 515058a..ad36c2d 100644
+--- a/native/src/gpu/native/pica_front.cpp
++++ b/native/src/gpu/native/pica_front.cpp
+@@ -300,14 +300,68 @@ std::unique_ptr<PicaFront::Outcome> PicaFront::Take() {
+     return o;
+ }
+ 
++namespace {
++// (S7-07, 0144) The spare buffers: at most this many and at most this many bytes (a whole command's buffer is reserved at 1 MB: 8 of them as before; a chunk's is smaller and
++// there are more of them, but never more than 4 MB of spares)
++constexpr size_t kSpareBuffers = 24;
++constexpr u64 kSpareBytesCap = 4u << 20;
++// A buffer's first size: a whole command's 1 MB as before, or for a chunk of `n` draws about 8 KB a draw, 64 KB to 1 MB (the vector grows past it when the draws are bigger)
++size_t ReserveFor(u32 n) {
++    if (n == 0) return size_t{1} << 20;
++    return std::clamp<size_t>(size_t{n} * 8192, size_t{64} << 10, size_t{1} << 20);
++}
++}  // namespace
++
+ void PicaFront::Recycle(std::unique_ptr<Outcome> outcome) {
+     std::lock_guard lock(mutex_);
+-    if (spare_.size() < 8) {
++    live_bytes_ = live_bytes_ >= outcome->accounted ? live_bytes_ - outcome->accounted : 0;
++    const u64 capacity = outcome->bytes.capacity();
++    const bool chunking = chunk_draws_.load(std::memory_order_relaxed) != 0;
++    if (chunking ? (spare_.size() < kSpareBuffers && spare_bytes_ + capacity <= kSpareBytesCap) : spare_.size() < 8) {
+         outcome->bytes.clear();
++        spare_bytes_ += capacity;
+         spare_.push_back(std::move(outcome));
+     }
+ }
+ 
++std::unique_ptr<PicaFront::Outcome> PicaFront::AcquireLocked(u32 chunk_n) {
++    std::unique_ptr<Outcome> o;
++    if (!spare_.empty()) {
++        o = std::move(spare_.back());
++        spare_.pop_back();
++        const u64 capacity = o->bytes.capacity();
++        spare_bytes_ = spare_bytes_ >= capacity ? spare_bytes_ - capacity : 0;
++    } else {
++        o = std::make_unique<Outcome>();
++        o->bytes.reserve(ReserveFor(chunk_n));
++    }
++    o->seq = decoded_;
++    o->chunk = 0;
++    o->last = true;
++    o->draws = 0;
++    o->has_registers = false;
++    o->accounted = 0;
++    return o;
++}
++
++void PicaFront::PublishLocked(bool last) {
++    out_->last = last;
++    out_->accounted = out_->bytes.capacity();
++    live_bytes_ += out_->accounted;
++    if (live_bytes_ > peak_bytes_.load(std::memory_order_relaxed)) peak_bytes_.store(live_bytes_, std::memory_order_relaxed);
++    if (timing_) chunks_.fetch_add(1, std::memory_order_relaxed);
++    const u32 next_chunk = out_->chunk + 1;
++    if (last) {
++        ++decoded_;
++        outcomes_.push_back(std::move(out_));
++        busy_ = false;
++    } else {
++        outcomes_.push_back(std::move(out_));
++        out_ = AcquireLocked(chunk_n_);  // (the same command: its seq, the next chunk)
++        out_->chunk = next_chunk;
++    }
++}
++
+ pica::CommandProcessor& PicaFront::IdleProcessor() {
+     std::unique_lock lock(mutex_);
+     done_cv_.wait(lock, [this] { return requests_.empty() && !busy_; });
+@@ -402,15 +456,9 @@ void PicaFront::Run() {
+                 continue;
+             }
+             busy_ = true;
+-            if (!spare_.empty()) {
+-                out_ = std::move(spare_.back());
+-                spare_.pop_back();
+-            } else {
+-                out_ = std::make_unique<Outcome>();
+-                out_->bytes.reserve(1 << 20);
+-            }
++            chunk_n_ = req.kind == Kind::Transfer ? 0 : chunk_draws_.load(std::memory_order_relaxed);  // (S7-07, 0144: read here, once for the command)
++            out_ = AcquireLocked(chunk_n_);
+         }
+-        out_->seq = decoded_;
+         if (cpu_ && setup_) setup_(runner_, false);  // (S7-07, 0135)
+         const u64 decode_begin = timing_ ? cpu_breakdown::SteadyNs() : 0;
+         if (req.kind == Kind::List) {
+@@ -434,15 +482,14 @@ void PicaFront::Run() {
+         if (req.kind != Kind::Transfer) Put(Record::Registers, processor_.state().regs.data(), sizeof(processor_.state().regs));
+         {
+             std::lock_guard lock(mutex_);
+-            ++decoded_;
+-            outcomes_.push_back(std::move(out_));
+-            busy_ = false;
++            PublishLocked(true);
+         }
+         done_cv_.notify_all();
+     }
+ }
+ 
+ void PicaFront::Put(Record kind, const void* data, size_t bytes) {
++    if (kind == Record::Registers) out_->has_registers = true;
+     PutValue(RecordHead{static_cast<u32>(kind), static_cast<u32>(bytes)});
+     PutBytes(data, bytes);
+ }
+@@ -488,6 +535,16 @@ void PicaFront::PutSetup(const pica::ShaderSetup& s, u64 (&sent)[3], bool clear_
+ 
+ void PicaFront::Draw(const pica::DrawCall& call) {
+     const pica::PicaState& s = *call.state;
++    // (S7-07, 0144) The outcome is cut before the draw that would be past the chunk's size: what the renderer can replay is published while the rest of the command is decoded, and a command
++    // that ends exactly at the size has no empty chunk after it. No state of the decoding is touched: only the buffer the records go into.
++    if (chunk_n_ != 0 && out_->draws >= chunk_n_) {
++        {
++            std::lock_guard lock(mutex_);
++            PublishLocked(false);
++        }
++        done_cv_.notify_all();
++    }
++    ++out_->draws;
+     // (the record's size is written once it is complete)
+     const size_t head_at = out_->bytes.size();
+     PutValue(RecordHead{static_cast<u32>(Record::Draw), 0});
+diff --git a/native/src/gpu/native/pica_front.h b/native/src/gpu/native/pica_front.h
+index ea835e9..d78937c 100644
+--- a/native/src/gpu/native/pica_front.h
++++ b/native/src/gpu/native/pica_front.h
+@@ -48,10 +48,27 @@ inline const char* AheadNotRunningNote(bool asked, bool front_running) {
+ class PicaFront final : private pica::Backend {
+ public:
+     // One command's outcome (records: its draws and interrupts, in order, then the registers after it).
++    // (S7-07, 0144) A command's outcome comes in chunks (MH4N_PICA_CHUNK, pica_chunk.h): the front publishes what it has every `chunk_draws` draws, so that the renderer replays
++    // the first draws of a list while the front decodes the next ones. Every chunk of a command carries its `seq`, its index and `last`; the registers record is in the last chunk only; a
++    // transfer's or a register write's outcome is one chunk (the last). The renderer takes and replays chunks until it has replayed the one with `last` (ReplayAhead).
+     struct Outcome {
+         u64 seq = 0;
++        u32 chunk = 0;               // 0 for the first chunk of a command
++        bool last = true;            // the command's last chunk (the only one when the command was not cut)
++        u32 draws = 0;               // the draws in this chunk
++        bool has_registers = false;  // the registers record is in this chunk (the last one of a list's or a register's command)
++        u64 accounted = 0;           // the buffer's size when it was published (the peak's books)
+         std::vector<u8> bytes;
+     };
++    // The draws after which a command's outcome is cut (0: not cut, as before). Any thread, at any time: the front reads it when it starts a command, so a command keeps the size it began with.
++    void SetChunkDraws(u32 draws) { chunk_draws_.store(draws, std::memory_order_relaxed); }
++    u32 chunk_draws() const { return chunk_draws_.load(std::memory_order_relaxed); }
++    // The spare buffers' bytes (capped), and the peak of the bytes of the outcomes published and not yet recycled since the last call (the breakdown's line reads it once a window)
++    u64 SpareBytes() {
++        std::lock_guard lock(mutex_);
++        return spare_bytes_;
++    }
++    u64 TakePeakBytes() { return peak_bytes_.exchange(0, std::memory_order_relaxed); }
+ 
+     // (S7-07, 0135) How the renderer sets its own CPU path's runner up (the code library's compiled programs, the probes' and the output cuts' switches), given
+     // to the front's runner too: called once on the constructing thread before the thread starts (`first`), then on the decoding thread before each command it
+@@ -94,6 +111,7 @@ public:
+     // (a command's decode, the CPU path inside it) and the renderer's waits in Take
+     struct Timing {
+         u64 decode_ns = 0, cpu_path_ns = 0, commands = 0, take_waits = 0, take_wait_ns = 0;
++        u64 chunks = 0;  // (S7-07, 0144) the outcomes published (chunks), a command's or a part of it
+     };
+     Timing TakeTiming() {
+         Timing t;
+@@ -102,6 +120,7 @@ public:
+         t.commands = commands_.exchange(0, std::memory_order_relaxed);
+         t.take_waits = take_waits_.exchange(0, std::memory_order_relaxed);
+         t.take_wait_ns = take_wait_ns_.exchange(0, std::memory_order_relaxed);
++        t.chunks = chunks_.exchange(0, std::memory_order_relaxed);
+         return t;
+     }
+ 
+@@ -189,6 +208,10 @@ private:
+     // every pending write): waits for the pending writes to it that have not run yet.
+     void WaitWrites(u32 paddr, u32 size, bool known);
+     void Run();
++    // (S7-07, 0144) The decoding thread: the buffer for the next outcome (a spare, or a new one sized for a chunk or for a whole command), and the outcome being written published
++    // (`last`: the command's end; otherwise cut here, and the next chunk begun). Both under mutex_.
++    std::unique_ptr<Outcome> AcquireLocked(u32 chunk_n);
++    void PublishLocked(bool last);
+     void Put(Record kind, const void* data, size_t bytes);
+     template <typename T>
+     void PutValue(const T& v) {
+@@ -230,7 +253,11 @@ private:
+     cpuvertex::TriangleBatch batch_;
+     cpuvertex::Counters seen_{};
+     bool timing_ = false;  // (S7-07, 0136) MH4N_CPU_BREAKDOWN: the clocks are read
+-    std::atomic<u64> decode_ns_{0}, cpu_path_ns_{0}, commands_{0}, take_waits_{0}, take_wait_ns_{0};
++    std::atomic<u64> decode_ns_{0}, cpu_path_ns_{0}, commands_{0}, take_waits_{0}, take_wait_ns_{0}, chunks_{0};
++    std::atomic<u32> chunk_draws_{0};     // (S7-07, 0144) SetChunkDraws
++    u32 chunk_n_ = 0;                     // ... the size the command being decoded began with
++    u64 spare_bytes_ = 0, live_bytes_ = 0;  // the spare pool's, and the published-not-recycled outcomes' (under mutex_)
++    std::atomic<u64> peak_bytes_{0};
+     RunnerSetup setup_;  // (S7-07, 0135)
+     CpuNote note_;       // (S7-07, 0142)
+     TouchEnvFn touch_env_;  // (S7-07, 0143)
+diff --git a/native/tests/front_probe_test.cpp b/native/tests/front_probe_test.cpp
+index b4af9a2..ee3400e 100644
+--- a/native/tests/front_probe_test.cpp
++++ b/native/tests/front_probe_test.cpp
+@@ -64,3 +64,16 @@ TEST_CASE("front_probe: the registry gives the window of its source once, and no
+     p.ClearSource();
+     CHECK_FALSE(p.Take().has_value());
+ }
++
++TEST_CASE("front_probe: the line tells the chunks a frame and the peak of the outcomes' bytes (S7-07, 0144)") {
++    fp::Window w;
++    w.commands = 40;
++    w.chunks = 120;                    // over 10 game frames: 12 a frame
++    w.peak_bytes = 3u * 1024 * 1024 + 512 * 1024;  // 3.5 MB
++    const std::string line = fp::FormatLine(w, 60, 10);
++    CHECK(Has(line, "chunks/f=12.0"));
++    CHECK(Has(line, "outcome_peak_kb=3584"));
++    const std::string none = fp::FormatLine(fp::Window{}, 60, 0);
++    CHECK(Has(none, "chunks/f=0.0"));
++    CHECK(Has(none, "outcome_peak_kb=0"));
++}
+diff --git a/native/tests/gpu_pica_front_test.cpp b/native/tests/gpu_pica_front_test.cpp
+index 1699e9f..29f6913 100644
+--- a/native/tests/gpu_pica_front_test.cpp
++++ b/native/tests/gpu_pica_front_test.cpp
+@@ -802,3 +802,225 @@ TEST_CASE("PicaFront: a draw the front left out leaves the runner told and the a
+     }
+     CHECK(tops[0] == tops[1]);
+ }
++
++// ---- (S7-07, 0144) the outcome in chunks: PicaFront publishes a command's outcome every N draws ----------------------------------------------------------
++namespace {
++
++// A list of `draws` draws, each with a register of its own written before it, and the interrupt of a finalize register after the last.
++List ManyDrawList(u32 variant, u32 draws) {
++    List l;
++    l.Write(0x228, 3);
++    l.Write(kVs + 0x10, 4 | (1u << 31));
++    for (u32 i = 0; i < 4; ++i) l.Write(kVs + 0x11, 0x3F800000 + variant * 16 + i);
++    for (u32 d = 0; d < draws; ++d) {
++        l.Write(0x120, 0xAA000000 + variant * 256 + d);
++        l.Write(reg::kTriggerDraw, 0);
++    }
++    l.Write(0x010, 0x78);
++    return l;
++}
++
++struct ChunkMeta {
++    u32 chunk = 0;
++    bool last = false;
++    u32 draws = 0;
++    bool has_registers = false;
++    u64 seq = 0;
++};
++
++// One command's chunks, replayed in order until the last: what the renderer's ReplayAhead does
++void ReplayCommand(PicaFront& front, Replayed& r, std::vector<ChunkMeta>* metas = nullptr) {
++    for (;;) {
++        std::unique_ptr<PicaFront::Outcome> o = front.Take();
++        if (metas != nullptr) metas->push_back(ChunkMeta{o->chunk, o->last, o->draws, o->has_registers, o->seq});
++        const bool last = o->last;
++        r.ok = PicaFront::Replay(
++                   *o, *r.mirror, r.list_serial,
++                   [&](const DrawCall& call, const PicaFront::CpuResult& cpu) {
++                       Seen s;
++                       s.call = call;
++                       s.state = std::make_unique<PicaState>(*call.state);
++                       s.call.state = s.state.get();
++                       s.list_serial = r.list_serial;
++                       s.cpu = cpu;
++                       if (cpu.count != 0) s.triangles.assign(cpu.triangles, cpu.triangles + cpu.count);
++                       r.events.push_back(Event{true, r.draws.size(), {}, 0});
++                       r.draws.push_back(std::move(s));
++                   },
++                   [&](Interrupt id, u64 delay) { r.events.push_back(Event{false, 0, id, delay}); }) &&
++               r.ok;
++        front.Recycle(std::move(o));
++        if (last) break;
++    }
++}
++
++// Every difference between two replays of the same lists (draws, their state, the interrupts among them, the registers left)
++std::string DiffReplays(const Replayed& a, const Replayed& b) {
++    std::string out;
++    if (a.draws.size() != b.draws.size()) return "draw count " + std::to_string(a.draws.size()) + " vs " + std::to_string(b.draws.size());
++    for (size_t i = 0; i < a.draws.size(); ++i) {
++        const std::string d = Diff(*a.draws[i].state, *b.draws[i].state);
++        if (!d.empty()) out += "draw " + std::to_string(i) + ": " + d;
++        if (a.draws[i].call.sequence != b.draws[i].call.sequence || a.draws[i].list_serial != b.draws[i].list_serial) out += "draw " + std::to_string(i) + " numbers; ";
++        if (a.draws[i].cpu.ran != b.draws[i].cpu.ran || a.draws[i].triangles.size() != b.draws[i].triangles.size()) out += "draw " + std::to_string(i) + " cpu; ";
++        else if (!a.draws[i].triangles.empty() &&
++                 std::memcmp(a.draws[i].triangles.data(), b.draws[i].triangles.data(), a.draws[i].triangles.size() * sizeof(cpuvertex::HardwareVertex)) != 0)
++            out += "draw " + std::to_string(i) + " triangles; ";
++    }
++    if (a.events.size() != b.events.size()) return out + "event count";
++    for (size_t i = 0; i < a.events.size(); ++i) {
++        if (a.events[i].draw != b.events[i].draw || a.events[i].index != b.events[i].index || a.events[i].id != b.events[i].id || a.events[i].delay_ns != b.events[i].delay_ns) {
++            out += "event " + std::to_string(i) + "; ";
++        }
++    }
++    if (a.mirror->regs != b.mirror->regs) out += "registers left; ";
++    return out;
++}
++
++constexpr u32 kManyDraws = 7;
++
++Replayed ReplayManyWith(u32 chunk_draws, std::vector<ChunkMeta>* metas = nullptr, u32 lists = 2) {
++    CaptureHost host;
++    PicaFront front(host, false);
++    front.SetChunkDraws(chunk_draws);
++    Replayed r;
++    for (u32 v = 0; v < lists; ++v) {
++        const List list = ManyDrawList(v, kManyDraws);
++        const u32 addr = kFcram + 0x1000 + v * 0x2000;
++        const u32 size = Place(host, list, addr);
++        front.PushList(addr, size);
++        ReplayCommand(front, r, metas);
++    }
++    return r;
++}
++
++}  // namespace
++
++TEST_CASE("PicaFront chunks: the chunks of a list replayed in order are the whole outcome's draws, state, triangles, interrupts and registers") {
++    const Replayed whole = ReplayManyWith(0);
++    REQUIRE(whole.ok);
++    REQUIRE(whole.draws.size() == 2 * kManyDraws);
++    for (const u32 n : {1u, 3u, 7u, 8u, 100u}) {
++        INFO("chunk draws " << n);
++        std::vector<ChunkMeta> metas;
++        const Replayed got = ReplayManyWith(n, &metas);
++        CHECK(got.ok);
++        CHECK(DiffReplays(whole, got) == "");
++        u32 want_chunks = (kManyDraws + n - 1) / n;  // (a chunk is cut before a draw that would be past N: no empty chunk at the end of a command)
++        CHECK(metas.size() == 2 * want_chunks);
++    }
++}
++
++TEST_CASE("PicaFront chunks: each chunk carries its command's seq, its index, its draws, and `last` marks the end; the registers are in the last chunk only") {
++    std::vector<ChunkMeta> metas;
++    const Replayed got = ReplayManyWith(3, &metas);
++    REQUIRE(got.ok);
++    REQUIRE(metas.size() == 6);  // 2 commands x (3 + 3 + 1 draws)
++    const u32 draws[3] = {3, 3, 1};
++    for (u32 c = 0; c < 2; ++c) {
++        for (u32 k = 0; k < 3; ++k) {
++            const ChunkMeta& m = metas[c * 3 + k];
++            INFO("command " << c << " chunk " << k);
++            CHECK(m.chunk == k);
++            CHECK(m.last == (k == 2));
++            CHECK(m.draws == draws[k]);
++            CHECK(m.has_registers == (k == 2));
++            CHECK(m.seq == metas[c * 3].seq);
++        }
++    }
++    CHECK(metas[3].seq == metas[0].seq + 1);
++}
++
++TEST_CASE("PicaFront chunks: whole commands, registers and transfers stay one outcome and are the last") {
++    CaptureHost host;
++    PicaFront front(host, false);
++    front.SetChunkDraws(2);
++    Replayed r;
++    std::vector<ChunkMeta> metas;
++    front.PushRegister(0x120, 0x1234);
++    ReplayCommand(front, r, &metas);
++    front.PushTransfer(true, 0x1000);
++    ReplayCommand(front, r, &metas);
++    const List few = ManyDrawList(0, 2);  // (exactly N draws: one chunk, and it is the last)
++    front.PushList(kFcram + 0x1000, Place(host, few, kFcram + 0x1000));
++    ReplayCommand(front, r, &metas);
++    REQUIRE(metas.size() == 3);
++    for (const ChunkMeta& m : metas) {
++        CHECK(m.chunk == 0);
++        CHECK(m.last);
++    }
++    CHECK(metas[0].has_registers);
++    CHECK_FALSE(metas[1].has_registers);  // (a transfer's outcome has no registers record)
++    CHECK(metas[2].draws == 2);
++}
++
++TEST_CASE("PicaFront chunks: a renderer that takes chunk k while the front decodes chunk k+1 gets what the whole outcome gives") {
++    const Replayed whole = ReplayManyWith(0, nullptr, 6);
++    CaptureHost host;
++    PicaFront front(host, false);
++    front.SetChunkDraws(2);
++    Replayed r;
++    std::vector<ChunkMeta> metas;
++    std::thread renderer([&] {
++        for (u32 v = 0; v < 6; ++v) ReplayCommand(front, r, &metas);  // (waits in Take: every chunk is taken while the front is on to the next)
++    });
++    for (u32 v = 0; v < 6; ++v) {
++        const List list = ManyDrawList(v, kManyDraws);
++        const u32 addr = kFcram + 0x1000 + v * 0x2000;
++        front.PushList(addr, Place(host, list, addr));
++    }
++    renderer.join();
++    CHECK(r.ok);
++    CHECK(DiffReplays(whole, r) == "");
++    CHECK(metas.size() == 6 * 4);
++}
++
++TEST_CASE("PicaFront chunks: the size flips only at a command boundary: a command that began with N keeps it") {
++    CaptureHost host;
++    PicaFront front(host, false);
++    front.SetChunkDraws(2);
++    Replayed r;
++    std::vector<ChunkMeta> metas;
++    // the front is held at the start of the first list (it reads the list's memory after a write that has not run), the size is changed, and then it goes on
++    const u64 token = front.PushWrite({}, true);
++    const List a = ManyDrawList(0, 5), b = ManyDrawList(1, 5);
++    front.PushList(kFcram + 0x1000, Place(host, a, kFcram + 0x1000));
++    front.PushList(kFcram + 0x3000, Place(host, b, kFcram + 0x3000));
++    std::this_thread::sleep_for(std::chrono::milliseconds(100));
++    front.SetChunkDraws(0);
++    front.WriteDone(token);
++    ReplayCommand(front, r, &metas);  // a: begun with 2: 2 + 2 + 1
++    ReplayCommand(front, r, &metas);  // b: begun after the change: whole
++    REQUIRE(metas.size() == 4);
++    CHECK(metas[0].draws == 2);
++    CHECK(metas[1].draws == 2);
++    CHECK(metas[2].draws == 1);
++    CHECK(metas[2].last);
++    CHECK(metas[3].draws == 5);
++    CHECK(metas[3].last);
++    CHECK(metas[3].chunk == 0);
++}
++
++TEST_CASE("PicaFront chunks: the buffers are sized for a chunk, the spare pool is capped, and the peak of the outcomes' bytes is reported") {
++    CaptureHost host;
++    PicaFront front(host, false);
++    front.SetChunkDraws(4);
++    Replayed r;
++    std::vector<ChunkMeta> metas;
++    for (u32 v = 0; v < 40; ++v) {
++        const List list = ManyDrawList(v, 40);
++        front.PushList(kFcram + 0x1000, Place(host, list, kFcram + 0x1000));
++        ReplayCommand(front, r, &metas);
++    }
++    const u64 peak = front.TakePeakBytes();
++    CHECK(peak > 0);
++    CHECK(peak <= 4u * 1024 * 1024);  // a few MB at most, not a megabyte for each of the outcomes in flight
++    CHECK(front.TakePeakBytes() == 0);  // (read and reset)
++    CHECK(front.SpareBytes() <= 4u * 1024 * 1024);
++    // whole outcomes keep today's 1 MB buffers
++    PicaFront whole(host, false);
++    const List one = ManyDrawList(0, 3);
++    whole.PushList(kFcram + 0x1000, Place(host, one, kFcram + 0x1000));
++    ReplayCommand(whole, r);
++    CHECK(whole.TakePeakBytes() >= (1u << 20));
++}
+diff --git a/native/tests/pica_chunk_test.cpp b/native/tests/pica_chunk_test.cpp
+new file mode 100644
+index 0000000..68b8017
+--- /dev/null
++++ b/native/tests/pica_chunk_test.cpp
+@@ -0,0 +1,50 @@
++// (MH4 Genesis S7-07, 0144) MH4N_PICA_CHUNK: the front publishes a command's outcome every N draws (pica_chunk.h): the switch's parse, the alternation and the log line.
++#include <doctest/doctest.h>
++
++#include "mh4n/pica_chunk.h"
++
++using namespace mh4n::pica_chunk;
++
++TEST_CASE("pica chunk: unset or empty is the default, a number is that many draws, 0 is the whole command") {
++    CHECK(Parse(nullptr).draws == kDefaultDraws);
++    CHECK(Parse("").draws == kDefaultDraws);
++    CHECK(Parse(nullptr, 7).draws == 7);
++    CHECK(Parse("0").draws == 0);
++    CHECK(Parse("1").draws == 1);
++    CHECK(Parse("64").draws == 64);
++    CHECK_FALSE(Parse("64").alternating);
++    CHECK_FALSE(Parse("64").malformed);
++}
++
++TEST_CASE("pica chunk: anything else is the whole command and malformed") {
++    for (const char* bad : {"x", "-1", "12x", "1.5", " 3", "alt", "alt:", "alt:0", "alt:x", "alt:5:", "alt:5:x", "alt:5:6:7", "99999999999"}) {
++        INFO(bad);
++        const Mode m = Parse(bad);
++        CHECK(m.malformed);
++        CHECK(m.draws == 0);
++        CHECK_FALSE(m.alternating);
++    }
++}
++
++TEST_CASE("pica chunk: alt alternates the whole command and N every <frames> game frames, the whole command first") {
++    const Mode m = Parse("alt:300", 32);
++    REQUIRE(m.alternating);
++    CHECK(m.period == 300);
++    CHECK(m.draws == 32);
++    CHECK(DrawsAt(m, 0) == 0);
++    CHECK(DrawsAt(m, 299) == 0);
++    CHECK(DrawsAt(m, 300) == 32);
++    CHECK(DrawsAt(m, 599) == 32);
++    CHECK(DrawsAt(m, 600) == 0);
++    const Mode n = Parse("alt:10:5", 32);
++    REQUIRE(n.alternating);
++    CHECK(n.draws == 5);
++    CHECK(DrawsAt(n, 10) == 5);
++    CHECK(DrawsAt(n, 20) == 0);
++    CHECK(DrawsAt(Parse("16"), 123456) == 16);  // (a plain number does not alternate)
++}
++
++TEST_CASE("pica chunk: the log line") {
++    CHECK(Line(32, 600) == "pica chunk: 32 at game frame 600");
++    CHECK(Line(0, 0) == "pica chunk: whole at game frame 0");
++}

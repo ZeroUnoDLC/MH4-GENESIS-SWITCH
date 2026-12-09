@@ -1,0 +1,698 @@
+S7-07 / 0149 (new in this folder; applies after 0148): MH4N_SAMPLER, a sampling profiler for the console (a spike; Horizon only; off by default).
+What. include/mh4n/sampler.h (the switches, the 16-byte binning, a preallocated histogram, the lines) and common/sampler.cpp (Horizon: a thread `mh4n-sampler` off core 2 at priority 44, above the targets; per tick and per target thread svcSetThreadActivity(Paused), svcGetThreadContext3, svcSetThreadActivity(Runnable), with nothing locked, allocated or logged while a target is paused). MH4N_SAMPLER=<hz> (1-10000), MH4N_SAMPLER_THREADS=render[,pica,record,present,scheduler] (default render), MH4N_SAMPLER_WINDOW=<top-screen VBlanks> (default 1200). Per window and thread: `sampler: thread=<name> base=0x.. samples=N paused_fail=K window=W vblanks=V hz=H pc_bins= lr_bins= dropped= pause_us avg= max=`, its 300 busiest 16-byte bins of the PC and 100 of the LR (`sampler: pc=0x<offset> n=<count>`, offsets from the module base) and once at the start `sampler: module base=0x<address of __start__>` (the NRO's link script puts __start__ at 0: the base under ASLR). The pause/resume cost of a sample is measured around the three SVCs (`pause_us`). Off Horizon: one log line and nothing else. The hooks: host_thread_name.h (a second name observer: a thread that names itself is a target when the name is one of the five), runner entries, display_mem.cpp's top VBlank. tools/s7_sampler_report.py (+ tools/test_s7_sampler_report.py, 12 tests, synthetic data) reads a console log and the output of `aarch64-none-elf-nm -C -n --defined-only` on the NRO's ELF and prints the functions by share of each thread's PC and LR. Tests: sampler_test.cpp (7 cases: the parses, the binning, top-K, a full table, the lines); red first (6 failed + 12 python errors).
+FEASIBILITY (Atmosphere's libmesosphere, public source; the lines are those of the master branch at the time of writing, approximate): svcSetThreadActivity (KThread::SetActivity, kern_k_thread.cpp): takes m_activity_pause_lock, needs the thread Waiting or Runnable (else ResultInvalidState), a pause requests a suspend of type Thread and then loops under the scheduler lock until no core is running the thread; it does not tell a thread in an SVC from one in user mode. svcGetThreadContext3 (kern_svc_thread.cpp, about lines 203-222, then KThread::GetThreadContext3): the handle must be a thread of the calling process (ResultInvalidHandle), not the caller (ResultBusy), with a suspend of type Thread requested (ResultInvalidState otherwise); it copies the thread's USER context (the registers saved at kernel entry): for a thread inside an SVC the pc is the instruction after the `svc` and lr/fp the caller's, for one in user mode where it was interrupted. So one of our threads can sample another of ours; the cost is two or three SVCs and a wait for the target to leave its core per sample, and the target is stopped meanwhile. The context is valid for both states; a thread waiting in the kernel shows its call site.
+Why. E165: +75 % CPU clock cut the renderer only ~21 %: it is memory-bound, and scope timers cannot say which functions burn the time.
+How to turn off. MH4N_SAMPLER unset.
+NOT verified: all of it on the console (the SVCs' results, the cost of a sample, whether 1 kHz is reachable with svcSleepThread); the NRO compiles with 0 warnings.
+Section 7: include/mh4n/sampler.h, common/sampler.cpp and the tests are ours; include/mh4n/host_thread_name.h, runner/main.cpp, runner/switch_entry.cpp, src/common/CMakeLists.txt and src/display_mem/display_mem.cpp are 4u-native's (khorne-hub): this patch changes them (GPL-3.0-or-later with the additional terms of section 7, as the rest of those files). The tree built from this folder is a MODIFIED version of khorne-hub's material, under GPL-3.0-or-later with the additional terms of section 7 (ADDITIONAL-TERMS in this folder): it is not the official version and it is not made or endorsed by khorne-hub. Checklist: README.md.
+
+diff --git a/native/include/mh4n/host_thread_name.h b/native/include/mh4n/host_thread_name.h
+index e06a86f..93d7615 100644
+--- a/native/include/mh4n/host_thread_name.h
++++ b/native/include/mh4n/host_thread_name.h
+@@ -20,6 +20,8 @@ inline void (*g_host_thread_namer)(const char* name) = nullptr;
+ // (S7-07, 0123) The core probe (core_probe.h) watches the names: a thread that names itself is on its list, with its core, affinity and priority. Set once, before
+ // the threads start (MH4N_CORE_PROBE); nothing otherwise.
+ inline void (*g_thread_name_observer)(const char* name) = nullptr;
++// (S7-07, 0149) The sampling profiler's (sampler.h): the thread that names itself is a target when the name is one of its five; the hook runs on that thread and reads its own handle.
++inline void (*g_thread_sampler_observer)(const char* name) = nullptr;
+ 
+ inline void SetHostThreadName(const char* name) {
+ #if defined(__linux__) || defined(__ANDROID__)
+@@ -28,6 +30,7 @@ inline void SetHostThreadName(const char* name) {
+     if (g_host_thread_namer != nullptr) g_host_thread_namer(name);
+ #endif
+     if (g_thread_name_observer != nullptr) g_thread_name_observer(name);
++    if (g_thread_sampler_observer != nullptr) g_thread_sampler_observer(name);
+ }
+ 
+ }  // namespace mh4n
+diff --git a/native/include/mh4n/sampler.h b/native/include/mh4n/sampler.h
+new file mode 100644
+index 0000000..fe4bb06
+--- /dev/null
++++ b/native/include/mh4n/sampler.h
+@@ -0,0 +1,222 @@
++// (MH4 Genesis S7-07, 0149) MH4N_SAMPLER=<hz>: a sampling profiler for the console, a spike (Horizon only, off by default). The pure parts: the switches, the binning, the histogram and the lines;
++// tests/sampler_test.cpp. The runtime (common/sampler.cpp) pauses one of our threads, reads where it is, and lets it go.
++//
++// Why: E165 showed that +75 % of the CPU's clock cut the renderer's time by only ~21 %: it is memory-bound, and the breakdown's scope timers cannot say which functions burn the time.
++//
++// Feasibility, from Atmosphere's libmesosphere (the kernel of the console's custom firmware; public source):
++//   - svcSetThreadActivity(handle, Paused) (KThread::SetActivity, kern_k_thread.cpp): the thread must be Waiting or Runnable (ResultInvalidState otherwise), a pause requests a suspend
++//     of type Thread under m_activity_pause_lock, and then loops, under the scheduler lock, until no core's scheduler is running the thread (a thread pinned by the process is
++//     waited for): when it returns, the target is off every core. It does not tell a thread that is in user mode from one that is inside an SVC: both are paused the same way.
++//   - svcGetThreadContext3(&ctx, handle) (kern_svc_thread.cpp GetThreadContext3 -> KThread::GetThreadContext3): the handle must name a thread of the calling process (else
++//     ResultInvalidHandle), not the calling thread (ResultBusy), and the thread must have a suspend of type Thread requested (else ResultInvalidState): that is, paused by the call above.
++//     It copies the thread's USER context (GetUserContext: the registers saved at the kernel entry), so for a thread inside an SVC the pc is the instruction after the `svc`
++//     and lr/fp are the caller's: a thread waiting in the kernel shows its call site, which is what a profile of waits wants; for one in user mode, where it was interrupted.
++//   - svcSetThreadActivity(handle, Runnable) resumes it (requires the suspend to be there).
++//   So a thread of ours can sample another of ours: the cost is two or three SVCs and a wait for the target to leave its core, per sample, and the target is stopped for it (the sampler's
++//   own measure of that is the `pause_us` of each window's header). Nothing can be locked that the target may hold: the sampler locks nothing, allocates nothing and logs nothing while a target
++//   is paused (the arrays are made at the start; the lines are written after the thread has been resumed, once a window).
++// What it does not do: the context of a thread that is not in this process, or any thread of the system's; a thread whose handle was closed (paused_fail counts them).
++//
++// Switches: MH4N_SAMPLER=<hz> (1-10000; unset, 0 or anything else: off), MH4N_SAMPLER_THREADS=render[,pica,record,present,scheduler] (default render), MH4N_SAMPLER_WINDOW=<top-screen VBlanks>
++// (default 1200). The lines (parsed by tools/s7_sampler_report.py):
++//   sampler: module base=0x<address of __start__> anchor=__start__ ...             once, at the start
++//   sampler: thread=<name> base=0x<base> samples=N paused_fail=K window=W vblanks=V hz=H pc_bins=P lr_bins=L dropped=D pause_us avg=A max=M (...)   a window, a thread
++//   sampler: pc=0x<offset> n=<count>                                                  its 300 busiest 16-byte bins of the pc, then
++//   sampler: lr=0x<offset> n=<count>                                                  its 100 busiest of the link register (who called)
++#pragma once
++
++#include <algorithm>
++#include <cstdlib>
++#include <cstring>
++#include <string>
++#include <vector>
++
++#include <fmt/format.h>
++
++#include "mh4n/types.h"
++
++namespace mh4n::sampler {
++
++inline constexpr u32 kMaxHz = 10000;
++inline constexpr u32 kTargets = 5;  // render, pica, record, present, scheduler
++inline constexpr size_t kTopPc = 300, kTopLr = 100;
++
++// A positive decimal number made of digits only, up to `max`; false otherwise
++inline bool ParseNumber(const char* text, u64 max, u64& out) {
++    if (text == nullptr || *text == '\0') return false;
++    u64 v = 0;
++    for (const char* p = text; *p != '\0'; ++p) {
++        if (*p < '0' || *p > '9') return false;
++        v = v * 10 + static_cast<u64>(*p - '0');
++        if (v > max) return false;
++    }
++    out = v;
++    return true;
++}
++
++inline u32 ParseHz(const char* text) {
++    u64 v = 0;
++    if (!ParseNumber(text, kMaxHz, v) || v == 0) return 0;
++    return static_cast<u32>(v);
++}
++
++inline const char* TargetName(u32 target) {
++    static const char* const names[kTargets] = {"render", "pica", "record", "present", "scheduler"};
++    return target < kTargets ? names[target] : "?";
++}
++// The name the thread gives itself (host_thread_name.h)
++inline const char* ThreadName(u32 target) {
++    static const char* const names[kTargets] = {"mh4n-render", "mh4n-pica", "mh4n-record", "mh4n-present", "mh4n-main-scheduler"};
++    return target < kTargets ? names[target] : "?";
++}
++
++struct Targets {
++    u32 mask = 0;
++    bool malformed = false;
++    std::string bad;  // the first name that is none of the five
++};
++inline Targets ParseThreads(const char* text) {
++    Targets t;
++    if (text == nullptr || *text == '\0') {
++        t.mask = 1u << 0;
++        return t;
++    }
++    const std::string all = text;
++    size_t at = 0;
++    for (;;) {
++        const size_t comma = all.find(',', at);
++        const std::string name = all.substr(at, comma == std::string::npos ? std::string::npos : comma - at);
++        bool found = false;
++        for (u32 i = 0; i < kTargets; ++i) {
++            if (name == TargetName(i)) {
++                t.mask |= 1u << i;
++                found = true;
++            }
++        }
++        if (!found && !t.malformed) {
++            t.malformed = true;
++            t.bad = name;
++        }
++        if (comma == std::string::npos) break;
++        at = comma + 1;
++    }
++    return t;
++}
++
++inline u32 ParseWindow(const char* text, u32 fallback = 1200) {
++    u64 v = 0;
++    if (!ParseNumber(text, 1'000'000, v) || v == 0) return fallback;
++    return static_cast<u32>(v);
++}
++
++inline u64 Bin(u64 address) {
++    return address >> 4;
++}
++// The bin's start as an offset from the module's base (0 for a bin below it)
++inline u64 Offset(u64 bin, u64 base) {
++    const u64 start = bin << 4;
++    return start >= base ? start - base : 0;
++}
++
++struct Entry {
++    u64 key = 0, count = 0;
++};
++
++// Open addressing over a table made once (a power of two; the load never passes 3/4: a key that would pass it is dropped and counted, the others go on counting). Add is for ONE thread (the
++// sampler's) and allocates nothing.
++class Histogram {
++public:
++    explicit Histogram(size_t capacity) {
++        size_t n = 8;
++        while (n < capacity) n <<= 1;
++        keys_.assign(n, 0);
++        counts_.assign(n, 0);
++        limit_ = n / 4 * 3;
++    }
++    void Add(u64 key) {
++        const u64 stored = key + 1;  // (0 marks an empty slot)
++        const size_t mask = keys_.size() - 1;
++        size_t at = static_cast<size_t>((key * 0x9E3779B97F4A7C15ull) >> 20) & mask;
++        for (;;) {
++            if (keys_[at] == stored) {
++                ++counts_[at];
++                ++total_;
++                return;
++            }
++            if (keys_[at] == 0) break;
++            at = (at + 1) & mask;
++        }
++        if (distinct_ >= limit_) {
++            ++dropped_;
++            return;
++        }
++        keys_[at] = stored;
++        counts_[at] = 1;
++        ++distinct_;
++        ++total_;
++    }
++    void Clear() {
++        std::fill(keys_.begin(), keys_.end(), 0);
++        std::fill(counts_.begin(), counts_.end(), 0);
++        distinct_ = 0;
++        total_ = 0;
++        dropped_ = 0;
++    }
++    size_t Distinct() const { return distinct_; }
++    u64 Total() const { return total_; }
++    u64 Dropped() const { return dropped_; }
++    // The `k` keys with the most counts, the largest first, ties by the smaller key (the sampler's thread: it allocates, between two samples)
++    std::vector<Entry> Top(size_t k) const {
++        std::vector<Entry> all;
++        all.reserve(distinct_);
++        for (size_t i = 0; i < keys_.size(); ++i) {
++            if (keys_[i] != 0) all.push_back(Entry{keys_[i] - 1, counts_[i]});
++        }
++        const auto before = [](const Entry& a, const Entry& b) { return a.count != b.count ? a.count > b.count : a.key < b.key; };
++        if (k < all.size()) {
++            std::partial_sort(all.begin(), all.begin() + static_cast<std::ptrdiff_t>(k), all.end(), before);
++            all.resize(k);
++        } else {
++            std::sort(all.begin(), all.end(), before);
++        }
++        return all;
++    }
++
++private:
++    std::vector<u64> keys_, counts_;
++    size_t distinct_ = 0, limit_ = 0;
++    u64 total_ = 0, dropped_ = 0;
++};
++
++struct WindowStats {
++    std::string thread;
++    u64 base = 0, samples = 0, paused_fail = 0, window = 0, vblanks = 0, hz = 0, pc_bins = 0, lr_bins = 0, dropped = 0;
++    u64 pause_ns_sum = 0, pause_ns_max = 0;  // the time of a sample's pause, read and resume, over the window
++};
++
++inline std::string FormatModule(u64 base) {
++    return fmt::format("sampler: module base=0x{:x} anchor=__start__ (the link puts it at offset 0: a bin's offset is its address less this)", base);
++}
++
++inline std::string FormatHeader(const WindowStats& w) {
++    const double avg = w.samples != 0 ? static_cast<double>(w.pause_ns_sum) / 1e3 / static_cast<double>(w.samples) : 0.0;
++    return fmt::format("sampler: thread={} base=0x{:x} samples={} paused_fail={} window={} vblanks={} hz={} pc_bins={} lr_bins={} dropped={} pause_us avg={:.1f} max={:.1f} "
++                       "(a sample: the pause, the context read and the resume of the thread)",
++                       w.thread, w.base, w.samples, w.paused_fail, w.window, w.vblanks, w.hz, w.pc_bins, w.lr_bins, w.dropped, avg, static_cast<double>(w.pause_ns_max) / 1e3);
++}
++
++inline std::string FormatBin(const char* kind, u64 offset, u64 count) {
++    return fmt::format("sampler: {}=0x{:x} n={}", kind, offset, count);
++}
++
++// ---- the runtime (common/sampler.cpp) --------------------------------------------------------------------------------------------
++
++// The runner's entry, when MH4N_SAMPLER is set: on Horizon the calling thread is the scheduler's (a target by that name) and the thread names given from here on are watched
++// (host_thread_name.h); the sampling thread starts. Elsewhere: one line, nothing else.
++void Install(const char* calling_thread_name);
++// The end of a top-screen VBlank, on the thread that draws: after MH4N_SAMPLER_WINDOW of them the sampling thread writes the window's lines.
++void OnTopVBlank(u32 game_frame);
++// Installed on Horizon and sampling
++bool Active();
++
++}  // namespace mh4n::sampler
+diff --git a/native/runner/main.cpp b/native/runner/main.cpp
+index abb03b9..aee0e76 100644
+--- a/native/runner/main.cpp
++++ b/native/runner/main.cpp
+@@ -9,6 +9,7 @@
+ #include "../src/common/utf8.h"
+ #include "../src/services/fs/dump_source.h"
+ #include "mh4n/core_probe.h"
++#include "mh4n/sampler.h"
+ #include "mh4n/loader.h"
+ #include "mh4n/log.h"
+ #include "mh4n/options.h"
+@@ -133,6 +134,7 @@ int main(int argc, char** argv) {
+         mh4n::SetLogFilter(parsed);
+     }
+     mh4n::core_probe::Install("mh4n-main");  // (S7-07, 0123) MH4N_CORE_PROBE=<vblanks>: the threads' map and the cores' load; nothing without it
++    mh4n::sampler::Install("mh4n-main");     // (S7-07, 0149) MH4N_SAMPLER=<hz>: the sampling profiler; off Horizon one log line and nothing else
+     if (options.positional().size() != 1) {
+         const std::string text = kUsage + mh4n::Usage("runner");
+         std::fputs(text.c_str(), stderr);
+diff --git a/native/runner/switch_entry.cpp b/native/runner/switch_entry.cpp
+index 66a905f..19c310f 100755
+--- a/native/runner/switch_entry.cpp
++++ b/native/runner/switch_entry.cpp
+@@ -82,6 +82,7 @@ size_t __nx_heap_size = 0;
+ #include "mh4n/sd_log.h"
+ #include "mh4n/settings.h"
+ #include "mh4n/core_probe.h"
++#include "mh4n/sampler.h"
+ #include "mh4n/thread_shutdown.h"
+ 
+ // S7-04: libnx gives a thread made without a stack size 128 KiB (__syscall_thread_create), and every std::thread is made so
+@@ -731,6 +732,7 @@ int main(int argc, char** argv) {
+     Say("mh4n-switch: scheduler thread pinned to core %d: %s\n", mh4n::kHorizonSchedulerCore,
+                 mh4n::PinThisThreadToSchedulerCore() ? "yes" : "NO (the process may not use it)");
+     mh4n::core_probe::Install("mh4n-main-scheduler");  // (S7-07, 0123) MH4N_CORE_PROBE=<vblanks> (set by --env above): the threads' map and the cores' load
++    mh4n::sampler::Install("mh4n-main-scheduler");     // (S7-07, 0149) MH4N_SAMPLER=<hz> (set by --env above): the sampling profiler (a spike; nothing without it)
+     ProbeTimer();
+     std::fflush(stdout);
+ 
+diff --git a/native/src/common/CMakeLists.txt b/native/src/common/CMakeLists.txt
+index 4a7f164..4bf14df 100644
+--- a/native/src/common/CMakeLists.txt
++++ b/native/src/common/CMakeLists.txt
+@@ -7,6 +7,7 @@ mh4n_module(
+         log.cpp
+         options.cpp
+         registry.cpp
++        sampler.cpp
+         utf8.cpp
+     THIRD_PARTY
+         mh4n_fmt
+diff --git a/native/src/common/sampler.cpp b/native/src/common/sampler.cpp
+new file mode 100755
+index 0000000..c5d2927
+--- /dev/null
++++ b/native/src/common/sampler.cpp
+@@ -0,0 +1,224 @@
++// The runtime of the sampling profiler (MH4 Genesis S7-07, 0149): see mh4n/sampler.h for what it does, what Atmosphere's kernel allows and the lines it writes. The pure parts (the switches,
++// the histogram, the lines) are in the header and tested; this file is Horizon's SVCs and the thread that uses them. Off Horizon it says once that it moves nothing.
++#if defined(__SWITCH__)
++#include <switch.h>
++#endif
++
++#include <atomic>
++#include <chrono>
++#include <cstdio>
++#include <cstdlib>
++#include <cstring>
++#include <memory>
++#include <thread>
++
++#include "mh4n/host_thread_name.h"
++#include "mh4n/log.h"
++#include "mh4n/sampler.h"
++#include "mh4n/thread_shutdown.h"
++
++#if defined(__SWITCH__)
++extern "C" char __start__;  // (the NRO's link script: PROVIDE_HIDDEN(__start__ = 0x0): at run time, the module's base)
++#endif
++
++namespace mh4n::sampler {
++
++namespace {
++
++constexpr const char* kLog = "Sampler";
++
++#if defined(__SWITCH__)
++
++constexpr u32 kPcBins = 16384, kLrBins = 4096;
++
++struct Target {
++    std::atomic<u32> handle{0};
++    std::unique_ptr<Histogram> pc, lr;
++    u64 samples = 0, paused_fail = 0, pause_ns_sum = 0, pause_ns_max = 0;  // the sampling thread's
++};
++
++struct State {
++    u32 hz = 0, window_vblanks = 1200;
++    u32 mask = 0;
++    Target targets[kTargets];
++    std::atomic<bool> stop{false};
++    std::atomic<u32> vblanks{0};
++    std::atomic<u32> flush_frame{0};
++    std::atomic<bool> flush{false};
++    u64 window_index = 0;
++    std::thread thread;
++    u64 base = 0;
++};
++
++State* g_state = nullptr;
++std::atomic<bool> g_active{false};
++
++// The name hook (host_thread_name.h): the thread that names itself is on the list if the name is a target's. Runs on that thread.
++void NoteName(const char* name) {
++    State* s = g_state;
++    if (s == nullptr || name == nullptr) return;
++    for (u32 i = 0; i < kTargets; ++i) {
++        if ((s->mask & (1u << i)) != 0 && std::strcmp(name, ThreadName(i)) == 0) {
++            s->targets[i].handle.store(threadGetCurHandle(), std::memory_order_release);
++        }
++    }
++}
++
++// One sample of one thread: the pause, the context, the resume, with nothing between that locks, allocates or logs
++void SampleOne(State& s, u32 index) {
++    Target& t = s.targets[index];
++    const Handle handle = t.handle.load(std::memory_order_acquire);
++    if (handle == 0) {
++        ++t.paused_fail;
++        return;
++    }
++    ThreadContext ctx;
++    const u64 begin = armGetSystemTick();
++    bool ok = false;
++    if (R_SUCCEEDED(svcSetThreadActivity(handle, ThreadActivity_Paused))) {
++        ok = R_SUCCEEDED(svcGetThreadContext3(&ctx, handle));
++        for (int attempt = 0; attempt < 3; ++attempt) {  // (a thread left paused would stop the game: the resume is tried again)
++            if (R_SUCCEEDED(svcSetThreadActivity(handle, ThreadActivity_Runnable))) break;
++        }
++    }
++    const u64 cost = armTicksToNs(armGetSystemTick() - begin);
++    if (!ok) {
++        ++t.paused_fail;
++        return;
++    }
++    t.pc->Add(Bin(ctx.pc.x));
++    t.lr->Add(Bin(ctx.lr));
++    ++t.samples;
++    t.pause_ns_sum += cost;
++    if (cost > t.pause_ns_max) t.pause_ns_max = cost;
++}
++
++void FlushWindow(State& s) {
++    const u32 frame = s.flush_frame.load(std::memory_order_relaxed);
++    ++s.window_index;
++    for (u32 i = 0; i < kTargets; ++i) {
++        if ((s.mask & (1u << i)) == 0) continue;
++        Target& t = s.targets[i];
++        WindowStats w;
++        w.thread = ThreadName(i);
++        w.base = s.base;
++        w.samples = t.samples;
++        w.paused_fail = t.paused_fail;
++        w.window = s.window_index;
++        w.vblanks = s.window_vblanks;
++        w.hz = s.hz;
++        w.pc_bins = t.pc->Distinct();
++        w.lr_bins = t.lr->Distinct();
++        w.dropped = t.pc->Dropped() + t.lr->Dropped();
++        w.pause_ns_sum = t.pause_ns_sum;
++        w.pause_ns_max = t.pause_ns_max;
++        MH4N_LOG(Info, kLog, "{} (game frame {})", FormatHeader(w), frame);
++        for (const Entry& e : t.pc->Top(kTopPc)) MH4N_LOG(Info, kLog, "{}", FormatBin("pc", Offset(e.key, s.base), e.count));
++        for (const Entry& e : t.lr->Top(kTopLr)) MH4N_LOG(Info, kLog, "{}", FormatBin("lr", Offset(e.key, s.base), e.count));
++        t.pc->Clear();
++        t.lr->Clear();
++        t.samples = t.paused_fail = t.pause_ns_sum = t.pause_ns_max = 0;
++    }
++}
++
++void Run(State* s) {
++    SetHostThreadName("mh4n-sampler");  // (the entry's namer keeps it off core 2)
++    const Result r = svcSetThreadPriority(CUR_THREAD_HANDLE, 44);  // above every target but the scheduler's, which is at 44 as well: it has the core to itself
++    MH4N_LOG(Info, kLog, "sampler: thread mh4n-sampler priority 44 {}", R_SUCCEEDED(r) ? "set" : "NOT set");
++    const u64 period = std::max<u64>(armGetSystemTickFreq() / s->hz, 1);
++    u64 next = armGetSystemTick() + period;
++    while (!s->stop.load(std::memory_order_relaxed)) {
++        const u64 now = armGetSystemTick();
++        if (now < next) {
++            svcSleepThread(static_cast<s64>(armTicksToNs(next - now)));
++        }
++        const u64 after = armGetSystemTick();
++        next += period;
++        if (next < after) next = after + period;  // (late: the missed samples are not made up)
++        for (u32 i = 0; i < kTargets; ++i) {
++            if ((s->mask & (1u << i)) != 0) SampleOne(*s, i);
++        }
++        if (s->flush.exchange(false, std::memory_order_acq_rel)) FlushWindow(*s);
++    }
++}
++
++void Stop() {
++    State* s = g_state;
++    if (s == nullptr) return;
++    g_active.store(false);
++    s->stop.store(true);
++    if (s->thread.joinable()) s->thread.join();
++}
++
++#endif  // __SWITCH__
++
++}  // namespace
++
++void Install(const char* calling_thread_name) {
++    const char* text = std::getenv("MH4N_SAMPLER");
++    if (text == nullptr || *text == '\0') return;
++    const u32 hz = ParseHz(text);
++    if (hz == 0) {
++        MH4N_LOG(Warning, kLog, "sampler: MH4N_SAMPLER={} is not a rate from 1 to {} Hz: off", text, kMaxHz);
++        return;
++    }
++#if defined(__SWITCH__)
++    if (g_state != nullptr) return;
++    const Targets targets = ParseThreads(std::getenv("MH4N_SAMPLER_THREADS"));
++    if (targets.malformed) {
++        MH4N_LOG(Warning, kLog, "sampler: MH4N_SAMPLER_THREADS has `{}`, which is none of render, pica, record, present and scheduler: left out", targets.bad);
++    }
++    auto* s = new State();  // (never freed: the threads may still use it while the process ends)
++    s->hz = hz;
++    s->window_vblanks = ParseWindow(std::getenv("MH4N_SAMPLER_WINDOW"));
++    s->mask = targets.mask;
++    s->base = static_cast<u64>(reinterpret_cast<uintptr_t>(&__start__));
++    for (u32 i = 0; i < kTargets; ++i) {
++        if ((s->mask & (1u << i)) != 0) {
++            s->targets[i].pc = std::make_unique<Histogram>(kPcBins);
++            s->targets[i].lr = std::make_unique<Histogram>(kLrBins);
++        }
++    }
++    g_state = s;
++    g_thread_sampler_observer = &NoteName;
++    NoteName(calling_thread_name != nullptr ? calling_thread_name : "mh4n-main-scheduler");  // (the calling thread is the scheduler's)
++    MH4N_LOG(Info, kLog, "{}", FormatModule(s->base));
++    std::string names;
++    for (u32 i = 0; i < kTargets; ++i) {
++        if ((s->mask & (1u << i)) != 0) names += std::string(names.empty() ? "" : ",") + ThreadName(i);
++    }
++    MH4N_LOG(Info, kLog, "sampler: on at {} Hz, threads {}, a window every {} top-screen VBlanks; a sample pauses the thread, reads its context and resumes it (Atmosphere's SetThreadActivity, GetThreadContext3)",
++             hz, names, s->window_vblanks);
++    g_active.store(true);
++    s->thread = std::thread(Run, s);
++    thread_shutdown::Add(&Stop);
++    std::atexit(&Stop);
++#else
++    (void)calling_thread_name;
++    MH4N_LOG(Info, kLog, "sampler: MH4N_SAMPLER={}: no thread is sampled off Horizon (a no-op here)", text);
++#endif
++}
++
++void OnTopVBlank(u32 game_frame) {
++#if defined(__SWITCH__)
++    State* s = g_state;
++    if (s == nullptr || !g_active.load(std::memory_order_relaxed)) return;
++    const u32 n = s->vblanks.fetch_add(1, std::memory_order_relaxed) + 1;
++    if (n % s->window_vblanks == 0) {
++        s->flush_frame.store(game_frame, std::memory_order_relaxed);
++        s->flush.store(true, std::memory_order_release);
++    }
++#else
++    (void)game_frame;
++#endif
++}
++
++bool Active() {
++#if defined(__SWITCH__)
++    return g_active.load(std::memory_order_relaxed);
++#else
++    return false;
++#endif
++}
++
++}  // namespace mh4n::sampler
+diff --git a/native/src/display_mem/display_mem.cpp b/native/src/display_mem/display_mem.cpp
+index eef9a65..56fdb88 100644
+--- a/native/src/display_mem/display_mem.cpp
++++ b/native/src/display_mem/display_mem.cpp
+@@ -5,6 +5,7 @@
+ // Copyright 2023-2024 Citra Emulator Project / Azahar Emulator Project (regs_lcd.h)
+ #include "display_mem/display_mem.h"
+ #include "mh4n/core_probe.h"
++#include "mh4n/sampler.h"
+ #include "mh4n/cpu_breakdown.h"
+ #include "mh4n/front_probe.h"
+ #include "mh4n/vtx_probe.h"
+@@ -283,6 +284,9 @@ void DisplayMemGpu::VBlank(u32 screen) {
+         if (screen == 0 && core_probe::Enabled()) {
+             core_probe::OnTopVBlank(link_ != nullptr ? link_->game_frame.load() : 0);  // (S7-07, 0123) MH4N_CORE_PROBE: a window's end wakes the monitor thread
+         }
++        if (screen == 0 && sampler::Active()) {
++            sampler::OnTopVBlank(link_ != nullptr ? link_->game_frame.load() : 0);  // (S7-07, 0149) MH4N_SAMPLER: a window's end tells the sampling thread
++        }
+     }
+     {  // (S7-07, 0146) the counters' step: this block and the pacing trace's
+     const cpu_breakdown::StepGuard counters_step(cpu_breakdown::Step::Counters);
+diff --git a/native/tests/sampler_test.cpp b/native/tests/sampler_test.cpp
+new file mode 100644
+index 0000000..9309b0c
+--- /dev/null
++++ b/native/tests/sampler_test.cpp
+@@ -0,0 +1,131 @@
++// (MH4 Genesis S7-07, 0149) MH4N_SAMPLER: the pure parts of the sampling profiler (mh4n/sampler.h): the switches' parse, the binning, the histogram's top-K and the lines it logs.
++// The pause / read / resume of Horizon's threads is not testable here: it is a spike for the console.
++#include <doctest/doctest.h>
++
++#include <string>
++#include <vector>
++
++#include "mh4n/sampler.h"
++
++using namespace mh4n;
++using namespace mh4n::sampler;
++
++TEST_CASE("sampler: MH4N_SAMPLER is a rate in Hz, 1 to 10000, and anything else is off") {
++    CHECK(ParseHz(nullptr) == 0);
++    CHECK(ParseHz("") == 0);
++    CHECK(ParseHz("0") == 0);
++    CHECK(ParseHz("1") == 1);
++    CHECK(ParseHz("1000") == 1000);
++    CHECK(ParseHz("10000") == 10000);
++    CHECK(ParseHz("10001") == 0);
++    CHECK(ParseHz("-5") == 0);
++    CHECK(ParseHz("100x") == 0);
++    CHECK(ParseHz(" 100") == 0);
++}
++
++TEST_CASE("sampler: MH4N_SAMPLER_THREADS is a comma list of render, pica, record, present and scheduler; the default is the renderer") {
++    const Targets d = ParseThreads(nullptr);
++    CHECK(d.mask == (1u << 0));
++    CHECK_FALSE(d.malformed);
++    CHECK(ParseThreads("").mask == (1u << 0));
++    const Targets all = ParseThreads("render,pica,record,present,scheduler");
++    CHECK(all.mask == 0x1F);
++    CHECK_FALSE(all.malformed);
++    CHECK(ParseThreads("pica").mask == (1u << 1));
++    CHECK(ParseThreads("record,present").mask == ((1u << 2) | (1u << 3)));
++    const Targets bad = ParseThreads("render,gpu");
++    CHECK(bad.malformed);
++    CHECK(bad.bad == "gpu");
++    CHECK(bad.mask == (1u << 0));  // (what parsed is kept)
++    CHECK(ParseThreads("render,,pica").malformed);
++    CHECK(std::string(TargetName(0)) == "render");
++    CHECK(std::string(ThreadName(0)) == "mh4n-render");
++    CHECK(std::string(ThreadName(1)) == "mh4n-pica");
++    CHECK(std::string(ThreadName(2)) == "mh4n-record");
++    CHECK(std::string(ThreadName(3)) == "mh4n-present");
++    CHECK(std::string(ThreadName(4)) == "mh4n-main-scheduler");
++}
++
++TEST_CASE("sampler: the window is a positive number of top-screen VBlanks, 1200 unless said") {
++    CHECK(ParseWindow(nullptr) == 1200);
++    CHECK(ParseWindow("") == 1200);
++    CHECK(ParseWindow("600") == 600);
++    CHECK(ParseWindow("1") == 1);
++    CHECK(ParseWindow("0") == 1200);
++    CHECK(ParseWindow("-3") == 1200);
++    CHECK(ParseWindow("12x") == 1200);
++    CHECK(ParseWindow("5000000") == 1200);
++    CHECK(ParseWindow("abc", 77) == 77);
++}
++
++TEST_CASE("sampler: addresses are binned by 16 bytes and printed as offsets from the module's base") {
++    CHECK(Bin(0x7100001230) == Bin(0x710000123F));
++    CHECK(Bin(0x7100001230) != Bin(0x7100001240));
++    CHECK(Offset(Bin(0x7100001234), 0x7100000000) == 0x1230);
++    CHECK(Offset(Bin(0x7100001240), 0x7100000000) == 0x1240);
++    CHECK(Offset(Bin(0x100), 0x7100000000) == 0);  // (below the module: no offset)
++}
++
++TEST_CASE("sampler: the histogram counts by key and gives the top K, the largest first, ties by the smaller key") {
++    Histogram h(64);
++    for (int i = 0; i < 5; ++i) h.Add(100);
++    for (int i = 0; i < 9; ++i) h.Add(7);
++    for (int i = 0; i < 5; ++i) h.Add(50);
++    h.Add(0);  // (a key of 0 is a key like the others)
++    h.Add(3);
++    CHECK(h.Total() == 21);
++    CHECK(h.Distinct() == 5);
++    CHECK(h.Dropped() == 0);
++    const std::vector<Entry> top = h.Top(3);
++    REQUIRE(top.size() == 3);
++    CHECK(top[0].key == 7);
++    CHECK(top[0].count == 9);
++    CHECK(top[1].key == 50);
++    CHECK(top[1].count == 5);
++    CHECK(top[2].key == 100);
++    CHECK(h.Top(100).size() == 5);
++    CHECK(h.Top(0).empty());
++    h.Clear();
++    CHECK(h.Total() == 0);
++    CHECK(h.Distinct() == 0);
++    CHECK(h.Top(5).empty());
++}
++
++TEST_CASE("sampler: a histogram that is full drops new keys, counts them, and keeps counting the ones it has") {
++    Histogram h(8);  // (a load of 3/4 at most: 6 keys)
++    for (u64 k = 1; k <= 20; ++k) h.Add(k * 1000);
++    CHECK(h.Distinct() == 6);
++    CHECK(h.Dropped() == 14);
++    CHECK(h.Total() == 6);  // (the dropped samples are not in the total: they are in `dropped`)
++    h.Add(1000);
++    h.Add(1000);
++    CHECK(h.Total() == 8);
++    CHECK(h.Dropped() == 14);
++    CHECK(h.Top(1)[0].key == 1000);
++    CHECK(h.Top(1)[0].count == 3);
++}
++
++TEST_CASE("sampler: the lines: the module's base, a window's header and a bin") {
++    CHECK(FormatModule(0x7100000000) == "sampler: module base=0x7100000000 anchor=__start__ (the link puts it at offset 0: a bin's offset is its address less this)");
++    WindowStats w;
++    w.thread = "mh4n-render";
++    w.base = 0x7100000000;
++    w.samples = 19800;
++    w.paused_fail = 3;
++    w.window = 2;
++    w.vblanks = 1200;
++    w.hz = 1000;
++    w.pc_bins = 4210;
++    w.lr_bins = 900;
++    w.dropped = 0;
++    w.pause_ns_sum = 19800ull * 40'000;
++    w.pause_ns_max = 310'000;
++    CHECK(FormatHeader(w) ==
++          "sampler: thread=mh4n-render base=0x7100000000 samples=19800 paused_fail=3 window=2 vblanks=1200 hz=1000 pc_bins=4210 lr_bins=900 dropped=0 pause_us avg=40.0 max=310.0 "
++          "(a sample: the pause, the context read and the resume of the thread)");
++    w.samples = 0;
++    w.pause_ns_sum = 0;
++    CHECK(FormatHeader(w).find("pause_us avg=0.0") != std::string::npos);
++    CHECK(FormatBin("pc", 0x1230, 55) == "sampler: pc=0x1230 n=55");
++    CHECK(FormatBin("lr", 0x40, 3) == "sampler: lr=0x40 n=3");
++}

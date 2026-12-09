@@ -1,0 +1,454 @@
+S7-07 / 0148 (new in this folder; applies after 0147): MH4N_PICA_PLACE, the front's priority and the two threads' cores, an experiment for the console.
+What. include/mh4n/pica_place.h: MH4N_PICA_PLACE=off (the default) | prio | pin | both | alt:<game frames>:<mode> (off for the first <frames>, then <mode>, off, ...; a mode of off in alt, or anything else, is off and malformed). prio: the front thread (mh4n-pica) at priority 58 (one above the renderer's 59; lower is higher); pin: the front on core 1 (ideal core 1, affinity 0x2) and the renderer on core 0 (ideal 0, affinity 0x1); both: the two. off puts both back as they started: priority 59 and the process's cores less core 2 (0x3 on the console), computed from svcGetInfo(InfoType_CoreMask). Core 2, the scheduler's, is never touched. Each thread applies its own change on its own handle (svcSetThreadPriority / svcSetThreadCoreMask, as the audio thread in 0041 and horizon_affinity.h in 0034): the front between two requests (PicaFront::ApplyPlace, MH4N_PICA_PLACE's mode set by SetPlace), the renderer at a recording's start (native_gpu.cpp UpdatePlace, with the front running behind the queue only: with the render thread off the renderer is the game's thread, which is never moved). Logs: `pica place: <mode>|off at game frame G` at each change, and per thread `pica place: <thread> <mode>: priority P set|NOT set, core mask 0xM (ideal I) set|NOT set` once per change. Off Horizon one line (`no thread is moved off Horizon (a no-op here)`) and nothing else. Tests: pica_place_test.cpp (6 cases, 137 assertions, with a fake applier: the parse, the alternation, the plans (never core 2 whatever the process allows), what is applied and the result codes); red first (6 failed).
+Why. E187: the front is busy, not starved, and cores 0 and 1 are 135 % busy with more than half a core free; yuzu's scheduler round-robins equal priorities every 10 ms. Whether a priority or a core of their own helps is for the console to say.
+How to turn off. MH4N_PICA_PLACE unset or off.
+NOT verified: the console (the SVCs, and whether the process may use priority 58, are the console's: the lines say set / NOT set).
+Section 7: include/mh4n/pica_place.h and its test are ours; src/gpu/native/pica_front.{h,cpp} (from 381d0f07, 4u-native) and native_gpu.cpp are 4u-native's (khorne-hub): this patch changes them (GPL-3.0-or-later with the additional terms of section 7, as the rest of those files). The tree built from this folder is a MODIFIED version of khorne-hub's material, under GPL-3.0-or-later with the additional terms of section 7 (ADDITIONAL-TERMS in this folder): it is not the official version and it is not made or endorsed by khorne-hub. Checklist: README.md.
+
+diff --git a/native/include/mh4n/pica_place.h b/native/include/mh4n/pica_place.h
+new file mode 100644
+index 0000000..0cd6284
+--- /dev/null
++++ b/native/include/mh4n/pica_place.h
+@@ -0,0 +1,188 @@
++// (MH4 Genesis S7-07, 0148) MH4N_PICA_PLACE: where the PICA front's thread and the renderer's thread run on Horizon (priority and core), as an experiment for the console's session 12.
++//
++// Why: E187's front is busy, not starved, and the renderer still waits for it 3.4 ms a game frame. Horizon (yuzu's GlobalSchedulerContext::PreemptThreads, the model the brief used)
++// round-robins threads of equal priority on cores 0-2 every 10 ms, and mh4n-pica, mh4n-render, mh4n-record and mh4n-present are all at priority 59 with affinity 0x3, the game's thread
++// (mh4n-main-scheduler) alone on core 2. Two things can be tried without moving the work: the front a priority above the renderer (58: the lower number is the higher priority; the process
++// allows 44 to 59, as the game thread runs at 44), and the front and the renderer each on a core of their own.
++//
++// MH4N_PICA_PLACE=off (the default; unset or empty too) | prio | pin | both | alt:<game frames>:<mode>.
++//   prio  the front thread at priority 58 (the renderer stays at 59).
++//   pin   the front on core 1 (ideal core 1, affinity 0x2) and the renderer on core 0 (ideal core 0, affinity 0x1).
++//   both  the two.
++//   alt   off for the first <frames> game frames, then <mode> for <frames>, off, ... (a mode of off is the same as not asking: malformed).
++// off puts both threads back as they started: priority 59 and the process's cores but core 2, which is the scheduler's (0x3 on the console). Core 2 is never touched. Each thread applies its own
++// change (svcSetThreadPriority / svcSetThreadCoreMask on its own handle): the front between two requests, the renderer at a recording's start (a frame boundary); a change that did not take
++// is logged as NOT set. Off Horizon the switch moves nothing (one log line). The pure parts are tested with a fake applier (tests/pica_place_test.cpp).
++#pragma once
++
++#include <string>
++
++#include <fmt/format.h>
++
++#include "mh4n/types.h"
++
++#if defined(__SWITCH__)
++#include <switch.h>
++#endif
++
++namespace mh4n::pica_place {
++
++enum class Mode : u32 { Off, Prio, Pin, Both };
++inline const char* Name(Mode mode) {
++    switch (mode) {
++    case Mode::Off: return "off";
++    case Mode::Prio: return "prio";
++    case Mode::Pin: return "pin";
++    case Mode::Both: return "both";
++    }
++    return "?";
++}
++
++struct Spec {
++    Mode mode = Mode::Off;  // the mode (of an alternating spec, the one of its on phase)
++    bool alternating = false, malformed = false;
++    u32 period = 0;
++};
++
++namespace detail {
++inline bool ParseName(const std::string& text, Mode& out) {
++    if (text == "off") out = Mode::Off;
++    else if (text == "prio") out = Mode::Prio;
++    else if (text == "pin") out = Mode::Pin;
++    else if (text == "both") out = Mode::Both;
++    else return false;
++    return true;
++}
++}  // namespace detail
++
++inline Spec Parse(const char* text) {
++    Spec s;
++    if (text == nullptr || *text == '\0') return s;
++    const std::string v = text;
++    const auto bad = [&s] {
++        s = Spec{};
++        s.malformed = true;
++        return s;
++    };
++    if (v.compare(0, 4, "alt:") == 0) {
++        const size_t colon = v.find(':', 4);
++        if (colon == std::string::npos || colon == 4 || colon > 13) return bad();
++        u64 period = 0;
++        for (size_t i = 4; i < colon; ++i) {
++            if (v[i] < '0' || v[i] > '9') return bad();
++            period = period * 10 + static_cast<u64>(v[i] - '0');
++        }
++        Mode mode = Mode::Off;
++        if (period == 0 || period > 0xFFFFFFFFull || !detail::ParseName(v.substr(colon + 1), mode) || mode == Mode::Off) return bad();
++        s.alternating = true;
++        s.period = static_cast<u32>(period);
++        s.mode = mode;
++        return s;
++    }
++    if (!detail::ParseName(v, s.mode)) return bad();
++    return s;
++}
++
++// The mode at this game frame: the plain one, or off in the first phase of an alternating one (and every other) and its mode in the others
++inline Mode ModeAt(const Spec& s, u32 game_frame) {
++    if (s.alternating) return (game_frame / s.period) % 2 == 1 ? s.mode : Mode::Off;
++    return s.mode;
++}
++
++inline std::string Line(Mode mode, u32 game_frame) {
++    return fmt::format("pica place: {} at game frame {}", Name(mode), game_frame);
++}
++
++enum class Thread { Front, Renderer };
++
++// What a thread is given: its priority, and its ideal core (-1: none) with the affinity mask (0: leave the cores as they are)
++struct Plan {
++    s32 priority = 59;
++    s32 ideal_core = -1;
++    u64 mask = 0;
++};
++
++inline constexpr s32 kBasePriority = 59;   // libnx's pthread_create (horizon_affinity.h)
++inline constexpr s32 kFrontPriority = 58;  // `prio`
++inline constexpr u64 kSchedulerCore = 0x4;  // core 2: never ours to touch (horizon_affinity.h)
++
++// `allowed`: the process's cores (svcGetInfo InfoType_CoreMask)
++inline Plan PlanFor(Thread thread, Mode mode, u64 allowed) {
++    Plan p;
++    p.priority = (thread == Thread::Front && (mode == Mode::Prio || mode == Mode::Both)) ? kFrontPriority : kBasePriority;
++    const u64 base = allowed & ~kSchedulerCore;  // (the process's cores but the scheduler's: where a host thread starts)
++    p.ideal_core = -1;
++    p.mask = base;
++    if (mode == Mode::Pin || mode == Mode::Both) {
++        const s32 core = thread == Thread::Front ? 1 : 0;
++        const u64 bit = u64{1} << core;
++        if ((base & bit) != 0) {
++            p.ideal_core = core;
++            p.mask = bit;
++        }
++    }
++    return p;
++}
++
++class Applier {
++public:
++    virtual ~Applier() = default;
++    virtual u64 AllowedMask() = 0;
++    virtual bool SetPriority(s32 priority) = 0;                 // the calling thread's
++    virtual bool SetCoreMask(s32 ideal_core, u64 mask) = 0;     // the calling thread's
++};
++
++struct Applied {
++    Plan plan;
++    bool priority_set = false, mask_set = false;
++};
++
++// Run on the thread that is to be moved
++inline Applied Apply(Applier& applier, Thread thread, Mode mode) {
++    Applied a;
++    a.plan = PlanFor(thread, mode, applier.AllowedMask());
++    a.priority_set = applier.SetPriority(a.plan.priority);
++    a.mask_set = a.plan.mask != 0 && applier.SetCoreMask(a.plan.ideal_core, a.plan.mask);
++    return a;
++}
++
++inline std::string ApplyLine(const char* thread_name, Mode mode, const Applied& a) {
++    return fmt::format("pica place: {} {}: priority {} {}, core mask 0x{:x} (ideal {}) {}", thread_name, Name(mode), a.plan.priority, a.priority_set ? "set" : "NOT set", a.plan.mask,
++                       a.plan.ideal_core, a.mask_set ? "set" : "NOT set");
++}
++
++// The system's: Horizon's SVCs on the calling thread; elsewhere nothing is set
++class SystemApplier final : public Applier {
++public:
++    static constexpr bool kAvailable =
++#if defined(__SWITCH__)
++        true;
++#else
++        false;
++#endif
++    u64 AllowedMask() override {
++#if defined(__SWITCH__)
++        u64 allowed = 0;
++        if (R_SUCCEEDED(svcGetInfo(&allowed, InfoType_CoreMask, CUR_PROCESS_HANDLE, 0))) return allowed;
++#endif
++        return 0;
++    }
++    bool SetPriority(s32 priority) override {
++#if defined(__SWITCH__)
++        return R_SUCCEEDED(svcSetThreadPriority(CUR_THREAD_HANDLE, static_cast<u32>(priority)));
++#else
++        (void)priority;
++        return false;
++#endif
++    }
++    bool SetCoreMask(s32 ideal_core, u64 mask) override {
++#if defined(__SWITCH__)
++        return R_SUCCEEDED(svcSetThreadCoreMask(CUR_THREAD_HANDLE, ideal_core, mask));
++#else
++        (void)ideal_core, (void)mask;
++        return false;
++#endif
++    }
++};
++
++}  // namespace mh4n::pica_place
+diff --git a/native/src/gpu/native/native_gpu.cpp b/native/src/gpu/native/native_gpu.cpp
+index 312117b..bf8ddde 100644
+--- a/native/src/gpu/native/native_gpu.cpp
++++ b/native/src/gpu/native/native_gpu.cpp
+@@ -24,6 +24,7 @@
+ #include "gpu/native/pica_front_check.h"
+ #include "mh4n/pica_front_mode.h"
+ #include "mh4n/pica_chunk.h"
++#include "mh4n/pica_place.h"
+ #include "gpu/native/ready_keys.h"
+ #include "gpu/native/dirty_rows.h"
+ #include "gpu/native/target_index.h"
+@@ -3139,6 +3140,7 @@ private:
+         composer_->BeginRecording(*rec_);
+         UpdateRecordMode();  // (S7-07, 0126) the draws of this recording go to the recording thread, or not
+         UpdateSmallCuts();  // (S7-07, 0139) MH4N_SMALL_CUTS: the small cuts all on or all off, switched at a recording's start
++        UpdatePlace();  // (S7-07, 0148) MH4N_PICA_PLACE: the renderer's own priority and core at a frame boundary, the front's told
+         UpdateChunkMode();  // (S7-07, 0144) MH4N_PICA_CHUNK=alt:<frames>: the front's chunk size, read by it at its next command
+         uniform_ring_->BeginRecording();
+         ++recording_serial_;
+@@ -10436,6 +10438,31 @@ private:
+         front_->SetChunkDraws(draws);
+         MH4N_LOG(Info, kLog, "{}", pica_chunk::Line(draws, frame));
+     }
++    // (S7-07, 0148) MH4N_PICA_PLACE (pica_place.h): the front's priority and the two threads' cores, as an A/B for the console. The renderer's thread applies its own change here, at a recording's
++    // start, and tells the front's thread, which applies its own between two requests. Only with the front running behind the queue: with the render thread off this thread is the game's, and
++    // it is never moved. Off Horizon nothing is set, and the switch says so once.
++    const pica_place::Spec place_spec_ = pica_place::Parse(std::getenv("MH4N_PICA_PLACE"));
++    pica_place::Mode place_now_ = pica_place::Mode::Off;
++    bool place_told_ = false;
++    void UpdatePlace() {
++        if (!place_told_) {  // (said once, at the first recording, whether the front runs or not)
++            place_told_ = true;
++            if (place_spec_.malformed) {
++                MH4N_LOG(Warning, kLog, "pica place: MH4N_PICA_PLACE={} is none of off, prio, pin, both and alt:<frames>:<mode>: off", std::getenv("MH4N_PICA_PLACE"));
++            } else if (place_spec_.mode != pica_place::Mode::Off && !pica_place::SystemApplier::kAvailable) {
++                MH4N_LOG(Info, kLog, "pica place: MH4N_PICA_PLACE={}: no thread is moved off Horizon (a no-op here)", std::getenv("MH4N_PICA_PLACE"));
++            }
++        }
++        if (!pica_place::SystemApplier::kAvailable || !front_on_.load(std::memory_order_acquire) || AheadSyncTest()) return;
++        const u32 frame = pacing::g_game_frame.load(std::memory_order_relaxed);
++        const pica_place::Mode mode = pica_place::ModeAt(place_spec_, frame);
++        if (mode == place_now_) return;
++        place_now_ = mode;
++        MH4N_LOG(Info, kLog, "{}", pica_place::Line(mode, frame));
++        front_->SetPlace(mode);
++        pica_place::SystemApplier applier;
++        MH4N_LOG(Info, kLog, "{}", pica_place::ApplyLine("mh4n-render", mode, pica_place::Apply(applier, pica_place::Thread::Renderer, mode)));
++    }
+     // The queue's caller's thread: the decoding thread made once, if MH4N_PICA_AHEAD (or MH4N_RENDER2) is not 0. Its first
+     // command is the queue's first one, so it decodes every command the renderer gets.
+     bool EnsureFront() {
+diff --git a/native/src/gpu/native/pica_front.cpp b/native/src/gpu/native/pica_front.cpp
+index 9d4b9e3..ec7f2e3 100644
+--- a/native/src/gpu/native/pica_front.cpp
++++ b/native/src/gpu/native/pica_front.cpp
+@@ -476,11 +476,24 @@ void PlaceDecodingThread() {
+ 
+ }  // namespace
+ 
++void PicaFront::ApplyPlace() {
++    const u32 want = place_want_.load(std::memory_order_acquire);
++    if (want == place_applied_ || !pica_place::SystemApplier::kAvailable) {
++        place_applied_ = want;
++        return;
++    }
++    place_applied_ = want;
++    pica_place::SystemApplier applier;
++    const pica_place::Mode mode = static_cast<pica_place::Mode>(want);
++    MH4N_LOG(Info, kLog, "{}", pica_place::ApplyLine("mh4n-pica", mode, pica_place::Apply(applier, pica_place::Thread::Front, mode)));
++}
++
+ void PicaFront::Run() {
+     SetHostThreadName("mh4n-pica");  // (S7-07, 0135: on Horizon the namer keeps it off core 2, as mh4n-record; the same priority as every host thread)
+     const host_thread_cpu::Registration cpu_time(host_thread_cpu::Role::Pica);  // (its CPU time, for the breakdown's front line)
+     PlaceDecodingThread();
+     for (;;) {
++        ApplyPlace();  // (S7-07, 0148) between two requests: the thread's own priority and core, when MH4N_PICA_PLACE changed it
+         Request req;
+         {
+             std::unique_lock lock(mutex_);
+diff --git a/native/src/gpu/native/pica_front.h b/native/src/gpu/native/pica_front.h
+index 3585a42..fa367c9 100644
+--- a/native/src/gpu/native/pica_front.h
++++ b/native/src/gpu/native/pica_front.h
+@@ -35,6 +35,7 @@
+ #include "gpu/pica/state.h"
+ #include "mh4n/cpu_breakdown.h"
+ #include "mh4n/gpu.h"
++#include "mh4n/pica_place.h"
+ #include "mh4n/types.h"
+ 
+ namespace mh4n::gpu::native {
+@@ -73,6 +74,8 @@ public:
+         return spare_bytes_;
+     }
+     u64 TakePeakBytes() { return peak_bytes_.exchange(0, std::memory_order_relaxed); }
++    // (S7-07, 0148) MH4N_PICA_PLACE: the mode the front's thread is to be in (pica_place.h). Any thread, any time; the front applies it to itself between two requests (Run), and logs the result.
++    void SetPlace(pica_place::Mode mode) { place_want_.store(static_cast<u32>(mode), std::memory_order_release); }
+ 
+     // (S7-07, 0135) How the renderer sets its own CPU path's runner up (the code library's compiled programs, the probes' and the output cuts' switches), given
+     // to the front's runner too: called once on the constructing thread before the thread starts (`first`), then on the decoding thread before each command it
+@@ -228,6 +231,7 @@ private:
+     // every pending write): waits for the pending writes to it that have not run yet.
+     void WaitWrites(u32 paddr, u32 size, bool known);
+     void Run();
++    void ApplyPlace();  // (S7-07, 0148)
+     // (S7-07, 0144) The decoding thread: the buffer for the next outcome (a spare, or a new one sized for a chunk or for a whole command), and the outcome being written published
+     // (`last`: the command's end; otherwise cut here, and the next chunk begun). Both under mutex_.
+     std::unique_ptr<Outcome> AcquireLocked(u32 chunk_n);
+@@ -280,6 +284,8 @@ private:
+     std::atomic<u64> takes_{0}, wait_backlog_ns_{0}, wait_wake_ns_{0}, wait_working_ns_{0}, lead_ns_{0}, lead_n_{0}, lead_wait_ns_{0}, lead_wait_n_{0};
+     std::atomic<u64> wake_ns_{0}, wake_max_ns_{0}, wake_n_{0};
+     u64 t_free_ = 0;
++    std::atomic<u32> place_want_{0};  // (S7-07, 0148) pica_place::Mode
++    u32 place_applied_ = 0;           // ... the one the decoding thread has applied
+     std::atomic<u32> chunk_draws_{0};     // (S7-07, 0144) SetChunkDraws
+     u32 chunk_n_ = 0;                     // ... the size the command being decoded began with
+     u64 spare_bytes_ = 0, live_bytes_ = 0;  // the spare pool's, and the published-not-recycled outcomes' (under mutex_)
+diff --git a/native/tests/pica_place_test.cpp b/native/tests/pica_place_test.cpp
+new file mode 100644
+index 0000000..c5521a9
+--- /dev/null
++++ b/native/tests/pica_place_test.cpp
+@@ -0,0 +1,128 @@
++// (MH4 Genesis S7-07, 0148) MH4N_PICA_PLACE: the front's priority and core, and the renderer's core (pica_place.h). The parse, the alternation, the plans and what is applied with a fake applier.
++#include <doctest/doctest.h>
++
++#include <string>
++#include <vector>
++
++#include "mh4n/pica_place.h"
++
++using namespace mh4n;
++using namespace mh4n::pica_place;
++
++TEST_CASE("pica place: unset, empty and off are off, the four modes parse") {
++    CHECK(Parse(nullptr).mode == Mode::Off);
++    CHECK(Parse("").mode == Mode::Off);
++    CHECK(Parse("off").mode == Mode::Off);
++    CHECK(Parse("prio").mode == Mode::Prio);
++    CHECK(Parse("pin").mode == Mode::Pin);
++    CHECK(Parse("both").mode == Mode::Both);
++    for (const char* ok : {"off", "prio", "pin", "both"}) {
++        CHECK_FALSE(Parse(ok).malformed);
++        CHECK_FALSE(Parse(ok).alternating);
++    }
++}
++
++TEST_CASE("pica place: anything else is off and malformed") {
++    for (const char* bad : {"1", "on", "Prio", "prio ", "alt", "alt:", "alt:600", "alt:600:", "alt:0:pin", "alt:x:pin", "alt:600:fast", "alt:600:pin:x", "pin,prio"}) {
++        INFO(bad);
++        const Spec s = Parse(bad);
++        CHECK(s.malformed);
++        CHECK(s.mode == Mode::Off);
++        CHECK_FALSE(s.alternating);
++    }
++}
++
++TEST_CASE("pica place: alt alternates off and the mode every <frames> game frames, off first") {
++    const Spec s = Parse("alt:600:both");
++    REQUIRE(s.alternating);
++    CHECK(s.period == 600);
++    CHECK(s.mode == Mode::Both);
++    CHECK(ModeAt(s, 0) == Mode::Off);
++    CHECK(ModeAt(s, 599) == Mode::Off);
++    CHECK(ModeAt(s, 600) == Mode::Both);
++    CHECK(ModeAt(s, 1199) == Mode::Both);
++    CHECK(ModeAt(s, 1200) == Mode::Off);
++    CHECK(ModeAt(Parse("pin"), 123456) == Mode::Pin);  // (a plain mode does not alternate)
++    CHECK(ModeAt(Parse("alt:10:prio"), 10) == Mode::Prio);
++}
++
++TEST_CASE("pica place: the log line") {
++    CHECK(Line(Mode::Both, 600) == "pica place: both at game frame 600");
++    CHECK(Line(Mode::Off, 1200) == "pica place: off at game frame 1200");
++    CHECK(std::string(Name(Mode::Prio)) == "prio");
++    CHECK(std::string(Name(Mode::Pin)) == "pin");
++}
++
++TEST_CASE("pica place: the plans: prio is 58 for the front only, pin is the front on core 1 and the renderer on core 0, off restores 59 and the process's cores but the scheduler's") {
++    constexpr u64 kAllowed = 0x7;  // cores 0, 1 and 2 of the process
++    const Plan off_front = PlanFor(Thread::Front, Mode::Off, kAllowed);
++    CHECK(off_front.priority == 59);
++    CHECK(off_front.ideal_core == -1);
++    CHECK(off_front.mask == 0x3);
++    CHECK(PlanFor(Thread::Renderer, Mode::Off, kAllowed).priority == 59);
++    CHECK(PlanFor(Thread::Renderer, Mode::Off, kAllowed).mask == 0x3);
++    CHECK(PlanFor(Thread::Front, Mode::Prio, kAllowed).priority == 58);
++    CHECK(PlanFor(Thread::Front, Mode::Prio, kAllowed).mask == 0x3);
++    CHECK(PlanFor(Thread::Renderer, Mode::Prio, kAllowed).priority == 59);  // (the renderer's priority is the reference: the front goes above it)
++    const Plan pin_front = PlanFor(Thread::Front, Mode::Pin, kAllowed);
++    CHECK(pin_front.priority == 59);
++    CHECK(pin_front.ideal_core == 1);
++    CHECK(pin_front.mask == 0x2);
++    const Plan pin_render = PlanFor(Thread::Renderer, Mode::Pin, kAllowed);
++    CHECK(pin_render.ideal_core == 0);
++    CHECK(pin_render.mask == 0x1);
++    const Plan both_front = PlanFor(Thread::Front, Mode::Both, kAllowed);
++    CHECK(both_front.priority == 58);
++    CHECK(both_front.mask == 0x2);
++    CHECK(PlanFor(Thread::Renderer, Mode::Both, kAllowed).mask == 0x1);
++    // never the scheduler's core 2, whatever the process allows or the mode asks
++    for (const Mode m : {Mode::Off, Mode::Prio, Mode::Pin, Mode::Both}) {
++        for (const Thread t : {Thread::Front, Thread::Renderer}) {
++            for (const u64 allowed : {u64{0x7}, u64{0xF}, u64{0x3}, u64{0x4}, u64{0x6}}) {
++                CHECK((PlanFor(t, m, allowed).mask & 0x4) == 0);
++            }
++        }
++    }
++    // a process without the core to pin to keeps the thread where it was
++    CHECK(PlanFor(Thread::Front, Mode::Pin, 0x5).mask == 0x1);
++    CHECK(PlanFor(Thread::Front, Mode::Pin, 0x5).ideal_core == -1);
++}
++
++namespace {
++struct Fake final : Applier {
++    u64 allowed = 0x7;
++    bool priority_ok = true, mask_ok = true;
++    std::vector<std::string> calls;
++    u64 AllowedMask() override { return allowed; }
++    bool SetPriority(s32 priority) override {
++        calls.push_back("prio " + std::to_string(priority));
++        return priority_ok;
++    }
++    bool SetCoreMask(s32 ideal, u64 mask) override {
++        calls.push_back("mask " + std::to_string(ideal) + " " + std::to_string(mask));
++        return mask_ok;
++    }
++};
++}  // namespace
++
++TEST_CASE("pica place: Apply sets the priority and the core mask of the plan, and tells what the system said") {
++    Fake f;
++    const Applied a = Apply(f, Thread::Front, Mode::Both);
++    REQUIRE(f.calls.size() == 2);
++    CHECK(f.calls[0] == "prio 58");
++    CHECK(f.calls[1] == "mask 1 2");
++    CHECK(a.priority_set);
++    CHECK(a.mask_set);
++    CHECK(ApplyLine("mh4n-pica", Mode::Both, a) == "pica place: mh4n-pica both: priority 58 set, core mask 0x2 (ideal 1) set");
++    Fake g;
++    g.priority_ok = false;
++    const Applied b = Apply(g, Thread::Renderer, Mode::Off);  // the restore: 59 and the process's cores but core 2, exactly
++    CHECK(g.calls[0] == "prio 59");
++    CHECK(g.calls[1] == "mask -1 3");
++    CHECK_FALSE(b.priority_set);
++    CHECK(b.mask_set);
++    CHECK(ApplyLine("mh4n-render", Mode::Off, b) == "pica place: mh4n-render off: priority 59 NOT set, core mask 0x3 (ideal -1) set");
++    Fake h;
++    h.mask_ok = false;
++    CHECK(ApplyLine("mh4n-pica", Mode::Pin, Apply(h, Thread::Front, Mode::Pin)) == "pica place: mh4n-pica pin: priority 59 set, core mask 0x2 (ideal 1) NOT set");
++}

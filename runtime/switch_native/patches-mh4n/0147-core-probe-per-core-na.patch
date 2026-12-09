@@ -1,0 +1,184 @@
+S7-07 / 0147 (new in this folder; applies after 0146): the core probe's per-core split of a thread's time is n/a on Horizon, not 0.0 %.
+What. E187 read 0.0 % for every thread on every core with the totals right. Atmosphere's libmesosphere (the console's custom firmware; public source): KThread::AddCpuTime(core_id, amount) adds to ONE counter and ignores the core (kern_k_thread.hpp, `m_cpu_time += amount; /* TODO: Debug kernels track per-core tick counts. Should we? */ MESOSPHERE_UNUSED(core_id);`, about lines 692-695) and KThread::GetCpuTime(core_id) validates the core and returns 0 (about lines 700-704); svcGetInfo(InfoType_ThreadTickCount, handle, core) (kern_svc_info.cpp, about lines 266-303) therefore reads 0 for another thread and, for the calling thread, only the slice in progress (its all-cores form, TickCountInfo_Total, is right and is what the totals use). IdleTickCount is the calling thread's own core's (kern_svc_info.cpp, about lines 226-240: a subtype of -1 or the current core), which is why the monitor migrates; nothing of that gives another thread's time per core, so migrating the monitor while reading the threads would read zeros as well. The zeros were no reading. Now: core_probe.cpp's Horizon reader does not read the four per-core values (it set per_core=true with zeros; four SVCs a thread a window less), core_probe.h counts a thread's split only when its per-core ticks moved (or the thread did not run), prints `cores=n/a` for the others and `core<N>[busy=..%]` without `ours`/`other` where no thread has a split; the header says why. Tests: core_probe_test.cpp (3 cases with fake samples: Horizon's all-zero reading, a thread without a split, a thread that did not run); red first (2 failed). The per-core busy share by the idle clock is unchanged.
+Why. A 0.0 % that is a missing counter reads as a thread that ran nowhere.
+How to turn off. MH4N_CORE_PROBE unset: nothing.
+NOT verified: the console (session 12 reads the new lines; the lines' text is tested).
+Section 7: include/mh4n/core_probe.h, common/core_probe.cpp and the test are ours (S7-07, 0123). The tree built from this folder is a MODIFIED version of khorne-hub's material, under GPL-3.0-or-later with the additional terms of section 7 (ADDITIONAL-TERMS in this folder): it is not the official version and it is not made or endorsed by khorne-hub. Checklist: README.md.
+
+diff --git a/native/include/mh4n/core_probe.h b/native/include/mh4n/core_probe.h
+index e58bd34..d83edfd 100644
+--- a/native/include/mh4n/core_probe.h
++++ b/native/include/mh4n/core_probe.h
+@@ -4,9 +4,11 @@
+ // E179 (the console, 2x in the field): the renderer's thread is on the CPU 95 % of the time (cpu_ms 948 of wall_ms 1006, idle 0.1) and the A57 has three
+ // cores for the process. Before anyone builds a second recording thread (0123's design notes) the console has to say what the other cores do. Horizon
+ // lets a process read, from user mode (libnx svc.h):
+-//   - svcGetInfo(InfoType_ThreadTickCount, thread handle, core): the ticks one of our threads spent on one core (TickCountInfo_Core0..3), or on all
+-//     (TickCountInfo_Total). Read from another thread it counts up to the thread's last switch (Atmosphere's kern_svc_info.cpp adds the slice in
+-//     progress only when the caller asks for itself): over a window of seconds that is nothing;
++//   - svcGetInfo(InfoType_ThreadTickCount, thread handle, TickCountInfo_Total (-1)): the ticks one of our threads spent on all cores. Read from another thread it counts up to the thread's
++//     last switch (Atmosphere's kern_svc_info.cpp adds the slice in progress only when the caller asks for itself). With a core as the subtype (0..3) it is NOT a reading (S7-07, 0147):
++//     libmesosphere's KThread::AddCpuTime(core_id, amount) adds to one counter and ignores the core ("TODO: Debug kernels track per-core tick counts"), and
++//     KThread::GetCpuTime(core_id) validates the core and returns 0, so every thread, ours or not, reads 0 on every core (E187: 0.0 % for all, totals right). A thread's time per core
++//     is therefore not available on a retail Horizon, and the lines say `cores=n/a` for it instead of 0.0 %; what a core does is its busy share, by the idle clock below;
+ //   - svcGetInfo(InfoType_IdleTickCount, INVALID_HANDLE, TickCountInfo_Total): the idle ticks of the CALLING thread's core ("only usable with the
+ //     current thread's core"), so a core's idle time is read by a thread that runs on it: the probe's monitor thread moves itself to each core of the
+ //     process once a window (svcSetThreadCoreMask, a few microseconds each, at a priority above the scheduler's so that a core that never idles
+@@ -84,7 +86,7 @@ struct ThreadSample {
+     std::string name;
+     u64 id = 0;
+     bool ok = false;
+-    bool per_core = false;  // core_ns is read (Horizon); else only total_ns (the PC)
++    bool per_core = false;  // core_ns is read; else only total_ns (the PC; Horizon since 0147: the kernel gives no time per core, see the top of this file)
+     u64 total_ns = 0;
+     std::array<u64, kMaxCores> core_ns{};
+ };
+@@ -150,13 +152,21 @@ inline std::string FormatWindow(const Sample& before, const Sample& now) {
+         }
+     }
+ 
+-    // the cores: busy by the idle clock, ours by the threads' ticks on it
++    // the cores: busy by the idle clock, ours by the threads' ticks on it. A thread's split counts only when it is a reading: its per-core ticks moved (a reading where every core is 0 while the
++    // total moved is the kernel's missing counter, not a thread that ran nowhere: 0147)
++    const auto delta = [](u64 now_v, u64 before_v) { return now_v >= before_v ? now_v - before_v : u64{0}; };
++    const auto has_split = [&](const Mine& m) {
++        if (!m.before->per_core || !m.now->per_core) return false;
++        u64 on_cores = 0;
++        for (size_t c = 0; c < kMaxCores; ++c) on_cores += delta(m.now->core_ns[c], m.before->core_ns[c]);
++        return on_cores != 0 || m.now->total_ns == m.before->total_ns;
++    };
+     std::array<u64, kMaxCores> ours{};
+     std::array<bool, kMaxCores> ours_known{};
+     for (const Mine& m : kept) {
+-        if (m.before->per_core && m.now->per_core) {
++        if (has_split(m)) {
+             for (size_t c = 0; c < kMaxCores; ++c) {
+-                ours[c] += m.now->core_ns[c] >= m.before->core_ns[c] ? m.now->core_ns[c] - m.before->core_ns[c] : 0;
++                ours[c] += delta(m.now->core_ns[c], m.before->core_ns[c]);
+                 ours_known[c] = true;
+             }
+         }
+@@ -168,7 +178,7 @@ inline std::string FormatWindow(const Sample& before, const Sample& now) {
+         }
+         const double mine = pct(ours[c]);
+         if (busy && !ours_known[c]) {
+-            line += fmt::format(" core{}[busy={:.1f}%]", c, *busy);  // (no thread's time per core is read here: the PC)
++            line += fmt::format(" core{}[busy={:.1f}%]", c, *busy);  // (no thread's time per core is read here: the PC, Horizon)
+         } else if (busy) {
+             line += fmt::format(" core{}[busy={:.1f}% ours={:.1f}% other={:.1f}%]", c, *busy, mine, std::max(0.0, *busy - mine));
+         } else {
+@@ -179,15 +189,15 @@ inline std::string FormatWindow(const Sample& before, const Sample& now) {
+     for (const Mine& m : kept) {
+         const u64 cpu = m.now->total_ns - m.before->total_ns;
+         const std::string per_frame = frames == 0 ? "n/a" : fmt::format("{:.2f}", static_cast<double>(cpu) / 1e6 / frames);
+-        if (m.before->per_core && m.now->per_core) {
++        if (has_split(m)) {
+             line += fmt::format(" {}[cpu={:.1f}% ms/frame={}", m.now->name, pct(cpu), per_frame);
+             for (size_t c = 0; c < kMaxCores; ++c) {
+-                const u64 on_core = m.now->core_ns[c] >= m.before->core_ns[c] ? m.now->core_ns[c] - m.before->core_ns[c] : 0;
++                const u64 on_core = delta(m.now->core_ns[c], m.before->core_ns[c]);
+                 if (c < 3 || on_core != 0) line += fmt::format(" core{}={:.1f}%", c, pct(on_core));
+             }
+             line += "]";
+         } else {
+-            line += fmt::format(" {}[cpu={:.1f}% ms/frame={}]", m.now->name, pct(cpu), per_frame);
++            line += fmt::format(" {}[cpu={:.1f}% ms/frame={} cores=n/a]", m.now->name, pct(cpu), per_frame);
+         }
+     }
+     for (const std::string& n : notes) {
+diff --git a/native/src/common/core_probe.cpp b/native/src/common/core_probe.cpp
+index 9b9d3ed..96ea0b9 100644
+--- a/native/src/common/core_probe.cpp
++++ b/native/src/common/core_probe.cpp
+@@ -61,11 +61,9 @@ bool Read(ThreadHandle h, ThreadSample& out) {
+         return false;
+     }
+     out.total_ns = armTicksToNs(ticks);
+-    out.per_core = true;
+-    for (u32 c = 0; c < kMaxCores; ++c) {
+-        u64 t = 0;
+-        out.core_ns[c] = R_SUCCEEDED(svcGetInfo(&t, InfoType_ThreadTickCount, h, c)) ? armTicksToNs(t) : 0;
+-    }
++    // (S7-07, 0147) no per-core read: svcGetInfo(ThreadTickCount, h, core) is 0 for every thread (libmesosphere KThread::GetCpuTime(core_id) returns 0, AddCpuTime ignores the core), which E187's
++    // 0.0 % per thread per core was. The split is n/a on the console, and the four calls a thread a window are not made.
++    out.per_core = false;
+     return true;
+ }
+ #elif defined(__linux__)
+@@ -330,7 +328,7 @@ void Install(const char* calling_thread_name) {
+     NoteName(calling_thread_name != nullptr ? calling_thread_name : "main");
+     MH4N_LOG(Info, kLog, "core probe: on, a window every {} top-screen VBlanks; cores {} (a thread's time per core and the idle time of a core: {})", WindowFrames(),
+ #if defined(__SWITCH__)
+-             "0-3 (the process's mask says which)", "read by svcGetInfo on Horizon"
++             "0-3 (the process mask says which)", "the idle time of a core by svcGetInfo, a thread total by svcGetInfo; the kernel gives no time per core for a thread (0147): cores=n/a"
+ #elif defined(__linux__)
+              "0-3 of the machine", "the CPU clock of the thread and /proc/stat: no time per core, no affinity of Horizon's"
+ #else
+diff --git a/native/tests/core_probe_test.cpp b/native/tests/core_probe_test.cpp
+index cbb7736..12a7a2c 100644
+--- a/native/tests/core_probe_test.cpp
++++ b/native/tests/core_probe_test.cpp
+@@ -163,3 +163,63 @@ TEST_CASE("core_probe: where no thread's time per core is read, a core says its
+     CHECK(Has(line, "core0[busy=50.0%]"));
+     CHECK_FALSE(Has(line, "ours="));
+ }
++
++// ---- (S7-07, 0147) the per-core split of a thread's time: Horizon cannot give it ------------------------------------------------------------------------------
++// E187 read 0.0 % for every thread on every core, with the totals right. Atmosphere's KThread::AddCpuTime(core_id, amount) adds to one counter and ignores the core (kern_k_thread.hpp:
++// "TODO: Debug kernels track per-core tick counts"), and GetCpuTime(core_id) returns 0 whatever the core: svcGetInfo(ThreadTickCount, handle, core) is 0 for another thread (and for the
++// calling thread but for the slice in progress), so the zeros were not time that was not spent, they were no reading.
++TEST_CASE("core_probe: a thread whose per-core readings are all zero while its total moved has no per-core split: n/a, not 0.0 %") {
++    cp::Sample a, b;
++    a.at_ns = 10'000 * kMs;
++    b.at_ns = 11'000 * kMs;
++    a.game_frame = 100;
++    b.game_frame = 135;
++    a.cores[1] = {true, 0, a.at_ns};
++    b.cores[1] = {true, 50 * kMs, b.at_ns};  // core 1: 95 % busy, by the idle clock
++    cp::ThreadSample r{"synthetic-render", 1, true, true, 0, {}};  // (Horizon's reading: per_core, every core 0)
++    cp::ThreadSample rn = r;
++    rn.total_ns = 945 * kMs;
++    a.threads = {r};
++    b.threads = {rn};
++    const std::string line = cp::FormatWindow(a, b);
++    INFO(line);
++    CHECK(Has(line, "core1[busy=95.0%]"));          // (no "ours": nothing says how much of it is ours)
++    CHECK_FALSE(Has(line, "ours="));
++    CHECK_FALSE(Has(line, "other="));
++    CHECK(Has(line, "synthetic-render[cpu=94.5% ms/frame=27.00 cores=n/a]"));
++    CHECK_FALSE(Has(line, "core0=0.0%"));
++    CHECK_FALSE(Has(line, "core1=0.0%"));
++}
++
++TEST_CASE("core_probe: a thread with no per-core readings says cores=n/a, and one with a split keeps it") {
++    cp::Sample a, b;
++    a.at_ns = 0;
++    b.at_ns = 1000 * kMs;
++    a.game_frame = 0;
++    b.game_frame = 10;
++    cp::ThreadSample plain{"synthetic-plain", 1, true, false, 0, {}};
++    cp::ThreadSample plain_now = plain;
++    plain_now.total_ns = 500 * kMs;
++    cp::ThreadSample split{"synthetic-split", 2, true, true, 0, {}};
++    cp::ThreadSample split_now = split;
++    split_now.total_ns = 300 * kMs;
++    split_now.core_ns = {200 * kMs, 100 * kMs, 0, 0};
++    a.threads = {plain, split};
++    b.threads = {plain_now, split_now};
++    const std::string line = cp::FormatWindow(a, b);
++    INFO(line);
++    CHECK(Has(line, "synthetic-plain[cpu=50.0% ms/frame=50.00 cores=n/a]"));
++    CHECK(Has(line, "synthetic-split[cpu=30.0% ms/frame=30.00 core0=20.0% core1=10.0% core2=0.0%]"));
++}
++
++TEST_CASE("core_probe: a thread that did not run has no split to lack: its zeros are zeros") {
++    cp::Sample a, b;
++    a.at_ns = 0;
++    b.at_ns = 1000 * kMs;
++    cp::ThreadSample idle{"synthetic-idle", 1, true, true, 7 * kMs, {}};
++    idle.core_ns = {7 * kMs, 0, 0, 0};
++    cp::ThreadSample idle_now = idle;
++    a.threads = {idle};
++    b.threads = {idle_now};
++    CHECK(Has(cp::FormatWindow(a, b), "synthetic-idle[cpu=0.0% ms/frame=n/a core0=0.0% core1=0.0% core2=0.0%]"));
++}

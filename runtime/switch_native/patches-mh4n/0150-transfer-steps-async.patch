@@ -1,0 +1,118 @@
+S7-07 / 0150 (new in this folder; applies after 0149): the steps inside the async display transfer.
+What. 0146 showed 83 % of the transfer scope's CPU in `async` (TryAsyncTransfer): its own steps are now counted (Settle, WriteBack, Forget, DrawScreen, Engine, Stale, TextureInval as in the synchronous path, and a new Step::Pace: PaceGpu, the screen's frame counted and the wait for the GPU when more frames than the frames in flight are on it); `async` keeps what is left (the eligibility checks). Tests: cpu_breakdown_test.cpp (a case: every step has a name of its own, `pace`); red first (compile error: no Step::Pace).
+Why. The transfer scope cost 1.6 ms of CPU a game frame on the console in E187 and had never been broken down.
+How to turn off. Nothing is counted or printed without MH4N_CPU_BREAKDOWN.
+NOT verified: the console.
+Section 7: cpu_breakdown.h and its test are ours; src/gpu/native/native_gpu.cpp is 4u-native's (khorne-hub): this patch changes it (GPL-3.0-or-later with the additional terms of section 7, as the rest of that file). The tree built from this folder is a MODIFIED version of khorne-hub's material, under GPL-3.0-or-later with the additional terms of section 7 (ADDITIONAL-TERMS in this folder): it is not the official version and it is not made or endorsed by khorne-hub. Checklist: README.md.
+
+diff --git a/native/include/mh4n/cpu_breakdown.h b/native/include/mh4n/cpu_breakdown.h
+index 827dbff..170b6d0 100644
+--- a/native/include/mh4n/cpu_breakdown.h
++++ b/native/include/mh4n/cpu_breakdown.h
+@@ -661,6 +661,7 @@ enum class Step : u32 {
+     Engine,         // the CPU engine's copy (gx_.Execute)
+     Stale,          // the targets the command wrote, marked stale
+     TextureInval,   // the texture cache and the vertex cache told of the command's writes
++    Pace,           // PaceGpu: the screen's frame counted, and the wait for the GPU when more frames than the frames in flight are on it (TryAsyncTransfer)
+     // the vblank scope (display_mem.cpp VBlank)
+     Inner,          // the inner GPU's VBlank
+     Probes,         // the probes woken by the top screen's VBlank
+@@ -690,6 +691,7 @@ inline const char* StepName(Step step) {
+     case Step::Engine: return "engine";
+     case Step::Stale: return "stale";
+     case Step::TextureInval: return "texture_inval";
++    case Step::Pace: return "pace";
+     case Step::Inner: return "inner";
+     case Step::Probes: return "probes";
+     case Step::Counters: return "counters";
+diff --git a/native/src/gpu/native/native_gpu.cpp b/native/src/gpu/native/native_gpu.cpp
+index bf8ddde..d6c1f57 100644
+--- a/native/src/gpu/native/native_gpu.cpp
++++ b/native/src/gpu/native/native_gpu.cpp
+@@ -5418,8 +5418,12 @@ private:
+         GxRanges ranges;
+         ranges.writes.emplace_back(out, out_end);
+         const GxWrites writes{{{out, out_end}}, false};
+-        SettleDeferred(&ranges, &writes);
+         {
++            const cpu_breakdown::StepGuard step(cpu_breakdown::Step::Settle);  // (S7-07, 0150: the steps inside the async transfer)
++            SettleDeferred(&ranges, &writes);
++        }
++        {
++            const cpu_breakdown::StepGuard step(cpu_breakdown::Step::WriteBack);
+             const CauseScope cause(*this, WritebackCause::Gx);
+             for (auto& t : targets_) {
+                 // (only what was drawn there: MH4U's widescreen top framebuffer lies over the unused first rows of the
+@@ -5429,17 +5433,31 @@ private:
+                 }
+             }
+         }
+-        ForgetScaledScreens(writes);
+-        ScaledScreen* entry = DrawScaledScreen(command, /*snapshot=*/true);
++        {
++            const cpu_breakdown::StepGuard step(cpu_breakdown::Step::Forget);
++            ForgetScaledScreens(writes);
++        }
++        ScaledScreen* entry = nullptr;
++        {
++            const cpu_breakdown::StepGuard step(cpu_breakdown::Step::DrawScreen);
++            entry = DrawScaledScreen(command, /*snapshot=*/true);
++        }
+         if (entry == nullptr) {
+             return false;
+         }
+         entry->deferred = true;
+         entry->regs = regs;
+-        PaceGpu(entry->ready);
+-        skip_blit_ = true;
+-        gx_.Execute(command);
+-        skip_blit_ = false;
++        {
++            const cpu_breakdown::StepGuard step(cpu_breakdown::Step::Pace);
++            PaceGpu(entry->ready);
++        }
++        {
++            const cpu_breakdown::StepGuard step(cpu_breakdown::Step::Engine);
++            skip_blit_ = true;
++            gx_.Execute(command);
++            skip_blit_ = false;
++        }
++        const cpu_breakdown::StepGuard stale_step(cpu_breakdown::Step::Stale);
+         // what it wrote, as far as the targets and the texture cache are concerned
+         for (auto& t : targets_) {
+             if (!t->Overlaps(out, out_end)) {
+@@ -5452,6 +5470,7 @@ private:
+             }
+         }
+         if (texture_cache_) {
++            const cpu_breakdown::StepGuard inval(cpu_breakdown::Step::TextureInval);
+             texture_cache_->OnGpuWrite(out, out_end - out);
+             VcDrop(out, u64{out_end} - out);
+         }
+diff --git a/native/tests/cpu_breakdown_test.cpp b/native/tests/cpu_breakdown_test.cpp
+index a5d4aab..bcef050 100644
+--- a/native/tests/cpu_breakdown_test.cpp
++++ b/native/tests/cpu_breakdown_test.cpp
+@@ -2,6 +2,7 @@
+ #include <doctest/doctest.h>
+ 
+ #include <thread>
++#include <vector>
+ 
+ #include "mh4n/cpu_breakdown.h"
+ 
+@@ -446,3 +447,14 @@ TEST_CASE("cpu_breakdown steps: the line lists the steps that ran, per game fram
+     CHECK(std::string(cb::StepName(cb::Step::HandOver)) != "?");
+     CHECK(std::string(cb::StepName(cb::Step::Count)) == "?");
+ }
++
++TEST_CASE("cpu_breakdown steps: every step has a name of its own, and the screen transfer's own pace wait is one (S7-07, 0150)") {
++    CHECK(std::string(cb::StepName(cb::Step::Pace)) == "pace");
++    std::vector<std::string> names;
++    for (size_t i = 0; i < cb::kSteps; ++i) {
++        const std::string n = cb::StepName(static_cast<cb::Step>(i));
++        CHECK(n != "?");
++        for (const std::string& o : names) CHECK(o != n);
++        names.push_back(n);
++    }
++}

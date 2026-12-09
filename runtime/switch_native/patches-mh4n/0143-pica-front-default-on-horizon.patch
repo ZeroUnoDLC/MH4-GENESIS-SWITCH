@@ -1,0 +1,180 @@
+S7-07 / 0143 (new in this folder; applies after 0142): the PICA front on by default on Horizon, when the render thread is on.
+What. include/mh4n/pica_front_mode.h (Decide: MH4N_PICA_AHEAD's resolution from the environment, the platform, the render thread, MH4N_PICA_AHEAD_SYNC and MH4N_RENDER2) and native_gpu.cpp (FrontDecision, used by EnsureFront and by the first command that comes without the render queue): not set, the front is ON on Horizon with the render thread (the console's default) and OFF elsewhere (the PC's lavapipe has nothing to relieve; =1 turns it on); set, only a value starting with 1 is on (upstream's reading) and =0 turns it off anywhere; with `--render-thread off` it stays off and the log says why; MH4N_RENDER2=0 turns it off with the other render2 cuts; MH4N_PICA_AHEAD_SYNC=1 (the deterministic gates) turns it on as before. One start line, once: `pica front: on|off (default|env|render thread off)`. Tests: tests/pica_front_mode_test.cpp (4 cases, 23 assertions; red first: 4 test cases and 13 assertions failed against the stub).
+Why. E187: with the front and the small cuts the console's 2x in the field went from 45 to 48 fps with no loss in any scene, and the front met ADR-009; the director chose to turn it on by default on the console in block 12, as the recording thread was in 0134 (ADR-008).
+How to turn off. MH4N_PICA_AHEAD=0 (anywhere), `--render-thread off`, MH4N_RENDER2=0.
+Verified (PC): the unit tests; the PC keeps it off by default (the start line says `off (default)`); the 3x gate (G2 village, menu closed, --render-thread off, the display waiting, 52 shots against S7-06p's p1) is 52/52 in the PC defaults with the recording thread on, front on (MH4N_PICA_AHEAD_SYNC=1) with MH4N_PICA_CHUNK=0, 32 and alt:7 (switching inside the captured frames), with the console's ring path forced, with the small cuts off, with the recording thread off, and with MH4N_PICA_PLACE=both and MH4N_SAMPLER=1000 (no-ops on the PC); the live toggles (scale, AA, FSR, with and without the specialised upright pass) 6/6 52/52; G1 deterministic svc 083bb72d, ipc 221f8e01, state 3263684a; ThreadSanitizer (front with chunks and alt, recording thread, renderer, a live scale change): no race of ours; the front checker over G2: no state difference in 465,201 draws between chunk 0, chunk 32 and front off, and CPU-triangle differences (100-136 between chunk 0 and 32) inside the run-to-run noise of two runs of the SAME configuration (263-267: the CPU path's reason depends on pipeline-build timing even with MH4N_PIPELINE_WAIT=1)
+NOT verified: the console.
+Section 7: include/mh4n/pica_front_mode.h and tests/pica_front_mode_test.cpp are ours; src/gpu/native/native_gpu.cpp is 4u-native's (khorne-hub): this patch changes it (GPL-3.0-or-later with the additional terms of section 7, as the rest of that file). The tree built from this folder is a MODIFIED version of khorne-hub's material, under GPL-3.0-or-later with the additional terms of section 7 (ADDITIONAL-TERMS in this folder): it is not the official version and it is not made or endorsed by khorne-hub. Checklist: README.md.
+
+diff --git a/native/include/mh4n/pica_front_mode.h b/native/include/mh4n/pica_front_mode.h
+new file mode 100644
+index 0000000..7278726
+--- /dev/null
++++ b/native/include/mh4n/pica_front_mode.h
+@@ -0,0 +1,47 @@
++// (MH4 Genesis S7-07, 0143) Whether the PICA front (gpu/native/pica_front.h, ADR-009) runs: the pure resolution of MH4N_PICA_AHEAD. Not set: ON on Horizon when the render thread
++// is on (the console's default; the director's choice after E187, as the recording thread's in 0134) and OFF elsewhere (the PC's lavapipe has nothing to relieve; =1 turns it on).
++// Set (even empty): the user's choice, and only a value that starts with 1 is on (as upstream reads it); =0 turns it off anywhere. Without the render thread the front stays off (it lives behind the
++// queue), and the start line says so. MH4N_RENDER2=0 turns it off with the rest of render2's cuts; MH4N_PICA_AHEAD_SYNC=1 (the deterministic gates: the front decodes and the
++// renderer replays at once, with or without the queue) turns it on.
++// The start line: "pica front: on|off (default|env|render thread off)". Tested by tests/pica_front_mode_test.cpp.
++#pragma once
++
++#include <string>
++
++namespace mh4n::pica_front_mode {
++
++enum class Reason { Default, Env, RenderThreadOff };
++
++struct Inputs {
++    const char* env = nullptr;  // getenv("MH4N_PICA_AHEAD"): null when not set
++    bool horizon = false;
++    bool render_thread = true;  // the render queue is in front of the renderer
++    bool sync_test = false;     // MH4N_PICA_AHEAD_SYNC=1
++    bool render2 = true;        // MH4N_RENDER2 is not 0
++};
++
++struct Decision {
++    bool on = false;
++    Reason reason = Reason::Default;
++    std::string line;
++};
++
++inline Decision Decide(const Inputs& in) {
++    Decision d;
++    const auto say = [&d](bool on, Reason reason, const char* why) {
++        d.on = on;
++        d.reason = reason;
++        d.line = std::string("pica front: ") + (on ? "on (" : "off (") + why + ")";
++        return d;
++    };
++    if (!in.render2) return say(false, Reason::Env, "env");
++    if (in.sync_test) return say(true, Reason::Env, "env");
++    if (in.env != nullptr) {
++        if (in.env[0] != '1' || in.env[1] != '\0') return say(false, Reason::Env, "env");
++        return in.render_thread ? say(true, Reason::Env, "env") : say(false, Reason::RenderThreadOff, "render thread off");
++    }
++    if (!in.horizon) return say(false, Reason::Default, "default");
++    return in.render_thread ? say(true, Reason::Default, "default") : say(false, Reason::RenderThreadOff, "render thread off");
++}
++
++}  // namespace mh4n::pica_front_mode
+diff --git a/native/src/gpu/native/native_gpu.cpp b/native/src/gpu/native/native_gpu.cpp
+index 26b9f28..1d0659d 100644
+--- a/native/src/gpu/native/native_gpu.cpp
++++ b/native/src/gpu/native/native_gpu.cpp
+@@ -22,6 +22,7 @@
+ #include "gpu/native/native_gpu.h"
+ #include "gpu/native/pica_front.h"
+ #include "gpu/native/pica_front_check.h"
++#include "mh4n/pica_front_mode.h"
+ #include "gpu/native/ready_keys.h"
+ #include "gpu/native/dirty_rows.h"
+ #include "gpu/native/target_index.h"
+@@ -989,6 +990,7 @@ public:
+                 if (const char* note = AheadNotRunningNote(asked != nullptr && *asked == '1', front_on_.load(std::memory_order_acquire) || AheadSyncTest())) {
+                     MH4N_LOG(Info, kLog, "{}", note);
+                 }
++                if (!front_on_.load(std::memory_order_acquire)) FrontDecision(false);  // (S7-07, 0143: no queue came: the start line says why the front is off)
+             }
+             if (front_on_.load(std::memory_order_acquire) && !AheadSyncTest()) {
+                 ReplayAhead();  // (render2: decoded already, on the decoding thread)
+@@ -10362,15 +10364,30 @@ private:
+             runner_.NoteDraw(draw);
+         }
+     }
++    // (S7-07, 0143) MH4N_PICA_AHEAD: on by default on Horizon with the render thread, off elsewhere (pica_front_mode.h). The start line, once, whichever way it is asked first.
++    static pica_front_mode::Decision FrontDecision(bool render_thread) {
++#if defined(__SWITCH__)
++        constexpr bool kHorizon = true;
++#else
++        constexpr bool kHorizon = false;
++#endif
++        pica_front_mode::Inputs in;
++        in.env = std::getenv("MH4N_PICA_AHEAD");
++        in.horizon = kHorizon;
++        in.render_thread = render_thread;
++        in.sync_test = AheadSyncTest();
++        in.render2 = Render2On(nullptr);
++        pica_front_mode::Decision d = pica_front_mode::Decide(in);
++        static std::once_flag told;
++        std::call_once(told, [&] { MH4N_LOG(Info, kLog, "{}", d.line); });
++        return d;
++    }
+     // The queue's caller's thread: the decoding thread made once, if MH4N_PICA_AHEAD (or MH4N_RENDER2) is not 0. Its first
+     // command is the queue's first one, so it decodes every command the renderer gets.
+     bool EnsureFront() {
+-        // (off unless MH4N_PICA_AHEAD=1: on a Moto g06 the quest lost 1.5-5 FPS with it, the renderer sent to the small
++        // (off unless MH4N_PICA_AHEAD=1, except on Horizon with the render thread: pica_front_mode.h (S7-07, 0143). On a Moto g06 the quest lost 1.5-5 FPS with it, the renderer sent to the small
+         // cores more often; docs/research/mhxx-perf.md, Round 5)
+-        static const bool on = [] {
+-            const char* v = std::getenv("MH4N_PICA_AHEAD");
+-            return Render2On(nullptr) && ((v != nullptr && *v == '1') || AheadSyncTest());
+-        }();
++        static const bool on = FrontDecision(true).on;  // (S7-07, 0143: EnsureFront is called by the queue's caller only: the render thread is on)
+         // (not once the renderer's own processor has a state the decoding thread's would not: a loaded INIT state)
+         if (!on || (!front_on_.load(std::memory_order_acquire) && inline_state_.load(std::memory_order_acquire))) return false;
+         std::call_once(front_once_, [this] {
+diff --git a/native/tests/pica_front_mode_test.cpp b/native/tests/pica_front_mode_test.cpp
+new file mode 100644
+index 0000000..71afdf0
+--- /dev/null
++++ b/native/tests/pica_front_mode_test.cpp
+@@ -0,0 +1,57 @@
++// (MH4 Genesis S7-07, 0143) MH4N_PICA_AHEAD's default (ADR-009, ADR-008's precedent): on on Horizon when the render thread is on, off elsewhere; the switch decides first.
++#include <doctest/doctest.h>
++
++#include "mh4n/pica_front_mode.h"
++
++using namespace mh4n::pica_front_mode;
++
++namespace {
++Decision D(const char* env, bool horizon, bool rt, bool sync = false, bool render2 = true) {
++    Inputs in;
++    in.env = env, in.horizon = horizon, in.render_thread = rt, in.sync_test = sync, in.render2 = render2;
++    return Decide(in);
++}
++}  // namespace
++
++TEST_CASE("pica front mode: the default is on on Horizon with the render thread, off elsewhere") {
++    const Decision h = D(nullptr, true, true);
++    CHECK(h.on);
++    CHECK(h.reason == Reason::Default);
++    CHECK(h.line == "pica front: on (default)");
++    const Decision pc = D(nullptr, false, true);
++    CHECK_FALSE(pc.on);
++    CHECK(pc.line == "pica front: off (default)");
++    CHECK_FALSE(D(nullptr, false, false).on);
++}
++
++TEST_CASE("pica front mode: the render thread off keeps it off, and says why") {
++    const Decision h = D(nullptr, true, false);
++    CHECK_FALSE(h.on);
++    CHECK(h.reason == Reason::RenderThreadOff);
++    CHECK(h.line == "pica front: off (render thread off)");
++    const Decision asked = D("1", false, false);
++    CHECK_FALSE(asked.on);
++    CHECK(asked.line == "pica front: off (render thread off)");
++}
++
++TEST_CASE("pica front mode: the environment decides first") {
++    const Decision on = D("1", false, true);
++    CHECK(on.on);
++    CHECK(on.reason == Reason::Env);
++    CHECK(on.line == "pica front: on (env)");
++    const Decision off = D("0", true, true);
++    CHECK_FALSE(off.on);
++    CHECK(off.line == "pica front: off (env)");
++    CHECK_FALSE(D("", true, true).on);     // set, even empty: the user's choice, and it is not 1
++    CHECK_FALSE(D("yes", true, true).on);  // as upstream: only 1 turns it on
++}
++
++TEST_CASE("pica front mode: MH4N_RENDER2=0 and the synchronous test") {
++    const Decision r2 = D(nullptr, true, true, false, false);
++    CHECK_FALSE(r2.on);
++    CHECK(r2.line == "pica front: off (env)");
++    const Decision sync = D(nullptr, false, false, true);  // the deterministic gates: no render thread, the front decodes and the renderer replays at once
++    CHECK(sync.on);
++    CHECK(sync.line == "pica front: on (env)");
++    CHECK_FALSE(D("0", true, true, false, true).on);
++}

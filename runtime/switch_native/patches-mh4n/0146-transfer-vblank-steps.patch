@@ -1,0 +1,507 @@
+S7-07 / 0146 (new in this folder; applies after 0145): the breakdown of the transfer and vblank scopes into steps.
+What. include/mh4n/cpu_breakdown.h: Step (22 top-level steps), StepAccount (the wall and CPU time of a step read at its two ends, a step inside another taken from it), StepGuard (only on the renderer's thread, only inside the transfer or vblank scope, off without MH4N_CPU_BREAKDOWN) and FormatSteps; display_mem.cpp prints `breakdown transfer:` and `breakdown vblank:` once a window (per game frame: n, wall ms and CPU ms of each step that ran, the scope's own totals and `other`). Steps: transfer (native_gpu.cpp Execute): held (FlushHeldCpuDraw), live (ApplyLive), touch_decision (TakeTouchDecision: the front's decision, a wait for it lands here), housekeeping (the texture cache's frame, MemoryHousekeeping, the HD pack), note (the transfer's bookkeeping), async (TryAsyncTransfer), settle, writeback, forget, draw_screen (DrawScaledScreen), engine (gx_.Execute), stale, texture_inval; vblank (display_mem.cpp): inner, probes, counters (the frame's counters taken, summed and logged: this is the PROBE'S own work, MH4N_GPU_COUNTERS or the breakdown), hidden, build_top, build_bottom, publish; in either: submit (FlushRecording) and hand_over (HandOverTargetPicture). Tests: cpu_breakdown_test.cpp (3 cases with the fake clock: exclusive nesting, the two tables, the line); red first (3 failed against the stub).
+PC result (heavy windows, 2x, RT on, front on, breakdown 60 with MH4N_GPU_COUNTERS=60): the vblank scope's CPU is 0.37-0.39 ms a game frame, 87 % of it in `counters`; the transfer scope's CPU is 0.16-0.17 ms, 83 % in `async` (0150 splits it). On the console E187 read 1.6 and 1.65 ms: the console session should read these lines to see how much of the vblank scope is the probe itself (MH4N_GPU_COUNTERS=60 is part of the session's arguments).
+How to turn off. Nothing is counted or printed without MH4N_CPU_BREAKDOWN; the guards test a false static and a thread-local.
+NOT verified: the console.
+Section 7: cpu_breakdown.h and its test are ours; src/gpu/native/native_gpu.cpp and src/display_mem/display_mem.cpp are 4u-native's (khorne-hub): this patch changes them (GPL-3.0-or-later with the additional terms of section 7, as the rest of those files). The tree built from this folder is a MODIFIED version of khorne-hub's material, under GPL-3.0-or-later with the additional terms of section 7 (ADDITIONAL-TERMS in this folder): it is not the official version and it is not made or endorsed by khorne-hub. Checklist: README.md.
+
+diff --git a/native/include/mh4n/cpu_breakdown.h b/native/include/mh4n/cpu_breakdown.h
+index 03504cf..827dbff 100644
+--- a/native/include/mh4n/cpu_breakdown.h
++++ b/native/include/mh4n/cpu_breakdown.h
+@@ -201,6 +201,12 @@ public:
+     void CountVBlank() {
+         ++window_.vblanks;
+     }
++    // The scope open now, if any (S7-07, 0146: the steps are those of the transfer's and the vblank's)
++    bool OpenScope(Scope& scope) const {
++        if (!open_) return false;
++        scope = current_;
++        return true;
++    }
+     u32 VBlanks() const {
+         return window_.vblanks;
+     }
+@@ -634,6 +640,177 @@ inline void AttachRendererThread() {
+     }
+ }
+ 
++// ---- the steps of the transfer and vblank scopes (S7-07, 0146) -----------------------------------------------------------------------------------------------
++//
++// E187: the transfer and vblank scopes cost 1.6 and 1.65 ms of the renderer thread's CPU a game frame on the console, and the breakdown had never said what is in them. A step is a top-level
++// part of the scope's work (the names say which: Execute's and VBlank's own blocks, and the two calls that nest in them and cost the most, the submission and the screen's hand-over). They are
++// counted only while the scope is open on the renderer's thread, with the wall and the CPU time read at the step's two ends: those are coarse boundaries, a few dozen a frame, never inside a
++// draw. A step inside another is taken from it, so every tick of the scope is in one step or in `other`. Off unless MH4N_CPU_BREAKDOWN: a guard on a false static.
++enum class Step : u32 {
++    // the transfer scope (native_gpu.cpp Execute, a display transfer)
++    Held,           // FlushHeldCpuDraw: the held draw, submitted
++    Live,           // ApplyLive: a change of the scale, FSR or the edge smoothing taken at the frame boundary
++    TouchDecision,  // TakeTouchDecision: the front's decision for the transfer, taken from its queue (a wait for the front lands here)
++    Housekeeping,   // the texture cache's frame, MemoryHousekeeping, the HD pack's tick
++    Note,           // the transfer's bookkeeping: traces, NoteScreenTransfer, the targets' pass boxes
++    Async,          // TryAsyncTransfer: the transfer given to the GPU
++    Settle,         // SettleDeferred: the deferred writes the command reads or writes
++    WriteBack,      // the targets the command touches, written back to guest memory
++    Forget,         // ForgetScaledScreens: the GPU's pictures of the framebuffers the command writes
++    DrawScreen,     // DrawScaledScreen: the screen's compose, upright, edge smoothing and FSR recorded
++    Engine,         // the CPU engine's copy (gx_.Execute)
++    Stale,          // the targets the command wrote, marked stale
++    TextureInval,   // the texture cache and the vertex cache told of the command's writes
++    // the vblank scope (display_mem.cpp VBlank)
++    Inner,          // the inner GPU's VBlank
++    Probes,         // the probes woken by the top screen's VBlank
++    Counters,       // the frame's counters taken, summed and logged
++    Hidden,         // the sinks asked whether the touch screen is hidden
++    BuildTop,       // BuildScreen(0): the top screen's picture, read from the renderer
++    BuildBottom,    // BuildScreen(1)
++    Publish,        // the sinks given the frame
++    // in either: the calls that nest in the steps above
++    Submit,         // FlushRecording: the recording submitted (a wait for the recording thread, the queue and the driver)
++    HandOver,       // HandOverTargetPicture: a screen's image handed to the presenter
++    Count
++};
++inline constexpr size_t kSteps = static_cast<size_t>(Step::Count);
++inline const char* StepName(Step step) {
++    switch (step) {
++    case Step::Held: return "held";
++    case Step::Live: return "live";
++    case Step::TouchDecision: return "touch_decision";
++    case Step::Housekeeping: return "housekeeping";
++    case Step::Note: return "note";
++    case Step::Async: return "async";
++    case Step::Settle: return "settle";
++    case Step::WriteBack: return "writeback";
++    case Step::Forget: return "forget";
++    case Step::DrawScreen: return "draw_screen";
++    case Step::Engine: return "engine";
++    case Step::Stale: return "stale";
++    case Step::TextureInval: return "texture_inval";
++    case Step::Inner: return "inner";
++    case Step::Probes: return "probes";
++    case Step::Counters: return "counters";
++    case Step::Hidden: return "hidden";
++    case Step::BuildTop: return "build_top";
++    case Step::BuildBottom: return "build_bottom";
++    case Step::Publish: return "publish";
++    case Step::Submit: return "submit";
++    case Step::HandOver: return "hand_over";
++    default: return "?";
++    }
++}
++struct StepTotals {
++    u64 count = 0, wall_ns = 0, cpu_ns = 0;
++};
++struct StepWindow {
++    std::array<std::array<StepTotals, kSteps>, 2> by_scope{};  // [0] the transfer scope, [1] the vblank scope
++};
++
++// One thread uses it (the renderer's). The clock is a parameter: tests drive it with a fake.
++class StepAccount {
++public:
++    explicit StepAccount(Clock clock) : clock_(clock) {}
++    // A step of `scope` begins; false (and no End to call) for a scope that has no steps or a nest deeper than any real one.
++    bool Begin(Scope scope, Step step) {
++        if ((scope != Scope::Transfer && scope != Scope::VBlank) || depth_ >= frames_.size()) {
++            return false;
++        }
++        Frame& f = frames_[depth_++];
++        f.scope = scope == Scope::Transfer ? 0 : 1;
++        f.step = static_cast<size_t>(step);
++        f.children_wall = f.children_cpu = 0;
++        f.begin_wall = clock_.wall_ns();
++        f.begin_cpu = clock_.cpu_ns();
++        return true;
++    }
++    void End() {
++        if (depth_ == 0) {
++            return;
++        }
++        const u64 wall = clock_.wall_ns(), cpu = clock_.cpu_ns();
++        const Frame f = frames_[--depth_];
++        const u64 total_wall = wall - f.begin_wall, total_cpu = cpu >= f.begin_cpu ? cpu - f.begin_cpu : 0;
++        StepTotals& t = window_.by_scope[f.scope][f.step];
++        ++t.count;
++        t.wall_ns += total_wall > f.children_wall ? total_wall - f.children_wall : 0;
++        t.cpu_ns += total_cpu > f.children_cpu ? total_cpu - f.children_cpu : 0;
++        if (depth_ > 0) {
++            frames_[depth_ - 1].children_wall += total_wall;
++            frames_[depth_ - 1].children_cpu += total_cpu;
++        }
++    }
++    StepWindow Take() {
++        StepWindow out = window_;
++        window_ = StepWindow{};
++        return out;
++    }
++
++private:
++    struct Frame {
++        size_t scope = 0, step = 0;
++        u64 begin_wall = 0, begin_cpu = 0, children_wall = 0, children_cpu = 0;
++    };
++    Clock clock_;
++    std::array<Frame, 6> frames_{};
++    size_t depth_ = 0;
++    StepWindow window_{};
++};
++
++inline StepAccount& RendererSteps() {
++    static StepAccount account(SystemClock());
++    return account;
++}
++
++// A step of the scope that is open on the renderer's thread, from here to the end of the block. Nothing when the switch is off, on another thread, or outside the transfer and vblank scopes.
++class StepGuard {
++public:
++    explicit StepGuard(Step step) {
++        if (!Enabled() || !DriverTally::Attached()) {  // (the renderer's thread only: the same flag as the driver's calls)
++            return;
++        }
++        Scope scope;
++        if (RendererAccount().OpenScope(scope)) {
++            on_ = RendererSteps().Begin(scope, step);
++        }
++    }
++    ~StepGuard() {
++        if (on_) {
++            RendererSteps().End();
++        }
++    }
++    StepGuard(const StepGuard&) = delete;
++    StepGuard& operator=(const StepGuard&) = delete;
++
++private:
++    bool on_ = false;
++};
++
++// "breakdown transfer: ..." / "breakdown vblank: ...": the steps that ran, per game frame, with the scope's own totals (the main line's) and what is in none of the steps
++inline std::string FormatSteps(Scope scope, const StepWindow& w, const ScopeTotals& scope_totals, u32 vblanks, u64 game_frames) {
++    const double f = game_frames != 0 ? static_cast<double>(game_frames) : 1.0;
++    const auto ms = [&](u64 ns) { return static_cast<double>(ns) / 1e6 / f; };
++    const auto per = [&](u64 n) { return static_cast<double>(n) / f; };
++    std::string line = fmt::format("breakdown {}: vblanks={} game_frames={} scope[n/f={:.1f} wall_ms/f={:.3f} cpu_ms/f={:.3f}]", ScopeName(scope), vblanks, game_frames,
++                                   per(scope_totals.count), ms(scope_totals.wall_ns), ms(scope_totals.cpu_ns));
++    const auto& table = w.by_scope[scope == Scope::Transfer ? 0 : 1];
++    u64 wall = 0, cpu = 0;
++    for (size_t i = 0; i < kSteps; ++i) {
++        const StepTotals& t = table[i];
++        if (t.count == 0) {
++            continue;
++        }
++        line += fmt::format(" {}[n/f={:.1f} wall_ms/f={:.3f} cpu_ms/f={:.3f}]", StepName(static_cast<Step>(i)), per(t.count), ms(t.wall_ns), ms(t.cpu_ns));
++        wall += t.wall_ns;
++        cpu += t.cpu_ns;
++    }
++    line += fmt::format(" other[wall_ms/f={:.3f} cpu_ms/f={:.3f}] (a step inside another is taken from it; submit and hand_over are listed apart wherever they nest; wall and cpu are read at the two ends of each step)",
++                        ms(scope_totals.wall_ns > wall ? scope_totals.wall_ns - wall : 0), ms(scope_totals.cpu_ns > cpu ? scope_totals.cpu_ns - cpu : 0));
++    return line;
++}
++
+ // ---- the lines ----------------------------------------------------------------------------------------------------------------
+ 
+ inline std::string Ms(u64 ns) {
+diff --git a/native/src/display_mem/display_mem.cpp b/native/src/display_mem/display_mem.cpp
+index 3710a9e..eef9a65 100644
+--- a/native/src/display_mem/display_mem.cpp
++++ b/native/src/display_mem/display_mem.cpp
+@@ -244,10 +244,16 @@ void DisplayMemGpu::BreakdownEnd() {
+     // (S7-07, 0136) the PICA front's line, when the renderer registered a source: the decoding thread's CPU, decode and CPU-path ms, its waits, the replay's cost
+     if (const std::optional<front_probe::Window> front = front_probe::Probe::Get().Take()) {
+         MH4N_LOG(Info, kLog, "{}", front_probe::FormatLine(*front, window.vblanks, frames));
++        MH4N_LOG(Info, kLog, "{}", front_probe::FormatWaitLine(*front, window.vblanks, frames));  // (S7-07, 0145)
+     }
+     size_t seen = 0;
+     const std::vector<cpu_breakdown::ProgramEntry> top = cpu_breakdown::ProgramStats::Get().Take(8, &seen);
+     MH4N_LOG(Info, kLog, "{}", cpu_breakdown::FormatPrograms(top, seen));
++    {  // (S7-07, 0146) what the transfer and vblank scopes are made of
++        const cpu_breakdown::StepWindow steps = cpu_breakdown::RendererSteps().Take();
++        MH4N_LOG(Info, kLog, "{}", cpu_breakdown::FormatSteps(cpu_breakdown::Scope::Transfer, steps, window.scopes[static_cast<size_t>(cpu_breakdown::Scope::Transfer)], window.vblanks, frames));
++        MH4N_LOG(Info, kLog, "{}", cpu_breakdown::FormatSteps(cpu_breakdown::Scope::VBlank, steps, window.scopes[static_cast<size_t>(cpu_breakdown::Scope::VBlank)], window.vblanks, frames));
++    }
+     breakdown_draws_ = cpu_breakdown::DrawSums{};
+ }
+ 
+@@ -267,11 +273,19 @@ void DisplayMemGpu::VBlank(u32 screen) {
+         reporter.emplace(BreakdownReporter{this, screen == 0});
+     }
+     const cpu_breakdown::ScopeGuard breakdown_scope(cpu_breakdown::Scope::VBlank);
+-    inner_->VBlank(screen);
+-    if (screen == 0) vtx_probe::g_top_vblanks.fetch_add(1, std::memory_order_relaxed);  // (S7-07, 0125: the draw ablation's lines name the VBlank)
+-    if (screen == 0 && core_probe::Enabled()) {
+-        core_probe::OnTopVBlank(link_ != nullptr ? link_->game_frame.load() : 0);  // (S7-07, 0123) MH4N_CORE_PROBE: a window's end wakes the monitor thread
++    {
++        const cpu_breakdown::StepGuard step(cpu_breakdown::Step::Inner);  // (S7-07, 0146: the vblank scope's steps)
++        inner_->VBlank(screen);
++    }
++    {
++        const cpu_breakdown::StepGuard step(cpu_breakdown::Step::Probes);
++        if (screen == 0) vtx_probe::g_top_vblanks.fetch_add(1, std::memory_order_relaxed);  // (S7-07, 0125: the draw ablation's lines name the VBlank)
++        if (screen == 0 && core_probe::Enabled()) {
++            core_probe::OnTopVBlank(link_ != nullptr ? link_->game_frame.load() : 0);  // (S7-07, 0123) MH4N_CORE_PROBE: a window's end wakes the monitor thread
++        }
+     }
++    {  // (S7-07, 0146) the counters' step: this block and the pacing trace's
++    const cpu_breakdown::StepGuard counters_step(cpu_breakdown::Step::Counters);
+     // MH4N_GPU_COUNTERS=N: every N top-screen VBlanks, the inner GPU's non-zero frame counters (a debugging aid)
+     static const int counters_every = [] { const char* v = std::getenv("MH4N_GPU_COUNTERS"); return v ? std::atoi(v) : 0; }();
+     if (screen == 0 && counters_every > 0) {
+@@ -332,6 +347,7 @@ void DisplayMemGpu::VBlank(u32 screen) {
+         last_publish_ns_ = now;
+     }
+     if (scaled_ != nullptr) {
++        const cpu_breakdown::StepGuard step(cpu_breakdown::Step::Hidden);
+         const bool hidden = std::any_of(sinks_.begin(), sinks_.end(), [](const present::ScreenSink* s) {
+             return s->ScreenHidden(1);
+         });
+@@ -348,13 +364,18 @@ void DisplayMemGpu::VBlank(u32 screen) {
+             frame.tick = link_->runtime->Clock().Now();
+         }
+     }
+-    frame.top = BuildScreen(0);
++    {
++        const cpu_breakdown::StepGuard step(cpu_breakdown::Step::BuildTop);
++        frame.top = BuildScreen(0);
++    }
+     // the touch screen while it is hidden: not built (the renderer draws neither it nor its picture then, and
+     // building it from its framebuffer's memory would wait for the GPU)
+     const bool bottom_hidden = scaled_ != nullptr && touch_hidden_;
+     if (!bottom_hidden) {
++        const cpu_breakdown::StepGuard step(cpu_breakdown::Step::BuildBottom);
+         frame.bottom = BuildScreen(1);
+     }
++    const cpu_breakdown::StepGuard publish_step(cpu_breakdown::Step::Publish);
+     pacing::Mark(pacing::kPublish, frame.game_frame);
+     pacing::Mark(pacing::kPublishSwap, top_swaps_);
+     for (present::ScreenSink* sink : sinks_) {
+diff --git a/native/src/gpu/native/native_gpu.cpp b/native/src/gpu/native/native_gpu.cpp
+index 7dfad0c..312117b 100644
+--- a/native/src/gpu/native/native_gpu.cpp
++++ b/native/src/gpu/native/native_gpu.cpp
+@@ -965,14 +965,21 @@ public:
+ 
+     // ---- Gpu ----
+     void Execute(const GxCommand& command) override {
+-        FlushHeldCpuDraw();
++        {
++            const cpu_breakdown::StepGuard step(cpu_breakdown::Step::Held);  // (S7-07, 0146: the transfer scope's steps, MH4N_CPU_BREAKDOWN)
++            FlushHeldCpuDraw();
++        }
+         // (S7-06w, 0099) a change of the internal resolution, FSR or the edge smoothing that the menu asked for: taken at a frame boundary, which is
+         // the first command after a display transfer (the game has just finished a screen)
+         if (live_after_transfer_ && live_pending_.load(std::memory_order_acquire)) {
++            const cpu_breakdown::StepGuard step(cpu_breakdown::Step::Live);
+             ApplyLive();
+         }
+         live_after_transfer_ = (command.words[0] & 0xFF) == static_cast<u32>(gx::CommandId::DisplayTransfer);
+-        if (live_after_transfer_) TakeTouchDecision(command);  // (S7-07, 0143)
++        if (live_after_transfer_) {
++            const cpu_breakdown::StepGuard step(cpu_breakdown::Step::TouchDecision);
++            TakeTouchDecision(command);  // (S7-07, 0143)
++        }
+         if (live_after_transfer_ && !renderer_ready_) {
+             // (S7-07, 0143) The transfers before the renderer is ready (before the first draw) count in the turns' bookkeeping too, as the front counts them from its first: the touch-duty aid's
+             // phase (top_transfers_) and the alternations are the same with the front and without it
+@@ -1031,6 +1038,7 @@ public:
+         if (renderer_ready_ && (command.words[0] & 0xFF) == static_cast<u32>(gx::CommandId::DisplayTransfer)) {
+             ++ab_transfers_;
+             if (texture_cache_) {
++                const cpu_breakdown::StepGuard step(cpu_breakdown::Step::Housekeeping);
+                 // (a screen's picture is done: each texture's spot check once a picture). MH4N_SPOT_CHECK_MIN_US=<us>:
+                 // once in that time at most, however many pictures ("No limit" makes 250 and more a second; at 60 a
+                 // second and an interval under 16 ms nothing changes)
+@@ -1062,6 +1070,7 @@ public:
+                 ab::g_gs_backend_reuse_off.store(all || AbOffFor("gsreuse"), std::memory_order_relaxed);
+                 ab::g_pipeline_mru_off.store(all || AbOffFor("pmru"), std::memory_order_relaxed);
+             }
++            const cpu_breakdown::StepGuard note_step(cpu_breakdown::Step::Note);
+             TraceTransfer(GxPhysical(command.words[1]), GxPhysical(command.words[2]));
+             FragStatsTransfer();
+             NoteScreenTransfer(command);
+@@ -1084,16 +1093,25 @@ public:
+         }
+         // --async-screens: a display transfer of a target the GPU is still drawing goes to the GPU, with no wait.
+         if (async_ && !all && (command.words[0] & 0xFF) == static_cast<u32>(gx::CommandId::DisplayTransfer) &&
+-            TryAsyncTransfer(command)) {
++            [&] {
++                const cpu_breakdown::StepGuard step(cpu_breakdown::Step::Async);
++                return TryAsyncTransfer(command);
++            }()) {
+             ReleaseTouch1x(command);
+             return;
+         }
+         const CauseScope cause(*this, WritebackCause::Gx);
+         const StaleWhy why(*this, GxName(command.words[0] & 0xFF));
+         GxRanges ranges;
+-        const bool ranged = !all && GxCommandRanges(command, &ranges);
+-        const GxWrites precise = WritesOf(command);
+-        SettleDeferred(ranged ? &ranges : nullptr, &precise);
++        bool ranged = false;
++        {
++            const cpu_breakdown::StepGuard step(cpu_breakdown::Step::Settle);
++            ranged = !all && GxCommandRanges(command, &ranges);
++            const GxWrites precise = WritesOf(command);
++            SettleDeferred(ranged ? &ranges : nullptr, &precise);
++        }
++        {
++        const cpu_breakdown::StepGuard writeback_step(cpu_breakdown::Step::WriteBack);
+         if (!ranged) {
+             WriteBackAll();
+         } else if (renderer_ready_) {
+@@ -1113,13 +1131,18 @@ public:
+                 if (touched) WriteBack(*t);
+             }
+         }
++        }
+         if (scale_ > 1) {
+             // Scaled: only the rows of tiles the command writes are loaded again (a load of anything else would bring back
+             // its 1x picture); a depth target it writes starts again at 1.0, as at 1x.
+             const GxWrites writes = WritesOf(command);
+-            ForgetScaledScreens(writes);
++            {
++                const cpu_breakdown::StepGuard step(cpu_breakdown::Step::Forget);
++                ForgetScaledScreens(writes);
++            }
+             bool screen = false;
+             if ((command.words[0] & 0xFF) == static_cast<u32>(gx::CommandId::DisplayTransfer)) {
++                const cpu_breakdown::StepGuard step(cpu_breakdown::Step::DrawScreen);
+                 screen = DrawScaledScreen(command) != nullptr;
+             }
+             if (ScaleLogLimit() != 0) {
+@@ -1129,7 +1152,11 @@ public:
+                                          GxName(command.words[0] & 0xFF)));
+                 }
+             }
+-            gx_.Execute(command);
++            {
++                const cpu_breakdown::StepGuard step(cpu_breakdown::Step::Engine);
++                gx_.Execute(command);
++            }
++            const cpu_breakdown::StepGuard stale_step(cpu_breakdown::Step::Stale);
+             for (auto& t : targets_) {
+                 if (writes.all || (!ranged && t->depth)) {
+                     t->stale = true;
+@@ -1157,9 +1184,14 @@ public:
+             }
+         } else {
+             if (async_) {
++                const cpu_breakdown::StepGuard step(cpu_breakdown::Step::Forget);
+                 ForgetScaledScreens(WritesOf(command));  // the GPU's pictures of the framebuffers it writes
+             }
+-            gx_.Execute(command);
++            {
++                const cpu_breakdown::StepGuard step(cpu_breakdown::Step::Engine);
++                gx_.Execute(command);
++            }
++            const cpu_breakdown::StepGuard stale_step(cpu_breakdown::Step::Stale);
+             if (!ranged) {
+                 MarkAllStale();
+             } else if (renderer_ready_) {
+@@ -1174,6 +1206,7 @@ public:
+                 }
+             }
+         }
++        const cpu_breakdown::StepGuard inval_step(cpu_breakdown::Step::TextureInval);
+         if (texture_cache_) {
+             if (!ranged) {
+                 texture_cache_->OnGpuWrite(0, 0xFFFFFFFFu);  // a fill, transfer or copy may have written any texture's memory
+@@ -1716,6 +1749,7 @@ public:
+                 return ScreenRead::None;
+             }
+             if (s.picture->Target() != nullptr) {
++                const cpu_breakdown::StepGuard step(cpu_breakdown::Step::HandOver);  // (S7-07, 0146)
+                 HandOverTargetPicture(s);  // (a screen target's image: handed to the app now, if nothing wrote it yet)
+             }
+             if (s.ready > backend_->LastSubmittedValue()) {
+@@ -1757,7 +1791,10 @@ public:
+         if (!HasScreens() || !renderer_ready_ || !image_screens_) {
+             return ScreenRead::None;
+         }
+-        FlushHeldCpuDraw();
++        {
++            const cpu_breakdown::StepGuard step(cpu_breakdown::Step::Held);  // (S7-07, 0146)
++            FlushHeldCpuDraw();
++        }
+         for (ScaledScreen& s : scaled_screens_) {
+             if (!s.valid || s.address != paddr) {
+                 continue;
+@@ -3122,6 +3159,7 @@ private:
+         if (!rec_) {
+             return;
+         }
++        const cpu_breakdown::StepGuard step(cpu_breakdown::Step::Submit);  // (S7-07, 0146: a step of the transfer's and the vblank's scopes, in whichever it nests)
+         FlushHeldCpuDraw();
+         const u64 drained_before = drain_total_ns_;
+         SyncRecording(record_probe::Cause::Submit);  // (S7-07, 0126) the frame's last draws are recorded before its passes and its submission
+diff --git a/native/tests/cpu_breakdown_test.cpp b/native/tests/cpu_breakdown_test.cpp
+index 695a606..a5d4aab 100644
+--- a/native/tests/cpu_breakdown_test.cpp
++++ b/native/tests/cpu_breakdown_test.cpp
+@@ -381,3 +381,68 @@ TEST_CASE("cpu_breakdown: the polls' line gives the blocking waits by place (S7-
+     CHECK(std::string(cb::WaitSiteName(cb::WaitSite::Readback)) == "readback");
+     CHECK(std::string(cb::WaitSiteName(cb::WaitSite::Other)) == "other");
+ }
++
++// ---- (S7-07, 0146) the steps of the transfer and vblank scopes ----------------------------------------------------------------------------------------------
++TEST_CASE("cpu_breakdown steps: a step takes its own wall and CPU time, and a step inside another is taken from it") {
++    g_wall = 0, g_cpu = 0;
++    cb::StepAccount a(Fake());
++    CHECK(a.Begin(cb::Scope::Transfer, cb::Step::WriteBack));
++    Tick(10, 4);
++    CHECK(a.Begin(cb::Scope::Transfer, cb::Step::Submit));  // inside: the submit's time is not the write-back's
++    Tick(6, 1);
++    a.End();
++    Tick(2, 2);
++    a.End();
++    CHECK(a.Begin(cb::Scope::Transfer, cb::Step::Engine));
++    Tick(5, 5);
++    a.End();
++    const cb::StepWindow w = a.Take();
++    const auto& t = w.by_scope[0];
++    CHECK(t[static_cast<size_t>(cb::Step::WriteBack)].count == 1);
++    CHECK(t[static_cast<size_t>(cb::Step::WriteBack)].wall_ns == 12);  // 18 - 6
++    CHECK(t[static_cast<size_t>(cb::Step::WriteBack)].cpu_ns == 6);    // 7 - 1
++    CHECK(t[static_cast<size_t>(cb::Step::Submit)].wall_ns == 6);
++    CHECK(t[static_cast<size_t>(cb::Step::Submit)].cpu_ns == 1);
++    CHECK(t[static_cast<size_t>(cb::Step::Engine)].wall_ns == 5);
++    u64 wall = 0;
++    for (const cb::StepTotals& s : t) wall += s.wall_ns;
++    CHECK(wall == 23);  // every tick of the scope is in one step: no step is counted twice
++    CHECK(w.by_scope[1][static_cast<size_t>(cb::Step::Submit)].count == 0);
++}
++
++TEST_CASE("cpu_breakdown steps: the two scopes have tables of their own, a scope that has no steps is not counted, and Take starts the next window") {
++    g_wall = 0, g_cpu = 0;
++    cb::StepAccount a(Fake());
++    CHECK(a.Begin(cb::Scope::VBlank, cb::Step::BuildTop));
++    Tick(7, 3);
++    a.End();
++    CHECK_FALSE(a.Begin(cb::Scope::List, cb::Step::Submit));  // (the list scope's draws are not broken down: nothing to End)
++    CHECK_FALSE(a.Begin(cb::Scope::OtherGx, cb::Step::Submit));
++    const cb::StepWindow w = a.Take();
++    CHECK(w.by_scope[1][static_cast<size_t>(cb::Step::BuildTop)].wall_ns == 7);
++    CHECK(w.by_scope[0][static_cast<size_t>(cb::Step::BuildTop)].count == 0);
++    const cb::StepWindow again = a.Take();
++    CHECK(again.by_scope[1][static_cast<size_t>(cb::Step::BuildTop)].count == 0);
++}
++
++TEST_CASE("cpu_breakdown steps: the line lists the steps that ran, per game frame, and what the scope did outside them") {
++    cb::StepWindow w;
++    auto& t = w.by_scope[0];
++    t[static_cast<size_t>(cb::Step::WriteBack)] = cb::StepTotals{20, 10'000'000, 8'000'000};  // over 10 game frames: 2/f, 1.000 ms/f
++    t[static_cast<size_t>(cb::Step::Engine)] = cb::StepTotals{20, 4'000'000, 4'000'000};
++    cb::ScopeTotals scope;
++    scope.count = 20, scope.wall_ns = 16'000'000, scope.cpu_ns = 13'000'000;
++    const std::string line = cb::FormatSteps(cb::Scope::Transfer, w, scope, 60, 10);
++    CHECK(line.find("breakdown transfer: vblanks=60 game_frames=10") == 0);
++    CHECK(line.find("scope[n/f=2.0 wall_ms/f=1.600 cpu_ms/f=1.300]") != std::string::npos);
++    CHECK(line.find(std::string(cb::StepName(cb::Step::WriteBack)) + "[n/f=2.0 wall_ms/f=1.000 cpu_ms/f=0.800]") != std::string::npos);
++    CHECK(line.find(std::string(cb::StepName(cb::Step::Engine)) + "[n/f=2.0 wall_ms/f=0.400 cpu_ms/f=0.400]") != std::string::npos);
++    CHECK(line.find(std::string(cb::StepName(cb::Step::Held)) + "[") == std::string::npos);  // (a step that did not run is not listed)
++    CHECK(line.find("other[wall_ms/f=0.200 cpu_ms/f=0.100]") != std::string::npos);  // 1.600 - 1.400, 1.300 - 1.200
++    const std::string vb = cb::FormatSteps(cb::Scope::VBlank, cb::StepWindow{}, cb::ScopeTotals{}, 60, 0);
++    CHECK(vb.find("breakdown vblank: vblanks=60 game_frames=0") == 0);
++    CHECK(vb.find("nan") == std::string::npos);
++    CHECK(vb.find("inf") == std::string::npos);
++    CHECK(std::string(cb::StepName(cb::Step::HandOver)) != "?");
++    CHECK(std::string(cb::StepName(cb::Step::Count)) == "?");
++}

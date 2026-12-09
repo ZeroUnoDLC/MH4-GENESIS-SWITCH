@@ -1,0 +1,478 @@
+S7-07 / 0145 (new in this folder; applies after 0144): the take-wait probe: what the renderer's waits for the front are made of.
+What. With MH4N_CPU_BREAKDOWN only (the clocks are not read without it): each request carries the push's clock (the queue caller's thread), the front takes the pick's, each outcome the end of the command before and its own publication; the renderer's Take splits each wait with front_probe::SplitWait into `backlog` (before the command could start: the later of its push and the end of the front's previous command), `wake` (from then to the pick: the front idle in work_cv_ and not yet woken) and `working` (from the pick: decoding), which add up to the wait. Also the renderer's lead of a command's first chunk (the Take less the push; over all, and over those that waited), the front's wake latency over EVERY command (the pick less max(push, end of the previous command): sum, largest, count) and the Takes. A new line after `front:`: `front wait: takes/f waits/f wait_ms/f (backlog_ms/f wake_ms/f working_ms/f) lead_ms (n) lead_waiting_ms (n) wake_latency_ms avg max sum/f (n)`. PicaFront takes the breakdown switch as a constructor argument (default cpu_breakdown::Enabled()) so that the tests can turn it on. Tests: front_probe_test.cpp (SplitWait and the line), gpu_pica_front_test.cpp (3 cases: a Take that waits while the front is held decoding is `working` and the split adds up; every chunk is a Take and only the first has a lead; nothing counted without the clocks). Red first (2 test cases of front_probe_test and 2 of gpu_pica_front_test failed against the stubs).
+Why. What the data of E187 could not rule out: the latency between a push and the front's pick.
+PC result (heavy G2 windows, 2x, RT on, front on, whole outcomes): the renderer's wait is `working` (0.56-0.63 ms a frame of 0.68-0.93), `wake` is 0.005-0.12 and `backlog` is 0: the front picks a command at once (wake latency avg 0.04-0.13 ms, largest 0.8-3.2 ms) and the wait is the time it takes to decode it. `backlog` is 0 by construction while the renderer takes the outcomes in order: it cannot ask for command N+1 before the front has published N.
+How to turn off. Nothing is counted or printed without MH4N_CPU_BREAKDOWN.
+NOT verified: the console.
+Section 7: front_probe.h and the tests are ours; src/gpu/native/pica_front.{h,cpp} (from 381d0f07), native_gpu.cpp and display_mem.cpp are 4u-native's (khorne-hub): this patch changes them (GPL-3.0-or-later with the additional terms of section 7, as the rest of those files). The tree built from this folder is a MODIFIED version of khorne-hub's material, under GPL-3.0-or-later with the additional terms of section 7 (ADDITIONAL-TERMS in this folder): it is not the official version and it is not made or endorsed by khorne-hub. Checklist: README.md.
+
+diff --git a/native/include/mh4n/front_probe.h b/native/include/mh4n/front_probe.h
+index d036196..cdb8b1d 100644
+--- a/native/include/mh4n/front_probe.h
++++ b/native/include/mh4n/front_probe.h
+@@ -30,6 +30,13 @@ struct Window {
+     u64 replay_ns = 0;       // the renderer's replay of outcomes, without the draws themselves: the state copied into the mirror
+     u64 chunks = 0;          // (S7-07, 0144) the outcomes published: the chunks of the commands (pica_front.h: Outcome)
+     u64 peak_bytes = 0;      // ... the peak of the bytes of those published and not yet replayed
++    // (S7-07, 0145) The renderer's Takes (one for each outcome: a command's chunks are Takes of their own) and what the waits of those that waited were made of; the lead of the first chunk
++    // of a command (the renderer's clock at the Take less the front's at the push), over all of them and over those that waited; the front's wake latency (a command's pick less the moment
++    // the front could have started it: the later of its push and the end of the command before)
++    u64 takes = 0;
++    u64 wait_backlog_ns = 0, wait_wake_ns = 0, wait_working_ns = 0;
++    u64 lead_ns = 0, lead_n = 0, lead_wait_ns = 0, lead_wait_n = 0;
++    u64 wake_ns = 0, wake_max_ns = 0, wake_n = 0;
+ };
+ 
+ inline std::string FormatLine(const Window& w, u32 vblanks, u64 game_frames) {
+@@ -46,6 +53,42 @@ inline std::string FormatLine(const Window& w, u32 vblanks, u64 game_frames) {
+         ms(w.write_wait_ns), per(w.take_waits), ms(w.take_wait_ns), ms(w.replay_ns), replay_us_draw, per(w.chunks), w.peak_bytes / 1024);
+ }
+ 
++// The renderer waited from `begin` to `end` (its clock) for an outcome of a command that was pushed at `push`, that the front picked at `pick`, the front having been free from `free` (the
++// end of the command it decoded before; all of them the front's clock, which is the renderer's: one steady clock). Before the command could start (the later of the push and `free`) the front
++// was busy with earlier commands (`backlog`), from then to the pick it was idle and had not woken (`wake`), and after the pick it was decoding (`working`). The three add up to the wait.
++struct WaitSplit {
++    u64 backlog_ns = 0, wake_ns = 0, working_ns = 0;
++};
++inline WaitSplit SplitWait(u64 begin, u64 end, u64 push, u64 pick, u64 free) {
++    WaitSplit s;
++    if (end <= begin) return s;
++    const u64 ready = push > free ? push : free;
++    const u64 start = pick > ready ? pick : ready;  // (a pick before the ready moment cannot be: the clocks are read apart)
++    const auto overlap = [&](u64 x, u64 y) -> u64 {
++        const u64 lo = x > begin ? x : begin, hi = y < end ? y : end;
++        return hi > lo ? hi - lo : 0;
++    };
++    s.backlog_ns = overlap(0, ready);
++    s.wake_ns = overlap(ready, start);
++    s.working_ns = overlap(start, ~u64{0});
++    return s;
++}
++
++// "front wait: ..." the renderer's Takes of a window, per game frame: how many waited, for how long, what the waits were made of, and the two latencies
++inline std::string FormatWaitLine(const Window& w, u32 vblanks, u64 game_frames) {
++    const double f = game_frames != 0 ? static_cast<double>(game_frames) : 1.0;
++    const auto ms = [&](u64 ns) { return static_cast<double>(ns) / 1e6 / f; };
++    const auto per = [&](u64 n) { return static_cast<double>(n) / f; };
++    const auto avg = [](u64 ns, u64 n) { return n != 0 ? static_cast<double>(ns) / 1e6 / static_cast<double>(n) : 0.0; };
++    return fmt::format(
++        "front wait: vblanks={} game_frames={} takes/f={:.1f} waits/f={:.2f} wait_ms/f={:.3f} (backlog_ms/f={:.3f} wake_ms/f={:.3f} working_ms/f={:.3f}) lead_ms={:.3f} (n={}) "
++        "lead_waiting_ms={:.3f} (n={}) wake_latency_ms avg={:.3f} max={:.3f} sum/f={:.3f} (n={}) "
++        "(backlog: the front was busy with earlier commands; wake: it was idle and had not woken to the command; working: it was decoding the command; lead: the renderer's Take of a command's first "
++        "chunk less the command's push; wake latency: a command's pick less the later of its push and the end of the command before, for every command)",
++        vblanks, game_frames, per(w.takes), per(w.take_waits), ms(w.take_wait_ns), ms(w.wait_backlog_ns), ms(w.wait_wake_ns), ms(w.wait_working_ns), avg(w.lead_ns, w.lead_n), w.lead_n,
++        avg(w.lead_wait_ns, w.lead_wait_n), w.lead_wait_n, avg(w.wake_ns, w.wake_n), static_cast<double>(w.wake_max_ns) / 1e6, ms(w.wake_ns), w.wake_n);
++}
++
+ // The registry the renderer fills (a source that reads and resets the counts) and display_mem.cpp asks at the end of a window
+ class Probe {
+ public:
+diff --git a/native/src/display_mem/display_mem.cpp b/native/src/display_mem/display_mem.cpp
+index 3710a9e..eef9a65 100644
+--- a/native/src/display_mem/display_mem.cpp
++++ b/native/src/display_mem/display_mem.cpp
+@@ -318,6 +332,7 @@ void DisplayMemGpu::VBlank(u32 screen) {
+             }
+         }
+     }
++    }
+     if (screen != 0 || sinks_.empty()) {
+         return;
+     }
+diff --git a/native/src/gpu/native/native_gpu.cpp b/native/src/gpu/native/native_gpu.cpp
+index 7dfad0c..312117b 100644
+--- a/native/src/gpu/native/native_gpu.cpp
++++ b/native/src/gpu/native/native_gpu.cpp
+@@ -10494,6 +10532,10 @@ private:
+         w.take_waits = t.take_waits;
+         w.take_wait_ns = t.take_wait_ns;
+         w.chunks = t.chunks;  // (S7-07, 0144)
++        w.takes = t.takes;  // (S7-07, 0145)
++        w.wait_backlog_ns = t.wait_backlog_ns, w.wait_wake_ns = t.wait_wake_ns, w.wait_working_ns = t.wait_working_ns;
++        w.lead_ns = t.lead_ns, w.lead_n = t.lead_n, w.lead_wait_ns = t.lead_wait_ns, w.lead_wait_n = t.lead_wait_n;
++        w.wake_ns = t.wake_ns, w.wake_max_ns = t.wake_max_ns, w.wake_n = t.wake_n;
+         w.peak_bytes = front_->TakePeakBytes();
+         w.draws = std::exchange(replay_draws_, 0);
+         w.cpu_path_draws = std::exchange(replay_cpu_draws_, 0);
+diff --git a/native/src/gpu/native/pica_front.cpp b/native/src/gpu/native/pica_front.cpp
+index ad36c2d..9d4b9e3 100644
+--- a/native/src/gpu/native/pica_front.cpp
++++ b/native/src/gpu/native/pica_front.cpp
+@@ -16,6 +16,7 @@
+ #include "mh4n/cpu_breakdown.h"
+ #include "mh4n/host_thread_cpu.h"
+ #include "mh4n/host_thread_name.h"
++#include "mh4n/front_probe.h"
+ #include "mh4n/log.h"
+ #include "mh4n/render2.h"
+ #include "pica_native.h"
+@@ -153,11 +154,11 @@ void PicaFront::FrontHost::SignalInterrupt(Interrupt id, u64 delay_ns) {
+     front_.Put(Record::Interrupt, &rec, sizeof rec);
+ }
+ 
+-PicaFront::PicaFront(Host& host, bool register_log, RunnerSetup setup, CpuNote note, TouchEnvFn touch_env)
++PicaFront::PicaFront(Host& host, bool register_log, RunnerSetup setup, CpuNote note, TouchEnvFn touch_env, bool timing)
+     : host_(host, *this), processor_(host_, *this), setup_(std::move(setup)), note_(std::move(note)), touch_env_(std::move(touch_env)) {
+     processor_.SetRegisterWriteLog(register_log);
+     cpu_ = Render2On("MH4N_PICA_AHEAD_CPU");
+-    timing_ = cpu_breakdown::Enabled();  // (S7-07, 0136)
++    timing_ = timing;  // (S7-07, 0136; 0145: a parameter, MH4N_CPU_BREAKDOWN by default)
+     if (cpu_ && setup_) {
+         setup_(runner_, true);  // (S7-07, 0135: the renderer's own setup of its runner)
+     } else if (cpu_) {
+@@ -193,6 +194,7 @@ void PicaFront::PushList(u32 paddr, u32 size) {
+     {
+         std::lock_guard lock(mutex_);
+         Request r;
++        r.t_push = timing_ ? cpu_breakdown::SteadyNs() : 0;  // (S7-07, 0145)
+         r.kind = Kind::List, r.a = paddr, r.b = size;
+         requests_.push_back(std::move(r));
+         ++pushed_;
+@@ -204,6 +206,7 @@ void PicaFront::PushRegister(u32 id, u32 value) {
+     {
+         std::lock_guard lock(mutex_);
+         Request r;
++        r.t_push = timing_ ? cpu_breakdown::SteadyNs() : 0;  // (S7-07, 0145)
+         r.kind = Kind::Register, r.a = id, r.b = value;
+         requests_.push_back(std::move(r));
+         ++pushed_;
+@@ -215,6 +218,7 @@ void PicaFront::PushTransfer(bool touch, u32 input) {
+     {
+         std::lock_guard lock(mutex_);
+         Request r;
++        r.t_push = timing_ ? cpu_breakdown::SteadyNs() : 0;  // (S7-07, 0145)
+         r.kind = Kind::Transfer, r.a = input, r.touch = touch;
+         requests_.push_back(std::move(r));
+         ++pushed_;
+@@ -286,20 +290,52 @@ void PicaFront::WaitWrites(u32 paddr, u32 size, bool known) {
+ }
+ 
+ std::unique_ptr<PicaFront::Outcome> PicaFront::Take() {
++    const u64 begin = timing_ ? cpu_breakdown::SteadyNs() : 0;  // (S7-07, 0136/0145: the renderer asks for the next outcome)
+     std::unique_lock lock(mutex_);
+-    if (timing_ && outcomes_.empty()) {  // (S7-07, 0136: the renderer waits for the front)
+-        const u64 begin = cpu_breakdown::SteadyNs();
++    bool waited = false;
++    u64 end = begin;
++    if (timing_ && outcomes_.empty()) {  // (the renderer waits for the front)
++        waited = true;
+         done_cv_.wait(lock, [this] { return !outcomes_.empty(); });
+-        take_waits_.fetch_add(1, std::memory_order_relaxed);
+-        take_wait_ns_.fetch_add(cpu_breakdown::SteadyNs() - begin, std::memory_order_relaxed);
++        end = cpu_breakdown::SteadyNs();
+     }
+     done_cv_.wait(lock, [this] { return !outcomes_.empty(); });
+     std::unique_ptr<Outcome> o = std::move(outcomes_.front());
+     outcomes_.pop_front();
+     ++taken_;
++    if (timing_) {
++        takes_.fetch_add(1, std::memory_order_relaxed);
++        if (waited) {
++            take_waits_.fetch_add(1, std::memory_order_relaxed);
++            take_wait_ns_.fetch_add(end - begin, std::memory_order_relaxed);
++            const front_probe::WaitSplit split = front_probe::SplitWait(begin, end, o->t_push, o->t_pick, o->t_free);
++            wait_backlog_ns_.fetch_add(split.backlog_ns, std::memory_order_relaxed);
++            wait_wake_ns_.fetch_add(split.wake_ns, std::memory_order_relaxed);
++            wait_working_ns_.fetch_add(split.working_ns, std::memory_order_relaxed);
++        }
++        if (o->chunk == 0 && o->t_push != 0) {  // (the first chunk of a command: how far ahead of the renderer the push was)
++            const u64 lead = begin > o->t_push ? begin - o->t_push : 0;
++            lead_ns_.fetch_add(lead, std::memory_order_relaxed);
++            lead_n_.fetch_add(1, std::memory_order_relaxed);
++            if (waited) {
++                lead_wait_ns_.fetch_add(lead, std::memory_order_relaxed);
++                lead_wait_n_.fetch_add(1, std::memory_order_relaxed);
++            }
++        }
++    }
+     return o;
+ }
+ 
++void PicaFront::NoteWake(const Request& req, u64 pick) {
++    const u64 ready = req.t_push > t_free_ ? req.t_push : t_free_;
++    const u64 wake = pick > ready ? pick - ready : 0;
++    wake_ns_.fetch_add(wake, std::memory_order_relaxed);
++    wake_n_.fetch_add(1, std::memory_order_relaxed);
++    u64 seen = wake_max_ns_.load(std::memory_order_relaxed);
++    while (wake > seen && !wake_max_ns_.compare_exchange_weak(seen, wake, std::memory_order_relaxed)) {
++    }
++}
++
+ namespace {
+ // (S7-07, 0144) The spare buffers: at most this many and at most this many bytes (a whole command's buffer is reserved at 1 MB: 8 of them as before; a chunk's is smaller and
+ // there are more of them, but never more than 4 MB of spares)
+@@ -341,6 +377,7 @@ std::unique_ptr<PicaFront::Outcome> PicaFront::AcquireLocked(u32 chunk_n) {
+     o->draws = 0;
+     o->has_registers = false;
+     o->accounted = 0;
++    o->t_push = o->t_pick = o->t_free = o->t_pub = 0;
+     return o;
+ }
+ 
+@@ -349,9 +386,14 @@ void PicaFront::PublishLocked(bool last) {
+     out_->accounted = out_->bytes.capacity();
+     live_bytes_ += out_->accounted;
+     if (live_bytes_ > peak_bytes_.load(std::memory_order_relaxed)) peak_bytes_.store(live_bytes_, std::memory_order_relaxed);
+-    if (timing_) chunks_.fetch_add(1, std::memory_order_relaxed);
++    if (timing_) {
++        chunks_.fetch_add(1, std::memory_order_relaxed);
++        out_->t_pub = cpu_breakdown::SteadyNs();
++    }
+     const u32 next_chunk = out_->chunk + 1;
++    const u64 t_push = out_->t_push, t_pick = out_->t_pick, t_free = out_->t_free;
+     if (last) {
++        if (timing_) t_free_ = out_->t_pub;
+         ++decoded_;
+         outcomes_.push_back(std::move(out_));
+         busy_ = false;
+@@ -359,6 +401,7 @@ void PicaFront::PublishLocked(bool last) {
+         outcomes_.push_back(std::move(out_));
+         out_ = AcquireLocked(chunk_n_);  // (the same command: its seq, the next chunk)
+         out_->chunk = next_chunk;
++        out_->t_push = t_push, out_->t_pick = t_pick, out_->t_free = t_free;
+     }
+ }
+ 
+@@ -458,6 +501,11 @@ void PicaFront::Run() {
+             busy_ = true;
+             chunk_n_ = req.kind == Kind::Transfer ? 0 : chunk_draws_.load(std::memory_order_relaxed);  // (S7-07, 0144: read here, once for the command)
+             out_ = AcquireLocked(chunk_n_);
++            if (timing_) {  // (S7-07, 0145: the pick, and how long after the front could have started it)
++                const u64 pick = cpu_breakdown::SteadyNs();
++                NoteWake(req, pick);
++                out_->t_push = req.t_push, out_->t_pick = pick, out_->t_free = t_free_;
++            }
+         }
+         if (cpu_ && setup_) setup_(runner_, false);  // (S7-07, 0135)
+         const u64 decode_begin = timing_ ? cpu_breakdown::SteadyNs() : 0;
+diff --git a/native/src/gpu/native/pica_front.h b/native/src/gpu/native/pica_front.h
+index d78937c..3585a42 100644
+--- a/native/src/gpu/native/pica_front.h
++++ b/native/src/gpu/native/pica_front.h
+@@ -33,6 +33,7 @@
+ #include "gpu/pica/command_processor.h"
+ #include "gpu/native/touch_turns.h"
+ #include "gpu/pica/state.h"
++#include "mh4n/cpu_breakdown.h"
+ #include "mh4n/gpu.h"
+ #include "mh4n/types.h"
+ 
+@@ -58,6 +59,9 @@ public:
+         u32 draws = 0;               // the draws in this chunk
+         bool has_registers = false;  // the registers record is in this chunk (the last one of a list's or a register's command)
+         u64 accounted = 0;           // the buffer's size when it was published (the peak's books)
++        // (S7-07, 0145) with MH4N_CPU_BREAKDOWN (0 without it), steady-clock ns: the command's push (the queue's caller), the front's pick of it, the end of the command the front decoded before,
++        // and this chunk's publication
++        u64 t_push = 0, t_pick = 0, t_free = 0, t_pub = 0;
+         std::vector<u8> bytes;
+     };
+     // The draws after which a command's outcome is cut (0: not cut, as before). Any thread, at any time: the front reads it when it starts a command, so a command keeps the size it began with.
+@@ -86,7 +90,7 @@ public:
+         bool bottom_1x = false;
+     };
+     using TouchEnvFn = std::function<TouchEnv()>;
+-    PicaFront(Host& host, bool register_log, RunnerSetup setup = {}, CpuNote note = {}, TouchEnvFn touch_env = {});
++    PicaFront(Host& host, bool register_log, RunnerSetup setup = {}, CpuNote note = {}, TouchEnvFn touch_env = {}, bool timing = cpu_breakdown::Enabled());
+     ~PicaFront() override;
+     PicaFront(const PicaFront&) = delete;
+     PicaFront& operator=(const PicaFront&) = delete;
+@@ -112,6 +116,10 @@ public:
+     struct Timing {
+         u64 decode_ns = 0, cpu_path_ns = 0, commands = 0, take_waits = 0, take_wait_ns = 0;
+         u64 chunks = 0;  // (S7-07, 0144) the outcomes published (chunks), a command's or a part of it
++        // (S7-07, 0145) the renderer's Takes: all, and the waits' split (front_probe.h SplitWait); the lead of a command's first chunk (the Take less the push), over all and over those that waited;
++        // the front's wake latency over every command (the pick less the later of the push and the end of the command before), its sum, its largest and the commands
++        u64 takes = 0, wait_backlog_ns = 0, wait_wake_ns = 0, wait_working_ns = 0, lead_ns = 0, lead_n = 0, lead_wait_ns = 0, lead_wait_n = 0;
++        u64 wake_ns = 0, wake_max_ns = 0, wake_n = 0;
+     };
+     Timing TakeTiming() {
+         Timing t;
+@@ -121,6 +129,17 @@ public:
+         t.take_waits = take_waits_.exchange(0, std::memory_order_relaxed);
+         t.take_wait_ns = take_wait_ns_.exchange(0, std::memory_order_relaxed);
+         t.chunks = chunks_.exchange(0, std::memory_order_relaxed);
++        t.takes = takes_.exchange(0, std::memory_order_relaxed);
++        t.wait_backlog_ns = wait_backlog_ns_.exchange(0, std::memory_order_relaxed);
++        t.wait_wake_ns = wait_wake_ns_.exchange(0, std::memory_order_relaxed);
++        t.wait_working_ns = wait_working_ns_.exchange(0, std::memory_order_relaxed);
++        t.lead_ns = lead_ns_.exchange(0, std::memory_order_relaxed);
++        t.lead_n = lead_n_.exchange(0, std::memory_order_relaxed);
++        t.lead_wait_ns = lead_wait_ns_.exchange(0, std::memory_order_relaxed);
++        t.lead_wait_n = lead_wait_n_.exchange(0, std::memory_order_relaxed);
++        t.wake_ns = wake_ns_.exchange(0, std::memory_order_relaxed);
++        t.wake_max_ns = wake_max_ns_.exchange(0, std::memory_order_relaxed);
++        t.wake_n = wake_n_.exchange(0, std::memory_order_relaxed);
+         return t;
+     }
+ 
+@@ -170,6 +189,7 @@ private:
+         u64 serial = 0;    // write: PushWrite's
+         bool all = false;  // write: anywhere
+         bool touch = false;  // transfer (S7-07, 0143): the touch screen's
++        u64 t_push = 0;      // (S7-07, 0145) the push's clock, with the breakdown
+         std::vector<std::pair<u32, u32>> ranges;  // write: [begin, end) physical
+     };
+     struct PendingWrite {
+@@ -212,6 +232,7 @@ private:
+     // (`last`: the command's end; otherwise cut here, and the next chunk begun). Both under mutex_.
+     std::unique_ptr<Outcome> AcquireLocked(u32 chunk_n);
+     void PublishLocked(bool last);
++    void NoteWake(const Request& req, u64 pick);  // (S7-07, 0145)
+     void Put(Record kind, const void* data, size_t bytes);
+     template <typename T>
+     void PutValue(const T& v) {
+@@ -254,6 +276,10 @@ private:
+     cpuvertex::Counters seen_{};
+     bool timing_ = false;  // (S7-07, 0136) MH4N_CPU_BREAKDOWN: the clocks are read
+     std::atomic<u64> decode_ns_{0}, cpu_path_ns_{0}, commands_{0}, take_waits_{0}, take_wait_ns_{0}, chunks_{0};
++    // (S7-07, 0145) the take-wait probe's counters (Timing), and the end of the front's last command (the decoding thread's)
++    std::atomic<u64> takes_{0}, wait_backlog_ns_{0}, wait_wake_ns_{0}, wait_working_ns_{0}, lead_ns_{0}, lead_n_{0}, lead_wait_ns_{0}, lead_wait_n_{0};
++    std::atomic<u64> wake_ns_{0}, wake_max_ns_{0}, wake_n_{0};
++    u64 t_free_ = 0;
+     std::atomic<u32> chunk_draws_{0};     // (S7-07, 0144) SetChunkDraws
+     u32 chunk_n_ = 0;                     // ... the size the command being decoded began with
+     u64 spare_bytes_ = 0, live_bytes_ = 0;  // the spare pool's, and the published-not-recycled outcomes' (under mutex_)
+diff --git a/native/tests/front_probe_test.cpp b/native/tests/front_probe_test.cpp
+index ee3400e..85b0a19 100644
+--- a/native/tests/front_probe_test.cpp
++++ b/native/tests/front_probe_test.cpp
+@@ -77,3 +77,68 @@ TEST_CASE("front_probe: the line tells the chunks a frame and the peak of the ou
+     CHECK(Has(none, "chunks/f=0.0"));
+     CHECK(Has(none, "outcome_peak_kb=0"));
+ }
++
++TEST_CASE("front_probe: a wait for an outcome is split into the front busy with earlier commands, the front not yet woken, and the front decoding (S7-07, 0145)") {
++    // the renderer waits from b to e; the command was pushed at P, the front was free from F and picked it at K
++    {  // the front was busy until 150, woke at 160, decoded to 200
++        const fp::WaitSplit s = fp::SplitWait(100, 200, 50, 160, 150);
++        CHECK(s.backlog_ns == 50);
++        CHECK(s.wake_ns == 10);
++        CHECK(s.working_ns == 40);
++    }
++    {  // idle since 20, command pushed at 90 (before the wait), picked at 130
++        const fp::WaitSplit s = fp::SplitWait(100, 300, 90, 130, 20);
++        CHECK(s.backlog_ns == 0);
++        CHECK(s.wake_ns == 30);
++        CHECK(s.working_ns == 170);
++    }
++    {  // a later chunk of a command the front picked long ago: all of it is the front decoding
++        const fp::WaitSplit s = fp::SplitWait(100, 150, 0, 10, 0);
++        CHECK(s.backlog_ns == 0);
++        CHECK(s.wake_ns == 0);
++        CHECK(s.working_ns == 50);
++    }
++    {  // the chunk was published before the front's pick time was seen (clocks one tick apart): never more than the wait
++        const fp::WaitSplit s = fp::SplitWait(100, 120, 90, 130, 20);
++        CHECK(s.backlog_ns + s.wake_ns + s.working_ns == 20);
++    }
++    {  // pushed after the wait began (a renderer ahead of the pushes): before the push counts as the front's backlog
++        const fp::WaitSplit s = fp::SplitWait(100, 200, 120, 130, 0);
++        CHECK(s.backlog_ns == 20);
++        CHECK(s.wake_ns == 10);
++        CHECK(s.working_ns == 70);
++    }
++}
++
++TEST_CASE("front_probe: the wait line gives the takes, the split of the waits, the lead and the wake latency per game frame (S7-07, 0145)") {
++    fp::Window w;
++    w.takes = 120;                       // over 10 game frames: 12 a frame
++    w.take_waits = 20;
++    w.take_wait_ns = 40'000'000;         // 4 ms a frame
++    w.wait_backlog_ns = 4'000'000;       // 0.4
++    w.wait_wake_ns = 6'000'000;          // 0.6
++    w.wait_working_ns = 30'000'000;      // 3.0
++    w.lead_ns = 60'000'000;              // over 40 first chunks: 1.5 ms
++    w.lead_n = 40;
++    w.lead_wait_ns = 4'000'000;          // over 20 that waited: 0.2 ms
++    w.lead_wait_n = 20;
++    w.wake_ns = 8'000'000;               // over 40 commands: 0.2 ms
++    w.wake_max_ns = 3'500'000;
++    w.wake_n = 40;
++    const std::string line = fp::FormatWaitLine(w, 60, 10);
++    CHECK(Has(line, "front wait: vblanks=60 game_frames=10"));
++    CHECK(Has(line, "takes/f=12.0"));
++    CHECK(Has(line, "waits/f=2.00"));
++    CHECK(Has(line, "wait_ms/f=4.000"));
++    CHECK(Has(line, "backlog_ms/f=0.400"));
++    CHECK(Has(line, "wake_ms/f=0.600"));
++    CHECK(Has(line, "working_ms/f=3.000"));
++    CHECK(Has(line, "lead_ms=1.500 (n=40)"));
++    CHECK(Has(line, "lead_waiting_ms=0.200 (n=20)"));
++    CHECK(Has(line, "wake_latency_ms avg=0.200 max=3.500 sum/f=0.800 (n=40)"));
++    const std::string none = fp::FormatWaitLine(fp::Window{}, 60, 0);
++    CHECK(Has(none, "takes/f=0.0"));
++    CHECK(Has(none, "lead_ms=0.000 (n=0)"));
++    CHECK_FALSE(Has(none, "nan"));
++    CHECK_FALSE(Has(none, "inf"));
++}
+diff --git a/native/tests/gpu_pica_front_test.cpp b/native/tests/gpu_pica_front_test.cpp
+index 29f6913..1a8b7ea 100644
+--- a/native/tests/gpu_pica_front_test.cpp
++++ b/native/tests/gpu_pica_front_test.cpp
+@@ -1024,3 +1024,66 @@ TEST_CASE("PicaFront chunks: the buffers are sized for a chunk, the spare pool i
+     ReplayCommand(whole, r);
+     CHECK(whole.TakePeakBytes() >= (1u << 20));
+ }
++
++// ---- (S7-07, 0145) the take-wait probe: what the renderer's waits for the front were made of ---------------------------------------------------------------
++TEST_CASE("PicaFront timing: a Take that waits while the front decodes is `working`, the wait is split without a remainder, and the lead and the wake latency are counted") {
++    CaptureHost host;
++    PicaFront front(host, false, {}, {}, {}, true);
++    front.SetChunkDraws(0);
++    const u64 token = front.PushWrite({}, true);  // (the front picks the list and is held in it: a read of guest memory waits for this write)
++    const List list = ManyDrawList(0, 3);
++    front.PushList(kFcram + 0x1000, Place(host, list, kFcram + 0x1000));
++    std::thread releaser([&] {
++        std::this_thread::sleep_for(std::chrono::milliseconds(80));
++        front.WriteDone(token);
++    });
++    Replayed r;
++    ReplayCommand(front, r);
++    releaser.join();
++    const PicaFront::Timing t = front.TakeTiming();
++    CHECK(t.takes == 1);
++    CHECK(t.take_waits == 1);
++    CHECK(t.take_wait_ns >= 60'000'000);
++    CHECK(t.wait_backlog_ns + t.wait_wake_ns + t.wait_working_ns == t.take_wait_ns);
++    CHECK(t.wait_backlog_ns == 0);
++    CHECK(t.wait_working_ns >= 60'000'000);  // (the front picked the list at once and was decoding it, held by the write, for the rest of the wait)
++    CHECK(t.lead_n == 1);
++    CHECK(t.lead_wait_n == 1);
++    CHECK(t.wake_n == 1);
++    CHECK(t.wake_max_ns >= t.wake_ns);
++    CHECK(t.wake_ns < 60'000'000);  // (picked at once: the 80 ms are not the wake latency)
++    CHECK(front.TakeTiming().takes == 0);  // (read and reset)
++}
++
++TEST_CASE("PicaFront timing: every chunk is a Take, only the first of a command has a lead, and a chunk the front had published already does not wait") {
++    CaptureHost host;
++    PicaFront front(host, false, {}, {}, {}, true);
++    front.SetChunkDraws(2);
++    const List list = ManyDrawList(0, 5);
++    front.PushList(kFcram + 0x1000, Place(host, list, kFcram + 0x1000));
++    std::this_thread::sleep_for(std::chrono::milliseconds(150));  // (decoded in full: three chunks waiting)
++    Replayed r;
++    ReplayCommand(front, r);
++    const PicaFront::Timing t = front.TakeTiming();
++    CHECK(t.takes == 3);
++    CHECK(t.chunks == 3);
++    CHECK(t.take_waits == 0);
++    CHECK(t.lead_n == 1);
++    CHECK(t.lead_ns >= 100'000'000);  // (the renderer came 150 ms after the push)
++    CHECK(t.lead_wait_n == 0);
++    CHECK(t.wait_working_ns == 0);
++}
++
++TEST_CASE("PicaFront timing: without the clocks nothing is counted") {
++    CaptureHost host;
++    PicaFront front(host, false, {}, {}, {}, false);
++    const List list = ManyDrawList(0, 3);
++    front.PushList(kFcram + 0x1000, Place(host, list, kFcram + 0x1000));
++    Replayed r;
++    ReplayCommand(front, r);
++    const PicaFront::Timing t = front.TakeTiming();
++    CHECK(t.takes == 0);
++    CHECK(t.lead_n == 0);
++    CHECK(t.wake_n == 0);
++    CHECK(t.take_waits == 0);
++}
