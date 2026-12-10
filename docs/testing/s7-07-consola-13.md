@@ -1,6 +1,6 @@
 # S7-07, sesión de consola 13: ¿el candado de la memoria frena al *renderer*?
 
-Estado: **por hacer**. Guía del 9 de diciembre para la única sesión del decimotercer bloque de S7-07 ([E190](../EXPERIMENTOS.md)).
+Estado: **hecha** (9 de diciembre; [E191](../EXPERIMENTOS.md)). **La imagen, bien.** **Sin el recorrido del montículo (`cheap`), 2× en el campo sube de 58,4 a 59,6 cuadros/s** sin sondas; a 3× no cambia nada. Los recortes no se notan. Un recorrido del montículo tarda ~14 ms en la consola. **R2:** el *renderer* toma el candado de la memoria ~2360 veces por cuadro y lo espera ~1,2 ms. La otra mitad de su bloqueo son nuestros candados, `ComposeDraw` primero. Guía del 9 de diciembre para la única sesión del decimotercer bloque de S7-07 ([E190](../EXPERIMENTOS.md)).
 
 En la [sesión 12](s7-07-consola-12.md) ([E189](../EXPERIMENTOS.md)), sin ninguna sonda, 2× en el campo llegó a **58 cuadros/s**. Para 60 faltan ~2,6 ms por cuadro en que el *renderer* no trabaja: está **bloqueado**, casi siempre dentro de `mutexLock`.
 
