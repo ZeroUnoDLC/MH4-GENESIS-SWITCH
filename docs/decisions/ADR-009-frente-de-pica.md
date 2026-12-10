@@ -12,6 +12,8 @@
 
 **Nota del 8 de diciembre (duodécimo bloque, [E188](../EXPERIMENTOS.md)).** El frente queda **encendido por defecto en Horizon** cuando anda el hilo del *renderer* (`0143`). `MH4N_PICA_AHEAD=0` lo apaga. **La prioridad no era el problema.** En la sesión 11, mientras lee una lista, el frente gasta lo mismo en reloj que en CPU (7,22 ms por cuadro), así que nadie le quitaba el núcleo. Además, Horizon turna cada 10 ms los hilos de prioridad 59. **La espera venía de entregar la lista entera al final.** Ahora el frente entrega tandas de 32 dibujos (`0144`), y `MH4N_PICA_CHUNK=0` vuelve a la lista entera. El punto 7 queda como está: `MH4N_PICA_PLACE` (`0148`) sólo prueba otra prioridad y otros núcleos, y viene apagado. Lo mide la [sesión 12](../testing/s7-07-consola-12.md).
 
+**Nota del 9 de diciembre ([sesión 12](../testing/s7-07-consola-12.md), [E189](../EXPERIMENTOS.md)).** Con las tandas, la espera del *renderer* al frente baja de 2,69 a 0,02 ms por cuadro, y 2× en el campo va a 58 cuadros/s sin sondas. El frente pasa el 59 % del tiempo esperando trabajo. Mover los hilos suma poco (+0,9 cuadros/s en una escena), así que el punto 7 queda como está.
+
 **Contexto.**
 - La meta de S7-07 es 2× a 60 cuadros/s en portátil, con la CPU a 1020 MHz. Con el segundo hilo de grabación ([ADR-008](ADR-008-segundo-hilo-de-grabacion.md)) encendido, 2× en el campo va a 42–44 cuadros/s. El hilo del *renderer* gasta **~21,5 ms por cuadro** y 60 pide 16,7: **faltan ~5 ms**.
 - Las dos piezas más grandes de ese hilo en el campo, según E185:

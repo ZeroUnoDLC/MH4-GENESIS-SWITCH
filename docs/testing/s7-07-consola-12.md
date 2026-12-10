@@ -1,6 +1,6 @@
 # S7-07, sesión de consola 12: ¿se va la espera del frente?
 
-Estado: **pendiente.** Guía del 8 de diciembre para la única sesión del duodécimo bloque de S7-07 ([E188](../EXPERIMENTOS.md)).
+Estado: **hecha** (9 de diciembre; [E189](../EXPERIMENTOS.md)). **La imagen, bien.** **Las tandas sacan la espera:** a 2× en el campo, de 51,8 a 55,5 cuadros/s con las sondas. Mover los hilos suma 0,9 en esa escena y nada en las otras. **Sin sondas, 2× va a 58 cuadros/s:** se agregó una corrida sin ninguna sonda, porque `MH4N_GPU_COUNTERS` le costaba ~1,8 ms por cuadro al *renderer*. El muestreador pasó a R3. Lo que falta para 60 son ~2,6 ms por cuadro en que el *renderer* está bloqueado en un candado. Guía del 8 de diciembre para la única sesión del duodécimo bloque de S7-07 ([E188](../EXPERIMENTOS.md)).
 
 En la [sesión 11](s7-07-consola-11.md) ([E187](../EXPERIMENTOS.md)), con el frente de PICA y los recortes, 2× en el campo llegó a ~50 cuadros/s. El *renderer* tarda ~20,2 ms por cuadro, y **~3,4 de esos ms son espera al frente**. Esa espera es casi todo lo que falta para 60.
 
