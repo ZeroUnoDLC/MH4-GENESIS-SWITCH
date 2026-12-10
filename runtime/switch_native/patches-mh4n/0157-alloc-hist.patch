@@ -1,0 +1,413 @@
+S7-07 / 0157 (new in this folder; applies after 0156): MH4N_ALLOC_HIST=1 (the PC only): where the C++ allocations of each host thread go, to size a memory pool for the renderer (block 14, Part 0).
+What. Why E191 found the renderer taking newlib's heap lock ~2360 times a game frame (~863 new and ~876 delete) and a pool of its own had to be sized from facts, not guesses. With the switch on (and never on Horizon: it is a measurement, not a configuration), common/alloc_probe.cpp puts a 16-byte header before each block (size, allocating thread, game frame) and include/mh4n/alloc_hist.h counts, per thread of thread_slots.h and in relaxed atomics: the size in 16-byte classes up to 4 KiB and powers of two above; who frees the block (the same thread or another, by name); the lifetime in game frames (same, next, 2-3, 4+); the live set and its peak, and the part of it of blocks of up to 1024 bytes. One line per window: "alloc hist: thread=<name> news=.. bytes=.. bins=.. frees_same=.. frees_other=.. freed_by=.. life=.. live_blocks=.. live_kb=.. peak_blocks=.. peak_kb=.. small_live_.. small_peak_.. pool_pages_peak=..", counts since the start.
+Result (heavy G2 village windows, 2x, RT on, front on with chunks of 32, MH4N_RECORD_THREAD=1, game frames 1482..2342, windows of ~20 frames differenced): mh4n-render 797.8 news a game frame (66 KB, 83 B on average), 98.6 % of 1024 bytes or less, 87.1 % of 32 or less (16 B: 353.6, 32 B: 341.2, 80 B: 27.5, 48 B: 13.7 a frame), above 4096 bytes 0.04 a frame; 99.45 % of its frees by the same thread, 0.55 % (4.4 a frame) by others (mh4n-main 2.5, mh4n-record 1.9); 97.7 % freed in the same game frame; steady live set 67.8 k blocks of which 67.5 k (3.1 MB, peak 3.18 MB) of 1024 bytes or less, 276 pages of 16 KiB at the class peaks. mh4n-main 851.7 news a frame (123 KB), 96.8 % of 1024 bytes or less, 1888 bytes 24 a frame above that, 1.17 % of its blocks freed by other threads (render 8 a frame, pica 2), 77.5 % freed in the same frame and 20.7 % in the next, small live set 168 KB (62 pages). mh4n-record 46.5 news a frame, 10.7 % of its blocks freed by the render thread, 64 pages; mh4n-present 25 a frame, 55 pages; mh4n-pica 2.1 a frame (0.76 MB, 1 MB blocks), 95 % freed by the render thread. Read with scripts/histrep.py of this block's artifacts.
+How to turn off. Leave MH4N_ALLOC_HIST unset (the default). tools/s7_view_pc.sh passes MH4N_ALLOC_HIST through.
+NOT verified: the console (this is the PC; the console's sizes may differ, in particular Mesa's own mallocs, which the global operator new does not see). The probe's header changes the sizes of the blocks: the pool of 0158 is off while this is on.
+Section 7: include/mh4n/alloc_hist.h and tests/alloc_hist_test.cpp (6 cases, 66 assertions, red first against a stub: 6 cases, 55 assertions failed) are ours; src/common/alloc_probe.cpp is ours too, over 0154's. The tree built from this folder is a MODIFIED version of khorne-hub's material, under GPL-3.0-or-later with the additional terms of section 7 (ADDITIONAL-TERMS in this folder): it is not the official version and it is not made or endorsed by khorne-hub. Checklist: README.md.
+diff --git a/native/include/mh4n/alloc_hist.h b/native/include/mh4n/alloc_hist.h
+new file mode 100644
+index 0000000..960f573
+--- /dev/null
++++ b/native/include/mh4n/alloc_hist.h
+@@ -0,0 +1,180 @@
++// (MH4 Genesis S7-07, 0157) MH4N_ALLOC_HIST=1 (the PC only): where the C++ allocations of each host thread go, to size a pool of its own for the renderer (the brief of block 14, Part 0).
++// For each thread that allocates (the slots of thread_slots.h), counted when it allocates:
++//   * the size, in 16-byte classes up to 4 KiB and in powers of two above;
++//   * who frees the block, by thread (the allocating thread itself, or another);
++//   * how long it lives, in game frames: the same one, the next, two or three later, longer;
++//   * the live set: blocks and bytes outstanding now, and the most there were at once.
++// Counters are relaxed atomics in preallocated per-thread slots. The runtime (common/alloc_probe.cpp) puts a 16-byte header before each block while the switch is on, to know its size,
++// its allocating thread and its game frame when it is deleted, so it costs about what MH4N_ALLOC_PROBE does and more: a measurement, not a configuration. The line, per window:
++//   alloc hist: thread=<name> news=<n> bytes=<b> bins=<size>:<count>,... frees_same=<n> frees_other=<n> freed_by=<name>:<n>,... life=same:<n>,next:<n>,2-3:<n>,4+:<n> live_blocks=<n> live_kb=<k> peak_blocks=<n> peak_kb=<k>
++//     small_live_blocks=<n> small_live_kb=<k> small_peak_blocks=<n> small_peak_kb=<k> pool_pages_peak=<n>   (the blocks of up to 1024 bytes, which the pool of 0158 serves)
++// (the counts are since the start: the last line of a run is the run). Tested in tests/alloc_hist_test.cpp.
++#pragma once
++
++#include <atomic>
++#include <string>
++#include <vector>
++
++#include <fmt/format.h>
++
++#include "mh4n/thread_slots.h"
++#include "mh4n/types.h"
++
++namespace mh4n::alloc_hist {
++
++inline constexpr unsigned kSmallBins = 256;  // 16-byte classes: bin i holds the sizes (16 i, 16 (i + 1)]; the last is 4096
++inline constexpr unsigned kBigBins = 12;     // (4096, 8192], (8192, 16384], ...; the last takes everything above
++inline constexpr unsigned kBins = kSmallBins + kBigBins;
++inline constexpr unsigned kLives = 4;
++inline constexpr u64 kSmallLimit = 1024;       // what the pool of block 14 serves (mh4n/alloc_pool.h's kMaxSmall)
++inline constexpr u64 kPageBytes = 16 * 1024;     // and the size of its pages
++
++inline unsigned BinOf(u64 n) {
++    if (n <= 4096) return n == 0 ? 0 : static_cast<unsigned>((n + 15) / 16 - 1);
++    unsigned bin = kSmallBins;
++    u64 top = 8192;
++    while (n > top && bin < kBins - 1) {
++        top <<= 1;
++        ++bin;
++    }
++    return bin;
++}
++
++// The largest size a bin holds (the last bin's own top is where the doubling ended)
++inline u64 BinTop(unsigned bin) {
++    if (bin < kSmallBins) return 16 * (static_cast<u64>(bin) + 1);
++    return u64{8192} << (bin - kSmallBins);
++}
++
++// 0: freed in the frame it was made, 1: the next, 2: two or three later, 3: four or more
++inline unsigned LifeBin(u32 made, u32 freed) {
++    const u32 d = freed > made ? freed - made : 0;
++    return d == 0 ? 0 : d == 1 ? 1 : d <= 3 ? 2 : 3;
++}
++
++inline bool Enabled(const char* text) {
++    return text != nullptr && text[0] == '1' && text[1] == '\0';
++}
++
++struct SlotSnapshot {
++    u64 news = 0, bytes = 0, same_thread_frees = 0, remote_frees = 0;
++    u64 bins[kBins] = {};
++    u64 lives[kLives] = {};
++    u64 freed_by[thread_slots::kSlots] = {};
++    u64 live_blocks = 0, live_bytes = 0, peak_blocks = 0, peak_bytes = 0;
++    // the blocks of up to kSmallLimit bytes: the live set now and the most at once, and the pages the classes' own peaks would need (a pool of 16-byte classes in pages of kPageBytes)
++    u64 small_live_blocks = 0, small_live_bytes = 0, small_peak_blocks = 0, small_peak_bytes = 0, pool_pages_peak = 0;
++};
++
++struct Snapshot {
++    SlotSnapshot slots[thread_slots::kSlots];
++};
++
++class Hist {
++public:
++    void NoteNew(unsigned slot, u64 bytes, u32 /*frame*/) {
++        if (slot >= thread_slots::kSlots) slot = thread_slots::kOther;
++        Cell& c = cells_[slot];
++        c.news.fetch_add(1, std::memory_order_relaxed);
++        c.bytes.fetch_add(bytes, std::memory_order_relaxed);
++        c.bins[BinOf(bytes)].fetch_add(1, std::memory_order_relaxed);
++        const u64 blocks = c.live_blocks.fetch_add(1, std::memory_order_relaxed) + 1;
++        const u64 live = c.live_bytes.fetch_add(bytes, std::memory_order_relaxed) + bytes;
++        RaiseTo(c.peak_blocks, blocks);
++        RaiseTo(c.peak_bytes, live);
++        if (bytes <= kSmallLimit) {
++            const unsigned k = SmallClass(bytes);
++            const u64 sb = c.small_live_blocks.fetch_add(1, std::memory_order_relaxed) + 1;
++            const u64 sy = c.small_live_bytes.fetch_add(bytes, std::memory_order_relaxed) + bytes;
++            RaiseTo(c.small_peak_blocks, sb);
++            RaiseTo(c.small_peak_bytes, sy);
++            const u64 in_class = c.class_live[k].fetch_add(1, std::memory_order_relaxed) + 1;
++            RaiseTo(c.class_peak[k], in_class);
++        }
++    }
++    // `owner`: the slot that allocated the block, `by`: the one deleting it
++    void NoteDelete(unsigned owner, unsigned by, u64 bytes, u32 made, u32 freed) {
++        if (owner >= thread_slots::kSlots) owner = thread_slots::kOther;
++        if (by >= thread_slots::kSlots) by = thread_slots::kOther;
++        Cell& c = cells_[owner];
++        (owner == by ? c.same : c.other).fetch_add(1, std::memory_order_relaxed);
++        c.freed_by[by].fetch_add(1, std::memory_order_relaxed);
++        c.lives[LifeBin(made, freed)].fetch_add(1, std::memory_order_relaxed);
++        c.live_blocks.fetch_sub(1, std::memory_order_relaxed);
++        c.live_bytes.fetch_sub(bytes, std::memory_order_relaxed);
++        if (bytes <= kSmallLimit) {
++            c.small_live_blocks.fetch_sub(1, std::memory_order_relaxed);
++            c.small_live_bytes.fetch_sub(bytes, std::memory_order_relaxed);
++            c.class_live[SmallClass(bytes)].fetch_sub(1, std::memory_order_relaxed);
++        }
++    }
++    Snapshot Read() const {
++        Snapshot s;
++        for (unsigned i = 0; i < thread_slots::kSlots; ++i) {
++            const Cell& c = cells_[i];
++            SlotSnapshot& o = s.slots[i];
++            o.news = c.news.load(std::memory_order_relaxed);
++            o.bytes = c.bytes.load(std::memory_order_relaxed);
++            o.same_thread_frees = c.same.load(std::memory_order_relaxed);
++            o.remote_frees = c.other.load(std::memory_order_relaxed);
++            for (unsigned b = 0; b < kBins; ++b) o.bins[b] = c.bins[b].load(std::memory_order_relaxed);
++            for (unsigned b = 0; b < kLives; ++b) o.lives[b] = c.lives[b].load(std::memory_order_relaxed);
++            for (unsigned b = 0; b < thread_slots::kSlots; ++b) o.freed_by[b] = c.freed_by[b].load(std::memory_order_relaxed);
++            o.live_blocks = c.live_blocks.load(std::memory_order_relaxed);
++            o.live_bytes = c.live_bytes.load(std::memory_order_relaxed);
++            o.peak_blocks = c.peak_blocks.load(std::memory_order_relaxed);
++            o.peak_bytes = c.peak_bytes.load(std::memory_order_relaxed);
++            o.small_live_blocks = c.small_live_blocks.load(std::memory_order_relaxed);
++            o.small_live_bytes = c.small_live_bytes.load(std::memory_order_relaxed);
++            o.small_peak_blocks = c.small_peak_blocks.load(std::memory_order_relaxed);
++            o.small_peak_bytes = c.small_peak_bytes.load(std::memory_order_relaxed);
++            for (unsigned k = 1; k <= kSmallClasses; ++k) {
++                const u64 peak = c.class_peak[k].load(std::memory_order_relaxed);
++                o.pool_pages_peak += (peak * 16 * k + kPageBytes - 1) / kPageBytes;
++            }
++        }
++        return s;
++    }
++
++private:
++    static constexpr unsigned kSmallClasses = kSmallLimit / 16;
++    static unsigned SmallClass(u64 bytes) { return bytes <= 16 ? 1u : static_cast<unsigned>((bytes + 15) / 16); }
++    static void RaiseTo(std::atomic<u64>& peak, u64 v) {
++        u64 seen = peak.load(std::memory_order_relaxed);
++        while (v > seen && !peak.compare_exchange_weak(seen, v, std::memory_order_relaxed)) {
++        }
++    }
++    struct alignas(64) Cell {
++        std::atomic<u64> news{0}, bytes{0}, same{0}, other{0}, live_blocks{0}, live_bytes{0}, peak_blocks{0}, peak_bytes{0};
++        std::atomic<u64> small_live_blocks{0}, small_live_bytes{0}, small_peak_blocks{0}, small_peak_bytes{0};
++        std::atomic<u64> class_live[kSmallClasses + 1] = {}, class_peak[kSmallClasses + 1] = {};
++        std::atomic<u64> bins[kBins] = {};
++        std::atomic<u64> lives[kLives] = {};
++        std::atomic<u64> freed_by[thread_slots::kSlots] = {};
++    };
++    Cell cells_[thread_slots::kSlots];
++};
++
++// One line for each thread that allocated
++inline std::vector<std::string> FormatLines(const Snapshot& s) {
++    std::vector<std::string> lines;
++    for (unsigned i = 0; i < thread_slots::kSlots; ++i) {
++        const SlotSnapshot& c = s.slots[i];
++        if (c.news == 0) continue;
++        std::string bins, by;
++        for (unsigned b = 0; b < kBins; ++b) {
++            if (c.bins[b] != 0) bins += fmt::format("{}{}:{}", bins.empty() ? "" : ",", BinTop(b), c.bins[b]);
++        }
++        for (unsigned b = 0; b < thread_slots::kSlots; ++b) {
++            if (c.freed_by[b] != 0) by += fmt::format("{}{}:{}", by.empty() ? "" : ",", thread_slots::SlotName(b), c.freed_by[b]);
++        }
++        if (by.empty()) by = "none";
++        lines.push_back(fmt::format("alloc hist: thread={} news={} bytes={} bins={} frees_same={} frees_other={} freed_by={} life=same:{},next:{},2-3:{},4+:{} live_blocks={} live_kb={} peak_blocks={} peak_kb={} small_live_blocks={} small_live_kb={} small_peak_blocks={} small_peak_kb={} pool_pages_peak={}",
++                                    thread_slots::SlotName(i), c.news, c.bytes, bins, c.same_thread_frees, c.remote_frees, by, c.lives[0], c.lives[1], c.lives[2], c.lives[3], c.live_blocks,
++                                    c.live_bytes / 1024, c.peak_blocks, c.peak_bytes / 1024, c.small_live_blocks, c.small_live_bytes / 1024, c.small_peak_blocks, c.small_peak_bytes / 1024,
++                                    c.pool_pages_peak));
++    }
++    return lines;
++}
++
++}  // namespace mh4n::alloc_hist
+diff --git a/native/src/common/alloc_probe.cpp b/native/src/common/alloc_probe.cpp
+index 4e124c0..67bd3b2 100644
+--- a/native/src/common/alloc_probe.cpp
++++ b/native/src/common/alloc_probe.cpp
+@@ -2,6 +2,8 @@
+ // go through these); on Windows nothing is replaced and the probe says so.
+ #include "mh4n/alloc_probe.h"
+ 
++#include "mh4n/alloc_hist.h"
++
+ #include <cstdlib>
+ #include <memory>
+ #include <mutex>
+@@ -24,6 +26,15 @@ constexpr const char* kLog = "AllocProbe";
+ constexpr u32 kTraceStride = 8;  // one new in 8 is traced (a backtrace a new would slow the game 100 times); the counts are scaled back
+ 
+ AllocStats g_stats;
++// (S7-07, 0157) MH4N_ALLOC_HIST=1, the PC only: the size, owner, lifetime and live set of the C++ allocations of every thread (alloc_hist.h). Every block gets a 16-byte header then.
++bool g_hist = false;
++alloc_hist::Hist g_hist_data;
++std::atomic<u32> g_hist_frame{0};
++struct HistHeader {
++    u32 magic, size, frame, slot;
++};
++constexpr u32 kHistMagic = 0x48495354u;  // "HIST"
++static_assert(sizeof(HistHeader) == 16, "the header keeps the block's 16-byte alignment");
+ std::atomic<u32> g_vblanks{0};
+ u32 g_window = 600, g_last_frame = 0, g_trace_top = 0;  // (g_trace_top: the PC's MH4N_ALLOC_TRACE; 0 elsewhere)
+ 
+@@ -73,6 +84,14 @@ void PrintSites(const char* name, SiteTable& t, u64 base) {
+ }  // namespace
+ 
+ void Install() {
++#if defined(__linux__) && !defined(__SWITCH__)
++    if (alloc_hist::Enabled(std::getenv("MH4N_ALLOC_HIST"))) {
++        const char* window_env = std::getenv("MH4N_ALLOC_WINDOW");
++        g_window = Window(window_env != nullptr ? window_env : std::getenv("MH4N_CPU_BREAKDOWN"));
++        g_hist = true;
++        MH4N_LOG(Info, kLog, "alloc hist: on (the PC only): the size, owner, lifetime and live set of the C++ allocations of every thread, a line every {} top-screen VBlanks; every block has a 16-byte header", g_window);
++    }
++#endif
+     const char* text = std::getenv("MH4N_ALLOC_PROBE");
+     if (text == nullptr || *text == '\0') return;
+     if (!Enabled(text)) {
+@@ -100,6 +119,14 @@ void Install() {
+ }
+ 
+ void OnTopVBlank(u32 game_frame) {
++    if (g_hist) {
++        g_hist_frame.store(game_frame, std::memory_order_relaxed);
++        static std::atomic<u32> hist_vblanks{0};
++        if (hist_vblanks.fetch_add(1, std::memory_order_relaxed) + 1 >= g_window) {
++            hist_vblanks.store(0, std::memory_order_relaxed);
++            for (const std::string& line : alloc_hist::FormatLines(g_hist_data.Read())) MH4N_LOG(Info, kLog, "{} frame={}", line, game_frame);
++        }
++    }
+     if (!g_on) return;
+     if (g_vblanks.fetch_add(1, std::memory_order_relaxed) + 1 < g_window) return;
+     g_vblanks.store(0, std::memory_order_relaxed);
+@@ -118,7 +145,29 @@ void OnTopVBlank(u32 game_frame) {
+ 
+ namespace {
+ 
++inline void* AllocateHist(std::size_t n) {
++    void* raw = std::malloc(sizeof(HistHeader) + (n != 0 ? n : 1));
++    if (raw == nullptr) throw std::bad_alloc();
++    const unsigned slot = thread_slots::Current();
++    const u32 frame = g_hist_frame.load(std::memory_order_relaxed);
++    *static_cast<HistHeader*>(raw) = HistHeader{kHistMagic, static_cast<u32>(n), frame, slot};
++    g_hist_data.NoteNew(slot, n, frame);
++    return static_cast<char*>(raw) + sizeof(HistHeader);
++}
++
++inline void ReleaseHist(void* p) noexcept {
++    HistHeader* h = reinterpret_cast<HistHeader*>(static_cast<char*>(p) - sizeof(HistHeader));
++    if (h->magic == kHistMagic) {  // (a block made before the switch was read has none: the 16 bytes before it are the heap's own)
++        g_hist_data.NoteDelete(h->slot, thread_slots::Current(), h->size, h->frame, g_hist_frame.load(std::memory_order_relaxed));
++        h->magic = 0;
++        std::free(h);
++        return;
++    }
++    std::free(p);
++}
++
+ inline void* Allocate(std::size_t n) {
++    if (g_hist) return AllocateHist(n);
+     void* p = std::malloc(n != 0 ? n : 1);
+     if (p == nullptr) throw std::bad_alloc();
+     if (g_on) {
+@@ -134,6 +183,7 @@ inline void* Allocate(std::size_t n) {
+ inline void Release(void* p) noexcept {
+     if (p == nullptr) return;
+     if (g_on) g_stats.NoteDelete(thread_slots::Current());
++    if (g_hist) return ReleaseHist(p);
+     std::free(p);
+ }
+ 
+diff --git a/native/tests/alloc_hist_test.cpp b/native/tests/alloc_hist_test.cpp
+new file mode 100644
+index 0000000..7c566c0
+--- /dev/null
++++ b/native/tests/alloc_hist_test.cpp
+@@ -0,0 +1,118 @@
++// (MH4 Genesis S7-07, 0157) MH4N_ALLOC_HIST=1 (the PC only): the size histogram, who frees, how long blocks live and the live set of each host thread (mh4n/alloc_hist.h).
++#include <doctest/doctest.h>
++
++#include <string>
++
++#include "mh4n/alloc_hist.h"
++#include "mh4n/thread_slots.h"
++
++using namespace mh4n;
++using namespace mh4n::alloc_hist;
++
++TEST_CASE("alloc hist: sizes go to 16-byte classes up to 4 KiB and to powers of two above") {
++    CHECK(BinOf(0) == 0);
++    CHECK(BinOf(1) == 0);
++    CHECK(BinOf(16) == 0);
++    CHECK(BinOf(17) == 1);
++    CHECK(BinOf(32) == 1);
++    CHECK(BinOf(4096) == kSmallBins - 1);
++    CHECK(BinOf(4097) == kSmallBins);
++    CHECK(BinOf(8192) == kSmallBins);
++    CHECK(BinOf(8193) == kSmallBins + 1);
++    CHECK(BinOf(u64{1} << 40) == kBins - 1);
++    CHECK(BinTop(0) == 16);
++    CHECK(BinTop(1) == 32);
++    CHECK(BinTop(kSmallBins - 1) == 4096);
++    CHECK(BinTop(kSmallBins) == 8192);
++    CHECK(BinTop(kSmallBins + 1) == 16384);
++    for (u64 n : {1ull, 15ull, 16ull, 17ull, 100ull, 4096ull, 4097ull, 70000ull, 5000000ull}) {
++        INFO(n);
++        CHECK(BinTop(BinOf(n)) >= n);
++    }
++}
++
++TEST_CASE("alloc hist: a block lives for the same game frame, the next, two or three, or longer") {
++    CHECK(LifeBin(10, 10) == 0);
++    CHECK(LifeBin(10, 11) == 1);
++    CHECK(LifeBin(10, 12) == 2);
++    CHECK(LifeBin(10, 13) == 2);
++    CHECK(LifeBin(10, 14) == 3);
++    CHECK(LifeBin(10, 9) == 0);  // (the frame counter read at another thread's time may lag)
++}
++
++TEST_CASE("alloc hist: the switch is 1 and nothing else") {
++    CHECK(Enabled("1"));
++    CHECK_FALSE(Enabled(nullptr));
++    CHECK_FALSE(Enabled(""));
++    CHECK_FALSE(Enabled("0"));
++    CHECK_FALSE(Enabled("11"));
++}
++
++TEST_CASE("alloc hist: news, frees, lifetimes and the live set add up per allocating thread") {
++    Hist h;
++    const unsigned render = thread_slots::SlotOfName("mh4n-render"), main = thread_slots::SlotOfName("mh4n-main"), rec = thread_slots::SlotOfName("mh4n-record");
++    h.NoteNew(render, 24, 5);
++    h.NoteNew(render, 24, 5);
++    h.NoteNew(render, 5000, 5);
++    h.NoteNew(main, 64, 5);
++    Snapshot s = h.Read();
++    CHECK(s.slots[render].news == 3);
++    CHECK(s.slots[render].bytes == 24 + 24 + 5000);
++    CHECK(s.slots[render].bins[1] == 2);
++    CHECK(s.slots[render].bins[kSmallBins] == 1);
++    CHECK(s.slots[render].live_blocks == 3);
++    CHECK(s.slots[render].live_bytes == 5048);
++    CHECK(s.slots[render].peak_blocks == 3);
++    CHECK(s.slots[main].news == 1);
++    h.NoteDelete(render, render, 24, 5, 5);   // the same thread, the same frame
++    h.NoteDelete(render, rec, 24, 5, 7);      // another thread, two frames later
++    s = h.Read();
++    CHECK(s.slots[render].same_thread_frees == 1);
++    CHECK(s.slots[render].remote_frees == 1);
++    CHECK(s.slots[render].freed_by[rec] == 1);
++    CHECK(s.slots[render].freed_by[render] == 1);
++    CHECK(s.slots[render].lives[0] == 1);
++    CHECK(s.slots[render].lives[2] == 1);
++    CHECK(s.slots[render].live_blocks == 1);
++    CHECK(s.slots[render].live_bytes == 5000);
++    CHECK(s.slots[render].peak_blocks == 3);
++    CHECK(s.slots[render].peak_bytes == 5048);
++}
++
++TEST_CASE("alloc hist: the lines name the threads that allocated, with the non-empty bins only") {
++    Hist h;
++    const unsigned render = thread_slots::SlotOfName("mh4n-render"), rec = thread_slots::SlotOfName("mh4n-record");
++    h.NoteNew(render, 24, 1);
++    h.NoteNew(render, 24, 1);
++    h.NoteNew(render, 100, 1);
++    h.NoteDelete(render, rec, 24, 1, 1);
++    const std::vector<std::string> lines = FormatLines(h.Read());
++    REQUIRE(lines.size() == 1);
++    CHECK(lines[0] == "alloc hist: thread=mh4n-render news=3 bytes=148 bins=32:2,112:1 frees_same=0 frees_other=1 freed_by=mh4n-record:1 life=same:1,next:0,2-3:0,4+:0 live_blocks=2 live_kb=0 peak_blocks=3 peak_kb=0 small_live_blocks=2 small_live_kb=0 small_peak_blocks=3 small_peak_kb=0 pool_pages_peak=2");
++    CHECK(FormatLines(Snapshot{}).empty());
++}
++
++TEST_CASE("alloc hist: the live set of what a pool would serve (up to 1024 bytes), and the pages its classes would need") {
++    Hist h;
++    const unsigned render = thread_slots::SlotOfName("mh4n-render");
++    for (int i = 0; i < 3; ++i) h.NoteNew(render, 1024, 1);  // class 64, 3 blocks
++    h.NoteNew(render, 1025, 1);                               // not a pool's
++    h.NoteNew(render, 16, 1);                                 // class 1
++    Snapshot s = h.Read();
++    CHECK(s.slots[render].live_blocks == 5);
++    CHECK(s.slots[render].small_live_blocks == 4);
++    CHECK(s.slots[render].small_live_bytes == 3 * 1024 + 16);
++    CHECK(s.slots[render].small_peak_blocks == 4);
++    CHECK(s.slots[render].pool_pages_peak == 2);  // one page for the 3 blocks of class 64 (3072 bytes), one for the block of class 1
++    h.NoteDelete(render, render, 1024, 1, 1);
++    h.NoteDelete(render, render, 1025, 1, 1);
++    s = h.Read();
++    CHECK(s.slots[render].small_live_blocks == 3);
++    CHECK(s.slots[render].small_live_bytes == 2 * 1024 + 16);
++    CHECK(s.slots[render].small_peak_blocks == 4);
++    CHECK(s.slots[render].small_peak_bytes == 3 * 1024 + 16);
++    // 17 blocks of class 64 need two pages (16 to a page)
++    for (int i = 0; i < 15; ++i) h.NoteNew(render, 1024, 1);
++    s = h.Read();
++    CHECK(s.slots[render].pool_pages_peak == 3);  // 2 pages of class 64 (the peak: 18 blocks), 1 of class 1
++}

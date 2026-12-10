@@ -1,0 +1,253 @@
+S7-07 / 0160 (new in this folder; applies after 0159): MH4N_CPU_BREAKDOWN without MH4N_GPU_COUNTERS takes its twenty draw counters as numbers, not the frame's list of ~200 named counters.
+What. Why (block 14, Part 0.4): display_mem.cpp, at every top-screen VBlank with counters_every <= 0 and the pacing trace or the breakdown on, called GpuDebug::TakeFrameCounters(), which builds a std::vector<Counter> of ~200 entries with a std::string name each (PeekCounters, the extras, the ring flush names), only for BreakdownFeed to read twenty of them (cpu_breakdown::DrawSums::Add, include/mh4n/cpu_breakdown.h); the draws[...] line of FormatWindow reads only those twenty sums. E191's R2 measured that step at 1.27 ms a game frame on the renderer on the console. What the breakdown needs is the twenty numbers plus the side effects of the take (frame_ reset, the CPU path probe's window tick, LogDrainSites, LogKeyStats, the running totals' bases, the ring flush bases, TakeDecodedWork). Now: include/mh4n/gpu_debug.h has gpu::DrawCounters and GpuDebug::TakeDrawCounters (default: false, so a Gpu with nothing cheaper keeps the old take); native_gpu.cpp splits TakeFrameCounters into TakeCountersFirst and TakeCountersReset (what both takes do first and last, unchanged) and overrides TakeDrawCounters with the numbers PeekCounters gives those names; cpu_breakdown.h DrawSums::AddFrame sums a DrawCounters; display_mem.cpp uses it only with the breakdown on, the pacing trace off (it marks counters by name) and counters_every <= 0. With MH4N_GPU_COUNTERS on, or the pacing trace, the path is the old one, untouched: both outputs are what they were.
+Result on the PC (heavy G2 village windows, 2x, RT on, front on, MH4N_CPU_BREAKDOWN=60, two runs at a time, two runs of each, about 230 windows each): the breakdown's counters step 0.202 and 0.200 ms CPU a game frame with MH4N_BREAKDOWN_LIGHT=0, 0.096 and 0.094 with the numbers (-53 %); the vblank scope 0.256 and 0.254 -> 0.152 and 0.149. The renderer's render_cpu (the view: line) is within noise: 4.06 and 3.94 -> 4.07 and 3.91 ms a game frame (a run with no probe: 3.68 and 3.77), so the PC shows the step's own cost and not a gain in the frame. The string allocations that dominate on the console (a std::string per counter on newlib's lock) are not seen on the PC. Identity (deterministic: --render-thread off, MH4N_SCREEN_WAIT=1, front sync, 3x village): the 83 breakdown windows' draws[...] lines of MH4N_BREAKDOWN_LIGHT=0 and the default are identical with every time field masked (n, pica_steps, game_frames); with the GPU counters also on, the two outputs differ only in time and asynchronous fields (the *_us counters, vk_transitions, async builds), as any two runs do, since that path is the old one in both.
+How to turn off. MH4N_BREAKDOWN_LIGHT=0 takes the frame's list as before.
+NOT verified: the console (the step's cost there is read in session 14 in the breakdown's own "counters[...]" step with no other probe).
+Tests: tests/cpu_breakdown_test.cpp, 2 new cases (DrawCounters sums as the named counters do): red first (2 cases, 7 assertions failed against the stub), green 19 cases / 443 assertions.
+Section 7: include/mh4n/cpu_breakdown.h, include/mh4n/gpu_debug.h's DrawCounters and the test are ours (0100); gpu/native/native_gpu.cpp and display_mem/display_mem.cpp are 4u-native's (khorne-hub): this patch changes them. The tree built from this folder is a MODIFIED version of khorne-hub's material, under GPL-3.0-or-later with the additional terms of section 7 (ADDITIONAL-TERMS in this folder): it is not the official version and it is not made or endorsed by khorne-hub. Checklist: README.md.
+diff --git a/native/include/mh4n/cpu_breakdown.h b/native/include/mh4n/cpu_breakdown.h
+index 170b6d0..335c1d0 100644
+--- a/native/include/mh4n/cpu_breakdown.h
++++ b/native/include/mh4n/cpu_breakdown.h
+@@ -25,6 +25,7 @@
+ 
+ #include <fmt/format.h>
+ 
++#include "mh4n/gpu_debug.h"
+ #include "mh4n/types.h"
+ 
+ namespace mh4n::cpu_breakdown {
+@@ -118,6 +119,13 @@ struct DrawSums {
+         else if (name == "flush_drain_us") flush_drain_us += value;
+         else if (name == "flush_submit_us") flush_submit_us += value;
+     }
++    // (S7-07, 0160) a frame's counters as numbers: what Add makes of the twenty names
++    void AddFrame(const gpu::DrawCounters& f) {
++        draws += f.draws, draw_us += f.draw_us, vtx_us += f.vtx_us, cpu_us += f.cpu_us, compose_us += f.compose_us, prep_us += f.prep_us, tex_us += f.tex_us, tgt_us += f.tgt_us;
++        pace_us += f.pace_us, writeback_us += f.writeback_us, ring_wait_us += f.ring_wait_us, pica_steps += f.pica_steps;
++        prep_submit_us += f.prep_submit_us, prep_drain_us += f.prep_drain_us, tex_drain_us += f.tex_drain_us, vtx_drain_us += f.vtx_drain_us, tgt_drain_us += f.tgt_drain_us;
++        compose_drain_us += f.compose_drain_us, flush_drain_us += f.flush_drain_us, flush_submit_us += f.flush_submit_us;
++    }
+     bool HasWaits() const {
+         return (prep_submit_us | prep_drain_us | tex_drain_us | vtx_drain_us | tgt_drain_us | compose_drain_us | flush_drain_us | flush_submit_us) != 0;
+     }
+diff --git a/native/include/mh4n/gpu_debug.h b/native/include/mh4n/gpu_debug.h
+index 2adee86..92210ad 100644
+--- a/native/include/mh4n/gpu_debug.h
++++ b/native/include/mh4n/gpu_debug.h
+@@ -66,6 +66,43 @@ struct Counter {
+     u64 value;
+ };
+ 
++// (MH4 Genesis S7-07, 0160) The twenty counters of a frame that MH4N_CPU_BREAKDOWN sums (cpu_breakdown.h's DrawSums), as numbers: the breakdown does not need the frame's list of ~200 named
++// counters, and making that list (a std::string for each name) cost the renderer 1.27 ms a game frame in session 13's R2. The fields are named as the counters are (native_draws is `draws`).
++struct DrawCounters {
++    u64 draws = 0, draw_us = 0, vtx_us = 0, cpu_us = 0, compose_us = 0, prep_us = 0, tex_us = 0, tgt_us = 0;
++    u64 pace_us = 0, writeback_us = 0, ring_wait_us = 0, pica_steps = 0;
++    u64 prep_submit_us = 0, prep_drain_us = 0, tex_drain_us = 0, vtx_drain_us = 0, tgt_drain_us = 0, compose_drain_us = 0, flush_drain_us = 0, flush_submit_us = 0;
++};
++
++// The same from a frame's named counters (a name that is none of the twenty is not read; a name seen twice adds)
++inline DrawCounters DrawCountersFrom(const std::vector<Counter>& counters) {
++    DrawCounters d;
++    for (const Counter& c : counters) {
++        const std::string& n = c.name;
++        if (n == "native_draws") d.draws += c.value;
++        else if (n == "draw_us") d.draw_us += c.value;
++        else if (n == "vtx_us") d.vtx_us += c.value;
++        else if (n == "cpu_us") d.cpu_us += c.value;
++        else if (n == "compose_us") d.compose_us += c.value;
++        else if (n == "prep_us") d.prep_us += c.value;
++        else if (n == "tex_us") d.tex_us += c.value;
++        else if (n == "tgt_us") d.tgt_us += c.value;
++        else if (n == "pace_us") d.pace_us += c.value;
++        else if (n == "writeback_us") d.writeback_us += c.value;
++        else if (n == "ring_wait_us") d.ring_wait_us += c.value;
++        else if (n == "pica_steps") d.pica_steps += c.value;
++        else if (n == "prep_submit_us") d.prep_submit_us += c.value;
++        else if (n == "prep_drain_us") d.prep_drain_us += c.value;
++        else if (n == "tex_drain_us") d.tex_drain_us += c.value;
++        else if (n == "vtx_drain_us") d.vtx_drain_us += c.value;
++        else if (n == "tgt_drain_us") d.tgt_drain_us += c.value;
++        else if (n == "compose_drain_us") d.compose_drain_us += c.value;
++        else if (n == "flush_drain_us") d.flush_drain_us += c.value;
++        else if (n == "flush_submit_us") d.flush_submit_us += c.value;
++    }
++    return d;
++}
++
+ class GpuDebug {
+ public:
+     virtual ~GpuDebug() = default;
+@@ -91,6 +128,13 @@ public:
+         return {};
+     }
+ 
++    // (S7-07, 0160) The same frame's twenty draw counters as numbers (reading resets the frame's counters like TakeFrameCounters, which this takes when a Gpu has nothing cheaper). MH4N_CPU_BREAKDOWN
++    // without MH4N_GPU_COUNTERS asks for these. true: `out` is the frame's.
++    virtual bool TakeDrawCounters(DrawCounters& out) {
++        out = DrawCountersFrom(TakeFrameCounters());
++        return true;
++    }
++
+     // Time the device spent on the frame that just ended, from timestamps, when the backend has
+     // them. Reading it resets it.
+     virtual std::optional<u64> TakeFrameGpuTimeNs() {
+diff --git a/native/src/display_mem/display_mem.cpp b/native/src/display_mem/display_mem.cpp
+index fa1754f..964963b 100644
+--- a/native/src/display_mem/display_mem.cpp
++++ b/native/src/display_mem/display_mem.cpp
+@@ -339,11 +341,18 @@ void DisplayMemGpu::VBlank(u32 screen) {
+     // the pacing trace (MH4N_PACING_TRACE, without MH4N_GPU_COUNTERS: it takes them): where the renderer's frame went
+     if (screen == 0 && counters_every <= 0 && (pacing::Trace::Get().On() || breakdown)) {
+         if (auto* debug = dynamic_cast<gpu::GpuDebug*>(inner_.get())) {
+-            const std::vector<gpu::Counter> taken = debug->TakeFrameCounters();
+-            if (breakdown) BreakdownFeed(taken);  // (S7-07, 0100) the window's draw sums need the frame's counters taken
+-            if (pacing::Trace::Get().On()) {
+-                for (const gpu::Counter& c : taken) {
+-                    MarkCounter(c);
++            // (S7-07, 0160) the breakdown alone (no pacing trace, which marks counters by name) takes the twenty numbers it sums and not the frame's list of named counters: MH4N_BREAKDOWN_LIGHT=0 takes the list, as before
++            static const bool light = [] { const char* v = std::getenv("MH4N_BREAKDOWN_LIGHT"); return v == nullptr || *v != '0'; }();
++            gpu::DrawCounters numbers;
++            if (light && breakdown && !pacing::Trace::Get().On() && debug->TakeDrawCounters(numbers)) {
++                breakdown_draws_.AddFrame(numbers);
++            } else {
++                const std::vector<gpu::Counter> taken = debug->TakeFrameCounters();
++                if (breakdown) BreakdownFeed(taken);  // (S7-07, 0100) the window's draw sums need the frame's counters taken
++                if (pacing::Trace::Get().On()) {
++                    for (const gpu::Counter& c : taken) {
++                        MarkCounter(c);
++                    }
+                 }
+             }
+         }
+diff --git a/native/src/gpu/native/native_gpu.cpp b/native/src/gpu/native/native_gpu.cpp
+index 175e155..c94d3f6 100644
+--- a/native/src/gpu/native/native_gpu.cpp
++++ b/native/src/gpu/native/native_gpu.cpp
+@@ -2119,7 +2119,8 @@ public:
+         WriteBackAll();
+     }
+ 
+-    std::vector<Counter> TakeFrameCounters() override {
++    // (S7-07, 0160) What both takes of the frame's counters do first: the composer's counters folded in, and the probes whose line comes with the window of counters
++    void TakeCountersFirst() {
+         if (renderer_ready_) {
+             CountComposer();  // (per frame, not per draw: the composer's and the provider's counters add up until taken)
+         }
+@@ -2135,6 +2136,53 @@ public:
+             }
+         }
+         if (PrepProbeOn()) LogDrainSites();
++    }
++
++    // (S7-07, 0160) What both takes do last: the frame's counters and the bases of the running totals start again
++    void TakeCountersReset() {
++        LogKeyStats();
++        frame_ = FrameCounters{};
++        vertex_reuse_.ClearCounters();
++        tally_passes_ = rhi::Tally().render_passes.load();
++        tally_transitions_ = rhi::Tally().transitions.load();
++        tally_ring_waits_ = rhi::Tally().ring_waits.load();
++        tally_ring_wait_us_ = rhi::Tally().ring_wait_us.load();
++    }
++
++    // (S7-07, 0160) MH4N_CPU_BREAKDOWN's twenty draw counters as numbers, with the side effects of TakeFrameCounters and none of its list of ~200 named counters (a std::string each, ~1.27 ms a game frame
++    // on the renderer in session 13's R2). The numbers are the ones PeekCounters gives those names.
++    bool TakeDrawCounters(gpu::DrawCounters& out) override {
++        TakeCountersFirst();
++        gpu::DrawCounters d;
++        d.draws = frame_.draws;
++        d.cpu_us = frame_.cpu_us;
++        d.draw_us = frame_.draw_us;
++        d.prep_us = frame_.prep_us;
++        d.tex_us = frame_.tex_us;
++        d.vtx_us = frame_.vtx_us;
++        d.tgt_us = frame_.tgt_us;
++        d.compose_us = frame_.compose_us;
++        d.prep_submit_us = frame_.prep_submit_us;
++        d.prep_drain_us = frame_.prep_drain_us;
++        d.tex_drain_us = frame_.tex_drain_us;
++        d.vtx_drain_us = frame_.vtx_drain_us;
++        d.tgt_drain_us = frame_.tgt_drain_us;
++        d.compose_drain_us = frame_.compose_drain_us;
++        d.flush_drain_us = frame_.flush_drain_us;
++        d.flush_submit_us = frame_.flush_submit_us;
++        d.pace_us = frame_.pace_us;
++        d.writeback_us = frame_.writeback_us;
++        d.ring_wait_us = rhi::Tally().ring_wait_us.load() - tally_ring_wait_us_;
++        d.pica_steps = cpuvertex::TakeDecodedWork().steps;  // (PeekCounters takes it too: the interpreter's work since the last frame)
++        if (GpuSpans() && renderer_ready_) gpu_total_taken_ = backend_->FrameGpuTimeTotalNs();
++        TakeCountersReset();
++        for (const rhi::RingFlushStat& r : rhi::RingFlushStats()) ring_flush_before_[r.name] = r;
++        out = d;
++        return true;
++    }
++
++    std::vector<Counter> TakeFrameCounters() override {
++        TakeCountersFirst();
+         std::vector<Counter> out = PeekCounters();
+         {
+             u64 ranges = 0, copied = 0;
+diff --git a/native/tests/cpu_breakdown_test.cpp b/native/tests/cpu_breakdown_test.cpp
+index bcef050..0327645 100644
+--- a/native/tests/cpu_breakdown_test.cpp
++++ b/native/tests/cpu_breakdown_test.cpp
+@@ -5,6 +5,7 @@
+ #include <vector>
+ 
+ #include "mh4n/cpu_breakdown.h"
++#include "mh4n/gpu_debug.h"
+ 
+ using namespace mh4n;
+ namespace cb = mh4n::cpu_breakdown;
+@@ -458,3 +459,49 @@ TEST_CASE("cpu_breakdown steps: every step has a name of its own, and the screen
+         names.push_back(n);
+     }
+ }
++
++// (S7-07, 0160) MH4N_CPU_BREAKDOWN without MH4N_GPU_COUNTERS takes the draw counters as numbers (gpu::DrawCounters), not as the frame's list of ~200 named counters
++namespace {
++std::vector<gpu::Counter> Frame(u64 k) {
++    return {{"native_draws", 12 * k}, {"draw_us", 3400 * k}, {"vtx_us", 100 * k}, {"cpu_us", 50 * k}, {"compose_us", 200 * k}, {"prep_us", 300 * k}, {"tex_us", 400 * k}, {"tgt_us", 500 * k},
++            {"pace_us", 600 * k}, {"writeback_us", 700 * k}, {"ring_wait_us", 800 * k}, {"pica_steps", 9000 * k}, {"prep_submit_us", 1 * k}, {"prep_drain_us", 2 * k}, {"tex_drain_us", 3 * k},
++            {"vtx_drain_us", 4 * k}, {"tgt_drain_us", 5 * k}, {"compose_drain_us", 6 * k}, {"flush_drain_us", 7 * k}, {"flush_submit_us", 8 * k}, {"something_else", 99 * k}, {"writebacks", 5 * k}};
++}
++class NamedGpu : public gpu::GpuDebug {
++public:
++    std::vector<gpu::Counter> TakeFrameCounters() override { return Frame(++taken); }
++    u64 taken = 0;
++};
++}  // namespace
++
++TEST_CASE("cpu_breakdown: the draw sums made from numbers are those made from the named counters, byte for byte in the window's line") {
++    cb::DrawSums by_name, by_number;
++    for (u64 k : {1, 2, 3}) {
++        const std::vector<gpu::Counter> frame = Frame(k);
++        for (const gpu::Counter& c : frame) by_name.Add(c.name, c.value);
++        by_number.AddFrame(gpu::DrawCountersFrom(frame));
++    }
++    CHECK(by_number.draws == 12 * 6);
++    CHECK(by_number.pica_steps == 9000 * 6);
++    CHECK(by_number.flush_submit_us == 8 * 6);
++    CHECK(by_number.HasWaits());
++    cb::Window w;
++    w.vblanks = 60;
++    CHECK(cb::FormatWindow(w, by_number, 30) == cb::FormatWindow(w, by_name, 30));
++    CHECK(cb::FormatWindow(w, by_number, 30).find("draws[n=72 ") != std::string::npos);
++    // a name that is not one of the twenty is not read
++    CHECK(gpu::DrawCountersFrom({{"writebacks", 5}, {"native_draws_dropped", 7}}).draws == 0);
++    CHECK(gpu::DrawCountersFrom({}).draws == 0);
++}
++
++TEST_CASE("cpu_breakdown: a GPU that does not answer in numbers answers through its named counters") {
++    NamedGpu gpu;
++    gpu::DrawCounters dc;
++    REQUIRE(gpu.TakeDrawCounters(dc));
++    CHECK(dc.draws == 12);
++    CHECK(dc.draw_us == 3400);
++    CHECK(dc.compose_drain_us == 6);
++    REQUIRE(gpu.TakeDrawCounters(dc));
++    CHECK(dc.draws == 24);
++    CHECK(gpu.taken == 2);
++}

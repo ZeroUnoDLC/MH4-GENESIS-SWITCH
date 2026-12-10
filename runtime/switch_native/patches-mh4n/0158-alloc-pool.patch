@@ -1,0 +1,910 @@
+S7-07 / 0158 (new in this folder; applies after 0157): MH4N_ALLOC_POOL=0|<threads>|alt:<frames>[:<threads>]: a memory pool of its own for the renderer (and, if asked, mh4n-pica, -record, -present, -main), off newlib's single heap lock.
+What. Why, from block 14's Part 0 (ELF of the console build): devkitA64's malloc relays to _memalign_r(reent, 32, n) for n >= 32 (malloc at 0x77b5900: n <= 31 -> _malloc_r, otherwise _memalign_r), and _memalign_r takes newlib's lock for its _malloc_r, again through __wrap___malloc_lock, and up to twice more for the two _free_r calls that give back the padding (0x77abea0, 0x77abfe0, 0x77ac024). A C++ new of 32 bytes or more is 2 to 4 acquisitions, of fewer than 32 one, a delete one: the ~2360 acquisitions of E191's R2 are mostly those (863 new, 876 delete), NOT C calls of Mesa (Mesa's vk_default_alloc/free/realloc are plain malloc/free/realloc, 0xa0fa50-0xa0fa70, and the sampler's chains of R2 show no vk_/nvk_ frame among the callers of mutexLock). Hence no VkAllocationCallbacks pool in this block. The pool serves the blocks of 1024 bytes or less (98.6 % of the renderer's news in 0157's numbers) with no lock.
+How. include/mh4n/alloc_pool.h (the part that needs no system: tests/alloc_pool_test.cpp) and common/alloc_pool.cpp (registry, switch, thread hook, alternation, stats line). One Pool per opted-in thread, reached through a thread_local pointer (a thread that is not opted in pays one TLS load and one branch in operator new): a contiguous reservation taken once from the system heap when the thread names itself (thread_slots.h's new g_note_observer; render 8 MiB, about 1.9 times its 276 pages of 16 KiB at the class peaks of 0157; main 4, present 2, record 2, two to four times theirs; pica 1), split in pages of 16 KiB each dedicated to one size class, with a page -> class table and no header before a block. Classes of 16 bytes up to 1024 (16-byte aligned, as new promises on aarch64 and x86-64). The owner allocates and frees with no atomic read-modify-write (a free list per class and a bump pointer in the page it carves). delete finds the pool by a range check on the address (at most 8 reservations): the owner frees to its list; another thread pushes the block on the owner's lock-free remote list (a CAS on the head, the block's first word as the link) and the owner takes the whole list with one exchange when a class runs dry or every 256 allocations; an address in no pool goes to free. A request above 1024 bytes, an align_val_t above 16, or a full reservation is the system heap's and is counted (big, fallback). There is ONE global operator new/delete, the allocation probe's (0154), which asks the pool first, so the probe keeps counting with the pool on (its counts do not change: the pool changes where memory comes from, not how many times it is asked for). Where it differs from the draft: the pool is per thread and not one pool; there is no Vulkan allocator; the page size and the reservations come from 0157's numbers. Pools live for the process; at exit the reservations leak (no cost: the process ends). A block outliving its thread stays valid, and a block freed by another thread after its owner stops is pushed on a list nobody takes (a leak of that block, not a fault). The reservations count as used heap for MH4N_HEAP_INFO=cheap and TrimForMemory (they are malloc'd): the pool's free bytes are NOT added to "available", so the estimate stays conservative.
+Switch. MH4N_ALLOC_POOL: default "render", on Horizon and on the PC; 0 off; a comma list of render, pica, record, present, main; alt:<frames>[:<threads>] alternates off and on every <frames> game frames, starting off, and logs "alloc pool: off|on (<threads>) at game frame G". Turning it off affects only new allocations; every delete routes by address, so a toggle is safe at any time. Off while MH4N_ALLOC_HIST is on, and on Windows hosts (no operator new override there). Always-on stats, plain thread-local counters read with relaxed atomics by the printing thread, one line per pooled thread every 600 top-screen VBlanks: "alloc pool: thread=<name> on|off served/f=.. fallback/f=.. remote/f=.. big/f=.. live_kb=.. peak_kb=.. reserved_kb=..".
+PC result (a heavy G2 window run, RT on, front on): the render thread's pool served ~783 allocations a game frame, 0 fallbacks, ~4.5 remote frees and ~10 bigger blocks a frame, live ~3180 KB, peak 3202 KB of its 8192 KB. The renderer's CPU a game frame, 3.84 ms (pool off) against 3.72 ms (on), within the noise of a PC at 4.9 game fps on lavapipe: NO gain is claimed, and the PC cannot show the newlib lock (it does not use newlib), so the console's gain is not guessed. Tests: tests/alloc_pool_test.cpp, 9 cases (the class and page mapping, allocate and free on one thread, remote frees from four threads of 2000 blocks each with every block recycled exactly once, exhaustion falls back, a toggle off and on with old blocks still deletable, a non-pool pointer routed to free, the switch parse with alt, the state and stats lines), red first against a stub (9 cases, 66 assertions failed), green 9 cases / 18338 assertions.
+How to turn off. MH4N_ALLOC_POOL=0.
+NOT verified: the console (the lock's wait, the fps, the memory the 8 MiB takes from a heap that is tight, the frees after a thread stops); the pool's effect on fragmentation of newlib's heap over hours.
+Section 7: include/mh4n/alloc_pool.h, common/alloc_pool.cpp and the test are ours; src/common/alloc_probe.cpp (0154, ours), include/mh4n/thread_slots.h (ours), runner/main.cpp and runner/switch_entry.cpp (4u-native's, khorne-hub: one Install() line each), src/display_mem/display_mem.cpp (khorne-hub's: one OnTopVBlank line) and the CMake files are changed by this patch. The tree built from this folder is a MODIFIED version of khorne-hub's material, under GPL-3.0-or-later with the additional terms of section 7 (ADDITIONAL-TERMS in this folder): it is not the official version and it is not made or endorsed by khorne-hub. Checklist: README.md.
+diff --git a/native/include/mh4n/alloc_pool.h b/native/include/mh4n/alloc_pool.h
+new file mode 100644
+index 0000000..d235900
+--- /dev/null
++++ b/native/include/mh4n/alloc_pool.h
+@@ -0,0 +1,344 @@
++// (MH4 Genesis S7-07, 0158) MH4N_ALLOC_POOL=0|<threads>|alt:<frames>[:<threads>]: a memory pool of its own for the threads that allocate the most, off newlib's one heap lock.
++//
++// Why. E191: the renderer takes newlib's heap lock ~2360 times a game frame and waits ~1.2 ms for it; `mh4n-main` takes it ~1050 times. Part 0 of block 14 found that a C++ `new` of 32 bytes or more
++// is `operator new -> malloc -> _memalign_r(32, n)` here (devkitA64's malloc relays to memalign above 31 bytes), which takes the lock for `_malloc_r`, for its own work and for each of the two
++// `_free_r` calls that give back the padding: two to four acquisitions a `new`. A pool of its own per thread serves the small blocks without any lock.
++// How (the parts that need no system: tests/alloc_pool_test.cpp).
++//   * One Pool per opted-in thread: a contiguous reservation split in fixed pages (16 KiB), each page dedicated to one size class, and a page -> class table. No header before a block.
++//     Size classes are 16-byte steps up to 1024 bytes (class c serves 16 (c - 1) + 1 .. 16 c bytes; the blocks are 16-byte aligned, as `new` promises on aarch64 and x86-64).
++//   * The owner thread allocates and frees its blocks with no atomic read-modify-write: a free list for each class, and a bump pointer in the page it is carving.
++//   * Any thread can delete a block: the address says which pool it is in (a range check against at most 8 reservations). The owner frees to its own list; another thread pushes the block on
++//     the owner's lock-free remote list (a CAS on the head, the block's own first word as the link). The owner takes the whole list with one exchange when a class runs dry (or every 256
++//     allocations) and sorts the blocks into their classes.
++//   * An allocation that does not fit (above 1024 bytes, or the reservation is full) is the system heap's, and is counted. A block of another heap goes to `free`.
++// The runtime (common/alloc_pool.cpp) owns the registry, the switch, the thread hook and the stats line; the global operator new and delete are the allocation probe's (common/alloc_probe.cpp),
++// which asks TryAllocate and TryFree first.
++#pragma once
++
++#include <atomic>
++#include <cstddef>
++#include <cstdint>
++#include <memory>
++#include <string>
++
++#include <fmt/format.h>
++
++#include "mh4n/types.h"
++
++namespace mh4n::alloc_pool {
++
++inline constexpr unsigned kGranule = 16;
++inline constexpr unsigned kMaxClass = 64;
++inline constexpr std::size_t kMaxSmall = std::size_t{kGranule} * kMaxClass;  // 1024
++inline constexpr std::size_t kPageBytes = 16 * 1024;
++inline constexpr unsigned kMaxPools = 8;
++
++// The class of a request (1..kMaxClass); a size above kMaxSmall has none (0)
++inline unsigned ClassOf(std::size_t n) {
++    if (n > kMaxSmall) return 0;
++    return n <= kGranule ? 1u : static_cast<unsigned>((n + kGranule - 1) / kGranule);
++}
++inline std::size_t ClassBytes(unsigned c) {
++    return std::size_t{c} * kGranule;
++}
++
++enum class Miss : u8 { None, Big, Exhausted };
++
++struct PoolStats {
++    u64 served = 0;      // allocations the pool made
++    u64 fallback = 0;    // those the pool could not make for want of room (the system heap's then)
++    u64 big = 0;         // those above the largest class
++    u64 remote = 0;      // blocks other threads freed that the owner has taken back
++    u64 live_bytes = 0;  // class bytes handed out and not given back (blocks other threads freed count only once taken back)
++    u64 peak_bytes = 0;
++    u64 reserved_bytes = 0;
++};
++
++class Pool {
++public:
++    // `memory`: `bytes` bytes at an address that is a multiple of kPageBytes; the pool uses the whole pages of it
++    Pool(void* memory, std::size_t bytes)
++        : base_(static_cast<char*>(memory)), pages_(bytes / kPageBytes), table_(new u8[bytes / kPageBytes]()) {
++        reserved_ = pages_ * kPageBytes;
++    }
++    Pool(const Pool&) = delete;
++    Pool& operator=(const Pool&) = delete;
++
++    bool Owns(const void* p) const {
++        return static_cast<std::size_t>(static_cast<const char*>(p) - base_) < reserved_;  // (a pointer below base_ wraps to a huge number)
++    }
++    std::size_t Pages() const { return pages_; }
++    std::size_t PagesUsed() const { return next_page_; }
++    // The class of the page a block of this pool is in (0: the page is not in use)
++    unsigned ClassOfBlock(const void* p) const { return table_[(static_cast<const char*>(p) - base_) / kPageBytes]; }
++
++    // ---- the owner thread ----
++
++    // A block of at least `n` bytes, or null (and why, in *miss)
++    void* Allocate(std::size_t n, Miss* miss = nullptr) {
++        const unsigned c = ClassOf(n);
++        if (c == 0) {
++            Add(big_, 1);
++            if (miss != nullptr) *miss = Miss::Big;
++            return nullptr;
++        }
++        if ((++tick_ & 255u) == 0 && remote_.load(std::memory_order_relaxed) != nullptr) Drain();
++        Block* b = free_[c];
++        if (b == nullptr && remote_.load(std::memory_order_relaxed) != nullptr) {
++            Drain();
++            b = free_[c];
++        }
++        if (b != nullptr) {
++            free_[c] = b->next;
++            return Served(c, b);
++        }
++        const std::size_t bytes = ClassBytes(c);
++        if (static_cast<std::size_t>(end_[c] - cur_[c]) < bytes) {
++            if (next_page_ >= pages_) {
++                Add(fallback_, 1);
++                if (miss != nullptr) *miss = Miss::Exhausted;
++                return nullptr;
++            }
++            table_[next_page_] = static_cast<u8>(c);
++            cur_[c] = base_ + next_page_ * kPageBytes;
++            end_[c] = cur_[c] + kPageBytes;
++            ++next_page_;
++        }
++        void* p = cur_[c];
++        cur_[c] += bytes;
++        return Served(c, p);
++    }
++    // A block of this pool, freed by its owner
++    void Free(void* p) {
++        const unsigned c = ClassOfBlock(p);
++        Block* b = static_cast<Block*>(p);
++        b->next = free_[c];
++        free_[c] = b;
++        Sub(live_, ClassBytes(c));
++    }
++
++    // ---- any thread ----
++
++    // A block of this pool, freed by another thread: onto the owner's list
++    void FreeRemote(void* p) {
++        Block* b = static_cast<Block*>(p);
++        Block* head = remote_.load(std::memory_order_relaxed);
++        do {
++            b->next = head;
++        } while (!remote_.compare_exchange_weak(head, b, std::memory_order_release, std::memory_order_relaxed));
++    }
++
++    // What the counters say now (any thread; the owner is the only writer of each)
++    PoolStats Stats() const {
++        PoolStats s;
++        s.served = served_.load(std::memory_order_relaxed);
++        s.fallback = fallback_.load(std::memory_order_relaxed);
++        s.big = big_.load(std::memory_order_relaxed);
++        s.remote = remote_taken_.load(std::memory_order_relaxed);
++        s.live_bytes = live_.load(std::memory_order_relaxed);
++        s.peak_bytes = peak_.load(std::memory_order_relaxed);
++        s.reserved_bytes = reserved_;
++        return s;
++    }
++
++private:
++    struct Block {
++        Block* next;
++    };
++    // (owner-only counters: a plain load and store, read by the printing thread with relaxed loads)
++    static void Add(std::atomic<u64>& a, u64 d) { a.store(a.load(std::memory_order_relaxed) + d, std::memory_order_relaxed); }
++    static void Sub(std::atomic<u64>& a, u64 d) { a.store(a.load(std::memory_order_relaxed) - d, std::memory_order_relaxed); }
++    void* Served(unsigned c, void* p) {
++        Add(served_, 1);
++        const u64 live = live_.load(std::memory_order_relaxed) + ClassBytes(c);
++        live_.store(live, std::memory_order_relaxed);
++        if (live > peak_.load(std::memory_order_relaxed)) peak_.store(live, std::memory_order_relaxed);
++        return p;
++    }
++    void Drain() {
++        Block* b = remote_.exchange(nullptr, std::memory_order_acquire);
++        u64 n = 0, bytes = 0;
++        while (b != nullptr) {
++            Block* next = b->next;
++            const unsigned c = ClassOfBlock(b);
++            b->next = free_[c];
++            free_[c] = b;
++            ++n;
++            bytes += ClassBytes(c);
++            b = next;
++        }
++        Add(remote_taken_, n);
++        Sub(live_, bytes);
++    }
++
++    char* const base_;
++    std::size_t reserved_ = 0;
++    const std::size_t pages_;
++    std::unique_ptr<u8[]> table_;  // the class of each page (0: not in use yet)
++    // the owner's
++    std::size_t next_page_ = 0;
++    u32 tick_ = 0;
++    Block* free_[kMaxClass + 1] = {};
++    char* cur_[kMaxClass + 1] = {};
++    char* end_[kMaxClass + 1] = {};
++    std::atomic<u64> served_{0}, fallback_{0}, big_{0}, remote_taken_{0}, live_{0}, peak_{0};
++    // the other threads' (a cache line of its own)
++    alignas(64) std::atomic<Block*> remote_{nullptr};
++};
++
++// ---- the switch ----------------------------------------------------------------------------------------------------------------------------------------
++
++inline constexpr u32 kRender = 1, kPica = 2, kRecord = 4, kPresent = 8, kMain = 16;
++
++struct Spec {
++    u32 threads = kRender;   // the threads that get a pool
++    bool alternating = false;
++    u32 period = 0;          // game frames, when alternating
++    bool malformed = false;  // the text was not understood: the default (the renderer, on) applies
++};
++
++namespace detail {
++inline u32 BitOfWord(const char* b, const char* e) {
++    const std::size_t n = static_cast<std::size_t>(e - b);
++    const auto is = [&](const char* w) { return std::char_traits<char>::length(w) == n && std::char_traits<char>::compare(b, w, n) == 0; };
++    return is("render") ? kRender : is("pica") ? kPica : is("record") ? kRecord : is("present") ? kPresent : is("main") ? kMain : 0u;
++}
++// "render,main" -> bits; 0 when a word is not a thread or the list is empty or has an empty member
++inline u32 ParseList(const char* text) {
++    u32 mask = 0;
++    const char* b = text;
++    for (const char* p = text;; ++p) {
++        if (*p == ',' || *p == '\0') {
++            const u32 bit = BitOfWord(b, p);
++            if (bit == 0) return 0;
++            mask |= bit;
++            if (*p == '\0') return mask;
++            b = p + 1;
++        }
++    }
++}
++}  // namespace detail
++
++// unset or empty: the renderer, on. "0": no pool. "<threads>": a fixed list of render, pica, record, present, main. "alt:<frames>[:<threads>]": off for <frames> game frames, then on for <frames>, and so on
++// (the renderer unless the list says). Anything else is the default and `malformed`.
++inline Spec Parse(const char* text) {
++    Spec bad;
++    bad.malformed = true;
++    if (text == nullptr || *text == '\0') return Spec{};
++    if (text[0] == '0' && text[1] == '\0') {
++        Spec off;
++        off.threads = 0;
++        return off;
++    }
++    Spec s;
++    const char* list = text;
++    if (std::char_traits<char>::compare(text, "alt:", 4) == 0) {
++        s.alternating = true;
++        const char* p = text + 4;
++        u64 v = 0;
++        const char* digits = p;
++        for (; *p >= '0' && *p <= '9'; ++p) {
++            v = v * 10 + static_cast<u64>(*p - '0');
++            if (v > 0x7fffffffull) return bad;
++        }
++        if (p == digits || v == 0) return bad;
++        s.period = static_cast<u32>(v);
++        if (*p == '\0') return s;
++        if (*p != ':') return bad;
++        list = p + 1;
++    }
++    const u32 mask = detail::ParseList(list);
++    if (mask == 0) return bad;
++    s.threads = mask;
++    return s;
++}
++
++// Whether the pool serves new allocations at this game frame (alt: off first)
++inline bool OnAt(const Spec& s, u32 frame) {
++    if (s.threads == 0) return false;
++    if (!s.alternating) return true;
++    return (frame / s.period) % 2 == 1;
++}
++
++// The bit of a host thread's name (the scheduler thread is "mh4n-main-scheduler" on Horizon and "mh4n-main" on the PC: both are `main`); 0: not one of the five
++inline u32 ThreadBit(const char* name) {
++    if (name == nullptr) return 0;
++    const auto is = [&](const char* w) { return std::char_traits<char>::compare(name, w, std::char_traits<char>::length(w) + 1) == 0; };
++    return is("mh4n-render") ? kRender : is("mh4n-pica") ? kPica : is("mh4n-record") ? kRecord : is("mh4n-present") ? kPresent : (is("mh4n-main") || is("mh4n-main-scheduler")) ? kMain : 0u;
++}
++
++inline std::string ThreadsText(u32 mask) {
++    std::string t;
++    const struct {
++        u32 bit;
++        const char* word;
++    } words[] = {{kRender, "render"}, {kPica, "pica"}, {kRecord, "record"}, {kPresent, "present"}, {kMain, "main"}};
++    for (const auto& w : words) {
++        if ((mask & w.bit) != 0) t += fmt::format("{}{}", t.empty() ? "" : ",", w.word);
++    }
++    return t.empty() ? "none" : t;
++}
++
++// ---- the lines -----------------------------------------------------------------------------------------------------------------------------------------
++
++// "alloc pool: on (render,main) at game frame 300"
++inline std::string FormatState(bool on, u32 threads, u32 frame) {
++    return fmt::format("alloc pool: {} ({}) at game frame {}", on ? "on" : "off", ThreadsText(threads), frame);
++}
++
++// One line for a pooled thread: what the window's game frames cost it
++// "alloc pool: thread=mh4n-render on served/f=863.2 fallback/f=0.00 remote/f=1.20 big/f=7.50 live_kb=1234 peak_kb=2345 reserved_kb=24576"
++inline std::string FormatStats(const char* thread, bool on, const PoolStats& now, const PoolStats& before, u64 frames) {
++    const double f = frames != 0 ? static_cast<double>(frames) : 0.0;
++    const auto per = [&](u64 a, u64 b) { return f != 0.0 ? static_cast<double>(a >= b ? a - b : 0) / f : 0.0; };
++    return fmt::format("alloc pool: thread={} {} served/f={:.2f} fallback/f={:.2f} remote/f={:.2f} big/f={:.2f} live_kb={} peak_kb={} reserved_kb={}", thread, on ? "on" : "off",
++                       per(now.served, before.served), per(now.fallback, before.fallback), per(now.remote, before.remote), per(now.big, before.big), now.live_bytes / 1024, now.peak_bytes / 1024,
++                       now.reserved_bytes / 1024);
++}
++
++// ---- the runtime (common/alloc_pool.cpp) ---------------------------------------------------------------------------------------------------------------
++
++// The pool of the calling thread, when it has one
++inline thread_local Pool* t_pool = nullptr;
++// Whether the pools serve new allocations now (deletes route by address whatever this says)
++inline std::atomic<bool> g_on{false};
++inline std::atomic<unsigned> g_count{0};
++inline std::atomic<Pool*> g_pools[kMaxPools] = {};
++
++// The runner's entry, before the threads start: reads MH4N_ALLOC_POOL and hooks the threads' names
++void Install();
++// A top-screen VBlank, on the thread that draws: the alternation's turn and, every 600 VBlanks, the stats lines
++void OnTopVBlank(u32 game_frame);
++// A thread names itself (thread_slots::Note): when the switch says so, it gets its pool
++void OnThreadNamed(const char* name);
++
++// (tests) the switch as a Spec, the calling thread's registration with a reservation of `bytes`, the global state of serving
++void ConfigureForTest(const Spec& spec);
++Pool* RegisterCurrentThreadForTest(const char* host_thread_name, std::size_t bytes);
++void SetServingForTest(bool on);
++
++// The global operator new asks first: a block of the calling thread's pool, or null (not pooled, too big, no room: the system heap's)
++inline void* TryAllocate(std::size_t n) {
++    Pool* p = t_pool;
++    if (p == nullptr || !g_on.load(std::memory_order_relaxed)) return nullptr;
++    return p->Allocate(n);
++}
++
++// The global operator delete asks first: true when the block was a pool's (and is given back to it), false when it is the system heap's
++inline bool TryFree(void* ptr) {
++    const unsigned n = g_count.load(std::memory_order_acquire);
++    for (unsigned i = 0; i < n; ++i) {
++        Pool* q = g_pools[i].load(std::memory_order_relaxed);
++        if (q->Owns(ptr)) {
++            if (q == t_pool) {
++                q->Free(ptr);
++            } else {
++                q->FreeRemote(ptr);
++            }
++            return true;
++        }
++    }
++    return false;
++}
++
++}  // namespace mh4n::alloc_pool
+diff --git a/native/include/mh4n/thread_slots.h b/native/include/mh4n/thread_slots.h
+index da14a6d..4571ca7 100644
+--- a/native/include/mh4n/thread_slots.h
++++ b/native/include/mh4n/thread_slots.h
+@@ -27,8 +27,12 @@ inline const char* SlotName(unsigned slot) {
+ 
+ inline thread_local unsigned t_slot = kOther;
+ 
++// (S7-07, 0158) The memory pool (alloc_pool.h) gives a thread its pool when it names itself: set once, at the runner's entry, before the threads start
++inline void (*g_note_observer)(const char* name) = nullptr;
++
+ inline void Note(const char* name) {
+     t_slot = SlotOfName(name);
++    if (g_note_observer != nullptr) g_note_observer(name);
+ }
+ 
+ inline unsigned Current() {
+diff --git a/native/runner/main.cpp b/native/runner/main.cpp
+index d2ff451..7c07ac9 100644
+--- a/native/runner/main.cpp
++++ b/native/runner/main.cpp
+@@ -9,6 +9,7 @@
+ #include "../src/common/utf8.h"
+ #include "../src/services/fs/dump_source.h"
+ #include "mh4n/core_probe.h"
++#include "mh4n/alloc_pool.h"
+ #include "mh4n/alloc_probe.h"
+ #include "mh4n/heap_lock_probe.h"
+ #include "mh4n/sampler.h"
+@@ -136,6 +137,7 @@ int main(int argc, char** argv) {
+         }
+         mh4n::SetLogFilter(parsed);
+     }
++    mh4n::alloc_pool::Install();            // (S7-07, 0158) MH4N_ALLOC_POOL (the renderer's own memory pool by default): before the threads start and name themselves
+     mh4n::alloc_probe::Install();           // (S7-07, 0154) MH4N_ALLOC_PROBE=1 (+ MH4N_ALLOC_TRACE=<sites> on the PC): the C++ allocations of the renderer's and the front's threads
+     mh4n::heap_lock::Install();             // (S7-07, 0152) MH4N_HEAP_LOCK_PROBE=1: one log line off Horizon
+     mh4n::thread_slots::Note("mh4n-main");  // (S7-07, 0151) the probes count this thread by name
+diff --git a/native/runner/switch_entry.cpp b/native/runner/switch_entry.cpp
+index abf48f8..51e3799 100755
+--- a/native/runner/switch_entry.cpp
++++ b/native/runner/switch_entry.cpp
+@@ -82,6 +82,7 @@ size_t __nx_heap_size = 0;
+ #include "mh4n/sd_log.h"
+ #include "mh4n/settings.h"
+ #include "mh4n/core_probe.h"
++#include "mh4n/alloc_pool.h"
+ #include "mh4n/alloc_probe.h"
+ #include "mh4n/heap_lock_probe.h"
+ #include "mh4n/sampler.h"
+@@ -734,6 +735,7 @@ int main(int argc, char** argv) {
+ 
+     Say("mh4n-switch: scheduler thread pinned to core %d: %s\n", mh4n::kHorizonSchedulerCore,
+                 mh4n::PinThisThreadToSchedulerCore() ? "yes" : "NO (the process may not use it)");
++    mh4n::alloc_pool::Install();                       // (S7-07, 0158) MH4N_ALLOC_POOL (the renderer's own memory pool by default): before the threads start and name themselves
+     mh4n::alloc_probe::Install();                      // (S7-07, 0154) MH4N_ALLOC_PROBE=1: the C++ allocations of the renderer's and the front's threads, counted
+     mh4n::heap_lock::Install();                        // (S7-07, 0152) MH4N_HEAP_LOCK_PROBE=1: the hook on newlib's heap lock (the link wraps __malloc_lock)
+     mh4n::thread_slots::Note("mh4n-main-scheduler");   // (S7-07, 0151) the probes count this thread by name (it does not name itself through SetHostThreadName)
+diff --git a/native/src/common/CMakeLists.txt b/native/src/common/CMakeLists.txt
+index 6fa2331..8a3c9bc 100644
+--- a/native/src/common/CMakeLists.txt
++++ b/native/src/common/CMakeLists.txt
+@@ -1,6 +1,7 @@
+ mh4n_module(
+     SOURCES
+         alloc_cuts.cpp
++        alloc_pool.cpp
+         alloc_probe.cpp
+         assert.cpp
+         core_probe.cpp
+diff --git a/native/src/common/alloc_pool.cpp b/native/src/common/alloc_pool.cpp
+new file mode 100644
+index 0000000..09adc05
+--- /dev/null
++++ b/native/src/common/alloc_pool.cpp
+@@ -0,0 +1,145 @@
++// The runtime of MH4N_ALLOC_POOL (MH4 Genesis S7-07, 0158): see mh4n/alloc_pool.h. The registry of the pools, the switch, the hook on the threads' names, the alternation and the stats lines.
++// The global operator new and delete are common/alloc_probe.cpp's, which ask TryAllocate and TryFree (inline, in the header) first.
++#include "mh4n/alloc_pool.h"
++
++#include <cstdio>
++#include <cstdlib>
++#include <cstring>
++#include <mutex>
++
++#include "mh4n/alloc_hist.h"
++#include "mh4n/log.h"
++#include "mh4n/thread_slots.h"
++
++namespace mh4n::alloc_pool {
++
++namespace {
++
++constexpr const char* kLog = "AllocPool";
++constexpr u32 kStatsEveryVBlanks = 600;
++
++Spec g_spec;
++bool g_installed = false;
++std::mutex g_registry_mutex;  // (a thread registers once, at its start)
++bool g_claimed[kMaxPools] = {};  // by thread bit index
++char g_pool_names[kMaxPools][24] = {};  // (by registry slot)
++PoolStats g_before[kMaxPools];
++u32 g_vblanks = 0, g_last_frame = 0;
++
++unsigned BitIndex(u32 bit) {
++    unsigned i = 0;
++    while (bit > 1) {
++        bit >>= 1;
++        ++i;
++    }
++    return i;
++}
++
++// What each thread's reservation is (bytes), from the PC's live set of the blocks of up to 1024 bytes in the G2 village at 2x (block 14, Part 0: the most at once, in pages of the classes' own peaks):
++// the renderer 276 pages (4.3 MiB; 3.2 MB of blocks), mh4n-main 62 (1.0), mh4n-record 64 (1.0), mh4n-present 55 (0.9), the front 23 (0.4). About twice that, so that another scene's set still fits; what does
++// not fit is the system heap's (counted: fallback/f). A reservation is the heap's memory on Horizon whether its pages are carved or not: used heap for MH4N_HEAP_INFO=cheap and for the memory budgets.
++std::size_t ReserveBytes(u32 bit) {
++    constexpr std::size_t kMiB = 1024 * 1024;
++    switch (bit) {
++        case kRender: return 8 * kMiB;
++        case kMain: return 4 * kMiB;
++        case kPresent: return 2 * kMiB;
++        case kRecord: return 2 * kMiB;
++        case kPica: return 1 * kMiB;
++        default: return 1 * kMiB;
++    }
++}
++
++Pool* Register(u32 bit, const char* name, std::size_t bytes) {
++    std::lock_guard<std::mutex> lock(g_registry_mutex);
++    const unsigned idx = BitIndex(bit);
++    const unsigned slot = g_count.load(std::memory_order_relaxed);
++    if (slot >= kMaxPools) return nullptr;
++    if (g_claimed[idx]) {  // (a second thread of the same name: the first one's pool is not shared)
++        MH4N_LOG(Warning, kLog, "alloc pool: {} already has a pool of its own: this thread of the same name is not given one", name);
++        return nullptr;
++    }
++    g_claimed[idx] = true;
++    bytes = (bytes / kPageBytes) * kPageBytes;
++    void* memory = bytes != 0 ? std::aligned_alloc(kPageBytes, bytes) : nullptr;
++    if (memory == nullptr) {
++        MH4N_LOG(Warning, kLog, "alloc pool: {}: the reservation of {} KiB failed: no pool", name, bytes / 1024);
++        return nullptr;
++    }
++    Pool* pool = new Pool(memory, bytes);  // (this thread has no pool yet: the system heap's)
++    std::snprintf(g_pool_names[slot], sizeof(g_pool_names[slot]), "%s", name);
++    g_pools[slot].store(pool, std::memory_order_relaxed);
++    g_count.store(slot + 1, std::memory_order_release);  // (the pool is complete before any thread can find it by address)
++    return pool;
++}
++
++}  // namespace
++
++void ConfigureForTest(const Spec& spec) {
++    g_spec = spec;
++    g_installed = true;
++}
++
++Pool* RegisterCurrentThreadForTest(const char* host_thread_name, std::size_t bytes) {
++    Pool* pool = Register(ThreadBit(host_thread_name), host_thread_name, bytes);
++    if (pool != nullptr) t_pool = pool;
++    return pool;
++}
++
++void SetServingForTest(bool on) {
++    g_on.store(on, std::memory_order_relaxed);
++}
++
++void OnThreadNamed(const char* name) {
++    const u32 bit = ThreadBit(name);
++    if (bit == 0 || (g_spec.threads & bit) == 0 || t_pool != nullptr) return;
++    t_pool = Register(bit, name, ReserveBytes(bit));
++}
++
++void Install() {
++    const char* text = std::getenv("MH4N_ALLOC_POOL");
++    g_spec = Parse(text);
++    if (g_spec.malformed) MH4N_LOG(Warning, kLog, "alloc pool: MH4N_ALLOC_POOL={} is not 0, a list of threads (render, pica, record, present, main) or alt:<frames>[:<threads>]: the default (render, on)", text);
++#if defined(_WIN32)
++    if (g_spec.threads != 0) MH4N_LOG(Info, kLog, "alloc pool: the global operator new is not replaced on Windows: no pool");
++    g_spec.threads = 0;
++#endif
++    if (alloc_hist::Enabled(std::getenv("MH4N_ALLOC_HIST")) && g_spec.threads != 0) {
++        MH4N_LOG(Info, kLog, "alloc pool: off while MH4N_ALLOC_HIST is on (its headers and the pool's pages do not mix)");
++        g_spec.threads = 0;
++    }
++    g_installed = true;
++    if (g_spec.threads == 0) {
++        MH4N_LOG(Info, kLog, "alloc pool: off");
++        return;
++    }
++    thread_slots::g_note_observer = &OnThreadNamed;
++    g_on.store(OnAt(g_spec, 0), std::memory_order_relaxed);
++    MH4N_LOG(Info, kLog, "{}", FormatState(g_on.load(std::memory_order_relaxed), g_spec.threads, 0));
++    if (g_spec.alternating) MH4N_LOG(Info, kLog, "alloc pool: alternates every {} game frames, off first", g_spec.period);
++}
++
++void OnTopVBlank(u32 game_frame) {
++    if (!g_installed || g_spec.threads == 0) return;
++    if (g_spec.alternating) {
++        const bool on = OnAt(g_spec, game_frame);
++        if (on != g_on.load(std::memory_order_relaxed)) {
++            g_on.store(on, std::memory_order_relaxed);
++            MH4N_LOG(Info, kLog, "{}", FormatState(on, g_spec.threads, game_frame));
++        }
++    }
++    if (++g_vblanks < kStatsEveryVBlanks) return;
++    g_vblanks = 0;
++    const u64 frames = game_frame >= g_last_frame ? game_frame - g_last_frame : 0;
++    g_last_frame = game_frame;
++    const bool on = g_on.load(std::memory_order_relaxed);
++    const unsigned n = g_count.load(std::memory_order_acquire);
++    for (unsigned i = 0; i < n; ++i) {
++        const Pool* pool = g_pools[i].load(std::memory_order_relaxed);
++        const PoolStats now = pool->Stats();
++        MH4N_LOG(Info, kLog, "{}", FormatStats(g_pool_names[i], on, now, g_before[i], frames));
++        g_before[i] = now;
++    }
++}
++
++}  // namespace mh4n::alloc_pool
+diff --git a/native/src/common/alloc_probe.cpp b/native/src/common/alloc_probe.cpp
+index 67bd3b2..0066084 100644
+--- a/native/src/common/alloc_probe.cpp
++++ b/native/src/common/alloc_probe.cpp
+@@ -3,6 +3,7 @@
+ #include "mh4n/alloc_probe.h"
+ 
+ #include "mh4n/alloc_hist.h"
++#include "mh4n/alloc_pool.h"
+ 
+ #include <cstdlib>
+ #include <memory>
+@@ -168,7 +169,8 @@ inline void ReleaseHist(void* p) noexcept {
+ 
+ inline void* Allocate(std::size_t n) {
+     if (g_hist) return AllocateHist(n);
+-    void* p = std::malloc(n != 0 ? n : 1);
++    void* p = alloc_pool::TryAllocate(n);  // (S7-07, 0158) the thread's own pool, when it has one and it serves: no heap lock; null: not its block (too big, no room, off)
++    if (p == nullptr) p = std::malloc(n != 0 ? n : 1);
+     if (p == nullptr) throw std::bad_alloc();
+     if (g_on) {
+         const unsigned slot = thread_slots::Current();
+@@ -184,6 +186,7 @@ inline void Release(void* p) noexcept {
+     if (p == nullptr) return;
+     if (g_on) g_stats.NoteDelete(thread_slots::Current());
+     if (g_hist) return ReleaseHist(p);
++    if (alloc_pool::TryFree(p)) return;  // (S7-07, 0158) a pool's block, whichever thread deletes it: routed by its address
+     std::free(p);
+ }
+ 
+diff --git a/native/src/display_mem/display_mem.cpp b/native/src/display_mem/display_mem.cpp
+index fa1754f..964963b 100644
+--- a/native/src/display_mem/display_mem.cpp
++++ b/native/src/display_mem/display_mem.cpp
+@@ -7,6 +7,7 @@
+ #include "mh4n/core_probe.h"
+ #include "mh4n/sampler.h"
+ #include "mh4n/alloc_cuts.h"
++#include "mh4n/alloc_pool.h"
+ #include "mh4n/alloc_probe.h"
+ #include "mh4n/counter_line.h"
+ #include "mh4n/heap_info.h"
+@@ -292,6 +293,7 @@ void DisplayMemGpu::VBlank(u32 screen) {
+         if (screen == 0) {
+             heap_info::OnTopVBlank(link_ != nullptr ? link_->game_frame.load() : 0);  // (S7-07, 0151) MH4N_HEAP_INFO: the alternation and, every 600 VBlanks, the cost line of mallinfo
+             alloc_cuts::OnTopVBlank(link_ != nullptr ? link_->game_frame.load() : 0);  // (S7-07, 0155) MH4N_ALLOC_CUTS: the alternation
++            alloc_pool::OnTopVBlank(link_ != nullptr ? link_->game_frame.load() : 0);  // (S7-07, 0158) MH4N_ALLOC_POOL: the alternation and, every 600 VBlanks, a line for each pooled thread
+             alloc_probe::OnTopVBlank(link_ != nullptr ? link_->game_frame.load() : 0);  // (S7-07, 0154) MH4N_ALLOC_PROBE: a window's end prints the allocations a game frame
+             heap_lock::OnTopVBlank(link_ != nullptr ? link_->game_frame.load() : 0);  // (S7-07, 0152) MH4N_HEAP_LOCK_PROBE: every 600 VBlanks a line for each thread that took newlib's heap lock
+         }
+diff --git a/native/tests/alloc_pool_test.cpp b/native/tests/alloc_pool_test.cpp
+new file mode 100644
+index 0000000..7b548b5
+--- /dev/null
++++ b/native/tests/alloc_pool_test.cpp
+@@ -0,0 +1,276 @@
++// (MH4 Genesis S7-07, 0158) MH4N_ALLOC_POOL: the pool of a thread, its size classes and pages, the free from another thread, the switch, the routing of the global operator delete and the lines (mh4n/alloc_pool.h).
++#include <doctest/doctest.h>
++
++#include <algorithm>
++#include <atomic>
++#include <cstdint>
++#include <cstdlib>
++#include <set>
++#include <string>
++#include <thread>
++#include <vector>
++
++#include "mh4n/alloc_pool.h"
++
++using namespace mh4n;
++using namespace mh4n::alloc_pool;
++
++namespace {
++struct Arena {
++    std::size_t bytes;
++    void* mem;
++    explicit Arena(std::size_t pages) : bytes(pages * kPageBytes), mem(std::aligned_alloc(kPageBytes, pages * kPageBytes)) {}
++    ~Arena() { std::free(mem); }
++    Arena(const Arena&) = delete;
++    Arena& operator=(const Arena&) = delete;
++};
++}  // namespace
++
++TEST_CASE("alloc pool: size classes are 16-byte steps up to 1024, and nothing above") {
++    CHECK(ClassOf(0) == 1);
++    CHECK(ClassOf(1) == 1);
++    CHECK(ClassOf(16) == 1);
++    CHECK(ClassOf(17) == 2);
++    CHECK(ClassOf(32) == 2);
++    CHECK(ClassOf(33) == 3);
++    CHECK(ClassOf(1008) == 63);
++    CHECK(ClassOf(1024) == 64);
++    CHECK(ClassOf(1025) == 0);
++    CHECK(ClassOf(std::size_t{1} << 40) == 0);
++    CHECK(ClassBytes(1) == 16);
++    CHECK(ClassBytes(64) == 1024);
++    CHECK(kMaxSmall == 1024);
++}
++
++TEST_CASE("alloc pool: each class has pages of its own, the page table says which, and the blocks are 16-byte aligned") {
++    Arena a(8);
++    Pool p(a.mem, a.bytes);
++    CHECK(p.Pages() == 8);
++    void* x = p.Allocate(16);
++    void* y = p.Allocate(100);
++    REQUIRE(x != nullptr);
++    REQUIRE(y != nullptr);
++    CHECK(p.Owns(x));
++    CHECK(p.Owns(y));
++    CHECK(p.ClassOfBlock(x) == 1);
++    CHECK(p.ClassOfBlock(y) == 7);
++    CHECK(reinterpret_cast<std::uintptr_t>(x) % 16 == 0);
++    CHECK(reinterpret_cast<std::uintptr_t>(y) % 16 == 0);
++    const char* base = static_cast<const char*>(a.mem);
++    CHECK((static_cast<const char*>(x) - base) / kPageBytes != (static_cast<const char*>(y) - base) / kPageBytes);
++    CHECK(p.PagesUsed() == 2);
++    CHECK_FALSE(p.Owns(nullptr));
++    CHECK_FALSE(p.Owns(base + a.bytes));
++    CHECK(p.Owns(base + a.bytes - 1));
++    CHECK_FALSE(p.Owns(base - 1));
++    int local = 0;
++    CHECK_FALSE(p.Owns(&local));
++    // a page of class 64 holds 16 blocks; the 17th takes a second page
++    Arena b(4);
++    Pool q(b.mem, b.bytes);
++    for (int i = 0; i < 16; ++i) REQUIRE(q.Allocate(1024) != nullptr);
++    CHECK(q.PagesUsed() == 1);
++    REQUIRE(q.Allocate(1000) != nullptr);
++    CHECK(q.PagesUsed() == 2);
++}
++
++TEST_CASE("alloc pool: on one thread a freed block comes back first, blocks never overlap, and the counters add up") {
++    Arena a(8);
++    Pool p(a.mem, a.bytes);
++    std::vector<char*> blocks;
++    for (int i = 0; i < 100; ++i) {
++        char* b = static_cast<char*>(p.Allocate(40));  // class 3, 48 bytes
++        REQUIRE(b != nullptr);
++        std::fill(b, b + 40, static_cast<char>(i));
++        blocks.push_back(b);
++    }
++    for (int i = 0; i < 100; ++i) {
++        for (int k = 0; k < 40; ++k) REQUIRE(blocks[static_cast<std::size_t>(i)][k] == static_cast<char>(i));  // (no block wrote over another)
++    }
++    PoolStats s = p.Stats();
++    CHECK(s.served == 100);
++    CHECK(s.live_bytes == 100 * 48);
++    CHECK(s.peak_bytes == 100 * 48);
++    CHECK(s.reserved_bytes == 8 * kPageBytes);
++    p.Free(blocks[10]);
++    p.Free(blocks[20]);
++    CHECK(p.Allocate(33) == blocks[20]);  // (the last freed, the same class)
++    CHECK(p.Allocate(48) == blocks[10]);
++    s = p.Stats();
++    CHECK(s.served == 102);
++    CHECK(s.live_bytes == 100 * 48);
++    p.Free(blocks[10]);
++    CHECK(p.Stats().live_bytes == 99 * 48);
++    CHECK(p.Stats().peak_bytes == 100 * 48);
++}
++
++TEST_CASE("alloc pool: a size above 1024 is not the pool's, and a full reservation falls back, counted; a freed block makes room again") {
++    Arena a(2);
++    Pool p(a.mem, a.bytes);
++    Miss miss = Miss::None;
++    CHECK(p.Allocate(1025, &miss) == nullptr);
++    CHECK(miss == Miss::Big);
++    CHECK(p.Stats().big == 1);
++    CHECK(p.Stats().served == 0);
++    std::vector<void*> got;
++    for (int i = 0; i < 32; ++i) {  // two pages of class 64
++        void* b = p.Allocate(1024, &miss);
++        REQUIRE(b != nullptr);
++        got.push_back(b);
++    }
++    CHECK(p.Allocate(1024, &miss) == nullptr);
++    CHECK(miss == Miss::Exhausted);
++    CHECK(p.Allocate(16, &miss) == nullptr);  // (no page left for another class either)
++    CHECK(miss == Miss::Exhausted);
++    CHECK(p.Stats().fallback == 2);
++    p.Free(got[5]);
++    CHECK(p.Allocate(1024) == got[5]);
++    CHECK(p.Stats().fallback == 2);
++}
++
++TEST_CASE("alloc pool: blocks freed by several threads are all recycled, each once, while the owner goes on allocating") {
++    Arena a(64);
++    Pool p(a.mem, a.bytes);
++    constexpr int kBlocks = 2000, kThreads = 4;
++    std::vector<void*> originals;
++    for (int i = 0; i < kBlocks; ++i) {
++        void* b = p.Allocate(48);
++        REQUIRE(b != nullptr);
++        originals.push_back(b);
++    }
++    std::atomic<bool> go{false};
++    std::vector<std::thread> threads;
++    for (int t = 0; t < kThreads; ++t) {
++        threads.emplace_back([&, t] {
++            while (!go.load(std::memory_order_acquire)) {
++            }
++            for (int i = t; i < kBlocks; i += kThreads) p.FreeRemote(originals[static_cast<std::size_t>(i)]);
++        });
++    }
++    go.store(true, std::memory_order_release);
++    for (int round = 0; round < 3000; ++round) {  // (the owner's own churn, of the class the others free to, and of another)
++        void* c = p.Allocate(48);
++        void* d = p.Allocate(200);
++        REQUIRE(c != nullptr);
++        REQUIRE(d != nullptr);
++        p.Free(c);
++        p.Free(d);
++    }
++    for (std::thread& t : threads) t.join();
++    const std::size_t pages_before = p.PagesUsed();
++    std::set<void*> seen;
++    std::vector<void*> second;
++    for (int i = 0; i < kBlocks + 10; ++i) {
++        void* b = p.Allocate(48);
++        REQUIRE(b != nullptr);
++        CHECK(seen.insert(b).second);  // (a block handed out twice would be one already in the set)
++        second.push_back(b);
++    }
++    for (void* o : originals) CHECK(seen.count(o) == 1);  // (every block the others freed came back)
++    CHECK(p.PagesUsed() == pages_before);                  // (and no new page was needed for it)
++    CHECK(p.Stats().remote == kBlocks);
++}
++
++TEST_CASE("alloc pool: the switch (0, a list of threads, alt:<frames>[:<threads>]) and what it does at each game frame") {
++    CHECK(Parse(nullptr).threads == kRender);
++    CHECK(Parse("").threads == kRender);
++    CHECK_FALSE(Parse(nullptr).malformed);
++    CHECK_FALSE(Parse(nullptr).alternating);
++    CHECK(Parse("0").threads == 0);
++    CHECK_FALSE(Parse("0").malformed);
++    CHECK(Parse("render").threads == kRender);
++    CHECK(Parse("main").threads == kMain);
++    CHECK(Parse("render,main").threads == (kRender | kMain));
++    CHECK(Parse("pica,record,present").threads == (kPica | kRecord | kPresent));
++    CHECK(Parse("render,pica,record,present,main").threads == (kRender | kPica | kRecord | kPresent | kMain));
++    const Spec a = Parse("alt:7");
++    CHECK(a.alternating);
++    CHECK(a.period == 7);
++    CHECK(a.threads == kRender);
++    CHECK_FALSE(a.malformed);
++    const Spec b = Parse("alt:300:render,main");
++    CHECK(b.alternating);
++    CHECK(b.period == 300);
++    CHECK(b.threads == (kRender | kMain));
++    CHECK(Parse("alt:20:render,pica,record,present,main").threads == (kRender | kPica | kRecord | kPresent | kMain));
++    for (const char* bad : {"x", "1", "render,", ",render", "render,,main", "Render", " render", "render main", "alt", "alt:", "alt:0", "alt:x", "alt:5:", "alt:5:x", "alt:5:render:main", "alt:-1",
++                            "alt:99999999999999999999", "alt:5x", "render,x"}) {
++        INFO(bad);
++        const Spec s = Parse(bad);
++        CHECK(s.malformed);
++        CHECK(s.threads == kRender);
++        CHECK_FALSE(s.alternating);
++    }
++    CHECK(OnAt(Parse("render"), 0));
++    CHECK(OnAt(Parse(nullptr), 123456));
++    CHECK_FALSE(OnAt(Parse("0"), 5));
++    const Spec alt = Parse("alt:300");
++    CHECK_FALSE(OnAt(alt, 0));
++    CHECK_FALSE(OnAt(alt, 299));
++    CHECK(OnAt(alt, 300));
++    CHECK(OnAt(alt, 599));
++    CHECK_FALSE(OnAt(alt, 600));
++    CHECK(OnAt(alt, 900));
++}
++
++TEST_CASE("alloc pool: the threads' names and the list's text") {
++    CHECK(ThreadBit("mh4n-render") == kRender);
++    CHECK(ThreadBit("mh4n-pica") == kPica);
++    CHECK(ThreadBit("mh4n-record") == kRecord);
++    CHECK(ThreadBit("mh4n-present") == kPresent);
++    CHECK(ThreadBit("mh4n-main") == kMain);
++    CHECK(ThreadBit("mh4n-main-scheduler") == kMain);  // (the scheduler's thread on Horizon)
++    CHECK(ThreadBit("mh4n-stats") == 0);
++    CHECK(ThreadBit("mh4n-render2") == 0);
++    CHECK(ThreadBit("mh4n-rende") == 0);
++    CHECK(ThreadBit(nullptr) == 0);
++    CHECK(ThreadsText(kRender | kMain) == "render,main");
++    CHECK(ThreadsText(kRender | kPica | kRecord | kPresent | kMain) == "render,pica,record,present,main");
++    CHECK(ThreadsText(0) == "none");
++}
++
++TEST_CASE("alloc pool: the lines") {
++    CHECK(FormatState(true, kRender | kMain, 300) == "alloc pool: on (render,main) at game frame 300");
++    CHECK(FormatState(false, kRender, 0) == "alloc pool: off (render) at game frame 0");
++    PoolStats before, now;
++    before.served = 1000;
++    before.fallback = 5;
++    now.served = 1000 + 86320;
++    now.fallback = 5;
++    now.big = 750;
++    now.remote = 120;
++    now.live_bytes = 1234 * 1024 + 7;
++    now.peak_bytes = 2345 * 1024;
++    now.reserved_bytes = 24576 * 1024;
++    CHECK(FormatStats("mh4n-render", true, now, before, 100) ==
++          "alloc pool: thread=mh4n-render on served/f=863.20 fallback/f=0.00 remote/f=1.20 big/f=7.50 live_kb=1234 peak_kb=2345 reserved_kb=24576");
++    CHECK(FormatStats("mh4n-main", false, now, before, 0).find("off served/f=0.00") != std::string::npos);
++}
++
++TEST_CASE("alloc pool: the global operator delete routes by address, whatever the pool is doing, and a toggle never strands a block") {
++    ConfigureForTest(Parse("render"));
++    SetServingForTest(true);
++    Pool* pool = RegisterCurrentThreadForTest("mh4n-record", 64 * kPageBytes);
++    REQUIRE(pool != nullptr);
++    void* a = TryAllocate(40);
++    REQUIRE(a != nullptr);
++    CHECK(pool->Owns(a));
++    CHECK(TryAllocate(2000) == nullptr);  // (too big: the heap's)
++    SetServingForTest(false);
++    CHECK(TryAllocate(40) == nullptr);  // (off: the heap's)
++    CHECK(TryFree(a));                  // (a block made while it was on goes back to the pool, on or off)
++    SetServingForTest(true);
++    CHECK(TryAllocate(40) == a);        // (and is the next one)
++    // a block that is not any pool's
++    int local = 0;
++    CHECK_FALSE(TryFree(&local));
++    void* heap = std::malloc(64);
++    CHECK_FALSE(TryFree(heap));
++    std::free(heap);
++    CHECK_FALSE(TryFree(nullptr));
++    // freed by another thread: the owner gets it back at its next allocation of the class
++    std::thread other([&] { CHECK(TryFree(a)); });
++    other.join();
++    CHECK(TryAllocate(40) == a);
++    CHECK(TryFree(a));
++}

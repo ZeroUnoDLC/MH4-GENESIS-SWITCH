@@ -1,0 +1,196 @@
+S7-07 / 0159 (new in this folder; applies after 0158): in the cheap heap reading (MH4N_HEAP_INFO=cheap, 0151) the walk of newlib's heap every 30 s on mh4n-stats is gone: walks only on load, on the low-memory warning and on an explicit request.
+What. Why E191: a newlib walk (mallinfo) took ~14 ms on the console with the heap lock held (13.4-15.1 ms on average a window, max 27.7), and the one left every 30 s in cheap mode made the renderer and mh4n-main wait up to 16.2 ms: one hitch every 30 s. Now heap_info::Estimator has Wanted()/RequestWalk() (include/mh4n/heap_info.h, common/heap_info.cpp: WalkWanted(), RequestWalk()); the status thread's call in gpu/native/process_memory.cpp walks in cheap mode only when none was ever made (on load) or one was requested; the low-memory branch of the renderer's frame check (native_gpu.cpp, where available < LowMemoryKb()) calls RequestHeapWalk() (process_memory.h) so that the status thread makes the walk that refreshes the estimate before TrimForMemory acts on it: the renderer never walks. Mode walk is as it was (every window); the "heap info: mode=" line stays. The live scale change (native_gpu.cpp ApplyLive) stays on the renderer: it already waits for the GPU and remakes every target (hundreds of ms) and its accept or refuse decision needs the exact number in that step, so a stale estimate could accept a change that does not fit.
+How to turn off. MH4N_HEAP_INFO=walk (the old mode: every window).
+NOT verified: the console (the end of the 30 s hitch is read in session 14 by the renderer's frame-time tail with no probe).
+Tests: tests/heap_info_test.cpp, the cheap estimator's walk policy (a new case): red first (1 case, 7 assertions failed against the stub), green 9 cases / 132 assertions.
+Section 7: include/mh4n/heap_info.h, common/heap_info.cpp and the test are ours (0151); gpu/native/process_memory.{h,cpp} and gpu/native/native_gpu.cpp are 4u-native's (khorne-hub): this patch changes them. The tree built from this folder is a MODIFIED version of khorne-hub's material, under GPL-3.0-or-later with the additional terms of section 7 (ADDITIONAL-TERMS in this folder): it is not the official version and it is not made or endorsed by khorne-hub. Checklist: README.md.
+diff --git a/native/include/mh4n/heap_info.h b/native/include/mh4n/heap_info.h
+index c2de5f8..c95d4f4 100644
+--- a/native/include/mh4n/heap_info.h
++++ b/native/include/mh4n/heap_info.h
+@@ -8,8 +8,8 @@
+ //
+ // `walk`: today's reading, heap size less mallinfo's allocated bytes. `cheap`: the heap's never-touched part, fake_heap_end less the break (libsysbase's _sbrk_r keeps the break in a static and
+ // takes no lock: it reads it; fake_heap_start/end are libnx's, init.c lines 94-98), plus the free bytes of the arena below the break as the last walks counted them (the smaller of the last
+-// two). The one-time readers (the texture budgets at load, a scale change, the "texture memory ran out" warning) keep the walk; a walk also runs every 30 s on the status thread
+-// (mh4n-stats: never the renderer's or the front's) to refresh the estimate.
++// two). The one-time readers (the texture budgets at load, a scale change, the "texture memory ran out" warning) keep the walk. (0151 also walked every 30 s on the status thread; 0159 took that walk out:
++// it held the heap lock ~14 ms on the console, a hitch every 30 s. A walk is now made on load, by the readers above, and on request: RequestWalk, honored by the status thread at most every 30 s.)
+ //   What `cheap` can get wrong: it OVERSTATES by the bytes malloc took from the arena's free chunks since the last walks (at most what those walks counted free, so at most `arena_free`), and
+ //   it UNDERSTATES by the bytes freed since (free chunks it has not seen) and by a break that moved past the walks (new top bytes are counted at the next walk). An untouched heap with no walk
+ //   yet is exact. When the break is unreadable it counts nothing untouched (less available), and an unknown heap is -1, as before.
+@@ -115,6 +115,7 @@ public:
+         have_prev_ = have_last_;
+         last_free_ = arena_free_bytes;
+         have_last_ = true;
++        requested_ = false;
+         last_ms_ = now_ms;
+     }
+     bool HasWalk() const { return have_last_; }
+@@ -126,11 +127,14 @@ public:
+         if (have_prev_) arena = std::min(arena, prev_free_);
+         return static_cast<long long>(untouched + arena);
+     }
+-    bool Due(u64 now_ms, u64 period_ms) const { return !have_last_ || now_ms >= last_ms_ + period_ms; }
++    // (S7-07, 0159) A walk is wanted when none was ever made (the load's) and, after that, only when something asked for one (RequestWalk) and the last is at least `min_gap_ms` old: the 30 s
++    // timer of 0151 is gone, since each walk holds newlib's heap lock for ~14 ms on the console and the one left every 30 s was a hitch for the renderer and `mh4n-main`
++    bool Wanted(u64 now_ms, u64 min_gap_ms) const { return !have_last_ || (requested_ && now_ms >= last_ms_ + min_gap_ms); }
++    void RequestWalk() { requested_ = true; }
+ 
+ private:
+     u64 last_free_ = 0, prev_free_ = 0, last_ms_ = 0;
+-    bool have_last_ = false, have_prev_ = false;
++    bool have_last_ = false, have_prev_ = false, requested_ = false;
+ };
+ 
+ // One window of the cost probe: the calls to mallinfo, by calling thread
+@@ -189,7 +193,10 @@ void NoteWalkResult(u64 arena_free_bytes);
+ // The cheap reading of `heap` (see Estimator::FreeBytes); the walk's result is -2 when none was ever made
+ long long CheapFreeBytes(const Heap& heap);
+ bool HasWalk();
+-// True when the estimate wants a walk now (none yet, or the last older than 30 s)
+-bool WalkDue();
++// True when the estimate wants a walk now (none yet, or one was asked for with RequestWalk and the last is 30 s old): the status thread makes it
++bool WalkWanted();
++// (S7-07, 0159) Asks for a walk by the status thread, off the caller's thread: the low-memory check on the renderer asks when the cheap reading is under its threshold, so that the estimate is
++// refreshed at the one moment it matters, not every 30 s
++void RequestWalk();
+ 
+ }  // namespace mh4n::heap_info
+diff --git a/native/src/common/heap_info.cpp b/native/src/common/heap_info.cpp
+index 4f1a990..2092884 100644
+--- a/native/src/common/heap_info.cpp
++++ b/native/src/common/heap_info.cpp
+@@ -86,10 +86,16 @@ bool HasWalk() {
+     return s.estimator.HasWalk();
+ }
+ 
+-bool WalkDue() {
++bool WalkWanted() {
+     State& s = Get();
+     std::lock_guard<std::mutex> lock(s.mutex);
+-    return s.estimator.Due(NowMs(), kRefreshMs);
++    return s.estimator.Wanted(NowMs(), kRefreshMs);
++}
++
++void RequestWalk() {
++    State& s = Get();
++    std::lock_guard<std::mutex> lock(s.mutex);
++    s.estimator.RequestWalk();
+ }
+ 
+ }  // namespace mh4n::heap_info
+diff --git a/native/src/gpu/native/native_gpu.cpp b/native/src/gpu/native/native_gpu.cpp
+index 175e155..c94d3f6 100644
+--- a/native/src/gpu/native/native_gpu.cpp
++++ b/native/src/gpu/native/native_gpu.cpp
+@@ -2147,13 +2195,7 @@ public:
+             out.push_back(Counter{"gpu_us", (total - std::min(total, gpu_total_taken_)) / 1000});
+             gpu_total_taken_ = total;
+         }
+-        LogKeyStats();
+-        frame_ = FrameCounters{};
+-        vertex_reuse_.ClearCounters();
+-        tally_passes_ = rhi::Tally().render_passes.load();
+-        tally_transitions_ = rhi::Tally().transitions.load();
+-        tally_ring_waits_ = rhi::Tally().ring_waits.load();
+-        tally_ring_wait_us_ = rhi::Tally().ring_wait_us.load();
++        TakeCountersReset();
+         for (const rhi::RingFlushStat& r : rhi::RingFlushStats()) {  // (S7-07, 0119) each ring's writes noted, flush calls made and kilobytes they cover, this frame
+             rhi::RingFlushStat& before = ring_flush_before_[r.name];
+             std::string slug = r.name;
+@@ -6528,6 +6570,7 @@ private:
+         if (frame % 120 == 0 && LowMemoryKb() > 0) {
+             const long available = AvailableMemoryKb();
+             if (available >= 0 && available < LowMemoryKb()) {
++                RequestHeapWalk();  // (S7-07, 0159: the cheap reading is an estimate: the status thread, not this one, makes the walk that refreshes it)
+                 TrimForMemory(available);
+             } else if (available >= LowMemoryKb() + 100 * 1024) {
+                 memory_short_told_ = false;  // (an episode is over: the next one is told again)
+diff --git a/native/src/gpu/native/process_memory.cpp b/native/src/gpu/native/process_memory.cpp
+index 5b983d9..e393597 100644
+--- a/native/src/gpu/native/process_memory.cpp
++++ b/native/src/gpu/native/process_memory.cpp
+@@ -49,6 +49,8 @@ long AvailableMemoryKbWalk() {
+ 
+ void RefreshHeapEstimate() {}
+ 
++void RequestHeapWalk() {}
++
+ u64 DeviceMemoryMb() {
+     MEMORYSTATUSEX status{};
+     status.dwLength = sizeof status;
+@@ -116,7 +118,11 @@ long AvailableMemoryKb() {
+ }
+ 
+ void RefreshHeapEstimate() {
+-    if (heap_info::CurrentMode() == heap_info::Mode::Cheap && heap_info::WalkDue()) (void)TimedWalk();
++    if (heap_info::CurrentMode() == heap_info::Mode::Cheap && heap_info::WalkWanted()) (void)TimedWalk();  // (S7-07, 0159: on load and on request, no longer every 30 s)
++}
++
++void RequestHeapWalk() {
++    heap_info::RequestWalk();
+ }
+ 
+ ProcessMemory ReadProcessMemory() {
+@@ -189,6 +195,8 @@ long AvailableMemoryKbWalk() {
+ 
+ void RefreshHeapEstimate() {}
+ 
++void RequestHeapWalk() {}
++
+ u64 DeviceMemoryMb() {
+     const long pages = sysconf(_SC_PHYS_PAGES), page = sysconf(_SC_PAGE_SIZE);
+     return pages > 0 && page > 0 ? (static_cast<u64>(pages) * static_cast<u64>(page)) >> 20 : 0;
+diff --git a/native/src/gpu/native/process_memory.h b/native/src/gpu/native/process_memory.h
+index 57f0ac9..99694bb 100644
+--- a/native/src/gpu/native/process_memory.h
++++ b/native/src/gpu/native/process_memory.h
+@@ -19,8 +19,10 @@ ProcessMemory ReadProcessMemory();
+ long AvailableMemoryKb();
+ // (S7-07, 0151) The same by the full heap walk, whatever MH4N_HEAP_INFO says: for the callers that run once (the texture budgets at load) or rarely (a scale change, the memory-ran-out warning).
+ long AvailableMemoryKbWalk();
+-// (S7-07, 0151) On Horizon with the cheap reading: a full walk when the last is 30 s old or none was made. Called by the status thread. Elsewhere nothing.
++// (S7-07, 0151; 0159) On Horizon with the cheap reading: a full walk when none was made or one was asked for (RequestHeapWalk) and the last is 30 s old. Called by the status thread. Elsewhere nothing.
+ void RefreshHeapEstimate();
++// (S7-07, 0159) Asks for that walk, to be made by the status thread (never the caller's): the renderer's low-memory check asks when the estimate is under its threshold. Elsewhere nothing.
++void RequestHeapWalk();
+ // The device's memory in MB (0 when unknown).
+ u64 DeviceMemoryMb();
+ 
+diff --git a/native/tests/heap_info_test.cpp b/native/tests/heap_info_test.cpp
+index ae07d18..c776baf 100644
+--- a/native/tests/heap_info_test.cpp
++++ b/native/tests/heap_info_test.cpp
+@@ -138,14 +138,25 @@ TEST_CASE("heap info: an unknown heap is -1 and a break outside it counts no unt
+     CHECK(e.FreeBytes(Heap{0x1000, 0x100000, 0x1000}) == 0xFF000 + (5ll << 20));
+ }
+ 
+-TEST_CASE("heap info: a walk is due when none was made or the last one is at least the period old") {
++TEST_CASE("heap info: a walk is wanted when none was made, and after that only when asked for (never by the clock), no sooner than the gap after the last") {
+     Estimator e;
+-    CHECK(e.Due(0, 30000));
++    CHECK(e.Wanted(0, 30000));
+     e.NoteWalk(1, 5000);
+-    CHECK_FALSE(e.Due(5000, 30000));
+-    CHECK_FALSE(e.Due(34999, 30000));
+-    CHECK(e.Due(35000, 30000));
+-    CHECK(e.Due(100000, 30000));
++    CHECK_FALSE(e.Wanted(5000, 30000));
++    CHECK_FALSE(e.Wanted(35000, 30000));    // (the 30 s timer of 0151 is gone)
++    CHECK_FALSE(e.Wanted(10000000, 30000));
++    e.RequestWalk();
++    CHECK_FALSE(e.Wanted(5000, 30000));     // (asked for, but the last walk is too recent)
++    CHECK_FALSE(e.Wanted(34999, 30000));
++    CHECK(e.Wanted(35000, 30000));
++    CHECK(e.Wanted(100000, 30000));
++    e.NoteWalk(2, 100000);                  // (a walk answers the request)
++    CHECK_FALSE(e.Wanted(10000000, 30000));
++    Estimator fresh;
++    fresh.RequestWalk();                    // (a request before any walk changes nothing: one is wanted anyway)
++    CHECK(fresh.Wanted(0, 30000));
++    fresh.NoteWalk(3, 7);
++    CHECK_FALSE(fresh.Wanted(1000000, 30000));  // (and that walk answered it)
+ }
+ 
+ TEST_CASE("heap info: the cost line has the mode, the walks, the average and largest time and the calling threads") {
