@@ -1,6 +1,6 @@
 # S7-07, sesión de consola 14: ¿un depósito propio de memoria lleva 2× a 60?
 
-Estado: **por hacer**. Guía del 9 de diciembre para la única sesión del decimocuarto bloque de S7-07 ([E192](../EXPERIMENTOS.md)).
+Estado: **hecha** (9 de diciembre; [E193](../EXPERIMENTOS.md)). **La imagen, bien.** Sólo hizo falta R1. **2× en el campo va a 60:** el juego hace 59,83 cuadros por segundo, el ritmo de la pantalla, con el depósito y sin él, sin perder ningún cuadro. El depósito baja `render_cpu` ~0,7 ms a 2× y ~1,2 ms a 3×, y usa ~1 MB de sus 8 MiB. El recorrido de cada 30 s ya no está. **El criterio de abajo estaba mal planteado:** con una pantalla de 59,83 Hz, la mediana de las líneas `view:` queda en ~59,6 aunque no se pierda ningún cuadro. 60 se lee con los cuadros del juego contra el tiempo. Guía del 9 de diciembre para la única sesión del decimocuarto bloque de S7-07 ([E192](../EXPERIMENTOS.md)).
 
 En la [sesión 13](s7-07-consola-13.md) ([E191](../EXPERIMENTOS.md)), sin el recorrido del montículo, 2× en el campo llegó a **59,6 cuadros/s** sin sondas. Lo que falta para 60 es **el candado único de la memoria** de newlib. El *renderer* lo toma ~2360 veces por cuadro y pierde ~1,2 ms esperándolo, porque compite con `mh4n-main`, que lo toma ~1050 veces.
 
