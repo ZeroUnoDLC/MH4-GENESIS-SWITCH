@@ -1,0 +1,407 @@
+S7-07 / 0152 (new in this folder; applies after 0151): MH4N_HEAP_LOCK_PROBE=1, how long each thread waits for newlib's heap lock and how long mallinfo's walk holds it (off by default).
+What. include/mh4n/heap_lock_probe.h (the accounting by thread slot, the timed acquire, the lines) and common/heap_lock_probe.cpp (Horizon: `__wrap___malloc_lock`; the switch; the window). runner/CMakeLists.txt links the runner with -Wl,--wrap=__malloc_lock. In the S7-07k runner's ELF __malloc_lock is a function of its own (newlib/libc/stdlib/mlock.c lines 39-55; a tail call to __libc_lock_acquire_recursive on the static __malloc_recursive_mutex) and _malloc_r, _free_r, _realloc_r, _memalign_r, _malloc_trim_r and _mallinfo_r call it with a `bl` (seven call sites, found by disassembling the ELF), so the wrap catches every one; __malloc_unlock is not wrapped (a waiter's wait is the owner's whole critical section). Probe off: one predictable branch on a plain bool, then __real___malloc_lock. Probe on: the mutex is a local symbol of mlock.o and cannot be tried, so the whole acquire is timed with armGetSystemTick (a register read, no SVC; two reads an acquire) and an acquire that took at least 2 us (kContendedNs; an uncontended one is a compare-and-swap) is a wait; counts go to relaxed atomics in preallocated per-thread slots (thread_slots.h: the known mh4n-* threads and `other`; one cache line each), and nothing is allocated, logged or locked in the hook. MH4N_HEAP_LOCK_PROBE=1 (only 1) prints every 600 top-screen VBlanks, for each thread that took the lock, `heap lock: thread=<name> waits/f=.. wait_ms/f=.. max_ms=.. held_by_walk_ms=.. acquires/f=..` (a frame is a game frame; held_by_walk_ms is the window's total of mallinfo's calls, which includes their own wait; heap_info.cpp notes each call). On the PC (glibc's malloc has no such lock to wrap) it is a no-op with one log line. The wrapper's `__real___malloc_lock` is declared weak so that a link without the wrap (the link-check, the headless NROs' scripts) still links. Tests: tests/heap_lock_probe_test.cpp (4 cases, 31 assertions, with a fake clock); red first (4 test cases, 14 assertions failed against the stub).
+Why. E189: the renderer is blocked ~2.6 ms a game frame, 11.4 % of its samples in mutexLock, and newlib's heap lock is the suspect; this tells which threads wait for it, how often and for how long, and how much of it is mallinfo's walk (patch 0151 moves that off the periodic paths).
+How to turn off. MH4N_HEAP_LOCK_PROBE unset (the default).
+NOT verified: all of it on the console (the wrap is linked and the hook runs only there; the NRO links with 0 warnings).
+Section 7: include/mh4n/heap_lock_probe.h, common/heap_lock_probe.cpp and the test are ours; runner/CMakeLists.txt, runner/main.cpp, runner/switch_entry.cpp, src/common/CMakeLists.txt, src/common/heap_info.cpp (ours, 0151) and src/display_mem/display_mem.cpp are 4u-native's (khorne-hub) where they come from it: this patch changes them (GPL-3.0-or-later with the additional terms of section 7, as the rest of those files). The tree built from this folder is a MODIFIED version of khorne-hub's material, under GPL-3.0-or-later with the additional terms of section 7 (ADDITIONAL-TERMS in this folder): it is not the official version and it is not made or endorsed by khorne-hub. Checklist: README.md.
+
+diff --git a/native/include/mh4n/heap_lock_probe.h b/native/include/mh4n/heap_lock_probe.h
+new file mode 100644
+index 0000000..fcef537
+--- /dev/null
++++ b/native/include/mh4n/heap_lock_probe.h
+@@ -0,0 +1,113 @@
++// (MH4 Genesis S7-07, 0152) MH4N_HEAP_LOCK_PROBE=1: how long each thread waits for newlib's heap lock, per game frame, and how long mallinfo's walk holds it. Off by default. The pure parts (the
++// accounting by thread slot, the timed acquire, the lines); tests/heap_lock_probe_test.cpp. The runtime (common/heap_lock_probe.cpp) installs the hook and prints the lines.
++//
++// How. Every newlib malloc, free, realloc, memalign and mallinfo takes the heap's one recursive lock through __malloc_lock(struct _reent*) (newlib/libc/stdlib/mlock.c lines 39-55: a call to
++// __lock_acquire_recursive on a static mutex; _mallocr.c line 314). In the runner's ELF __malloc_lock is a function of its own that _malloc_r, _free_r, _realloc_r, _memalign_r, _malloc_trim_r
++// and _mallinfo_r call with a `bl` (seven call sites), so the runner's link wraps it (-Wl,--wrap=__malloc_lock: runner/CMakeLists.txt) and the wrapper calls __real___malloc_lock.
++// The mutex itself is a static in mlock.o (a local symbol), so it cannot be tried from here: instead the whole acquire is timed with the system tick (armGetSystemTick, a register read, no
++// SVC) and an acquire that took at least kContendedNs (2 us; an uncontended one is a compare-and-swap) is counted as a wait. Probe off: one predictable branch (heap_lock::g_on) a call, then the
++// real lock. Probe on: two tick reads and a few relaxed atomic adds in preallocated slots (one cache line each, by calling thread: thread_slots.h); nothing is allocated or logged in the hook.
++// The unlock is not wrapped: a lock's hold time is not what a waiter's wait is made of (it is the OWNER'S whole critical section, which the wait already contains).
++//
++// held_by_walk_ms: the time of the window's mallinfo calls (heap_info.cpp notes each one), which include the walk's own wait for the lock; the lock is held for the walk and the copy.
++// The line, once per window (600 top-screen VBlanks), for each thread that took the lock:
++//   heap lock: thread=<name> waits/f=<contended acquires a game frame> wait_ms/f=<their time a frame> max_ms=<the longest> held_by_walk_ms=<the window's walks> acquires/f=<all acquires a frame>
++#pragma once
++
++#include <atomic>
++#include <string>
++#include <vector>
++
++#include <fmt/format.h>
++
++#include "mh4n/thread_slots.h"
++#include "mh4n/types.h"
++
++namespace mh4n::heap_lock {
++
++inline constexpr u64 kContendedNs = 2000;
++
++// MH4N_HEAP_LOCK_PROBE=1 and nothing else
++inline bool Enabled(const char* text) {
++    return text != nullptr && text[0] == '1' && text[1] == '\0';
++}
++
++// The hook's switch: set once by Install, before the threads that matter start
++inline bool g_on = false;
++
++struct Slot {
++    u64 acquires = 0, waits = 0, wait_ns = 0, max_ns = 0;
++};
++
++struct Snapshot {
++    Slot slots[thread_slots::kSlots];
++    u64 walk_ns = 0;
++};
++
++class LockStats {
++public:
++    void NoteAcquire(unsigned slot, u64 ns) {
++        if (slot >= thread_slots::kSlots) slot = thread_slots::kOther;
++        Cell& c = cells_[slot];
++        c.acquires.fetch_add(1, std::memory_order_relaxed);
++        if (ns < kContendedNs) return;
++        c.waits.fetch_add(1, std::memory_order_relaxed);
++        c.wait_ns.fetch_add(ns, std::memory_order_relaxed);
++        u64 seen = c.max_ns.load(std::memory_order_relaxed);
++        while (ns > seen && !c.max_ns.compare_exchange_weak(seen, ns, std::memory_order_relaxed)) {
++        }
++    }
++    void NoteWalk(u64 ns) { walk_ns_.fetch_add(ns, std::memory_order_relaxed); }
++    // Reads and resets
++    Snapshot Take() {
++        Snapshot s;
++        for (unsigned i = 0; i < thread_slots::kSlots; ++i) {
++            s.slots[i].acquires = cells_[i].acquires.exchange(0, std::memory_order_relaxed);
++            s.slots[i].waits = cells_[i].waits.exchange(0, std::memory_order_relaxed);
++            s.slots[i].wait_ns = cells_[i].wait_ns.exchange(0, std::memory_order_relaxed);
++            s.slots[i].max_ns = cells_[i].max_ns.exchange(0, std::memory_order_relaxed);
++        }
++        s.walk_ns = walk_ns_.exchange(0, std::memory_order_relaxed);
++        return s;
++    }
++
++private:
++    struct alignas(64) Cell {
++        std::atomic<u64> acquires{0}, waits{0}, wait_ns{0}, max_ns{0};
++    };
++    Cell cells_[thread_slots::kSlots];
++    std::atomic<u64> walk_ns_{0};
++};
++
++// The hook's body: `now` is the clock in ns, `lock` takes the lock
++template <class NowFn, class LockFn>
++inline void TimedAcquire(LockStats& stats, unsigned slot, NowFn now, LockFn lock) {
++    const u64 begin = now();
++    lock();
++    stats.NoteAcquire(slot, now() - begin);
++}
++
++inline std::vector<std::string> FormatLines(const Snapshot& s, u64 frames) {
++    std::vector<std::string> lines;
++    const double f = frames != 0 ? static_cast<double>(frames) : 0.0;
++    const auto per = [&](double v) { return f != 0.0 ? v / f : 0.0; };
++    for (unsigned i = 0; i < thread_slots::kSlots; ++i) {
++        const Slot& c = s.slots[i];
++        if (c.acquires == 0) continue;
++        lines.push_back(fmt::format("heap lock: thread={} waits/f={:.3f} wait_ms/f={:.3f} max_ms={:.3f} held_by_walk_ms={:.3f} acquires/f={:.2f}", thread_slots::SlotName(i),
++                                    per(static_cast<double>(c.waits)), per(static_cast<double>(c.wait_ns) / 1e6), static_cast<double>(c.max_ns) / 1e6,
++                                    static_cast<double>(s.walk_ns) / 1e6, per(static_cast<double>(c.acquires))));
++    }
++    return lines;
++}
++
++// ---- the runtime (common/heap_lock_probe.cpp) -------------------------------------------------------------------------------------
++
++// The runner's entry: reads MH4N_HEAP_LOCK_PROBE; on Horizon with the switch the hook counts, elsewhere one log line says it is a no-op (glibc's malloc has no such lock to wrap)
++void Install();
++// A top-screen VBlank, on the thread that draws: every 600 of them the lines
++void OnTopVBlank(u32 game_frame);
++// A call to mallinfo took `ns` (heap_info.cpp)
++void NoteWalk(u64 ns);
++
++}  // namespace mh4n::heap_lock
+diff --git a/native/runner/CMakeLists.txt b/native/runner/CMakeLists.txt
+index 1c2c62e..c765f16 100644
+--- a/native/runner/CMakeLists.txt
++++ b/native/runner/CMakeLists.txt
+@@ -116,6 +116,8 @@ if (MH4N_SWITCH)
+     endif()
+     # S7-04: every pthread_create goes through switch_entry.cpp's __wrap_pthread_create (the thread stacks: 128 KiB is libnx's default).
+     target_link_options(mh4u_native_runner_nx PRIVATE "-Wl,--wrap=pthread_create")
++    # S7-07 (0152): newlib's heap lock goes through common/heap_lock_probe.cpp's __wrap___malloc_lock (a branch on MH4N_HEAP_LOCK_PROBE, then the real lock).
++    target_link_options(mh4u_native_runner_nx PRIVATE "-Wl,--wrap=__malloc_lock")
+     # S7-07 (0123): the driver's ioctls to nvdrv go through switch_entry.cpp's __wrap_nvIoctl* (counted only with MH4N_CORE_PROBE).
+     target_link_options(mh4u_native_runner_nx PRIVATE "-Wl,--wrap=nvIoctl" "-Wl,--wrap=nvIoctl2" "-Wl,--wrap=nvIoctl3")
+     nx_generate_nacp(OUTPUT mh4u_native_runner.nacp NAME "MH4 Genesis (modified)" AUTHOR "MH4 Genesis" VERSION "S7-02")
+diff --git a/native/runner/main.cpp b/native/runner/main.cpp
+index 052e925..eb4aaea 100644
+--- a/native/runner/main.cpp
++++ b/native/runner/main.cpp
+@@ -9,6 +9,7 @@
+ #include "../src/common/utf8.h"
+ #include "../src/services/fs/dump_source.h"
+ #include "mh4n/core_probe.h"
++#include "mh4n/heap_lock_probe.h"
+ #include "mh4n/sampler.h"
+ #include "mh4n/thread_slots.h"
+ #include "mh4n/loader.h"
+@@ -134,6 +135,7 @@ int main(int argc, char** argv) {
+         }
+         mh4n::SetLogFilter(parsed);
+     }
++    mh4n::heap_lock::Install();             // (S7-07, 0152) MH4N_HEAP_LOCK_PROBE=1: one log line off Horizon
+     mh4n::thread_slots::Note("mh4n-main");  // (S7-07, 0151) the probes count this thread by name
+     mh4n::core_probe::Install("mh4n-main");  // (S7-07, 0123) MH4N_CORE_PROBE=<vblanks>: the threads' map and the cores' load; nothing without it
+     mh4n::sampler::Install("mh4n-main");     // (S7-07, 0149) MH4N_SAMPLER=<hz>: the sampling profiler; off Horizon one log line and nothing else
+diff --git a/native/runner/switch_entry.cpp b/native/runner/switch_entry.cpp
+index 7385b04..227f98e 100755
+--- a/native/runner/switch_entry.cpp
++++ b/native/runner/switch_entry.cpp
+@@ -82,6 +82,7 @@ size_t __nx_heap_size = 0;
+ #include "mh4n/sd_log.h"
+ #include "mh4n/settings.h"
+ #include "mh4n/core_probe.h"
++#include "mh4n/heap_lock_probe.h"
+ #include "mh4n/sampler.h"
+ #include "mh4n/thread_slots.h"
+ #include "mh4n/thread_shutdown.h"
+@@ -732,6 +733,7 @@ int main(int argc, char** argv) {
+ 
+     Say("mh4n-switch: scheduler thread pinned to core %d: %s\n", mh4n::kHorizonSchedulerCore,
+                 mh4n::PinThisThreadToSchedulerCore() ? "yes" : "NO (the process may not use it)");
++    mh4n::heap_lock::Install();                        // (S7-07, 0152) MH4N_HEAP_LOCK_PROBE=1: the hook on newlib's heap lock (the link wraps __malloc_lock)
+     mh4n::thread_slots::Note("mh4n-main-scheduler");   // (S7-07, 0151) the probes count this thread by name (it does not name itself through SetHostThreadName)
+     mh4n::core_probe::Install("mh4n-main-scheduler");  // (S7-07, 0123) MH4N_CORE_PROBE=<vblanks> (set by --env above): the threads' map and the cores' load
+     mh4n::sampler::Install("mh4n-main-scheduler");     // (S7-07, 0149) MH4N_SAMPLER=<hz> (set by --env above): the sampling profiler (a spike; nothing without it)
+diff --git a/native/src/common/CMakeLists.txt b/native/src/common/CMakeLists.txt
+index 6fa07fb..8a88d3b 100644
+--- a/native/src/common/CMakeLists.txt
++++ b/native/src/common/CMakeLists.txt
+@@ -4,6 +4,7 @@ mh4n_module(
+         core_probe.cpp
+         crc32.cpp
+         heap_info.cpp
++        heap_lock_probe.cpp
+         host_thread_cpu.cpp
+         log.cpp
+         options.cpp
+diff --git a/native/src/common/heap_info.cpp b/native/src/common/heap_info.cpp
+index f30c6a4..4f1a990 100644
+--- a/native/src/common/heap_info.cpp
++++ b/native/src/common/heap_info.cpp
+@@ -5,6 +5,7 @@
+ #include <cstdlib>
+ #include <mutex>
+ 
++#include "mh4n/heap_lock_probe.h"
+ #include "mh4n/log.h"
+ 
+ namespace mh4n::heap_info {
+@@ -64,6 +65,7 @@ void OnTopVBlank(u32 game_frame) {
+ 
+ void NoteWalkTime(u64 ns) {
+     Get().stats.Note(thread_slots::Current(), ns);
++    heap_lock::NoteWalk(ns);  // (S7-07, 0152: the lock probe's held_by_walk_ms)
+ }
+ 
+ void NoteWalkResult(u64 arena_free_bytes) {
+diff --git a/native/src/common/heap_lock_probe.cpp b/native/src/common/heap_lock_probe.cpp
+new file mode 100644
+index 0000000..735d5d0
+--- /dev/null
++++ b/native/src/common/heap_lock_probe.cpp
+@@ -0,0 +1,70 @@
++// The runtime of MH4N_HEAP_LOCK_PROBE (MH4 Genesis S7-07, 0152): see mh4n/heap_lock_probe.h for what it counts and how. On Horizon the runner's link wraps __malloc_lock to __wrap___malloc_lock below.
++#if defined(__SWITCH__)
++#include <switch.h>
++#include <sys/reent.h>
++#endif
++
++#include <cstdlib>
++
++#include "mh4n/heap_lock_probe.h"
++#include "mh4n/log.h"
++
++namespace mh4n::heap_lock {
++
++namespace {
++
++constexpr const char* kLog = "HeapLock";
++constexpr u32 kLineEveryVBlanks = 600;
++
++LockStats g_stats;
++std::atomic<u32> g_vblanks{0};
++u32 g_last_frame = 0;
++
++}  // namespace
++
++void Install() {
++    const char* text = std::getenv("MH4N_HEAP_LOCK_PROBE");
++    if (text == nullptr || *text == '\0') return;
++    if (!Enabled(text)) {
++        MH4N_LOG(Warning, kLog, "heap lock: MH4N_HEAP_LOCK_PROBE={} is not 1: off", text);
++        return;
++    }
++#if defined(__SWITCH__)
++    g_on = true;
++    MH4N_LOG(Info, kLog, "heap lock: on: every acquire of newlib's heap lock is timed with the system tick; one that takes {} us or more is a wait; a line per thread every {} top-screen VBlanks", kContendedNs / 1000,
++             kLineEveryVBlanks);
++#else
++    MH4N_LOG(Info, kLog, "heap lock: MH4N_HEAP_LOCK_PROBE=1: glibc's malloc has no lock to wrap here (a no-op off Horizon)");
++#endif
++}
++
++void OnTopVBlank(u32 game_frame) {
++    if (!g_on) return;
++    if (g_vblanks.fetch_add(1, std::memory_order_relaxed) + 1 < kLineEveryVBlanks) return;
++    g_vblanks.store(0, std::memory_order_relaxed);
++    const u64 frames = game_frame >= g_last_frame ? game_frame - g_last_frame : 0;
++    g_last_frame = game_frame;
++    for (const std::string& line : FormatLines(g_stats.Take(), frames)) MH4N_LOG(Info, kLog, "{}", line);
++}
++
++void NoteWalk(u64 ns) {
++    if (g_on) g_stats.NoteWalk(ns);
++}
++
++}  // namespace mh4n::heap_lock
++
++#if defined(__SWITCH__)
++extern "C" {
++// (weak: a link without the wrap, as tools/s6_native.sh's link-check, leaves it unresolved and never calls the wrapper)
++__attribute__((weak)) void __real___malloc_lock(struct _reent* r);
++// The runner's link wraps __malloc_lock to this (-Wl,--wrap=__malloc_lock). Nothing here allocates, logs or takes another lock.
++void __wrap___malloc_lock(struct _reent* r) {
++    if (!mh4n::heap_lock::g_on) {
++        __real___malloc_lock(r);
++        return;
++    }
++    mh4n::heap_lock::TimedAcquire(
++        mh4n::heap_lock::g_stats, mh4n::thread_slots::Current(), [] { return armTicksToNs(armGetSystemTick()); }, [&] { __real___malloc_lock(r); });
++}
++}
++#endif
+diff --git a/native/src/display_mem/display_mem.cpp b/native/src/display_mem/display_mem.cpp
+index aa54588..f69a975 100644
+--- a/native/src/display_mem/display_mem.cpp
++++ b/native/src/display_mem/display_mem.cpp
+@@ -7,6 +7,7 @@
+ #include "mh4n/core_probe.h"
+ #include "mh4n/sampler.h"
+ #include "mh4n/heap_info.h"
++#include "mh4n/heap_lock_probe.h"
+ #include "mh4n/cpu_breakdown.h"
+ #include "mh4n/front_probe.h"
+ #include "mh4n/vtx_probe.h"
+@@ -287,6 +288,7 @@ void DisplayMemGpu::VBlank(u32 screen) {
+         }
+         if (screen == 0) {
+             heap_info::OnTopVBlank(link_ != nullptr ? link_->game_frame.load() : 0);  // (S7-07, 0151) MH4N_HEAP_INFO: the alternation and, every 600 VBlanks, the cost line of mallinfo
++            heap_lock::OnTopVBlank(link_ != nullptr ? link_->game_frame.load() : 0);  // (S7-07, 0152) MH4N_HEAP_LOCK_PROBE: every 600 VBlanks a line for each thread that took newlib's heap lock
+         }
+         if (screen == 0 && sampler::Active()) {
+             sampler::OnTopVBlank(link_ != nullptr ? link_->game_frame.load() : 0);  // (S7-07, 0149) MH4N_SAMPLER: a window's end tells the sampling thread
+diff --git a/native/tests/heap_lock_probe_test.cpp b/native/tests/heap_lock_probe_test.cpp
+new file mode 100644
+index 0000000..38a1679
+--- /dev/null
++++ b/native/tests/heap_lock_probe_test.cpp
+@@ -0,0 +1,94 @@
++// (MH4 Genesis S7-07, 0152) MH4N_HEAP_LOCK_PROBE: how long each thread waits for newlib's heap lock (mh4n/heap_lock_probe.h): the accounting by thread slot, the timed acquire with a fake
++// clock, and the lines.
++#include <doctest/doctest.h>
++
++#include <string>
++#include <vector>
++
++#include "mh4n/heap_lock_probe.h"
++
++using namespace mh4n;
++using namespace mh4n::heap_lock;
++
++namespace {
++unsigned Slot_(const char* name) {
++    return thread_slots::SlotOfName(name);
++}
++}  // namespace
++
++TEST_CASE("heap lock probe: only MH4N_HEAP_LOCK_PROBE=1 turns it on") {
++    CHECK(Enabled("1"));
++    for (const char* off : {"", "0", "2", "true", "11", " 1", "on"}) CHECK_FALSE(Enabled(off));
++    CHECK_FALSE(Enabled(nullptr));
++}
++
++TEST_CASE("heap lock probe: every acquire is counted, and an acquire that took at least 2 us is a wait with its time") {
++    LockStats s;
++    const unsigned render = Slot_("mh4n-render"), pica = Slot_("mh4n-pica");
++    s.NoteAcquire(render, 100);
++    s.NoteAcquire(render, 1999);
++    s.NoteAcquire(render, 2000);
++    s.NoteAcquire(render, 5000);
++    s.NoteAcquire(pica, 3000);
++    const Snapshot a = s.Take();
++    CHECK(a.slots[render].acquires == 4);
++    CHECK(a.slots[render].waits == 2);
++    CHECK(a.slots[render].wait_ns == 7000);
++    CHECK(a.slots[render].max_ns == 5000);
++    CHECK(a.slots[pica].acquires == 1);
++    CHECK(a.slots[pica].waits == 1);
++    CHECK(a.slots[pica].max_ns == 3000);
++    CHECK(a.slots[thread_slots::kOther].acquires == 0);
++    const Snapshot b = s.Take();  // (read and reset)
++    CHECK(b.slots[render].acquires == 0);
++    CHECK(b.slots[render].max_ns == 0);
++    s.NoteAcquire(thread_slots::kSlots + 7, 9000);  // (a slot out of range is `other`)
++    CHECK(s.Take().slots[thread_slots::kOther].waits == 1);
++}
++
++TEST_CASE("heap lock probe: a timed acquire reads the clock twice around the lock and notes the difference") {
++    LockStats s;
++    u64 clock = 1000;
++    int reads = 0, locked = 0;
++    const auto now = [&] {
++        ++reads;
++        return clock;
++    };
++    const unsigned slot = Slot_("mh4n-record");
++    TimedAcquire(s, slot, now, [&] {
++        ++locked;
++        clock += 4500;  // (the lock was held by another thread for 4.5 us)
++    });
++    TimedAcquire(s, slot, now, [&] {
++        ++locked;
++        clock += 50;
++    });
++    CHECK(locked == 2);
++    CHECK(reads == 4);  // (two reads an acquire, nothing else)
++    const Snapshot a = s.Take();
++    CHECK(a.slots[slot].acquires == 2);
++    CHECK(a.slots[slot].waits == 1);
++    CHECK(a.slots[slot].wait_ns == 4500);
++}
++
++TEST_CASE("heap lock probe: the lines, one a thread that took the lock, per game frame, with the walks' time") {
++    LockStats s;
++    const unsigned render = Slot_("mh4n-render"), stats = Slot_("mh4n-stats");
++    for (int i = 0; i < 300; ++i) s.NoteAcquire(render, 100);
++    s.NoteAcquire(render, 3000000);
++    s.NoteAcquire(render, 1000000);
++    s.NoteAcquire(stats, 100);
++    s.NoteWalk(2500000);
++    s.NoteWalk(1500000);
++    const std::vector<std::string> lines = FormatLines(s.Take(), 100);
++    REQUIRE(lines.size() == 2);
++    CHECK(lines[0] == "heap lock: thread=mh4n-render waits/f=0.020 wait_ms/f=0.040 max_ms=3.000 held_by_walk_ms=4.000 acquires/f=3.02");
++    CHECK(lines[1] == "heap lock: thread=mh4n-stats waits/f=0.000 wait_ms/f=0.000 max_ms=0.000 held_by_walk_ms=4.000 acquires/f=0.01");
++    CHECK(FormatLines(Snapshot{}, 100).empty());
++    // no frames in the window: per-frame values are 0, not a division by zero
++    LockStats t;
++    t.NoteAcquire(render, 9000);
++    const std::vector<std::string> zero = FormatLines(t.Take(), 0);
++    REQUIRE(zero.size() == 1);
++    CHECK(zero[0] == "heap lock: thread=mh4n-render waits/f=0.000 wait_ms/f=0.000 max_ms=0.009 held_by_walk_ms=0.000 acquires/f=0.00");
++}

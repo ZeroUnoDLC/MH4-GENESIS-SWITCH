@@ -1,0 +1,457 @@
+S7-07 / 0154 (new in this folder; applies after 0153): MH4N_ALLOC_PROBE=1, the C++ allocations a game frame on the renderer's and the front's threads (off by default), with the PC's allocation sites.
+What. include/mh4n/alloc_probe.h (the counting by thread slot and the lines) and common/alloc_probe.cpp: the global operator new(size_t) and operator delete(void*) (and the sized one) are replaced, calling malloc and free as libstdc++'s do (its array and nothrow forms call these; the aligned forms are not counted); Windows is left alone and the probe says so. The three definitions are weak: a test that defines its own operator new (ring_flush_test counts allocations) wins at the link instead of colliding with this one (found by building that test). Off: one branch on a plain bool (alloc_probe::g_on, set at the runner's entry before the threads start). On: relaxed atomic adds in preallocated per-thread slots (thread_slots.h, 0151; one cache line each). A line per window of MH4N_ALLOC_WINDOW top-screen VBlanks (else MH4N_CPU_BREAKDOWN's, else 600): `alloc: thread=<mh4n-render|mh4n-pica> news/f=.. bytes/f=.. deletes/f=..` (a frame is a game frame). MH4N_ALLOC_TRACE=<sites> (the PC only: glibc's backtrace; ignored elsewhere): one new in 8 on those two threads is traced (every one made the game 100 times slower) into a table of 8192 slots a thread (sampler::ChainTable) under a spin flag, and each window prints the busiest sites, scaled back, as `alloc site: thread=<name> n=<news> 0x<frame>|0x<frame>|..` (offsets from the executable's base; symbolize with addr2line on the runner). The thread that prints does not trace its own allocations (it would take its own flag twice: a deadlock found and fixed in the first run). tools/s7_view_pc.sh passes MH4N_ALLOC_PROBE, MH4N_ALLOC_TRACE and MH4N_ALLOC_WINDOW through. Tests: tests/alloc_probe_test.cpp (6 cases, 40 assertions); red first (6 test cases, 34 assertions failed against the stub).
+PC result (heavy G2 village windows, 2x, RT on, front on, no other probe): the renderer makes 288-305 news and about as many deletes per game frame in the first scene (27 KB a frame) and 136-142 in the second (12.5 KB), the front 0.1-2 a frame (the first window, with the loading, is 25,000 a frame): well over the ~20 a frame under which the brief skips the cuts. With MH4N_CPU_BREAKDOWN=60 the renderer's news a frame are 335 and the top sites are the frame counters' own (TakeFrameCounters: the probe's cost, patch 0156). The sites of the renderer by function (the first frame above operator new, summed over 19 windows, the busiest): BindTextures (4288), Execute (2520+912+832+776: the GX commands), rhi targets::Transition (2064+1624+928+904+784+752: the barriers), UseTarget (1912), DrawImpl (1688), RendererMain (1688: the queue), GuestScheduler::Post via SignalInterrupt (1552: a std::function per interrupt), PreparePingPong (1320+464+272) with JoinRows (1232+464), PassAreaLearned (1016), DrawScaledScreen (1008+856+856), Recorder::AddOnSubmit (880+728+568+472+248: a std::function per hook), BeginRecording (880).
+Why. E189: the renderer is blocked ~2.6 ms a game frame, mostly in mutexLock, and a malloc or a free takes newlib's heap lock (0151, 0152): how many a frame the hot path makes says how much the lock could be asked for.
+How to turn off. MH4N_ALLOC_PROBE unset (the default).
+NOT verified: the console (libstdc++'s std::function keeps only 16 bytes in place, libc++'s 24: sites that allocate on the console may not on the PC and the reverse).
+Section 7: include/mh4n/alloc_probe.h, common/alloc_probe.cpp and the test are ours; runner/main.cpp, runner/switch_entry.cpp, src/common/CMakeLists.txt and src/display_mem/display_mem.cpp are 4u-native's (khorne-hub) where they come from it: this patch changes them (GPL-3.0-or-later with the additional terms of section 7, as the rest of those files). The tree built from this folder is a MODIFIED version of khorne-hub's material, under GPL-3.0-or-later with the additional terms of section 7 (ADDITIONAL-TERMS in this folder): it is not the official version and it is not made or endorsed by khorne-hub. Checklist: README.md.
+
+diff --git a/native/include/mh4n/alloc_probe.h b/native/include/mh4n/alloc_probe.h
+new file mode 100644
+index 0000000..d64b784
+--- /dev/null
++++ b/native/include/mh4n/alloc_probe.h
+@@ -0,0 +1,120 @@
++// (MH4 Genesis S7-07, 0154) MH4N_ALLOC_PROBE=1: the C++ allocations a game frame on the renderer's (mh4n-render) and the front's (mh4n-pica) threads: news, their bytes and deletes. Off by default. The pure parts
++// (the counting by thread slot, the lines); tests/alloc_probe_test.cpp. The runtime (common/alloc_probe.cpp) replaces the global operator new and delete.
++//
++// Why. E189: the renderer is blocked ~2.6 ms a game frame, mostly inside mutexLock, and a malloc or a free takes newlib's heap lock (patches 0151-0152): how many a frame the hot path makes says how much
++// the lock could be asked for.
++// How. operator new(size_t) and operator delete(void*) (and the sized one) are replaced, calling malloc and free as libstdc++'s do (its array, nothrow and aligned forms call or match them; the aligned
++// ones are not counted). Off: one branch on a plain bool (alloc_probe::g_on, set before the threads start). On: relaxed atomic adds in preallocated per-thread slots (thread_slots.h; a cache line each).
++// MH4N_ALLOC_TRACE=<sites> (the PC, glibc's backtrace only; ignored on Horizon): the busiest allocation sites of the two threads, with their return addresses as offsets from the module's base, once a window:
++//   alloc site: thread=<name> n=<news in the window> 0x<frame 1>|0x<frame 2>|...
++// The line, per window (MH4N_CPU_BREAKDOWN's number of top-screen VBlanks when it is set, 600 otherwise), for each of the two threads that allocated or freed:
++//   alloc: thread=<name> news/f=<news a game frame> bytes/f=<bytes a game frame> deletes/f=<deletes a game frame>
++#pragma once
++
++#include <atomic>
++#include <string>
++#include <vector>
++
++#include <fmt/format.h>
++
++#include "mh4n/thread_slots.h"
++#include "mh4n/types.h"
++
++namespace mh4n::alloc_probe {
++
++// The hook's switch: set once by Install, before the threads that matter start
++inline bool g_on = false;
++
++// MH4N_ALLOC_PROBE=1 and nothing else
++inline bool Enabled(const char* text) {
++    return text != nullptr && text[0] == '1' && text[1] == '\0';
++}
++
++// MH4N_ALLOC_TRACE: a number of sites, 1 to 200; anything else is off (0)
++inline u32 ParseTraceTop(const char* text) {
++    if (text == nullptr || *text == '\0') return 0;
++    u32 v = 0;
++    for (const char* p = text; *p != '\0'; ++p) {
++        if (*p < '0' || *p > '9') return 0;
++        v = v * 10 + static_cast<u32>(*p - '0');
++        if (v > 200) return 0;
++    }
++    return v;
++}
++
++// The window in top-screen VBlanks: MH4N_CPU_BREAKDOWN's number when it is a positive one, else 600
++inline u32 Window(const char* breakdown) {
++    if (breakdown == nullptr || *breakdown == '\0') return 600;
++    u64 v = 0;
++    for (const char* p = breakdown; *p != '\0'; ++p) {
++        if (*p < '0' || *p > '9') return 600;
++        v = v * 10 + static_cast<u64>(*p - '0');
++        if (v > 1'000'000) return 600;
++    }
++    return v == 0 ? 600 : static_cast<u32>(v);
++}
++
++struct Cell {
++    u64 news = 0, bytes = 0, deletes = 0;
++};
++
++struct Snapshot {
++    Cell cells[thread_slots::kSlots];
++};
++
++class AllocStats {
++public:
++    void NoteNew(unsigned slot, u64 bytes) {
++        if (slot >= thread_slots::kSlots) slot = thread_slots::kOther;
++        cells_[slot].news.fetch_add(1, std::memory_order_relaxed);
++        cells_[slot].bytes.fetch_add(bytes, std::memory_order_relaxed);
++    }
++    void NoteDelete(unsigned slot) {
++        if (slot >= thread_slots::kSlots) slot = thread_slots::kOther;
++        cells_[slot].deletes.fetch_add(1, std::memory_order_relaxed);
++    }
++    // Reads and resets
++    Snapshot Take() {
++        Snapshot s;
++        for (unsigned i = 0; i < thread_slots::kSlots; ++i) {
++            s.cells[i].news = cells_[i].news.exchange(0, std::memory_order_relaxed);
++            s.cells[i].bytes = cells_[i].bytes.exchange(0, std::memory_order_relaxed);
++            s.cells[i].deletes = cells_[i].deletes.exchange(0, std::memory_order_relaxed);
++        }
++        return s;
++    }
++
++private:
++    struct alignas(64) Counters {
++        std::atomic<u64> news{0}, bytes{0}, deletes{0};
++    };
++    Counters cells_[thread_slots::kSlots];
++};
++
++inline std::vector<std::string> FormatLines(const Snapshot& s, u64 frames) {
++    std::vector<std::string> lines;
++    const double f = frames != 0 ? static_cast<double>(frames) : 0.0;
++    const auto per = [&](u64 v) { return f != 0.0 ? static_cast<double>(v) / f : 0.0; };
++    for (const char* name : {"mh4n-render", "mh4n-pica"}) {
++        const Cell& c = s.cells[thread_slots::SlotOfName(name)];
++        if (c.news == 0 && c.deletes == 0) continue;
++        lines.push_back(fmt::format("alloc: thread={} news/f={:.2f} bytes/f={:.1f} deletes/f={:.2f}", name, per(c.news), per(c.bytes), per(c.deletes)));
++    }
++    return lines;
++}
++
++// An allocation site: `n` news with these return addresses, as offsets from the base (0 for one below it)
++inline std::string FormatSite(const char* thread, u64 n, const u64* frames, u32 count, u64 base) {
++    std::string text = fmt::format("alloc site: thread={} n={} ", thread, n);
++    for (u32 i = 0; i < count; ++i) text += fmt::format("{}0x{:x}", i == 0 ? "" : "|", frames[i] >= base ? frames[i] - base : 0);
++    return text;
++}
++
++// ---- the runtime (common/alloc_probe.cpp) -----------------------------------------------------------------------------------------
++
++// The runner's entry: reads MH4N_ALLOC_PROBE (and MH4N_ALLOC_TRACE on the PC)
++void Install();
++// A top-screen VBlank, on the thread that draws: at the window's end the lines
++void OnTopVBlank(u32 game_frame);
++
++}  // namespace mh4n::alloc_probe
+diff --git a/native/runner/main.cpp b/native/runner/main.cpp
+index eb4aaea..d2ff451 100644
+--- a/native/runner/main.cpp
++++ b/native/runner/main.cpp
+@@ -9,6 +9,7 @@
+ #include "../src/common/utf8.h"
+ #include "../src/services/fs/dump_source.h"
+ #include "mh4n/core_probe.h"
++#include "mh4n/alloc_probe.h"
+ #include "mh4n/heap_lock_probe.h"
+ #include "mh4n/sampler.h"
+ #include "mh4n/thread_slots.h"
+@@ -135,6 +136,7 @@ int main(int argc, char** argv) {
+         }
+         mh4n::SetLogFilter(parsed);
+     }
++    mh4n::alloc_probe::Install();           // (S7-07, 0154) MH4N_ALLOC_PROBE=1 (+ MH4N_ALLOC_TRACE=<sites> on the PC): the C++ allocations of the renderer's and the front's threads
+     mh4n::heap_lock::Install();             // (S7-07, 0152) MH4N_HEAP_LOCK_PROBE=1: one log line off Horizon
+     mh4n::thread_slots::Note("mh4n-main");  // (S7-07, 0151) the probes count this thread by name
+     mh4n::core_probe::Install("mh4n-main");  // (S7-07, 0123) MH4N_CORE_PROBE=<vblanks>: the threads' map and the cores' load; nothing without it
+diff --git a/native/runner/switch_entry.cpp b/native/runner/switch_entry.cpp
+index 227f98e..abf48f8 100755
+--- a/native/runner/switch_entry.cpp
++++ b/native/runner/switch_entry.cpp
+@@ -82,6 +82,7 @@ size_t __nx_heap_size = 0;
+ #include "mh4n/sd_log.h"
+ #include "mh4n/settings.h"
+ #include "mh4n/core_probe.h"
++#include "mh4n/alloc_probe.h"
+ #include "mh4n/heap_lock_probe.h"
+ #include "mh4n/sampler.h"
+ #include "mh4n/thread_slots.h"
+@@ -733,6 +734,7 @@ int main(int argc, char** argv) {
+ 
+     Say("mh4n-switch: scheduler thread pinned to core %d: %s\n", mh4n::kHorizonSchedulerCore,
+                 mh4n::PinThisThreadToSchedulerCore() ? "yes" : "NO (the process may not use it)");
++    mh4n::alloc_probe::Install();                      // (S7-07, 0154) MH4N_ALLOC_PROBE=1: the C++ allocations of the renderer's and the front's threads, counted
+     mh4n::heap_lock::Install();                        // (S7-07, 0152) MH4N_HEAP_LOCK_PROBE=1: the hook on newlib's heap lock (the link wraps __malloc_lock)
+     mh4n::thread_slots::Note("mh4n-main-scheduler");   // (S7-07, 0151) the probes count this thread by name (it does not name itself through SetHostThreadName)
+     mh4n::core_probe::Install("mh4n-main-scheduler");  // (S7-07, 0123) MH4N_CORE_PROBE=<vblanks> (set by --env above): the threads' map and the cores' load
+diff --git a/native/src/common/CMakeLists.txt b/native/src/common/CMakeLists.txt
+index 8a88d3b..67c000c 100644
+--- a/native/src/common/CMakeLists.txt
++++ b/native/src/common/CMakeLists.txt
+@@ -1,5 +1,6 @@
+ mh4n_module(
+     SOURCES
++        alloc_probe.cpp
+         assert.cpp
+         core_probe.cpp
+         crc32.cpp
+diff --git a/native/src/common/alloc_probe.cpp b/native/src/common/alloc_probe.cpp
+new file mode 100644
+index 0000000..4e124c0
+--- /dev/null
++++ b/native/src/common/alloc_probe.cpp
+@@ -0,0 +1,154 @@
++// The runtime of MH4N_ALLOC_PROBE (MH4 Genesis S7-07, 0154): see mh4n/alloc_probe.h. The global operator new and delete are replaced here (libstdc++'s array, nothrow and sized-by-default forms
++// go through these); on Windows nothing is replaced and the probe says so.
++#include "mh4n/alloc_probe.h"
++
++#include <cstdlib>
++#include <memory>
++#include <mutex>
++#include <new>
++
++#if defined(__linux__) && !defined(__SWITCH__)
++#include <dlfcn.h>
++#include <execinfo.h>
++#define MH4N_ALLOC_TRACE_AVAILABLE 1
++#endif
++
++#include "mh4n/log.h"
++#include "mh4n/sampler.h"
++
++namespace mh4n::alloc_probe {
++
++namespace {
++
++constexpr const char* kLog = "AllocProbe";
++constexpr u32 kTraceStride = 8;  // one new in 8 is traced (a backtrace a new would slow the game 100 times); the counts are scaled back
++
++AllocStats g_stats;
++std::atomic<u32> g_vblanks{0};
++u32 g_window = 600, g_last_frame = 0, g_trace_top = 0;  // (g_trace_top: the PC's MH4N_ALLOC_TRACE; 0 elsewhere)
++
++#if defined(MH4N_ALLOC_TRACE_AVAILABLE)
++// The PC's allocation sites: a table for each of the two threads (render, pica) under a spin flag, made at the start; the frames are glibc's backtrace
++constexpr int kTraceFrames = 10;
++bool g_trace = false;
++struct SiteTable {
++    std::atomic_flag busy = ATOMIC_FLAG_INIT;
++    std::unique_ptr<sampler::ChainTable> table;
++};
++SiteTable g_sites[2];  // 0: mh4n-render, 1: mh4n-pica
++thread_local bool t_in_trace = false;
++thread_local u32 t_seen = 0;
++
++void TraceSite(unsigned slot) {
++    const int which = slot == thread_slots::SlotOfName("mh4n-render") ? 0 : slot == thread_slots::SlotOfName("mh4n-pica") ? 1 : -1;
++    if (which < 0 || t_in_trace || (++t_seen % kTraceStride) != 0) return;
++    t_in_trace = true;
++    void* frames[kTraceFrames + 2];
++    const int n = backtrace(frames, kTraceFrames + 2);
++    u64 words[kTraceFrames];
++    int count = 0;
++    for (int i = 2; i < n && count < kTraceFrames; ++i) words[count++] = reinterpret_cast<u64>(frames[i]);  // (without this function and the operator)
++    if (count > 0) {
++        SiteTable& t = g_sites[which];
++        while (t.busy.test_and_set(std::memory_order_acquire)) {
++        }
++        t.table->Add(words, static_cast<u32>(count));
++        t.busy.clear(std::memory_order_release);
++    }
++    t_in_trace = false;
++}
++
++void PrintSites(const char* name, SiteTable& t, u64 base) {
++    t_in_trace = true;  // (the allocations of this thread while it holds the table, and while it logs, are not traced: the flag below would be taken twice by one thread)
++    while (t.busy.test_and_set(std::memory_order_acquire)) {
++    }
++    const std::vector<sampler::ChainItem> top = t.table->Top(g_trace_top);
++    t.table->Clear();
++    t.busy.clear(std::memory_order_release);
++    for (const sampler::ChainItem& c : top) MH4N_LOG(Info, kLog, "{}", FormatSite(name, c.count * kTraceStride, c.words, c.len, base));
++    t_in_trace = false;
++}
++#endif
++
++}  // namespace
++
++void Install() {
++    const char* text = std::getenv("MH4N_ALLOC_PROBE");
++    if (text == nullptr || *text == '\0') return;
++    if (!Enabled(text)) {
++        MH4N_LOG(Warning, kLog, "alloc: MH4N_ALLOC_PROBE={} is not 1: off", text);
++        return;
++    }
++#if defined(_WIN32)
++    MH4N_LOG(Info, kLog, "alloc: MH4N_ALLOC_PROBE=1: the global operator new is not replaced on Windows (a no-op here)");
++#else
++    const char* window_env = std::getenv("MH4N_ALLOC_WINDOW");  // (a window of its own, so that the probe can run without MH4N_CPU_BREAKDOWN, which takes the frame counters at every VBlank)
++    g_window = Window(window_env != nullptr ? window_env : std::getenv("MH4N_CPU_BREAKDOWN"));
++#if defined(MH4N_ALLOC_TRACE_AVAILABLE)
++    g_trace_top = ParseTraceTop(std::getenv("MH4N_ALLOC_TRACE"));
++    if (g_trace_top != 0) {
++        void* warm[2];
++        (void)backtrace(warm, 2);  // (the first call loads libgcc: not inside a counted allocation)
++        for (SiteTable& t : g_sites) t.table = std::make_unique<sampler::ChainTable>(8192);
++        g_trace = true;
++    }
++#endif
++    g_on = true;
++    MH4N_LOG(Info, kLog, "alloc: on: C++ allocations of mh4n-render and mh4n-pica counted a game frame, a line every {} top-screen VBlanks{}", g_window,
++             g_trace_top != 0 ? fmt::format(", and their {} busiest allocation sites, one new in {} traced and scaled (MH4N_ALLOC_TRACE)", g_trace_top, kTraceStride) : std::string());
++#endif
++}
++
++void OnTopVBlank(u32 game_frame) {
++    if (!g_on) return;
++    if (g_vblanks.fetch_add(1, std::memory_order_relaxed) + 1 < g_window) return;
++    g_vblanks.store(0, std::memory_order_relaxed);
++    const u64 frames = game_frame >= g_last_frame ? game_frame - g_last_frame : 0;
++    g_last_frame = game_frame;
++    for (const std::string& line : FormatLines(g_stats.Take(), frames)) MH4N_LOG(Info, kLog, "{}", line);
++#if defined(MH4N_ALLOC_TRACE_AVAILABLE)
++    if (g_trace) {
++        Dl_info info{};
++        const u64 base = dladdr(reinterpret_cast<void*>(&Install), &info) != 0 ? reinterpret_cast<u64>(info.dli_fbase) : 0;
++        PrintSites("mh4n-render", g_sites[0], base);
++        PrintSites("mh4n-pica", g_sites[1], base);
++    }
++#endif
++}
++
++namespace {
++
++inline void* Allocate(std::size_t n) {
++    void* p = std::malloc(n != 0 ? n : 1);
++    if (p == nullptr) throw std::bad_alloc();
++    if (g_on) {
++        const unsigned slot = thread_slots::Current();
++        g_stats.NoteNew(slot, n);
++#if defined(MH4N_ALLOC_TRACE_AVAILABLE)
++        if (g_trace) TraceSite(slot);
++#endif
++    }
++    return p;
++}
++
++inline void Release(void* p) noexcept {
++    if (p == nullptr) return;
++    if (g_on) g_stats.NoteDelete(thread_slots::Current());
++    std::free(p);
++}
++
++}  // namespace
++
++}  // namespace mh4n::alloc_probe
++
++#if !defined(_WIN32)
++__attribute__((weak)) void* operator new(std::size_t n) {
++    return mh4n::alloc_probe::Allocate(n);
++}
++__attribute__((weak)) void operator delete(void* p) noexcept {
++    mh4n::alloc_probe::Release(p);
++}
++__attribute__((weak)) void operator delete(void* p, std::size_t) noexcept {
++    mh4n::alloc_probe::Release(p);
++}
++#endif
+diff --git a/native/src/display_mem/display_mem.cpp b/native/src/display_mem/display_mem.cpp
+index f69a975..c33be6d 100644
+--- a/native/src/display_mem/display_mem.cpp
++++ b/native/src/display_mem/display_mem.cpp
+@@ -6,6 +6,7 @@
+ #include "display_mem/display_mem.h"
+ #include "mh4n/core_probe.h"
+ #include "mh4n/sampler.h"
++#include "mh4n/alloc_probe.h"
+ #include "mh4n/heap_info.h"
+ #include "mh4n/heap_lock_probe.h"
+ #include "mh4n/cpu_breakdown.h"
+@@ -288,6 +289,7 @@ void DisplayMemGpu::VBlank(u32 screen) {
+         }
+         if (screen == 0) {
+             heap_info::OnTopVBlank(link_ != nullptr ? link_->game_frame.load() : 0);  // (S7-07, 0151) MH4N_HEAP_INFO: the alternation and, every 600 VBlanks, the cost line of mallinfo
++            alloc_probe::OnTopVBlank(link_ != nullptr ? link_->game_frame.load() : 0);  // (S7-07, 0154) MH4N_ALLOC_PROBE: a window's end prints the allocations a game frame
+             heap_lock::OnTopVBlank(link_ != nullptr ? link_->game_frame.load() : 0);  // (S7-07, 0152) MH4N_HEAP_LOCK_PROBE: every 600 VBlanks a line for each thread that took newlib's heap lock
+         }
+         if (screen == 0 && sampler::Active()) {
+diff --git a/native/tests/alloc_probe_test.cpp b/native/tests/alloc_probe_test.cpp
+new file mode 100644
+index 0000000..f60e528
+--- /dev/null
++++ b/native/tests/alloc_probe_test.cpp
+@@ -0,0 +1,86 @@
++// (MH4 Genesis S7-07, 0154) MH4N_ALLOC_PROBE=1: C++ allocations a game frame on the renderer's and the front's threads (mh4n/alloc_probe.h): the counting by thread slot and the lines.
++#include <doctest/doctest.h>
++
++#include <string>
++#include <vector>
++
++#include "mh4n/alloc_probe.h"
++
++using namespace mh4n;
++using namespace mh4n::alloc_probe;
++
++TEST_CASE("alloc probe: only MH4N_ALLOC_PROBE=1 turns it on") {
++    CHECK(Enabled("1"));
++    for (const char* off : {"", "0", "2", "on", " 1", "11"}) CHECK_FALSE(Enabled(off));
++    CHECK_FALSE(Enabled(nullptr));
++}
++
++TEST_CASE("alloc probe: news, their bytes and deletes are counted by the calling thread's slot and read and reset together") {
++    AllocStats s;
++    const unsigned render = thread_slots::SlotOfName("mh4n-render"), pica = thread_slots::SlotOfName("mh4n-pica");
++    s.NoteNew(render, 100);
++    s.NoteNew(render, 28);
++    s.NoteDelete(render);
++    s.NoteNew(pica, 4096);
++    s.NoteDelete(pica);
++    s.NoteDelete(pica);
++    s.NoteNew(thread_slots::kSlots + 3, 8);  // (a slot out of range is `other`)
++    const Snapshot a = s.Take();
++    CHECK(a.cells[render].news == 2);
++    CHECK(a.cells[render].bytes == 128);
++    CHECK(a.cells[render].deletes == 1);
++    CHECK(a.cells[pica].news == 1);
++    CHECK(a.cells[pica].bytes == 4096);
++    CHECK(a.cells[pica].deletes == 2);
++    CHECK(a.cells[thread_slots::kOther].news == 1);
++    const Snapshot b = s.Take();
++    CHECK(b.cells[render].news == 0);
++    CHECK(b.cells[pica].deletes == 0);
++}
++
++TEST_CASE("alloc probe: the lines are for the renderer's and the front's threads, per game frame; a silent thread has none") {
++    AllocStats s;
++    const unsigned render = thread_slots::SlotOfName("mh4n-render"), pica = thread_slots::SlotOfName("mh4n-pica"), stats = thread_slots::SlotOfName("mh4n-stats");
++    for (int i = 0; i < 1500; ++i) s.NoteNew(render, 64);
++    for (int i = 0; i < 1480; ++i) s.NoteDelete(render);
++    for (int i = 0; i < 300; ++i) s.NoteNew(stats, 10);  // (not a thread of the probe's lines)
++    const std::vector<std::string> lines = FormatLines(s.Take(), 100);
++    REQUIRE(lines.size() == 1);
++    CHECK(lines[0] == "alloc: thread=mh4n-render news/f=15.00 bytes/f=960.0 deletes/f=14.80");
++    s.NoteNew(pica, 8);
++    s.NoteNew(pica, 8);
++    const std::vector<std::string> two = FormatLines(s.Take(), 4);
++    REQUIRE(two.size() == 1);
++    CHECK(two[0] == "alloc: thread=mh4n-pica news/f=0.50 bytes/f=4.0 deletes/f=0.00");
++    CHECK(FormatLines(Snapshot{}, 100).empty());
++    s.NoteNew(render, 8);
++    const std::vector<std::string> none = FormatLines(s.Take(), 0);  // (no frames in the window: zeros, not a division by zero)
++    REQUIRE(none.size() == 1);
++    CHECK(none[0] == "alloc: thread=mh4n-render news/f=0.00 bytes/f=0.0 deletes/f=0.00");
++}
++
++TEST_CASE("alloc probe: MH4N_ALLOC_TRACE (the PC's allocation sites) is a number of sites from 1 to 200, 0 (off) otherwise") {
++    CHECK(ParseTraceTop(nullptr) == 0);
++    CHECK(ParseTraceTop("") == 0);
++    CHECK(ParseTraceTop("0") == 0);
++    CHECK(ParseTraceTop("30") == 30);
++    CHECK(ParseTraceTop("200") == 200);
++    CHECK(ParseTraceTop("201") == 0);
++    CHECK(ParseTraceTop("x") == 0);
++    CHECK(ParseTraceTop("-3") == 0);
++}
++
++TEST_CASE("alloc probe: a site's line: the thread, how many news, and the frames as offsets from the base") {
++    const u64 frames[3] = {0x5500001230, 0x5500000044, 0x1000};
++    CHECK(FormatSite("mh4n-render", 412, frames, 3, 0x5500000000) == "alloc site: thread=mh4n-render n=412 0x1230|0x44|0x0");
++    CHECK(FormatSite("mh4n-pica", 1, frames, 1, 0x5500000000) == "alloc site: thread=mh4n-pica n=1 0x1230");
++}
++
++TEST_CASE("alloc probe: the window is MH4N_CPU_BREAKDOWN's number of top-screen VBlanks when it is set, 600 otherwise") {
++    CHECK(Window(nullptr) == 600);
++    CHECK(Window("") == 600);
++    CHECK(Window("60") == 60);
++    CHECK(Window("0") == 600);
++    CHECK(Window("x") == 600);
++    CHECK(Window("1") == 1);
++}

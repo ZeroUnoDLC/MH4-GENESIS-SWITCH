@@ -1,0 +1,837 @@
+S7-07 / 0151 (new in this folder; applies after 0150): MH4N_HEAP_INFO=walk|cheap|alt:<game frames>, the free heap read without newlib's heap walk on the periodic paths; a cost probe of every mallinfo call.
+What. include/mh4n/heap_info.h (the switch's parse, the alternation, the cheap estimate, the cost probe's line), include/mh4n/thread_slots.h (a slot for each known mh4n-* thread, `other` for the rest, set by host_thread_name.h's SetHostThreadName with one thread-local write), common/heap_info.cpp (the state and the lines), and gpu/native/process_memory.cpp (Horizon: the reading). `walk` is the old reading (heap size less mallinfo's allocated bytes); `cheap` (the default) is the heap's never-touched part, fake_heap_end less the break read with sbrk(0), plus the free bytes below the break as the last two walks counted them (the smaller of the two); `alt:<frames>` alternates, `walk` first, with the line `heap info: walk|cheap at game frame G` at each change. Off Horizon the system's memory is read as before and the switch, its lines and the probe still run (walks=0). A malformed value is the default and a warning.
+CALLERS of mallinfo, AvailableMemoryKb and ReadProcessMemory in the tree after 0150 (thread, frequency):
+  - horizon_display.cpp StatsLoop, the `view:` line (`free N MiB`): thread mh4n-stats, once a second (period of MH4N_STATS). Governed by the switch.
+  - native_gpu.cpp MemoryHousekeeping, `frame % 120 == 0 && LowMemoryKb() > 0` -> AvailableMemoryKb -> TrimForMemory: the renderer's thread (mh4n-render with the render thread on), every 120 texture frames. Governed by the switch.
+  - native_gpu.cpp MemoryLine -> ReadProcessMemory: the renderer's thread, every MH4N_MEM_LOG seconds (60). Governed by the switch (resident = heap less the free estimate).
+  - native_gpu.cpp, the texture budgets (ChooseMemoryBudgets), once at load: the full walk (AvailableMemoryKbWalk).
+  - native_gpu.cpp ApplyLive, before a scale change (PlanScaleChange): the renderer's thread, once per change: the full walk.
+  - native_gpu.cpp, the `texture memory ran out` warning: the renderer's thread, at most ten times: the full walk.
+  - nothing else calls mallinfo (the app's own [mem] line reads the map entries, not the heap).
+  After this patch the only periodic reader that can walk is a walk by the switch (`walk`, or the `alt` half), and in `cheap` the estimate is refreshed by ONE walk at the first reading (the load's) and then every 30 s on mh4n-stats (RefreshHeapEstimate: never the renderer's or the front's thread).
+FACTS (devkitPro's newlib and Switchbrew's libnx, public source; lines of the master branch at the time of writing; and the ELF of the S7-07k runner, symbols only): newlib/libc/stdlib/mlock.c lines 39-55 __malloc_lock/__malloc_unlock are __lock_acquire_recursive/__lock_release_recursive on one static recursive mutex (__LOCK_INIT_RECURSIVE(static, __malloc_recursive_mutex), line 36); _mallocr.c line 314 `#define MALLOC_LOCK __malloc_lock(reent_ptr)`, malloc, free, realloc, memalign and mallinfo take it (MALLOC_LOCK in mALLOc line 2367, fREe line 2657, rEALLOc line 2818, mALLINFo about line 3573); malloc_update_mallinfo (lines 3438-3478) walks every bin and adds the top chunk, and mALLINFo (about lines 3566-3580) holds the lock for the whole walk and the copy. libnx runtime/init.c lines 94-98 sets fake_heap_start/fake_heap_end; runtime/newlib.c lines 79-82 __syscall_lock_acquire_recursive is rmutexLock. In the ELF, _sbrk_r (weak, libsysbase's) keeps the break in a static, compares it with fake_heap_end and takes NO lock: sbrk(0) reads it without waiting for malloc (a plain aligned load against a store by malloc under its lock: benign).
+WHAT `cheap` GETS WRONG: it OVERSTATES by the bytes malloc took from the arena's free chunks since the last walks (at most what those walks counted free) and UNDERSTATES by the bytes freed since and by the new top bytes of a break that moved (counted at the next walk); of the last two walks it counts the smaller free; with no walk it counts only the never-touched bytes (a lower bound: exact on an untouched heap); a break outside [start, end] counts no untouched bytes; an unknown heap is -1. The low-memory trim and the budgets therefore err towards less available except for the overstatement above, bounded by the arena's free bytes at the last walk.
+The cost probe (always on, two steady_clock reads a call, nothing per frame): every 600 top-screen VBlanks `heap info: mode=<walk|cheap> walks=N avg_ms=.. max_ms=.. threads=<name:count,..>` (display_mem.cpp's top VBlank; the calls of the window, by calling thread). tools/s7_view_pc.sh passes MH4N_HEAP_INFO (and the other switches of this block) through.
+Tests: tests/heap_info_test.cpp (9 cases, 126 assertions: the parse, the alternation with a fake frame counter, the estimate against a fake heap, the walk-due rule, the line, the thread slots); red first (9 test cases, 76 assertions failed against the stub).
+Why. E189: the renderer is off-CPU ~2.6 ms a frame, 11.4 % of its samples blocked in mutexLock, 1.3 % in __malloc_update_mallinfo; the heap's one lock is the suspect, and mallinfo holds it while it walks.
+How to turn off. MH4N_HEAP_INFO=walk (the old reading everywhere).
+NOT verified: the console (the lock's cost and whether the estimate holds there: the lines say how often, how long and from which thread).
+Section 7: include/mh4n/heap_info.h, include/mh4n/thread_slots.h, common/heap_info.cpp and tests/heap_info_test.cpp are ours; src/gpu/native/process_memory.{h,cpp}, native_gpu.cpp, src/horizon_display/horizon_display.cpp, src/display_mem/display_mem.cpp, include/mh4n/host_thread_name.h, runner/main.cpp, runner/switch_entry.cpp and src/common/CMakeLists.txt are 4u-native's (khorne-hub): this patch changes them (GPL-3.0-or-later with the additional terms of section 7, as the rest of those files). The tree built from this folder is a MODIFIED version of khorne-hub's material, under GPL-3.0-or-later with the additional terms of section 7 (ADDITIONAL-TERMS in this folder): it is not the official version and it is not made or endorsed by khorne-hub. Checklist: README.md.
+
+diff --git a/native/include/mh4n/heap_info.h b/native/include/mh4n/heap_info.h
+new file mode 100644
+index 0000000..c2de5f8
+--- /dev/null
++++ b/native/include/mh4n/heap_info.h
+@@ -0,0 +1,195 @@
++// (MH4 Genesis S7-07, 0151) MH4N_HEAP_INFO=walk|cheap|alt:<game frames>: how the process's free heap is read by the periodic callers. The pure parts (the switch, the alternation, the cheap estimate,
++// the cost probe's line); tests/heap_info_test.cpp. The runtime (common/heap_info.cpp) holds the state and prints the lines; gpu/native/process_memory.cpp reads newlib's heap.
++//
++// Why. On Horizon newlib's mallinfo() takes the heap's one recursive lock (__malloc_lock -> __lock_acquire_recursive(__malloc_recursive_mutex), newlib/libc/stdlib/mlock.c lines 39-55) and
++// walks every free bin and the top chunk (_mallocr.c malloc_update_mallinfo, about lines 3438-3478; mALLINFo = MALLOC_LOCK; malloc_update_mallinfo(); copy; MALLOC_UNLOCK, about lines 3566-3580,
++// MALLOC_LOCK being __malloc_lock(reent_ptr), line 314): every malloc and free of every thread waits for it. E189's profile of the renderer had 1.3 % of its samples in
++// __malloc_update_mallinfo and 11.4 % blocked in mutexLock.
++//
++// `walk`: today's reading, heap size less mallinfo's allocated bytes. `cheap`: the heap's never-touched part, fake_heap_end less the break (libsysbase's _sbrk_r keeps the break in a static and
++// takes no lock: it reads it; fake_heap_start/end are libnx's, init.c lines 94-98), plus the free bytes of the arena below the break as the last walks counted them (the smaller of the last
++// two). The one-time readers (the texture budgets at load, a scale change, the "texture memory ran out" warning) keep the walk; a walk also runs every 30 s on the status thread
++// (mh4n-stats: never the renderer's or the front's) to refresh the estimate.
++//   What `cheap` can get wrong: it OVERSTATES by the bytes malloc took from the arena's free chunks since the last walks (at most what those walks counted free, so at most `arena_free`), and
++//   it UNDERSTATES by the bytes freed since (free chunks it has not seen) and by a break that moved past the walks (new top bytes are counted at the next walk). An untouched heap with no walk
++//   yet is exact. When the break is unreadable it counts nothing untouched (less available), and an unknown heap is -1, as before.
++//   `alt:<frames>` alternates them every <frames> game frames, `walk` first, the same in every periodic caller.
++#pragma once
++
++#include <algorithm>
++#include <atomic>
++#include <string>
++
++#include <fmt/format.h>
++
++#include "mh4n/thread_slots.h"
++#include "mh4n/types.h"
++
++namespace mh4n::heap_info {
++
++enum class Mode { Walk, Cheap };
++
++inline const char* ModeName(Mode m) {
++    return m == Mode::Walk ? "walk" : "cheap";
++}
++
++struct Config {
++    Mode fixed = Mode::Cheap;
++    bool alternating = false;
++    u64 period = 0;
++    bool malformed = false;
++};
++
++inline Config Parse(const char* text, Mode default_mode) {
++    Config c;
++    c.fixed = default_mode;
++    if (text == nullptr || *text == '\0') return c;
++    const std::string t = text;
++    if (t == "walk") {
++        c.fixed = Mode::Walk;
++    } else if (t == "cheap") {
++        c.fixed = Mode::Cheap;
++    } else if (t.rfind("alt:", 0) == 0 && t.size() > 4) {
++        u64 v = 0;
++        bool ok = true;
++        for (size_t i = 4; i < t.size(); ++i) {
++            if (t[i] < '0' || t[i] > '9') {
++                ok = false;
++                break;
++            }
++            v = v * 10 + static_cast<u64>(t[i] - '0');
++            if (v > 1'000'000'000ull) {
++                ok = false;
++                break;
++            }
++        }
++        if (ok && v > 0) {
++            c.alternating = true;
++            c.period = v;
++        } else {
++            c.malformed = true;
++        }
++    } else {
++        c.malformed = true;
++    }
++    return c;
++}
++
++inline Mode ModeAt(const Config& c, u64 game_frame) {
++    if (!c.alternating) return c.fixed;
++    return (game_frame / c.period) % 2 == 0 ? Mode::Walk : Mode::Cheap;
++}
++
++// Tells the caller of Update when the mode (at that frame) is not the one it told last, and which it is. The first call always reports.
++class Alternator {
++public:
++    explicit Alternator(const Config& config) : config_(config) {}
++    bool Update(u64 game_frame, Mode& mode) {
++        mode = ModeAt(config_, game_frame);
++        if (told_ && mode == last_) return false;
++        told_ = true;
++        last_ = mode;
++        return true;
++    }
++
++private:
++    Config config_;
++    bool told_ = false;
++    Mode last_ = Mode::Cheap;
++};
++
++inline std::string ChangeLine(Mode mode, u64 game_frame) {
++    return fmt::format("heap info: {} at game frame {}", ModeName(mode), game_frame);
++}
++
++// libsysbase's heap: [start, end) is fake_heap_start/end, brk its current break
++struct Heap {
++    u64 start = 0, end = 0, brk = 0;
++};
++
++// The cheap reading's state: the free bytes the last two walks counted below the break, and when the last was made (ms of any monotonic clock)
++class Estimator {
++public:
++    void NoteWalk(u64 arena_free_bytes, u64 now_ms) {
++        prev_free_ = last_free_;
++        have_prev_ = have_last_;
++        last_free_ = arena_free_bytes;
++        have_last_ = true;
++        last_ms_ = now_ms;
++    }
++    bool HasWalk() const { return have_last_; }
++    // The free bytes by the cheap rule; -1 when the heap is unknown
++    long long FreeBytes(const Heap& h) const {
++        if (h.end <= h.start) return -1;
++        const u64 untouched = h.brk >= h.start && h.brk <= h.end ? h.end - h.brk : 0;
++        u64 arena = have_last_ ? last_free_ : 0;
++        if (have_prev_) arena = std::min(arena, prev_free_);
++        return static_cast<long long>(untouched + arena);
++    }
++    bool Due(u64 now_ms, u64 period_ms) const { return !have_last_ || now_ms >= last_ms_ + period_ms; }
++
++private:
++    u64 last_free_ = 0, prev_free_ = 0, last_ms_ = 0;
++    bool have_last_ = false, have_prev_ = false;
++};
++
++// One window of the cost probe: the calls to mallinfo, by calling thread
++struct Window {
++    u64 walks = 0, total_ns = 0, max_ns = 0;
++    u64 per_slot[thread_slots::kSlots] = {};
++};
++
++// Each call to mallinfo is timed by its caller (two clock reads) and noted here: relaxed atomics in preallocated slots, nothing allocated, nothing per frame.
++class WalkStats {
++public:
++    void Note(unsigned slot, u64 ns) {
++        if (slot >= thread_slots::kSlots) slot = thread_slots::kOther;
++        count_[slot].fetch_add(1, std::memory_order_relaxed);
++        total_.fetch_add(ns, std::memory_order_relaxed);
++        u64 seen = max_.load(std::memory_order_relaxed);
++        while (ns > seen && !max_.compare_exchange_weak(seen, ns, std::memory_order_relaxed)) {
++        }
++    }
++    Window TakeWindow() {
++        Window w;
++        for (unsigned i = 0; i < thread_slots::kSlots; ++i) {
++            w.per_slot[i] = count_[i].exchange(0, std::memory_order_relaxed);
++            w.walks += w.per_slot[i];
++        }
++        w.total_ns = total_.exchange(0, std::memory_order_relaxed);
++        w.max_ns = max_.exchange(0, std::memory_order_relaxed);
++        return w;
++    }
++
++private:
++    std::atomic<u64> count_[thread_slots::kSlots] = {};
++    std::atomic<u64> total_{0}, max_{0};
++};
++
++inline std::string FormatLine(Mode mode, const Window& w) {
++    std::string threads;
++    for (unsigned i = 0; i < thread_slots::kSlots; ++i) {
++        if (w.per_slot[i] != 0) threads += fmt::format("{}{}:{}", threads.empty() ? "" : ",", thread_slots::SlotName(i), w.per_slot[i]);
++    }
++    if (threads.empty()) threads = "-";
++    const double avg = w.walks != 0 ? static_cast<double>(w.total_ns) / 1e6 / static_cast<double>(w.walks) : 0.0;
++    return fmt::format("heap info: mode={} walks={} avg_ms={:.3f} max_ms={:.3f} threads={}", ModeName(mode), w.walks, avg, static_cast<double>(w.max_ns) / 1e6, threads);
++}
++
++// ---- the runtime (common/heap_info.cpp) -----------------------------------------------------------------------------------------
++
++// The mode the periodic callers use now (the switch, resolved at the last top-screen VBlank's game frame). Reads the switch on first use.
++Mode CurrentMode();
++// The end of a top-screen VBlank: the alternation (logs `heap info: walk|cheap at game frame G` on a change) and, every 600 of them, the cost line.
++void OnTopVBlank(u32 game_frame);
++// A call to mallinfo took `ns`, made by the calling thread
++void NoteWalkTime(u64 ns);
++// A walk found `arena_free_bytes` free below the break; the estimate keeps it
++void NoteWalkResult(u64 arena_free_bytes);
++// The cheap reading of `heap` (see Estimator::FreeBytes); the walk's result is -2 when none was ever made
++long long CheapFreeBytes(const Heap& heap);
++bool HasWalk();
++// True when the estimate wants a walk now (none yet, or the last older than 30 s)
++bool WalkDue();
++
++}  // namespace mh4n::heap_info
+diff --git a/native/include/mh4n/host_thread_name.h b/native/include/mh4n/host_thread_name.h
+index 93d7615..e7e5983 100644
+--- a/native/include/mh4n/host_thread_name.h
++++ b/native/include/mh4n/host_thread_name.h
+@@ -10,6 +10,8 @@
+ #include <pthread.h>
+ #endif
+ 
++#include "mh4n/thread_slots.h"
++
+ namespace mh4n {
+ 
+ #if !defined(__linux__) && !defined(__ANDROID__)
+@@ -24,6 +26,7 @@ inline void (*g_thread_name_observer)(const char* name) = nullptr;
+ inline void (*g_thread_sampler_observer)(const char* name) = nullptr;
+ 
+ inline void SetHostThreadName(const char* name) {
++    thread_slots::Note(name);  // (S7-07, 0151) the probes' per-thread slots (thread_slots.h): a thread-local write, once a thread
+ #if defined(__linux__) || defined(__ANDROID__)
+     pthread_setname_np(pthread_self(), name);
+ #else
+diff --git a/native/include/mh4n/thread_slots.h b/native/include/mh4n/thread_slots.h
+new file mode 100644
+index 0000000..da14a6d
+--- /dev/null
++++ b/native/include/mh4n/thread_slots.h
+@@ -0,0 +1,38 @@
++// (MH4 Genesis S7-07, 0151) The host threads the probes count by: each known mh4n-* thread has a slot, every other thread shares `other`. A thread that names itself (host_thread_name.h's
++// SetHostThreadName) is put in its slot, once, on that thread; the probes (the heap cost probe, the heap-lock probe, the allocation probe) index their preallocated counters with
++// Current(): a thread-local read and nothing else. The runner's scheduler thread, which does not name itself that way, calls Note("mh4n-main-scheduler") at its entry.
++#pragma once
++
++#include <cstring>
++
++namespace mh4n::thread_slots {
++
++inline constexpr unsigned kSlots = 16;
++inline constexpr unsigned kOther = kSlots - 1;
++
++inline const char* const kNames[kSlots - 1] = {"mh4n-render", "mh4n-pica",   "mh4n-record",   "mh4n-present", "mh4n-main-scheduler", "mh4n-main",  "mh4n-stats", "mh4n-sampler",
++                                               "mh4n-coreprobe", "mh4n-texload", "mh4n-decode", "mh4n-hdtex", "mh4n-pipeline", "mh4n-audio", "mh4n-fsio"};
++
++inline unsigned SlotOfName(const char* name) {
++    if (name == nullptr) return kOther;
++    for (unsigned i = 0; i < kSlots - 1; ++i) {
++        if (std::strcmp(name, kNames[i]) == 0) return i;
++    }
++    return kOther;
++}
++
++inline const char* SlotName(unsigned slot) {
++    return slot < kSlots - 1 ? kNames[slot] : "other";
++}
++
++inline thread_local unsigned t_slot = kOther;
++
++inline void Note(const char* name) {
++    t_slot = SlotOfName(name);
++}
++
++inline unsigned Current() {
++    return t_slot;
++}
++
++}  // namespace mh4n::thread_slots
+diff --git a/native/runner/main.cpp b/native/runner/main.cpp
+index aee0e76..052e925 100644
+--- a/native/runner/main.cpp
++++ b/native/runner/main.cpp
+@@ -10,6 +10,7 @@
+ #include "../src/services/fs/dump_source.h"
+ #include "mh4n/core_probe.h"
+ #include "mh4n/sampler.h"
++#include "mh4n/thread_slots.h"
+ #include "mh4n/loader.h"
+ #include "mh4n/log.h"
+ #include "mh4n/options.h"
+@@ -133,6 +134,7 @@ int main(int argc, char** argv) {
+         }
+         mh4n::SetLogFilter(parsed);
+     }
++    mh4n::thread_slots::Note("mh4n-main");  // (S7-07, 0151) the probes count this thread by name
+     mh4n::core_probe::Install("mh4n-main");  // (S7-07, 0123) MH4N_CORE_PROBE=<vblanks>: the threads' map and the cores' load; nothing without it
+     mh4n::sampler::Install("mh4n-main");     // (S7-07, 0149) MH4N_SAMPLER=<hz>: the sampling profiler; off Horizon one log line and nothing else
+     if (options.positional().size() != 1) {
+diff --git a/native/runner/switch_entry.cpp b/native/runner/switch_entry.cpp
+index 19c310f..7385b04 100755
+--- a/native/runner/switch_entry.cpp
++++ b/native/runner/switch_entry.cpp
+@@ -83,6 +83,7 @@ size_t __nx_heap_size = 0;
+ #include "mh4n/settings.h"
+ #include "mh4n/core_probe.h"
+ #include "mh4n/sampler.h"
++#include "mh4n/thread_slots.h"
+ #include "mh4n/thread_shutdown.h"
+ 
+ // S7-04: libnx gives a thread made without a stack size 128 KiB (__syscall_thread_create), and every std::thread is made so
+@@ -731,6 +732,7 @@ int main(int argc, char** argv) {
+ 
+     Say("mh4n-switch: scheduler thread pinned to core %d: %s\n", mh4n::kHorizonSchedulerCore,
+                 mh4n::PinThisThreadToSchedulerCore() ? "yes" : "NO (the process may not use it)");
++    mh4n::thread_slots::Note("mh4n-main-scheduler");   // (S7-07, 0151) the probes count this thread by name (it does not name itself through SetHostThreadName)
+     mh4n::core_probe::Install("mh4n-main-scheduler");  // (S7-07, 0123) MH4N_CORE_PROBE=<vblanks> (set by --env above): the threads' map and the cores' load
+     mh4n::sampler::Install("mh4n-main-scheduler");     // (S7-07, 0149) MH4N_SAMPLER=<hz> (set by --env above): the sampling profiler (a spike; nothing without it)
+     ProbeTimer();
+diff --git a/native/src/common/CMakeLists.txt b/native/src/common/CMakeLists.txt
+index 4bf14df..6fa07fb 100644
+--- a/native/src/common/CMakeLists.txt
++++ b/native/src/common/CMakeLists.txt
+@@ -3,6 +3,7 @@ mh4n_module(
+         assert.cpp
+         core_probe.cpp
+         crc32.cpp
++        heap_info.cpp
+         host_thread_cpu.cpp
+         log.cpp
+         options.cpp
+diff --git a/native/src/common/heap_info.cpp b/native/src/common/heap_info.cpp
+new file mode 100644
+index 0000000..f30c6a4
+--- /dev/null
++++ b/native/src/common/heap_info.cpp
+@@ -0,0 +1,93 @@
++// The runtime of MH4N_HEAP_INFO (MH4 Genesis S7-07, 0151): see mh4n/heap_info.h for what the switch does and what the cheap reading can get wrong.
++#include "mh4n/heap_info.h"
++
++#include <chrono>
++#include <cstdlib>
++#include <mutex>
++
++#include "mh4n/log.h"
++
++namespace mh4n::heap_info {
++
++namespace {
++
++constexpr const char* kLog = "HeapInfo";
++constexpr u32 kLineEveryVBlanks = 600;
++constexpr u64 kRefreshMs = 30000;
++
++struct State {
++    Config config;
++    Alternator alternator;
++    WalkStats stats;
++    std::mutex mutex;  // (the estimate: a walk writes it, the cheap readers read it; no malloc lock is taken under it)
++    Estimator estimator;
++    std::atomic<int> mode{static_cast<int>(Mode::Cheap)};
++    std::atomic<u32> vblanks{0};
++    explicit State(const Config& c) : config(c), alternator(c) {}
++};
++
++u64 NowMs() {
++    return static_cast<u64>(std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now().time_since_epoch()).count());
++}
++
++State& Get() {
++    static State* state = [] {
++        const char* text = std::getenv("MH4N_HEAP_INFO");
++        auto* s = new State(Parse(text, Mode::Cheap));  // (never freed: the threads may still read it while the process ends)
++        if (s->config.malformed) {
++            MH4N_LOG(Warning, kLog, "heap info: MH4N_HEAP_INFO={} is none of walk, cheap and alt:<game frames>: the default ({})", text, ModeName(s->config.fixed));
++        }
++        s->mode.store(static_cast<int>(ModeAt(s->config, 0)), std::memory_order_relaxed);  // (the first VBlank tells it)
++        return s;
++    }();
++    return *state;
++}
++
++}  // namespace
++
++Mode CurrentMode() {
++    return static_cast<Mode>(Get().mode.load(std::memory_order_relaxed));
++}
++
++void OnTopVBlank(u32 game_frame) {
++    State& s = Get();
++    Mode m = Mode::Cheap;
++    if (s.alternator.Update(game_frame, m)) {
++        s.mode.store(static_cast<int>(m), std::memory_order_relaxed);
++        MH4N_LOG(Info, kLog, "{}", ChangeLine(m, game_frame));
++    }
++    if (s.vblanks.fetch_add(1, std::memory_order_relaxed) + 1 >= kLineEveryVBlanks) {
++        s.vblanks.store(0, std::memory_order_relaxed);
++        MH4N_LOG(Info, kLog, "{}", FormatLine(m, s.stats.TakeWindow()));
++    }
++}
++
++void NoteWalkTime(u64 ns) {
++    Get().stats.Note(thread_slots::Current(), ns);
++}
++
++void NoteWalkResult(u64 arena_free_bytes) {
++    State& s = Get();
++    std::lock_guard<std::mutex> lock(s.mutex);
++    s.estimator.NoteWalk(arena_free_bytes, NowMs());
++}
++
++long long CheapFreeBytes(const Heap& heap) {
++    State& s = Get();
++    std::lock_guard<std::mutex> lock(s.mutex);
++    return s.estimator.FreeBytes(heap);
++}
++
++bool HasWalk() {
++    State& s = Get();
++    std::lock_guard<std::mutex> lock(s.mutex);
++    return s.estimator.HasWalk();
++}
++
++bool WalkDue() {
++    State& s = Get();
++    std::lock_guard<std::mutex> lock(s.mutex);
++    return s.estimator.Due(NowMs(), kRefreshMs);
++}
++
++}  // namespace mh4n::heap_info
+diff --git a/native/src/display_mem/display_mem.cpp b/native/src/display_mem/display_mem.cpp
+index 56fdb88..aa54588 100644
+--- a/native/src/display_mem/display_mem.cpp
++++ b/native/src/display_mem/display_mem.cpp
+@@ -6,6 +6,7 @@
+ #include "display_mem/display_mem.h"
+ #include "mh4n/core_probe.h"
+ #include "mh4n/sampler.h"
++#include "mh4n/heap_info.h"
+ #include "mh4n/cpu_breakdown.h"
+ #include "mh4n/front_probe.h"
+ #include "mh4n/vtx_probe.h"
+@@ -284,6 +285,9 @@ void DisplayMemGpu::VBlank(u32 screen) {
+         if (screen == 0 && core_probe::Enabled()) {
+             core_probe::OnTopVBlank(link_ != nullptr ? link_->game_frame.load() : 0);  // (S7-07, 0123) MH4N_CORE_PROBE: a window's end wakes the monitor thread
+         }
++        if (screen == 0) {
++            heap_info::OnTopVBlank(link_ != nullptr ? link_->game_frame.load() : 0);  // (S7-07, 0151) MH4N_HEAP_INFO: the alternation and, every 600 VBlanks, the cost line of mallinfo
++        }
+         if (screen == 0 && sampler::Active()) {
+             sampler::OnTopVBlank(link_ != nullptr ? link_->game_frame.load() : 0);  // (S7-07, 0149) MH4N_SAMPLER: a window's end tells the sampling thread
+         }
+diff --git a/native/src/gpu/native/native_gpu.cpp b/native/src/gpu/native/native_gpu.cpp
+index bf4f82e..91266d0 100644
+--- a/native/src/gpu/native/native_gpu.cpp
++++ b/native/src/gpu/native/native_gpu.cpp
+@@ -1428,7 +1428,7 @@ public:
+             for (const auto& t : targets_) {
+                 if (!t->shadow) sizes.emplace_back(t->width, t->height);
+             }
+-            const long free_kb = AvailableMemoryKb();
++            const long free_kb = AvailableMemoryKbWalk();  // (S7-07, 0151: a scale change is rare: the full reading)
+             static const u64 reserve_mb = [] {
+                 const char* v = std::getenv("MH4N_LIVE_RESERVE_MB");
+                 return v != nullptr ? static_cast<u64>(std::max(0LL, std::atoll(v))) : u64{256};
+@@ -2840,7 +2840,7 @@ private:
+         samplers_ = std::make_unique<fragment::sampling::SamplerCache>(backend_);
+         {  // the texture budgets (memory_budget.h): with a pack, by the memory available now (1.0.2, S9)
+             u64 device_mb = DeviceMemoryMb();
+-            long available_mb = AvailableMemoryKb() / 1024;
++            long available_mb = AvailableMemoryKbWalk() / 1024;  // (S7-07, 0151: once, at load: the full reading)
+             if (const char* t = std::getenv("MH4N_BUDGET_MEMORY_MB")) {  // (a test aid: "<device>:<available>" MB)
+                 unsigned long long d = 0, a = 0;
+                 if (std::sscanf(t, "%llu:%llu", &d, &a) == 2) device_mb = d, available_mb = static_cast<long>(a);
+@@ -6469,7 +6469,7 @@ private:
+                 MH4N_LOG(Warning, kLog, "texture memory ran out: {} of {} images let go ({} -> {} MB); the allocator's blocks {} "
+                          "MB ({} MB in use), the system's available memory {} MB",
+                          images - texture_images_.size(), images, before >> 20, texture_bytes_ >> 20, use.block_bytes >> 20,
+-                         use.allocation_bytes >> 20, AvailableMemoryKb() / 1024);
++                         use.allocation_bytes >> 20, AvailableMemoryKbWalk() / 1024);  // (S7-07, 0151: at most ten times: the full reading)
+             }
+             return;
+         }
+diff --git a/native/src/gpu/native/process_memory.cpp b/native/src/gpu/native/process_memory.cpp
+index 196268c..5b983d9 100644
+--- a/native/src/gpu/native/process_memory.cpp
++++ b/native/src/gpu/native/process_memory.cpp
+@@ -1,8 +1,11 @@
+ #include "gpu/native/process_memory.h"
+ 
++#include <chrono>
+ #include <cstdlib>
+ #include <cstring>
+ 
++#include "mh4n/heap_info.h"
++
+ #if defined(_WIN32)
+ #ifndef WIN32_LEAN_AND_MEAN
+ #define WIN32_LEAN_AND_MEAN
+@@ -12,6 +15,7 @@
+ #elif defined(__SWITCH__)
+ #include <malloc.h>
+ #include <switch.h>
++#include <unistd.h>
+ #else
+ #include <fcntl.h>
+ #include <unistd.h>
+@@ -39,6 +43,12 @@ long AvailableMemoryKb() {
+     return GlobalMemoryStatusEx(&status) ? static_cast<long>(status.ullAvailPhys / 1024) : -1;
+ }
+ 
++long AvailableMemoryKbWalk() {
++    return AvailableMemoryKb();
++}
++
++void RefreshHeapEstimate() {}
++
+ u64 DeviceMemoryMb() {
+     MEMORYSTATUSEX status{};
+     status.dwLength = sizeof status;
+@@ -71,26 +81,58 @@ u64 HeapBytes() {
+     return fake_heap_end > fake_heap_start ? static_cast<u64>(fake_heap_end - fake_heap_start) : 0;
+ }
+ 
+-u64 AllocatedBytes() {
++// (S7-07, 0151) The full walk, timed (two clock reads; the cost probe of mh4n/heap_info.h counts it by calling thread), and what it found free below the break kept for the cheap reading.
++struct mallinfo TimedWalk() {
++    const auto begin = std::chrono::steady_clock::now();
+     const struct mallinfo info = mallinfo();
++    heap_info::NoteWalkTime(static_cast<u64>(std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - begin).count()));
++    heap_info::NoteWalkResult(static_cast<u64>(info.fordblks));
++    return info;
++}
++
++u64 AllocatedBytes() {
++    const struct mallinfo info = TimedWalk();
+     return static_cast<u64>(info.uordblks) + static_cast<u64>(info.hblkhd);
+ }
+ 
++// The cheap reading: no walk and no heap lock. The break is read with sbrk(0): libsysbase's _sbrk_r keeps it in a static and takes no lock, so it does not wait for malloc.
++// A walk is made when none was ever made (the first reading), which is the load's.
++long CheapFreeKb() {
++    if (!heap_info::HasWalk()) (void)TimedWalk();
++    const heap_info::Heap heap{reinterpret_cast<u64>(fake_heap_start), reinterpret_cast<u64>(fake_heap_end), reinterpret_cast<u64>(sbrk(0))};
++    const long long bytes = heap_info::CheapFreeBytes(heap);
++    return bytes >= 0 ? static_cast<long>(bytes / 1024) : -1;
++}
++
+ }  // namespace
+ 
++long AvailableMemoryKbWalk() {
++    const u64 heap = HeapBytes(), used = AllocatedBytes();
++    return heap > 0 ? static_cast<long>((heap > used ? heap - used : 0) / 1024) : -1;
++}
++
++long AvailableMemoryKb() {
++    return heap_info::CurrentMode() == heap_info::Mode::Walk ? AvailableMemoryKbWalk() : CheapFreeKb();
++}
++
++void RefreshHeapEstimate() {
++    if (heap_info::CurrentMode() == heap_info::Mode::Cheap && heap_info::WalkDue()) (void)TimedWalk();
++}
++
+ ProcessMemory ReadProcessMemory() {
+     ProcessMemory m;
+-    m.resident_kb = static_cast<long>(AllocatedBytes() / 1024);
++    const u64 heap = HeapBytes();
++    if (heap_info::CurrentMode() == heap_info::Mode::Walk) {
++        m.resident_kb = static_cast<long>(AllocatedBytes() / 1024);
++    } else {
++        const long free_kb = CheapFreeKb();  // (the heap less what is free: the cheap reading's resident bytes)
++        m.resident_kb = free_kb >= 0 && heap / 1024 >= static_cast<u64>(free_kb) ? static_cast<long>(heap / 1024) - free_kb : -1;
++    }
+     m.anon_kb = m.resident_kb;
+     m.available_kb = AvailableMemoryKb();
+     return m;
+ }
+ 
+-long AvailableMemoryKb() {
+-    const u64 heap = HeapBytes(), used = AllocatedBytes();
+-    return heap > 0 ? static_cast<long>((heap > used ? heap - used : 0) / 1024) : -1;
+-}
+-
+ u64 DeviceMemoryMb() {
+     return PoolBytes() >> 20;
+ }
+@@ -140,6 +182,13 @@ long AvailableMemoryKb() {
+     return ReadSmall("/proc/meminfo", buf, sizeof buf) ? KbField(buf, "MemAvailable:") : -1;
+ }
+ 
++// (S7-07, 0151) Off Horizon there is no heap walk: the system's memory is read the same way whatever MH4N_HEAP_INFO says (the switch and its lines still run, with walks=0).
++long AvailableMemoryKbWalk() {
++    return AvailableMemoryKb();
++}
++
++void RefreshHeapEstimate() {}
++
+ u64 DeviceMemoryMb() {
+     const long pages = sysconf(_SC_PHYS_PAGES), page = sysconf(_SC_PAGE_SIZE);
+     return pages > 0 && page > 0 ? (static_cast<u64>(pages) * static_cast<u64>(page)) >> 20 : 0;
+diff --git a/native/src/gpu/native/process_memory.h b/native/src/gpu/native/process_memory.h
+index 10af93f..57f0ac9 100644
+--- a/native/src/gpu/native/process_memory.h
++++ b/native/src/gpu/native/process_memory.h
+@@ -15,8 +15,12 @@ struct ProcessMemory {
+ };
+ 
+ ProcessMemory ReadProcessMemory();
+-// The system's available memory in KB (-1 when unknown); cheap enough every few seconds.
++// The system's available memory in KB (-1 when unknown); cheap enough every few seconds. On Horizon, by MH4N_HEAP_INFO (mh4n/heap_info.h): the heap walk, or an estimate with no walk and no heap lock.
+ long AvailableMemoryKb();
++// (S7-07, 0151) The same by the full heap walk, whatever MH4N_HEAP_INFO says: for the callers that run once (the texture budgets at load) or rarely (a scale change, the memory-ran-out warning).
++long AvailableMemoryKbWalk();
++// (S7-07, 0151) On Horizon with the cheap reading: a full walk when the last is 30 s old or none was made. Called by the status thread. Elsewhere nothing.
++void RefreshHeapEstimate();
+ // The device's memory in MB (0 when unknown).
+ u64 DeviceMemoryMb();
+ 
+diff --git a/native/src/horizon_display/horizon_display.cpp b/native/src/horizon_display/horizon_display.cpp
+index 3e24b93..ae4e466 100644
+--- a/native/src/horizon_display/horizon_display.cpp
++++ b/native/src/horizon_display/horizon_display.cpp
+@@ -72,7 +72,8 @@
+ #include "horizon_menu/menu_controller.h"
+ 
+ namespace mh4n::gpu::native {
+-long AvailableMemoryKb();  // process_memory.cpp: on Horizon newlib's heap minus what is allocated
++long AvailableMemoryKb();  // process_memory.cpp: on Horizon newlib's heap minus what is allocated (MH4N_HEAP_INFO: walked or estimated)
++void RefreshHeapEstimate();  // process_memory.cpp (S7-07, 0151): the full walk the estimate is refreshed with, at most every 30 s
+ }
+ 
+ namespace mh4n::horizon_display {
+@@ -203,6 +204,7 @@ void StatsLoop(Runtime* rt, double period_seconds) {
+     swapchain::Stats last_stats{};
+     while (!s.stop.load()) {
+         std::this_thread::sleep_for(std::chrono::milliseconds(50));
++        gpu::native::RefreshHeapEstimate();  // (S7-07, 0151) this thread, never the renderer's or the front's: a walk when the cheap reading's last one is 30 s old
+         const auto now = clock::now();
+         if (std::chrono::duration<double>(now - last).count() < period_seconds) {
+             continue;
+diff --git a/native/tests/heap_info_test.cpp b/native/tests/heap_info_test.cpp
+new file mode 100644
+index 0000000..ae07d18
+--- /dev/null
++++ b/native/tests/heap_info_test.cpp
+@@ -0,0 +1,184 @@
++// (MH4 Genesis S7-07, 0151) MH4N_HEAP_INFO: the heap's free-memory reading without newlib's heap walk (mh4n/heap_info.h): the switch's parse, the alternation, the cheap estimate against a fake
++// heap, the cost probe's line, and the thread slots (thread_slots.h) the probe counts by.
++#include <doctest/doctest.h>
++
++#include <string>
++
++#include "mh4n/heap_info.h"
++#include "mh4n/thread_slots.h"
++
++using namespace mh4n;
++using namespace mh4n::heap_info;
++
++TEST_CASE("heap info: unset or empty is the default, walk and cheap are fixed, anything else is the default and malformed") {
++    CHECK(Parse(nullptr, Mode::Cheap).fixed == Mode::Cheap);
++    CHECK(Parse("", Mode::Cheap).fixed == Mode::Cheap);
++    CHECK(Parse(nullptr, Mode::Walk).fixed == Mode::Walk);
++    CHECK_FALSE(Parse(nullptr, Mode::Cheap).malformed);
++    CHECK(Parse("walk", Mode::Cheap).fixed == Mode::Walk);
++    CHECK(Parse("cheap", Mode::Walk).fixed == Mode::Cheap);
++    CHECK_FALSE(Parse("walk", Mode::Cheap).alternating);
++    for (const char* bad : {"x", "Walk", "alt", "alt:", "alt:0", "alt:x", "alt:5:6", "alt:-1", " cheap", "walk ", "alt:99999999999999999999"}) {
++        INFO(bad);
++        const Config c = Parse(bad, Mode::Cheap);
++        CHECK(c.malformed);
++        CHECK(c.fixed == Mode::Cheap);
++        CHECK_FALSE(c.alternating);
++    }
++}
++
++TEST_CASE("heap info: alt:<frames> starts with walk and flips every <frames> game frames") {
++    const Config c = Parse("alt:300", Mode::Cheap);
++    REQUIRE(c.alternating);
++    CHECK(c.period == 300);
++    CHECK(ModeAt(c, 0) == Mode::Walk);
++    CHECK(ModeAt(c, 299) == Mode::Walk);
++    CHECK(ModeAt(c, 300) == Mode::Cheap);
++    CHECK(ModeAt(c, 599) == Mode::Cheap);
++    CHECK(ModeAt(c, 600) == Mode::Walk);
++    CHECK(ModeAt(Parse("cheap", Mode::Walk), 123456) == Mode::Cheap);
++    CHECK(ModeAt(Parse("walk", Mode::Cheap), 123456) == Mode::Walk);
++}
++
++TEST_CASE("heap info: the alternator reports a change at the first frame and at each boundary, with the log line") {
++    Alternator a(Parse("alt:3", Mode::Cheap));
++    Mode m = Mode::Cheap;
++    std::string seen;
++    for (u64 f = 0; f < 9; ++f) {
++        if (a.Update(f, m)) seen += ChangeLine(m, f) + ";";
++        CHECK(m == ModeAt(Parse("alt:3", Mode::Cheap), f));
++    }
++    CHECK(seen == "heap info: walk at game frame 0;heap info: cheap at game frame 3;heap info: walk at game frame 6;");
++    Alternator fixed(Parse("cheap", Mode::Walk));
++    CHECK(fixed.Update(0, m));  // (the start line)
++    CHECK(m == Mode::Cheap);
++    CHECK_FALSE(fixed.Update(1000, m));
++    // frames that skip a boundary (a window's frame is whatever the VBlank gives) land in the right mode, reported once
++    Alternator skip(Parse("alt:10", Mode::Cheap));
++    CHECK(skip.Update(0, m));
++    CHECK_FALSE(skip.Update(9, m));
++    CHECK(skip.Update(15, m));
++    CHECK(m == Mode::Cheap);
++    CHECK_FALSE(skip.Update(19, m));
++    CHECK(skip.Update(45, m));  // 45 / 10 = 4: walk again (the odd 2nd and 3rd periods were skipped, not told)
++    CHECK(m == Mode::Walk);
++    CHECK_FALSE(skip.Update(25, m));  // 25 / 10 = 2: walk too: same mode, nothing to tell
++}
++
++namespace {
++// A fake newlib heap: the sbrk region [start, end), the break, the bytes in use, and the free bytes of the arena below the break
++struct FakeHeap {
++    u64 start = 0x1000000, end = 0x1000000 + (1000u << 20), brk = 0x1000000, in_use = 0;
++    Heap View() const { return Heap{start, end, brk}; }
++    u64 ArenaFree() const { return (brk - start) - in_use; }
++    u64 TrueFree() const { return (end - start) - in_use; }
++    // allocate from the arena's free chunks when they fit, else grow the break (newlib takes the top first, which the model counts as arena free)
++    void Alloc(u64 n) {
++        if (ArenaFree() < n) brk += n - ArenaFree();
++        in_use += n;
++    }
++    void Free(u64 n) { in_use -= n; }
++};
++}  // namespace
++
++TEST_CASE("heap info: the cheap estimate is the never-touched part plus the free bytes of the last walks, and never more than the true free while the arena only grows") {
++    FakeHeap h;
++    Estimator e;
++    CHECK_FALSE(e.HasWalk());
++    h.Alloc(100u << 20);
++    // no walk yet: only the never-touched part, which is a lower bound of the true free (exact here: the arena has no free bytes)
++    CHECK(e.FreeBytes(h.View()) == static_cast<long long>(h.end - h.brk));
++    CHECK(e.FreeBytes(h.View()) <= static_cast<long long>(h.TrueFree()));
++    h.Free(40u << 20);
++    e.NoteWalk(h.ArenaFree(), 1000);
++    CHECK(e.HasWalk());
++    CHECK(e.FreeBytes(h.View()) == static_cast<long long>(h.TrueFree()));
++    // allocations that outgrow the arena's free chunks move the break: the estimate follows exactly
++    h.Alloc(200u << 20);
++    CHECK(e.FreeBytes(h.View()) <= static_cast<long long>(h.TrueFree()) + (40ll << 20));
++    CHECK(e.FreeBytes(h.View()) >= static_cast<long long>(h.end - h.brk));
++    // bytes freed after the walk are not counted (it understates): the safe side
++    FakeHeap g;
++    g.Alloc(300u << 20);
++    Estimator f;
++    f.NoteWalk(g.ArenaFree(), 0);
++    g.Free(100u << 20);
++    CHECK(f.FreeBytes(g.View()) < static_cast<long long>(g.TrueFree()));
++    // bytes taken from the arena's free chunks after the walk overstate it, by at most what the walk counted free
++    FakeHeap k;
++    k.Alloc(300u << 20);
++    k.Free(100u << 20);
++    Estimator w;
++    w.NoteWalk(k.ArenaFree(), 0);
++    k.Alloc(100u << 20);
++    CHECK(w.FreeBytes(k.View()) - static_cast<long long>(k.TrueFree()) <= static_cast<long long>(100u << 20));
++}
++
++TEST_CASE("heap info: of the last two walks the estimate counts the smaller free, so one lucky walk does not carry it") {
++    FakeHeap h;
++    h.Alloc(300u << 20);
++    Estimator e;
++    e.NoteWalk(80u << 20, 0);
++    CHECK(e.FreeBytes(h.View()) == static_cast<long long>(h.end - h.brk) + (80ll << 20));
++    e.NoteWalk(20u << 20, 10);
++    CHECK(e.FreeBytes(h.View()) == static_cast<long long>(h.end - h.brk) + (20ll << 20));
++    e.NoteWalk(90u << 20, 20);
++    CHECK(e.FreeBytes(h.View()) == static_cast<long long>(h.end - h.brk) + (20ll << 20));  // (min of 20 and 90)
++    e.NoteWalk(90u << 20, 30);
++    CHECK(e.FreeBytes(h.View()) == static_cast<long long>(h.end - h.brk) + (90ll << 20));
++}
++
++TEST_CASE("heap info: an unknown heap is -1 and a break outside it counts no untouched bytes") {
++    Estimator e;
++    CHECK(e.FreeBytes(Heap{}) == -1);
++    CHECK(e.FreeBytes(Heap{0x2000, 0x1000, 0x1800}) == -1);  // end before start
++    e.NoteWalk(5u << 20, 0);
++    CHECK(e.FreeBytes(Heap{0x1000, 0x100000, 0x900000}) == (5ll << 20));  // break past the end: nothing untouched
++    CHECK(e.FreeBytes(Heap{0x1000, 0x100000, 0x10}) == (5ll << 20));      // break before the start: the same
++    CHECK(e.FreeBytes(Heap{0x1000, 0x100000, 0x1000}) == 0xFF000 + (5ll << 20));
++}
++
++TEST_CASE("heap info: a walk is due when none was made or the last one is at least the period old") {
++    Estimator e;
++    CHECK(e.Due(0, 30000));
++    e.NoteWalk(1, 5000);
++    CHECK_FALSE(e.Due(5000, 30000));
++    CHECK_FALSE(e.Due(34999, 30000));
++    CHECK(e.Due(35000, 30000));
++    CHECK(e.Due(100000, 30000));
++}
++
++TEST_CASE("heap info: the cost line has the mode, the walks, the average and largest time and the calling threads") {
++    WalkStats s;
++    CHECK(FormatLine(Mode::Cheap, s.TakeWindow()) == "heap info: mode=cheap walks=0 avg_ms=0.000 max_ms=0.000 threads=-");
++    s.Note(thread_slots::SlotOfName("mh4n-stats"), 1500000);
++    s.Note(thread_slots::SlotOfName("mh4n-render"), 2500000);
++    s.Note(thread_slots::SlotOfName("mh4n-render"), 500000);
++    s.Note(thread_slots::SlotOfName("some other thread"), 1000000);
++    const Window w = s.TakeWindow();
++    CHECK(w.walks == 4);
++    CHECK(w.max_ns == 2500000);
++    CHECK(FormatLine(Mode::Walk, w) ==
++          "heap info: mode=walk walks=4 avg_ms=1.375 max_ms=2.500 threads=mh4n-render:2,mh4n-stats:1,other:1");
++    CHECK(s.TakeWindow().walks == 0);  // (read and reset)
++}
++
++TEST_CASE("thread slots: the known mh4n names have a slot each, any other name is `other`, and the names round-trip") {
++    using namespace thread_slots;
++    for (const char* n : {"mh4n-render", "mh4n-pica", "mh4n-record", "mh4n-present", "mh4n-main-scheduler", "mh4n-stats", "mh4n-sampler"}) {
++        INFO(n);
++        const unsigned s = SlotOfName(n);
++        CHECK(s != kOther);
++        CHECK(s < kSlots);
++        CHECK(std::string(SlotName(s)) == n);
++    }
++    CHECK(SlotOfName("mh4n-render") != SlotOfName("mh4n-pica"));
++    CHECK(SlotOfName(nullptr) == kOther);
++    CHECK(SlotOfName("nobody") == kOther);
++    CHECK(std::string(SlotName(kOther)) == "other");
++    CHECK(Current() == kOther);  // (a thread that did not name itself)
++    Note("mh4n-pica");
++    CHECK(Current() == SlotOfName("mh4n-pica"));
++    Note("mh4n-nobody");
++    CHECK(Current() == kOther);
++}

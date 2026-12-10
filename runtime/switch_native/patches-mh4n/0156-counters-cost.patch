@@ -1,0 +1,148 @@
+S7-07 / 0156 (new in this folder; applies after 0155): MH4N_GPU_COUNTERS and MH4N_CPU_BREAKDOWN cost less at the VBlanks that do not print: the line's text, the pacing marks and the counters' strings.
+What. Why the counters step cost 1.8 ms a game frame on the console in E189 (and 0.34 ms on the PC, 87 % of the vblank scope, 0146). At EVERY top-screen VBlank, on the thread that draws, with MH4N_GPU_COUNTERS=N or the breakdown on: (1) Impl::TakeFrameCounters (native_gpu.cpp) takes the composer's and the pipeline provider's counters (strings, a std::map insertion each), builds the frame's ~170 counters (PeekCounters: `add` took the name as a std::string made from the literal and copied it into the Counter, two allocations a name over 15 characters, in a vector that grew by doubling) and the ring flush stats' names (string concatenation); (2) display_mem.cpp ran MarkCounter on each counter (a chain of ~29 string comparisons a counter, to find a pacing-trace kind, for a trace that is off: Mark does nothing then), made the `vblank N:` line's text with a fmt::format and a string append for each non-zero counter and threw it away N-1 times out of N, and summed the counters (CounterSums::Add, a linear search by name for each non-zero one). What is cut, with the output byte for byte what it was: the line's text is made only at the printing VBlank (include/mh4n/counter_line.h: PrintsNow, Fields, the loop that was in display_mem.cpp, tested against a copy of it); MarkCounter runs only when the pacing trace is on; PeekCounters reserves its vector and moves the names. MH4N_COUNTER_CUTS=0 gives the old work at every VBlank (the A/B). What is NOT cut: the counters of every VBlank are still taken and summed (the `counters sum:` line is of all of them, and TakeFrameCounters also drives other probes' cadences: the CPU path probe's line, the key stats, the front's line), so the cost is not only on the printing VBlank: that cannot be done without changing those lines. Fps is to be measured with no probe at all (E189). Tests: tests/counter_line_test.cpp (2 cases, 12 assertions); red first (2 test cases, 5 assertions failed against the stub).
+PC result (heavy G2 village windows, 2x, RT on, front on, MH4N_GPU_COUNTERS=60 MH4N_CPU_BREAKDOWN=60, two runs at a time, the breakdown vblank scope, over about 230 windows each): the `counters` step 0.337 ms CPU a game frame median with MH4N_COUNTER_CUTS=0, 0.231 with the cuts (-31 %); the vblank scope 0.392 -> 0.290 ms. The renderer's news a game frame hardly change (1015 -> 993 median over the last 40 windows with every probe on): the strings of the counters remain. The rest of the step is TakeFrameCounters itself.
+How to turn off. MH4N_COUNTER_CUTS=0.
+NOT verified: the console (the step's cost there is for the next session's `breakdown vblank:` line: counters[...] with the cuts on).
+Section 7: include/mh4n/counter_line.h and the test are ours; src/gpu/native/native_gpu.cpp and src/display_mem/display_mem.cpp are 4u-native's (khorne-hub): this patch changes them (GPL-3.0-or-later with the additional terms of section 7, as the rest of those files). The tree built from this folder is a MODIFIED version of khorne-hub's material, under GPL-3.0-or-later with the additional terms of section 7 (ADDITIONAL-TERMS in this folder): it is not the official version and it is not made or endorsed by khorne-hub. Checklist: README.md.
+
+diff --git a/native/include/mh4n/counter_line.h b/native/include/mh4n/counter_line.h
+new file mode 100644
+index 0000000..f3080b1
+--- /dev/null
++++ b/native/include/mh4n/counter_line.h
+@@ -0,0 +1,31 @@
++// (MH4 Genesis S7-07, 0156) MH4N_GPU_COUNTERS=N: the `vblank N:` line prints the non-zero counters of one top-screen VBlank in N, but display_mem.cpp made its text at EVERY VBlank (a fmt::format and a string
++// append for each non-zero counter, on the thread that draws) and threw it away N-1 times out of N. The text is made only where it is printed: PrintsNow says which VBlank that is; Fields is the text, as the loop
++// it replaces made it. The counters of every VBlank are still taken and summed (the `counters sum:` line is of all of them).
++#pragma once
++
++#include <string>
++#include <vector>
++
++#include <fmt/format.h>
++
++#include "mh4n/gpu_debug.h"
++
++namespace mh4n::counter_line {
++
++// The VBlank number `vblanks` (counted from 1, already incremented) prints for MH4N_GPU_COUNTERS=`every`
++inline bool PrintsNow(unsigned long long vblanks, int every) {
++    return every > 0 && vblanks % static_cast<unsigned long long>(every) == 0;
++}
++
++// ` name=value` for each non-zero counter, in order
++inline std::string Fields(const std::vector<gpu::Counter>& counters) {
++    std::string line;
++    for (const gpu::Counter& c : counters) {
++        if (c.value != 0) {
++            line += fmt::format(" {}={}", c.name, c.value);
++        }
++    }
++    return line;
++}
++
++}  // namespace mh4n::counter_line
+diff --git a/native/src/display_mem/display_mem.cpp b/native/src/display_mem/display_mem.cpp
+index d9d81c6..fa1754f 100644
+--- a/native/src/display_mem/display_mem.cpp
++++ b/native/src/display_mem/display_mem.cpp
+@@ -8,6 +8,7 @@
+ #include "mh4n/sampler.h"
+ #include "mh4n/alloc_cuts.h"
+ #include "mh4n/alloc_probe.h"
++#include "mh4n/counter_line.h"
+ #include "mh4n/heap_info.h"
+ #include "mh4n/heap_lock_probe.h"
+ #include "mh4n/cpu_breakdown.h"
+@@ -304,20 +305,21 @@ void DisplayMemGpu::VBlank(u32 screen) {
+     static const int counters_every = [] { const char* v = std::getenv("MH4N_GPU_COUNTERS"); return v ? std::atoi(v) : 0; }();
+     if (screen == 0 && counters_every > 0) {
+         if (auto* debug = dynamic_cast<gpu::GpuDebug*>(inner_.get())) {
++            // (S7-07, 0156) the vblank line's text is made at the VBlank that prints it, and the pacing trace's marks only when it is on (MH4N_COUNTER_CUTS=0: both at every VBlank, as before)
++            static const bool cuts = [] { const char* v = std::getenv("MH4N_COUNTER_CUTS"); return v == nullptr || *v != '0'; }();
++            const bool prints = !cuts || counter_line::PrintsNow(counter_vblanks_ + 1, counters_every);
+             std::string line;
+             std::vector<gpu::Counter> taken = debug->TakeFrameCounters();
+             if (breakdown) BreakdownFeed(taken);
+-            for (const gpu::Counter& c : taken) {
+-                MarkCounter(c);
+-                if (c.value != 0) {
+-                    line += fmt::format(" {}={}", c.name, c.value);
+-                }
++            if (!cuts || pacing::Trace::Get().On()) {
++                for (const gpu::Counter& c : taken) MarkCounter(c);
+             }
++            if (prints) line = counter_line::Fields(taken);
+             // MH4N_GPU_TIME=1: the GPU's time for the frame's work (timestamps; it waits for the GPU at every VBlank)
+             static const bool gpu_time = [] { const char* v = std::getenv("MH4N_GPU_TIME"); return v != nullptr && *v == '1'; }();
+             if (gpu_time) {
+                 if (const std::optional<u64> ns = debug->TakeFrameGpuTimeNs()) {
+-                    line += fmt::format(" gpu_us={}", *ns / 1000);
++                    if (prints) line += fmt::format(" gpu_us={}", *ns / 1000);
+                     taken.push_back(gpu::Counter{"gpu_us", *ns / 1000});
+                 }
+             }
+diff --git a/native/src/gpu/native/native_gpu.cpp b/native/src/gpu/native/native_gpu.cpp
+index 1d77455..175e155 100644
+--- a/native/src/gpu/native/native_gpu.cpp
++++ b/native/src/gpu/native/native_gpu.cpp
+@@ -2168,7 +2168,8 @@ public:
+ 
+     std::vector<Counter> PeekCounters() const override {
+         std::vector<Counter> out;
+-        auto add = [&](const std::string& name, u64 value) { out.push_back(Counter{name, value}); };
++        out.reserve(256);  // (S7-07, 0156: the vector grew by doubling at each take, and `add` took the name as a std::string made from the literal and copied it into the Counter: two allocations a long name)
++        auto add = [&](std::string name, u64 value) { out.push_back(Counter{std::move(name), value}); };
+         add("native_draws", frame_.draws);
+         if (ready_keys_.checks() != 0) {  // (S7-07, 0138: MH4N_READY_KEYS_CHECK, since the start)
+             add("ready_key_checks", ready_keys_.checks());
+diff --git a/native/tests/counter_line_test.cpp b/native/tests/counter_line_test.cpp
+new file mode 100644
+index 0000000..c01942b
+--- /dev/null
++++ b/native/tests/counter_line_test.cpp
+@@ -0,0 +1,44 @@
++// (MH4 Genesis S7-07, 0156) MH4N_GPU_COUNTERS: the `vblank N:` line's fields, made only at the VBlank that prints it (mh4n/counter_line.h). The text must stay what the loop it replaces made at every VBlank.
++#include <doctest/doctest.h>
++
++#include <string>
++#include <vector>
++
++#include <fmt/format.h>
++
++#include "mh4n/counter_line.h"
++
++using namespace mh4n;
++
++namespace {
++// The loop of display_mem.cpp before 0156, as it was
++std::string Reference(const std::vector<gpu::Counter>& taken) {
++    std::string line;
++    for (const gpu::Counter& c : taken) {
++        if (c.value != 0) {
++            line += fmt::format(" {}={}", c.name, c.value);
++        }
++    }
++    return line;
++}
++}  // namespace
++
++TEST_CASE("counter line: the non-zero counters, in order, each as ` name=value`, like the loop it replaces") {
++    const std::vector<gpu::Counter> taken = {{"native_draws", 12}, {"zero", 0}, {"stubbed:fixup", 3}, {"gpu_us", 18446744073709551615ull}, {"x", 1}, {"also_zero", 0}};
++    CHECK(counter_line::Fields(taken) == " native_draws=12 stubbed:fixup=3 gpu_us=18446744073709551615 x=1");
++    CHECK(counter_line::Fields(taken) == Reference(taken));
++    CHECK(counter_line::Fields({}) == "");
++    CHECK(counter_line::Fields({{"a", 0}, {"b", 0}}) == "");
++    CHECK(counter_line::Fields({{"a", 0}, {"b", 0}}) == Reference({{"a", 0}, {"b", 0}}));
++}
++
++TEST_CASE("counter line: it is the Nth VBlank that prints, from 1, for MH4N_GPU_COUNTERS=N") {
++    // the caller's counter is already incremented when it asks (++counter_vblanks_ % every == 0)
++    CHECK(counter_line::PrintsNow(60, 60));
++    CHECK_FALSE(counter_line::PrintsNow(59, 60));
++    CHECK_FALSE(counter_line::PrintsNow(61, 60));
++    CHECK(counter_line::PrintsNow(120, 60));
++    CHECK(counter_line::PrintsNow(1, 1));
++    CHECK(counter_line::PrintsNow(7, 1));
++    CHECK_FALSE(counter_line::PrintsNow(5, 0));  // (off)
++}

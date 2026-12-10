@@ -1,0 +1,650 @@
+S7-07 / 0153 (new in this folder; applies after 0152): the sampler's base, 4-byte bins and call chains.
+What. include/mh4n/sampler.h and common/sampler.cpp (0149's, ours). (1) BASE: 0149 printed `module base=0x0` because `__start__` is an absolute symbol (nm: a) and is not relocated, so every offset was an absolute address; the orchestrator found R3's base offline as 0x4dd538c000. Now the base is the runtime address of `_start` (a T symbol at 0, reached PC-relatively), checked against svcQueryMemory on the same address (the start of the mapping), and ONE line says both: `sampler: module base=0x.. from=_start|query|none _start=0x.. query=0x.. agree=yes|no (page-aligned and not zero)`; a base that is zero or not page-aligned is refused (the other is taken, else none). Whether the two agree on the console is for session 13 to read. (2) BINS: MH4N_SAMPLER_BIN=4|16 (default 4) in place of the fixed 16, so libnx's 8-byte svc stubs are not run together (E189's table said svcWaitSynchronization held 11.4 % of the renderer's samples: a 16-byte bin that holds two stubs takes the name of the nearer symbol); the header line says `bin=`. (3) CHAINS: at registration (NoteName, on the target thread) the target's stack mapping is read with svcQueryMemory on an address of its own frame; per sample, while the target is paused, the frame records above the context's x29 are walked (MH4N_SAMPLER_DEPTH, default 4, 0 to 8: [fp] is the previous fp, [fp+8] the return address; an fp is accepted only if 16-byte aligned, with its two words inside the recorded stack and higher than the last; a zero return address ends it), with no lock, allocation or log; after the resume the chain (the pc's bin start, the lr, the return addresses) is added to a table made at the start (16384 slots a target, a load of 3/4: a chain that does not fit is counted as dropped, the others go on counting). Each window logs the 150 busiest as `sampler: chain n=<count> 0x<pc>|0x<lr>|0x<r1>|..` (offsets from the base) and the header says `bin=<B> depth=<N> chains=<distinct> chain_dropped=<n>`. The histograms are bigger (65536 pc bins, 16384 lr). The log lines of 0149 still parse. tools/s7_sampler_report.py (+ its test, 28 tests, synthetic data and a synthetic ELF): `--base auto --elf <elf>` finds the base from the ELF's code (a link register's bin follows a bl or blr: with 16-byte bins any of the four words before the bin's end, with 4-byte bins the one before it; a wrong base scores about a third of the bins, the right one 1.0; it prints both) and reads R3's log as it is: 0x4dd538c000 at 100 % (the next best base 69 %); `--base 0x..`; `--windows A-B`; the chains symbolized (`--chains N`, the pc's function, then each return address by its call site); `--callers FUNC [--ours REGEX]`: the table of the first frame above FUNC that matches the regex (default mh4n).
+FRAME RECORDS (checked on the S7-07k runner's ELF, disassembly): our code and the C library have them: DrawImpl, malloc, rmutexLock and _malloc_r begin with `stp x29, x30, [sp, #-N]!` and set x29 (`mov x29, sp`); mutexLock and the svc stubs are leaves and have none, so a chain through them is pc, lr and then their caller's caller (their x29 is the caller's). Nothing in our flags changes: no -fno-omit-frame-pointer. WHAT THE CHAINS CAN AND CANNOT SHOW: they show who called a blocking or hot leaf (the first frame of ours above mutexLock, svcWaitSynchronization, memcpy, _malloc_r), which the lr alone cannot when the lr is libc's own; they cannot show frames of code compiled without a frame record, the first frame above a leaf's own caller (as said), a thread whose stack mapping was not read (then no chain, only the bins), or inlined calls.
+Tests: tests/sampler_test.cpp (16 cases, 159 assertions: the bin and depth switches, 4-byte bins against 8-byte stubs, the base from a fake memory query, the stack bounds, the walk over a fake stack (a good chain; misaligned, out-of-bounds, non-monotonic, self-linked and zero-return fp's all stop it), the chain table (top-K, ties, overflow), the lines) and tools/test_s7_sampler_report.py; red first (10 C++ test cases with 69 assertions, and 14 python tests (4 failures, 10 errors), failed against the stubs).
+Why. E189: 11.4 % of the renderer's samples blocked in `svcWaitSynchronization` (and 3.7 % in svcArbitrateUnlock) say where it waits, not for what; the chains say who called mutexLock, and the base was printed wrong.
+How to turn off. MH4N_SAMPLER unset; MH4N_SAMPLER_DEPTH=0 (no chains); MH4N_SAMPLER_BIN=16 (0149's bins).
+NOT verified: all of it on the console (the SVCs, the stack mappings, that `_start` and the query agree, the cost of a walk in the pause); the NRO compiles with 0 warnings.
+Section 7: include/mh4n/sampler.h, common/sampler.cpp, the tests and tools/s7_sampler_report.py are ours (S7-07, 0149). The tree built from this folder is a MODIFIED version of khorne-hub's material, under GPL-3.0-or-later with the additional terms of section 7 (ADDITIONAL-TERMS in this folder): it is not the official version and it is not made or endorsed by khorne-hub. Checklist: README.md.
+
+diff --git a/native/include/mh4n/sampler.h b/native/include/mh4n/sampler.h
+index fe4bb06..3b8084b 100644
+--- a/native/include/mh4n/sampler.h
++++ b/native/include/mh4n/sampler.h
+@@ -21,6 +21,10 @@
+ // (default 1200). The lines (parsed by tools/s7_sampler_report.py):
+ //   sampler: module base=0x<address of __start__> anchor=__start__ ...             once, at the start
+ //   sampler: thread=<name> base=0x<base> samples=N paused_fail=K window=W vblanks=V hz=H pc_bins=P lr_bins=L dropped=D pause_us avg=A max=M (...)   a window, a thread
++// (0153) MH4N_SAMPLER_BIN=4|16 (bytes, default 4), MH4N_SAMPLER_DEPTH=0..8 (default 4). The base is the runtime address of `_start` checked against svcQueryMemory (not the absolute `__start__`).
++//   Each window also lists the 150 busiest chains: `sampler: chain n=<count> 0x<pc bin>|0x<lr>|0x<r1>|...` (offsets from the base): the pc's bin, the link register and the return addresses of the
++//   target's frame records (x29 -> [fp] previous fp, [fp+8] return address), read while the target is paused: an fp is taken only if 16-byte aligned, inside the stack mapping and higher than the last.
++//   A function without a frame record (a leaf: svc stubs, mutexLock) keeps its caller's x29: its chain is the pc, the lr (its caller) and then the CALLER'S caller.
+ //   sampler: pc=0x<offset> n=<count>                                                  its 300 busiest 16-byte bins of the pc, then
+ //   sampler: lr=0x<offset> n=<count>                                                  its 100 busiest of the link register (who called)
+ #pragma once
+@@ -109,12 +113,12 @@ inline u32 ParseWindow(const char* text, u32 fallback = 1200) {
+     return static_cast<u32>(v);
+ }
+ 
+-inline u64 Bin(u64 address) {
+-    return address >> 4;
++inline u64 Bin(u64 address, u32 shift = 4) {
++    return address >> shift;
+ }
+ // The bin's start as an offset from the module's base (0 for a bin below it)
+-inline u64 Offset(u64 bin, u64 base) {
+-    const u64 start = bin << 4;
++inline u64 Offset(u64 bin, u64 base, u32 shift = 4) {
++    const u64 start = bin << shift;
+     return start >= base ? start - base : 0;
+ }
+ 
+@@ -190,19 +194,209 @@ private:
+ 
+ struct WindowStats {
+     std::string thread;
++    u64 bin_bytes = 4, depth = 0, chains = 0, chain_dropped = 0;
+     u64 base = 0, samples = 0, paused_fail = 0, window = 0, vblanks = 0, hz = 0, pc_bins = 0, lr_bins = 0, dropped = 0;
+     u64 pause_ns_sum = 0, pause_ns_max = 0;  // the time of a sample's pause, read and resume, over the window
+ };
+ 
+-inline std::string FormatModule(u64 base) {
+-    return fmt::format("sampler: module base=0x{:x} anchor=__start__ (the link puts it at offset 0: a bin's offset is its address less this)", base);
++inline constexpr u32 kMaxDepth = 8;
++inline constexpr size_t kTopChains = 150;
++
++// MH4N_SAMPLER_BIN=4|16 (bytes; default 4: libnx's svc stubs are 8 bytes long and a 16-byte bin runs two of them together, which E189's profile misread)
++struct BinConfig {
++    u32 bytes = 4;
++    bool malformed = false;
++};
++inline BinConfig ParseBin(const char* text) {
++    BinConfig c;
++    if (text == nullptr || *text == '\0') return c;
++    if (std::strcmp(text, "4") == 0) return c;
++    if (std::strcmp(text, "16") == 0) {
++        c.bytes = 16;
++        return c;
++    }
++    c.malformed = true;
++    return c;
++}
++inline u32 BinShift(u32 bytes) {
++    return bytes == 16 ? 4 : 2;
++}
++
++// MH4N_SAMPLER_DEPTH: the frame records walked above the link register, 0 to 8 (4 unless said; anything else is the fallback)
++inline u32 ParseDepth(const char* text, u32 fallback = 4) {
++    u64 v = 0;
++    if (!ParseNumber(text, kMaxDepth, v)) return fallback;
++    return static_cast<u32>(v);
++}
++
++// The module's base. `from_symbol` is the runtime address of `_start` (a T symbol at offset 0 of the NRO's link: PC-relative code gets it relocated; `__start__` is an ABSOLUTE symbol (nm: a),
++// not relocated, and printed 0x0 in 0149); `query` is the start of the memory mapping svcQueryMemory reports for that same address. The symbol is chosen when it is page-aligned and not zero, else the query.
++struct BaseReport {
++    u64 chosen = 0, from_symbol = 0, from_query = 0;
++    bool query_ok = false, ok = false, agree = false;
++    bool from_symbol_used = false;
++};
++inline bool ValidBase(u64 base) {
++    return base != 0 && (base & 0xFFF) == 0;
++}
++inline BaseReport ResolveBase(u64 from_symbol, bool query_ok, u64 query_base) {
++    BaseReport r;
++    r.from_symbol = from_symbol;
++    r.query_ok = query_ok;
++    r.from_query = query_ok ? query_base : 0;
++    if (ValidBase(from_symbol)) {
++        r.chosen = from_symbol;
++        r.from_symbol_used = true;
++    } else if (query_ok && ValidBase(query_base)) {
++        r.chosen = query_base;
++    }
++    r.ok = r.chosen != 0;
++    r.agree = query_ok && ValidBase(from_symbol) && ValidBase(query_base) && from_symbol == query_base;
++    return r;
++}
++inline std::string FormatModule(const BaseReport& r) {
++    return fmt::format("sampler: module base=0x{:x} from={} _start=0x{:x} query={} agree={} (page-aligned and not zero)", r.chosen, r.ok ? (r.from_symbol_used ? "_start" : "query") : "none", r.from_symbol,
++                       r.query_ok ? fmt::format("0x{:x}", r.from_query) : std::string("n/a"), r.agree ? "yes" : "no");
++}
++
++// A thread's stack: the mapping the system reports (svcQueryMemory) for an address on it
++struct StackBounds {
++    u64 low = 0, high = 0;
++    bool Valid() const { return high > low; }
++};
++inline StackBounds BoundsFromQuery(u64 address, u64 size) {
++    return StackBounds{address, address + size};
+ }
+ 
++// The frame records above a paused thread's x29: [fp] is the previous fp, [fp+8] the return address. An fp is taken only if it is 16-byte aligned, has its two words inside the stack and is higher than
++// the last one; a zero return address is no frame. `read(address, value&)` reads a word (false: not readable). Writes the return addresses to `returns` (at most `depth`, never past kMaxDepth), gives
++// how many. Allocates nothing, locks nothing.
++template <class Read>
++inline u32 WalkFrames(u64 fp, const StackBounds& bounds, u32 depth, Read read, u64* returns) {
++    if (depth > kMaxDepth) depth = kMaxDepth;
++    u32 n = 0;
++    u64 previous = 0;
++    while (n < depth) {
++        if ((fp & 15) != 0 || fp < bounds.low || fp + 16 > bounds.high || (previous != 0 && fp <= previous)) break;
++        u64 next = 0, ret = 0;
++        if (!read(fp, next) || !read(fp + 8, ret) || ret == 0) break;
++        returns[n++] = ret;
++        previous = fp;
++        fp = next;
++    }
++    return n;
++}
++
++struct ChainItem {
++    u64 words[2 + kMaxDepth] = {};  // the pc's bin start, the lr, the returns (addresses)
++    u32 len = 0;
++    u64 count = 0;
++};
++
++// The chains of a window: open addressing over a table made once (a load of 3/4 at most: a chain that would pass it is dropped and counted). Add is for ONE thread (the sampler's) and allocates nothing.
++class ChainTable {
++public:
++    explicit ChainTable(size_t capacity) {
++        size_t n = 8;
++        while (n < capacity) n <<= 1;
++        slots_.assign(n, Slot{});
++        limit_ = n / 4 * 3;
++    }
++    void Add(const u64* words, u32 len) {
++        if (len > 2 + kMaxDepth) len = 2 + kMaxDepth;
++        const size_t mask = slots_.size() - 1;
++        size_t at = Hash(words, len) & mask;
++        for (;;) {
++            Slot& s = slots_[at];
++            if (s.len == 0) break;
++            if (s.len == len && std::memcmp(s.words, words, len * sizeof(u64)) == 0) {
++                ++s.count;
++                ++total_;
++                return;
++            }
++            at = (at + 1) & mask;
++        }
++        if (distinct_ >= limit_) {
++            ++dropped_;
++            return;
++        }
++        Slot& s = slots_[at];
++        s.len = len;
++        std::memcpy(s.words, words, len * sizeof(u64));
++        s.count = 1;
++        ++distinct_;
++        ++total_;
++    }
++    void Clear() {
++        std::fill(slots_.begin(), slots_.end(), Slot{});
++        distinct_ = 0;
++        total_ = 0;
++        dropped_ = 0;
++    }
++    size_t Distinct() const { return distinct_; }
++    u64 Total() const { return total_; }
++    u64 Dropped() const { return dropped_; }
++    // The `k` chains with the most samples, the largest first, ties by the smaller words (the sampler's thread: it allocates, between two samples)
++    std::vector<ChainItem> Top(size_t k) const {
++        std::vector<ChainItem> all;
++        all.reserve(distinct_);
++        for (const Slot& s : slots_) {
++            if (s.len == 0) continue;
++            ChainItem item;
++            item.len = s.len;
++            item.count = s.count;
++            std::memcpy(item.words, s.words, sizeof item.words);
++            all.push_back(item);
++        }
++        const auto before = [](const ChainItem& a, const ChainItem& b) {
++            if (a.count != b.count) return a.count > b.count;
++            return std::lexicographical_compare(a.words, a.words + a.len, b.words, b.words + b.len);
++        };
++        if (k < all.size()) {
++            std::partial_sort(all.begin(), all.begin() + static_cast<std::ptrdiff_t>(k), all.end(), before);
++            all.resize(k);
++        } else {
++            std::sort(all.begin(), all.end(), before);
++        }
++        return all;
++    }
++
++private:
++    struct Slot {
++        u64 words[2 + kMaxDepth] = {};
++        u32 len = 0;  // (0: empty)
++        u64 count = 0;
++    };
++    static size_t Hash(const u64* words, u32 len) {
++        u64 h = 0xCBF29CE484222325ull ^ len;
++        for (u32 i = 0; i < len; ++i) h = (h ^ words[i]) * 0x100000001B3ull, h ^= h >> 29;
++        return static_cast<size_t>(h);
++    }
++    std::vector<Slot> slots_;
++    size_t distinct_ = 0, limit_ = 0;
++    u64 total_ = 0, dropped_ = 0;
++};
++
++// An address as an offset from the base (0 for one below it)
++inline u64 OffsetOf(u64 address, u64 base) {
++    return address >= base ? address - base : 0;
++}
++
++// `sampler: chain n=<count> 0x<pc>|0x<lr>|0x<r1>|...`: the pc's bin start and the others as offsets from the base
++inline std::string FormatChain(const ChainItem& item, u64 base, u32 shift) {
++    (void)shift;
++    std::string text = fmt::format("sampler: chain n={} ", item.count);
++    for (u32 i = 0; i < item.len; ++i) text += fmt::format("{}0x{:x}", i == 0 ? "" : "|", OffsetOf(item.words[i], base));
++    return text;
++}
++
++
+ inline std::string FormatHeader(const WindowStats& w) {
+     const double avg = w.samples != 0 ? static_cast<double>(w.pause_ns_sum) / 1e3 / static_cast<double>(w.samples) : 0.0;
+-    return fmt::format("sampler: thread={} base=0x{:x} samples={} paused_fail={} window={} vblanks={} hz={} pc_bins={} lr_bins={} dropped={} pause_us avg={:.1f} max={:.1f} "
+-                       "(a sample: the pause, the context read and the resume of the thread)",
+-                       w.thread, w.base, w.samples, w.paused_fail, w.window, w.vblanks, w.hz, w.pc_bins, w.lr_bins, w.dropped, avg, static_cast<double>(w.pause_ns_max) / 1e3);
++    return fmt::format("sampler: thread={} base=0x{:x} samples={} paused_fail={} window={} vblanks={} hz={} pc_bins={} lr_bins={} dropped={} bin={} depth={} chains={} chain_dropped={} "
++                       "pause_us avg={:.1f} max={:.1f} (a sample: the pause, the context read and the resume of the thread)",
++                       w.thread, w.base, w.samples, w.paused_fail, w.window, w.vblanks, w.hz, w.pc_bins, w.lr_bins, w.dropped, w.bin_bytes, w.depth, w.chains, w.chain_dropped, avg,
++                       static_cast<double>(w.pause_ns_max) / 1e3);
+ }
+ 
+ inline std::string FormatBin(const char* kind, u64 offset, u64 count) {
+diff --git a/native/src/common/sampler.cpp b/native/src/common/sampler.cpp
+index 89d0657..241fdc6 100755
+--- a/native/src/common/sampler.cpp
++++ b/native/src/common/sampler.cpp
+@@ -18,7 +18,9 @@
+ #include "mh4n/thread_shutdown.h"
+ 
+ #if defined(__SWITCH__)
+-extern "C" char __start__;  // (the NRO's link script: PROVIDE_HIDDEN(__start__ = 0x0): at run time, the module's base)
++// (S7-07, 0153) The base: `__start__` is an ABSOLUTE symbol (nm: a) and is not relocated (0149 printed 0x0). `_start` is a T symbol at offset 0 of the link: its runtime address is the base,
++// checked against the mapping svcQueryMemory reports for it.
++extern "C" void _start();
+ #endif
+ 
+ namespace mh4n::sampler {
+@@ -29,16 +31,19 @@ constexpr const char* kLog = "Sampler";
+ 
+ #if defined(__SWITCH__)
+ 
+-constexpr u32 kPcBins = 16384, kLrBins = 4096;
++constexpr u32 kPcBins = 65536, kLrBins = 16384, kChainSlots = 16384;
+ 
+ struct Target {
+     std::atomic<u32> handle{0};
++    std::atomic<u64> stack_low{0}, stack_high{0};  // (the target's stack mapping, read on the target at registration)
+     std::unique_ptr<Histogram> pc, lr;
++    std::unique_ptr<ChainTable> chains;
+     u64 samples = 0, paused_fail = 0, pause_ns_sum = 0, pause_ns_max = 0;  // the sampling thread's
+ };
+ 
+ struct State {
+     u32 hz = 0, window_vblanks = 1200;
++    u32 bin_bytes = 4, bin_shift = 2, depth = 4;
+     u32 mask = 0;
+     Target targets[kTargets];
+     std::atomic<bool> stop{false};
+@@ -59,6 +64,13 @@ void NoteName(const char* name) {
+     if (s == nullptr || name == nullptr) return;
+     for (u32 i = 0; i < kTargets; ++i) {
+         if ((s->mask & (1u << i)) != 0 && std::strcmp(name, ThreadName(i)) == 0) {
++            MemoryInfo info{};
++            u32 page = 0;
++            if (R_SUCCEEDED(svcQueryMemory(&info, &page, static_cast<u64>(reinterpret_cast<uintptr_t>(__builtin_frame_address(0)))))) {  // (the stack's mapping, from an address on it)
++                const StackBounds b = BoundsFromQuery(info.addr, info.size);
++                s->targets[i].stack_low.store(b.low, std::memory_order_relaxed);
++                s->targets[i].stack_high.store(b.high, std::memory_order_relaxed);
++            }
+             s->targets[i].handle.store(threadGetCurHandle(), std::memory_order_release);
+         }
+     }
+@@ -73,10 +85,23 @@ void SampleOne(State& s, u32 index) {
+         return;
+     }
+     ThreadContext ctx;
++    u64 returns[kMaxDepth];
++    u32 frames = 0;
+     const u64 begin = armGetSystemTick();
+     bool ok = false;
+     if (R_SUCCEEDED(svcSetThreadActivity(handle, ThreadActivity_Paused))) {
+         ok = R_SUCCEEDED(svcGetThreadContext3(&ctx, handle));
++        if (ok && s.depth > 0) {  // (S7-07, 0153: the target's frame records, read while it is paused: its stack cannot change; no lock, no allocation, no log)
++            const StackBounds bounds{t.stack_low.load(std::memory_order_relaxed), t.stack_high.load(std::memory_order_relaxed)};
++            if (bounds.Valid()) {
++                frames = WalkFrames(
++                    ctx.fp, bounds, s.depth, [](u64 address, u64& value) {
++                        value = *reinterpret_cast<const volatile u64*>(address);
++                        return true;
++                    },
++                    returns);
++            }
++        }
+         for (int attempt = 0; attempt < 3; ++attempt) {  // (a thread left paused would stop the game: the resume is tried again)
+             if (R_SUCCEEDED(svcSetThreadActivity(handle, ThreadActivity_Runnable))) break;
+         }
+@@ -86,8 +111,15 @@ void SampleOne(State& s, u32 index) {
+         ++t.paused_fail;
+         return;
+     }
+-    t.pc->Add(Bin(ctx.pc.x));
+-    t.lr->Add(Bin(ctx.lr));
++    t.pc->Add(Bin(ctx.pc.x, s.bin_shift));
++    t.lr->Add(Bin(ctx.lr, s.bin_shift));
++    if (s.depth > 0) {  // (the chain: the pc's bin start, the lr, the return addresses of the frame records)
++        u64 words[2 + kMaxDepth];
++        words[0] = (ctx.pc.x >> s.bin_shift) << s.bin_shift;
++        words[1] = ctx.lr;
++        for (u32 f = 0; f < frames; ++f) words[2 + f] = returns[f];
++        t.chains->Add(words, 2 + frames);
++    }
+     ++t.samples;
+     t.pause_ns_sum += cost;
+     if (cost > t.pause_ns_max) t.pause_ns_max = cost;
+@@ -110,11 +142,19 @@ void FlushWindow(State& s) {
+         w.pc_bins = t.pc->Distinct();
+         w.lr_bins = t.lr->Distinct();
+         w.dropped = t.pc->Dropped() + t.lr->Dropped();
++        w.bin_bytes = s.bin_bytes;
++        w.depth = s.depth;
++        w.chains = s.depth > 0 ? t.chains->Distinct() : 0;
++        w.chain_dropped = s.depth > 0 ? t.chains->Dropped() : 0;
+         w.pause_ns_sum = t.pause_ns_sum;
+         w.pause_ns_max = t.pause_ns_max;
+         MH4N_LOG(Info, kLog, "{} (game frame {})", FormatHeader(w), frame);
+-        for (const Entry& e : t.pc->Top(kTopPc)) MH4N_LOG(Info, kLog, "{}", FormatBin("pc", Offset(e.key, s.base), e.count));
+-        for (const Entry& e : t.lr->Top(kTopLr)) MH4N_LOG(Info, kLog, "{}", FormatBin("lr", Offset(e.key, s.base), e.count));
++        for (const Entry& e : t.pc->Top(kTopPc)) MH4N_LOG(Info, kLog, "{}", FormatBin("pc", Offset(e.key, s.base, s.bin_shift), e.count));
++        for (const Entry& e : t.lr->Top(kTopLr)) MH4N_LOG(Info, kLog, "{}", FormatBin("lr", Offset(e.key, s.base, s.bin_shift), e.count));
++        if (s.depth > 0) {
++            for (const ChainItem& c : t.chains->Top(kTopChains)) MH4N_LOG(Info, kLog, "{}", FormatChain(c, s.base, s.bin_shift));
++            t.chains->Clear();
++        }
+         t.pc->Clear();
+         t.lr->Clear();
+         t.samples = t.paused_fail = t.pause_ns_sum = t.pause_ns_max = 0;
+@@ -172,23 +212,37 @@ void Install(const char* calling_thread_name) {
+     s->hz = hz;
+     s->window_vblanks = ParseWindow(std::getenv("MH4N_SAMPLER_WINDOW"));
+     s->mask = targets.mask;
+-    s->base = static_cast<u64>(reinterpret_cast<uintptr_t>(&__start__));
++    const BinConfig bin = ParseBin(std::getenv("MH4N_SAMPLER_BIN"));
++    if (bin.malformed) MH4N_LOG(Warning, kLog, "sampler: MH4N_SAMPLER_BIN={} is neither 4 nor 16: 4", std::getenv("MH4N_SAMPLER_BIN"));
++    s->bin_bytes = bin.bytes;
++    s->bin_shift = BinShift(bin.bytes);
++    s->depth = ParseDepth(std::getenv("MH4N_SAMPLER_DEPTH"));
++    if (const char* d = std::getenv("MH4N_SAMPLER_DEPTH"); d != nullptr && *d != '\0' && s->depth == 4 && std::strcmp(d, "4") != 0) {
++        MH4N_LOG(Warning, kLog, "sampler: MH4N_SAMPLER_DEPTH={} is not a number from 0 to {}: 4", d, kMaxDepth);
++    }
++    const u64 symbol = static_cast<u64>(reinterpret_cast<uintptr_t>(&_start));
++    MemoryInfo mapping{};
++    u32 mapping_page = 0;
++    const bool queried = R_SUCCEEDED(svcQueryMemory(&mapping, &mapping_page, symbol));
++    const BaseReport base_report = ResolveBase(symbol, queried, queried ? static_cast<u64>(mapping.addr) : 0);
++    s->base = base_report.chosen;
+     for (u32 i = 0; i < kTargets; ++i) {
+         if ((s->mask & (1u << i)) != 0) {
+             s->targets[i].pc = std::make_unique<Histogram>(kPcBins);
+             s->targets[i].lr = std::make_unique<Histogram>(kLrBins);
++            s->targets[i].chains = std::make_unique<ChainTable>(kChainSlots);
+         }
+     }
+     g_state = s;
+     g_thread_sampler_observer = &NoteName;
+     NoteName(calling_thread_name != nullptr ? calling_thread_name : "mh4n-main-scheduler");  // (the calling thread is the scheduler's)
+-    MH4N_LOG(Info, kLog, "{}", FormatModule(s->base));
++    MH4N_LOG(Info, kLog, "{}", FormatModule(base_report));
+     std::string names;
+     for (u32 i = 0; i < kTargets; ++i) {
+         if ((s->mask & (1u << i)) != 0) names += std::string(names.empty() ? "" : ",") + ThreadName(i);
+     }
+-    MH4N_LOG(Info, kLog, "sampler: on at {} Hz, threads {}, a window every {} top-screen VBlanks; a sample pauses the thread, reads its context and resumes it (Atmosphere's SetThreadActivity, GetThreadContext3)",
+-             hz, names, s->window_vblanks);
++    MH4N_LOG(Info, kLog, "sampler: on at {} Hz, threads {}, a window every {} top-screen VBlanks, bins of {} bytes, chains of {} frames above the link register; a sample pauses the thread, reads its context and resumes it (Atmosphere's SetThreadActivity, GetThreadContext3)",
++             hz, names, s->window_vblanks, s->bin_bytes, s->depth);
+     g_active.store(true);
+     s->thread = std::thread(Run, s);
+     thread_shutdown::Add(&Stop);
+diff --git a/native/tests/sampler_test.cpp b/native/tests/sampler_test.cpp
+index 9309b0c..068e7f4 100644
+--- a/native/tests/sampler_test.cpp
++++ b/native/tests/sampler_test.cpp
+@@ -106,7 +106,6 @@ TEST_CASE("sampler: a histogram that is full drops new keys, counts them, and ke
+ }
+ 
+ TEST_CASE("sampler: the lines: the module's base, a window's header and a bin") {
+-    CHECK(FormatModule(0x7100000000) == "sampler: module base=0x7100000000 anchor=__start__ (the link puts it at offset 0: a bin's offset is its address less this)");
+     WindowStats w;
+     w.thread = "mh4n-render";
+     w.base = 0x7100000000;
+@@ -120,12 +119,223 @@ TEST_CASE("sampler: the lines: the module's base, a window's header and a bin")
+     w.dropped = 0;
+     w.pause_ns_sum = 19800ull * 40'000;
+     w.pause_ns_max = 310'000;
++    w.bin_bytes = 4;
++    w.depth = 4;
++    w.chains = 1500;
++    w.chain_dropped = 2;
+     CHECK(FormatHeader(w) ==
+-          "sampler: thread=mh4n-render base=0x7100000000 samples=19800 paused_fail=3 window=2 vblanks=1200 hz=1000 pc_bins=4210 lr_bins=900 dropped=0 pause_us avg=40.0 max=310.0 "
+-          "(a sample: the pause, the context read and the resume of the thread)");
++          "sampler: thread=mh4n-render base=0x7100000000 samples=19800 paused_fail=3 window=2 vblanks=1200 hz=1000 pc_bins=4210 lr_bins=900 dropped=0 bin=4 depth=4 chains=1500 chain_dropped=2 "
++          "pause_us avg=40.0 max=310.0 (a sample: the pause, the context read and the resume of the thread)");
+     w.samples = 0;
+     w.pause_ns_sum = 0;
+     CHECK(FormatHeader(w).find("pause_us avg=0.0") != std::string::npos);
+     CHECK(FormatBin("pc", 0x1230, 55) == "sampler: pc=0x1230 n=55");
+     CHECK(FormatBin("lr", 0x40, 3) == "sampler: lr=0x40 n=3");
+ }
++
++// ---- (S7-07, 0153) the base from a relocated address, the bin size, the frame-record chains ----------------------------------------------------------------
++
++TEST_CASE("sampler: MH4N_SAMPLER_BIN is 4 or 16 bytes, 4 unless said, and anything else is 4 and malformed") {
++    CHECK(ParseBin(nullptr).bytes == 4);
++    CHECK(ParseBin("").bytes == 4);
++    CHECK(ParseBin("4").bytes == 4);
++    CHECK(ParseBin("16").bytes == 16);
++    CHECK_FALSE(ParseBin("16").malformed);
++    for (const char* bad : {"8", "0", "32", "x", "-4", "16 ", " 4"}) {
++        INFO(bad);
++        CHECK(ParseBin(bad).bytes == 4);
++        CHECK(ParseBin(bad).malformed);
++    }
++    CHECK(BinShift(4) == 2);
++    CHECK(BinShift(16) == 4);
++}
++
++TEST_CASE("sampler: a bin of 4 bytes tells apart the 8-byte stubs a bin of 16 runs together") {
++    const u64 base = 0x7100000000;
++    const u64 stub_a = base + 0x1000, stub_b = base + 0x1008;  // (two 8-byte svc stubs)
++    CHECK(Bin(stub_a, BinShift(16)) == Bin(stub_b, BinShift(16)));
++    CHECK(Bin(stub_a, BinShift(4)) != Bin(stub_b, BinShift(4)));
++    CHECK(Offset(Bin(stub_b + 3, BinShift(4)), base, BinShift(4)) == 0x1008);
++    CHECK(Offset(Bin(stub_b + 3, BinShift(16)), base, BinShift(16)) == 0x1000);
++}
++
++TEST_CASE("sampler: MH4N_SAMPLER_DEPTH is 0 to 8 frames, 4 unless said, anything else is 4") {
++    CHECK(ParseDepth(nullptr) == 4);
++    CHECK(ParseDepth("") == 4);
++    CHECK(ParseDepth("0") == 0);
++    CHECK(ParseDepth("1") == 1);
++    CHECK(ParseDepth("8") == 8);
++    CHECK(ParseDepth("9") == 4);
++    CHECK(ParseDepth("-1") == 4);
++    CHECK(ParseDepth("x") == 4);
++    CHECK(ParseDepth("3x") == 4);
++}
++
++TEST_CASE("sampler: the base is the runtime address of _start, checked against the mapping the system reports, and it is page-aligned and not zero") {
++    const BaseReport agree = ResolveBase(0x4dd538c000, true, 0x4dd538c000);
++    CHECK(agree.ok);
++    CHECK(agree.chosen == 0x4dd538c000);
++    CHECK(agree.agree);
++    const BaseReport differ = ResolveBase(0x4dd538c000, true, 0x4dd5380000);
++    CHECK(differ.ok);
++    CHECK(differ.chosen == 0x4dd538c000);
++    CHECK_FALSE(differ.agree);
++    const BaseReport zero = ResolveBase(0, true, 0x4dd538c000);  // (an absolute symbol: __start__ gave 0)
++    CHECK(zero.ok);
++    CHECK(zero.chosen == 0x4dd538c000);
++    CHECK_FALSE(zero.agree);
++    const BaseReport unaligned = ResolveBase(0x4dd538c010, true, 0x4dd538c000);
++    CHECK(unaligned.chosen == 0x4dd538c000);
++    const BaseReport nothing = ResolveBase(0, false, 0);
++    CHECK_FALSE(nothing.ok);
++    CHECK(nothing.chosen == 0);
++    CHECK_FALSE(ResolveBase(0x123, false, 0).ok);  // (unaligned symbol, no query)
++    CHECK(FormatModule(agree) == "sampler: module base=0x4dd538c000 from=_start _start=0x4dd538c000 query=0x4dd538c000 agree=yes (page-aligned and not zero)");
++    CHECK(FormatModule(differ) == "sampler: module base=0x4dd538c000 from=_start _start=0x4dd538c000 query=0x4dd5380000 agree=no (page-aligned and not zero)");
++    CHECK(FormatModule(zero) == "sampler: module base=0x4dd538c000 from=query _start=0x0 query=0x4dd538c000 agree=no (page-aligned and not zero)");
++    CHECK(FormatModule(nothing) == "sampler: module base=0x0 from=none _start=0x0 query=n/a agree=no (page-aligned and not zero)");
++}
++
++TEST_CASE("sampler: a thread's stack bounds come from the mapping the system reports for an address on it") {
++    const StackBounds b = BoundsFromQuery(0x1000, 0x2000);
++    CHECK(b.low == 0x1000);
++    CHECK(b.high == 0x3000);
++    CHECK(b.Valid());
++    CHECK_FALSE(BoundsFromQuery(0x1000, 0).Valid());
++    CHECK_FALSE(StackBounds{}.Valid());
++}
++
++namespace {
++// A fake stack: bytes at addresses [kLow, kLow + kSize), little words
++struct FakeStack {
++    static constexpr u64 kLow = 0x10000, kSize = 0x400;
++    std::vector<u64> words = std::vector<u64>(kSize / 8, 0);
++    void Put(u64 address, u64 value) { words[(address - kLow) / 8] = value; }
++    bool Read(u64 address, u64& out) const {
++        if (address < kLow || address + 8 > kLow + kSize || (address & 7) != 0) return false;
++        out = words[(address - kLow) / 8];
++        return true;
++    }
++    StackBounds Bounds() const { return StackBounds{kLow, kLow + kSize}; }
++};
++}  // namespace
++
++TEST_CASE("sampler: the frame records are walked up to the depth, collecting the return addresses") {
++    FakeStack s;
++    s.Put(0x10100, 0x10140);  // [fp]    previous fp
++    s.Put(0x10108, 0xA001);   // [fp+8]  return address
++    s.Put(0x10140, 0x10200);
++    s.Put(0x10148, 0xA002);
++    s.Put(0x10200, 0x10300);
++    s.Put(0x10208, 0xA003);
++    s.Put(0x10300, 0);  // (the end of the chain)
++    s.Put(0x10308, 0xA004);
++    u64 out[kMaxDepth] = {};
++    const auto read = [&](u64 a, u64& v) { return s.Read(a, v); };
++    CHECK(WalkFrames(0x10100, s.Bounds(), 8, read, out) == 4);  // (the last record's previous fp is 0: out of bounds: that ends it after its own return address)
++    CHECK(out[0] == 0xA001);
++    CHECK(out[1] == 0xA002);
++    CHECK(out[2] == 0xA003);
++    CHECK(out[3] == 0xA004);
++    CHECK(WalkFrames(0x10100, s.Bounds(), 2, read, out) == 2);
++    CHECK(WalkFrames(0x10100, s.Bounds(), 0, read, out) == 0);
++}
++
++TEST_CASE("sampler: a frame pointer that is misaligned, out of the stack or not higher than the last one ends the walk") {
++    const auto walk = [](FakeStack& s, u64 fp, u32 depth = 8) {
++        u64 out[kMaxDepth] = {};
++        return WalkFrames(fp, s.Bounds(), depth, [&](u64 a, u64& v) { return s.Read(a, v); }, out);
++    };
++    {
++        FakeStack s;  // misaligned start
++        s.Put(0x10100, 0x10140);
++        s.Put(0x10108, 0xA001);
++        CHECK(walk(s, 0x10108) == 0);  // 8-aligned but not 16
++        CHECK(walk(s, 0x10104) == 0);
++    }
++    {
++        FakeStack s;  // the second fp is misaligned: one frame
++        s.Put(0x10100, 0x10148);
++        s.Put(0x10108, 0xA001);
++        s.Put(0x10148, 0x10200);
++        s.Put(0x10150, 0xA002);
++        CHECK(walk(s, 0x10100) == 1);
++    }
++    {
++        FakeStack s;  // out of the stack: below, above, and at its very end (no room for the two words)
++        s.Put(0x10100, 0x20000);
++        s.Put(0x10108, 0xA001);
++        CHECK(walk(s, 0x10100) == 1);
++        CHECK(walk(s, 0x0F000) == 0);
++        CHECK(walk(s, 0x10400) == 0);
++        s.Put(0x103F8, 0xA009);
++        CHECK(walk(s, 0x103F0) == 1);  // (the last 16 bytes are a record: [fp] is 0, so the next stops it)
++    }
++    {
++        FakeStack s;  // not higher: a link to a lower fp, and to itself
++        s.Put(0x10200, 0x10100);
++        s.Put(0x10208, 0xB001);
++        s.Put(0x10100, 0x10200);
++        s.Put(0x10108, 0xB002);
++        CHECK(walk(s, 0x10200) == 1);
++        FakeStack t;
++        t.Put(0x10200, 0x10200);
++        t.Put(0x10208, 0xC001);
++        CHECK(walk(t, 0x10200) == 1);
++    }
++    {
++        FakeStack s;  // a zero return address is no frame
++        s.Put(0x10100, 0x10140);
++        s.Put(0x10108, 0);
++        CHECK(walk(s, 0x10100) == 0);
++    }
++}
++
++TEST_CASE("sampler: the chain table counts chains by pc bin, lr and returns, gives the top K, and counts what does not fit as dropped") {
++    ChainTable t(64);
++    const u64 a[4] = {0x1000, 0x2000, 0x3000, 0x4000}, b[3] = {0x1000, 0x2000, 0x3000}, c[4] = {0x1004, 0x2000, 0x3000, 0x4000};
++    for (int i = 0; i < 5; ++i) t.Add(a, 4);
++    for (int i = 0; i < 9; ++i) t.Add(b, 3);  // (a shorter chain is another chain)
++    for (int i = 0; i < 5; ++i) t.Add(c, 4);
++    CHECK(t.Total() == 19);
++    CHECK(t.Distinct() == 3);
++    CHECK(t.Dropped() == 0);
++    const std::vector<ChainItem> top = t.Top(2);
++    REQUIRE(top.size() == 2);
++    CHECK(top[0].count == 9);
++    CHECK(top[0].len == 3);
++    CHECK(top[0].words[2] == 0x3000);
++    CHECK(top[1].count == 5);
++    CHECK(top[1].words[0] == 0x1000);  // (a tie: the smaller words first)
++    CHECK(t.Top(100).size() == 3);
++    CHECK(t.Top(0).empty());
++    t.Clear();
++    CHECK(t.Total() == 0);
++    CHECK(t.Distinct() == 0);
++    ChainTable small(8);  // (a load of 3/4 at most: 6 chains)
++    for (u64 k = 1; k <= 20; ++k) {
++        const u64 w[2] = {k * 16, k * 32};
++        small.Add(w, 2);
++    }
++    CHECK(small.Distinct() == 6);
++    CHECK(small.Dropped() == 14);
++    const u64 again[2] = {16, 32};
++    small.Add(again, 2);
++    CHECK(small.Total() == 7);
++    CHECK(small.Top(1)[0].count == 2);
++}
++
++TEST_CASE("sampler: a chain's line: its count and the pc bin, the lr and the returns as offsets from the base") {
++    ChainItem item;
++    item.count = 412;
++    item.len = 4;
++    item.words[0] = 0x7100001230;
++    item.words[1] = 0x7100000044;
++    item.words[2] = 0x7100777770;
++    item.words[3] = 0x7100000010;
++    CHECK(FormatChain(item, 0x7100000000, 2) == "sampler: chain n=412 0x1230|0x44|0x777770|0x10");
++    item.len = 2;
++    CHECK(FormatChain(item, 0x7100000000, 2) == "sampler: chain n=412 0x1230|0x44");
++    item.words[1] = 0x1000;  // (below the base: no offset, 0)
++    CHECK(FormatChain(item, 0x7100000000, 2) == "sampler: chain n=412 0x1230|0x0");
++}

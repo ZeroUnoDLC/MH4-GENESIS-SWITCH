@@ -1,0 +1,398 @@
+S7-07 / 0155 (new in this folder; applies after 0154): MH4N_ALLOC_CUTS=1|0|alt:<game frames>, the allocations the renderer's hot path no longer makes: the ping-pong draw's buffers kept from draw to draw, and the front's draw callable made small enough for libstdc++'s std::function (on by default).
+What. include/mh4n/alloc_cuts.h (the parse, the alternation, the line) and common/alloc_cuts.cpp (alloc_cuts::On(): one relaxed atomic read; display_mem.cpp's top VBlank runs the alternation and logs `alloc cuts: on|off at game frame G` at each change); unset or 1 is on, 0 is the old code, `alt:<frames>` is the old code for the first <frames> game frames and then flips; a malformed value is on and a warning. native_gpu.cpp (4u-native's): (1) ResetPingPong: each draw made its PingPong anew (`pingpong_ = PingPong{}`, three places) and its vector of lazy rows with it, so the vector was allocated again at each ping-pong draw that joined a row to it (JoinRows); with the cuts the fields are set and the vector cleared, which keeps its storage. (2) PreparePingPong's five working vectors (the copy regions, the rows copy, the covering and merged tile ranges, the spans) are members (pp_regions_, pp_rows_, pp_covering_, pp_merged_, pp_spans_) assigned and cleared at each call instead of locals. (3) ReplayAhead's draw callback captured `this`, `timing` and `&in_draws`: 24 bytes, which libstdc++'s std::function (the console's; 16 bytes in place) allocates for at each chunk and libc++'s (the PC's; 24) does not; with the cuts it captures `this` and a pointer to a struct holding the two (16 bytes) and runs the same body (ReplayDrawOne). The state and the draws are the same either way. Tests: tests/alloc_cuts_test.cpp (3 cases, 75 assertions); red first (3 test cases, 45 assertions failed against the stub).
+PC result (heavy G2 village run, 2x, RT on, front on, MH4N_ALLOC_PROBE=1 MH4N_ALLOC_WINDOW=60, MH4N_ALLOC_CUTS=alt:300; the renderer's news a game frame by window, the first window after a change left out): in the first scene 102-108 with the cuts off and 95-98 on (about -9 %, matched windows 107.9 -> 98.2 in the median); in the heavy scene from frame 1500, about 800 a frame, 811 off and 790 on (-2.5 %), because the busiest sites there are not these. The renderer's CPU a game frame (the `view:` line's render_cpu) in the heavy scene: 3.80 ms on, 3.84 off (the PC runs it at 6 fps: lavapipe's cost, not this one's). The heavy scene's busiest sites by function (from MH4N_ALLOC_TRACE with the cuts off, the first frame above operator new; the runner has no line table and libc++ is nodebug, so a function is as far as it goes): ApplyDynamicNow (a third of the sampled sites), DrawImpl's lambdas, BindTextures, FixupProbe, Execute; left for a session with a runner built with -g.
+Front checker over G2 (MH4N_PIPELINE_WAIT=1, MH4N_PICA_FRONT_CHECK, the front synchronous with chunks of 32): cuts on against cuts off: 465,201 draws, 0 state differences, 330 CPU-triangle differences, against 521 between two runs of the same configuration (the control): no more than a control.
+Why. 140-300 news a game frame on the renderer in the lighter scenes and about 800 in the heavy one (0154) against ~20 as the line below which nothing is cut: the heap's one lock (0151, 0152) is asked for at each. No change without a measured reason: these are the ones the sites showed and the code allowed; the others wait for the line table.
+How to turn off. MH4N_ALLOC_CUTS=0.
+NOT verified: the console (the number of allocations the cuts remove there is for MH4N_ALLOC_PROBE=1 and MH4N_ALLOC_CUTS=alt to say).
+Section 7: include/mh4n/alloc_cuts.h, common/alloc_cuts.cpp and the test are ours; src/gpu/native/native_gpu.cpp and src/display_mem/display_mem.cpp are 4u-native's (khorne-hub): this patch changes them (GPL-3.0-or-later with the additional terms of section 7, as the rest of those files). The tree built from this folder is a MODIFIED version of khorne-hub's material, under GPL-3.0-or-later with the additional terms of section 7 (ADDITIONAL-TERMS in this folder): it is not the official version and it is not made or endorsed by khorne-hub. Checklist: README.md.
+
+diff --git a/native/include/mh4n/alloc_cuts.h b/native/include/mh4n/alloc_cuts.h
+new file mode 100644
+index 0000000..c6c4618
+--- /dev/null
++++ b/native/include/mh4n/alloc_cuts.h
+@@ -0,0 +1,82 @@
++// (MH4 Genesis S7-07, 0155) MH4N_ALLOC_CUTS=1|0|alt:<game frames>: the allocations the renderer's and the front's hot paths no longer make (buffers kept from draw to draw, a callable that fits the
++// std::function's own storage): on unless 0. `alt:<frames>` alternates, with the old code first, every <frames> game frames, so one run holds both for the same scene (the alloc probe's news/f of
++// 0154 and the renderer's CPU, by window). The pure parts (the parse, the alternation, the line); tests/alloc_cuts_test.cpp. The runtime (common/alloc_cuts.cpp) holds the state:
++// alloc_cuts::On() is one relaxed atomic read, what the hot paths ask. A switch between two draws is harmless: both ways make the same state and the same draws.
++#pragma once
++
++#include <string>
++
++#include <fmt/format.h>
++
++#include "mh4n/types.h"
++
++namespace mh4n::alloc_cuts {
++
++struct Config {
++    bool on = true;
++    bool alternating = false;
++    u64 period = 0;
++    bool malformed = false;
++};
++
++inline Config Parse(const char* text) {
++    Config c;
++    if (text == nullptr || *text == '\0') return c;
++    const std::string t = text;
++    if (t == "1") return c;
++    if (t == "0") {
++        c.on = false;
++        return c;
++    }
++    if (t.rfind("alt:", 0) == 0 && t.size() > 4) {
++        u64 v = 0;
++        bool ok = true;
++        for (size_t i = 4; i < t.size() && ok; ++i) {
++            ok = t[i] >= '0' && t[i] <= '9';
++            if (ok) v = v * 10 + static_cast<u64>(t[i] - '0');
++            if (v > 1'000'000'000ull) ok = false;
++        }
++        if (ok && v > 0) {
++            c.alternating = true;
++            c.period = v;
++            return c;
++        }
++    }
++    c.malformed = true;
++    return c;
++}
++
++inline bool OnAt(const Config& c, u64 game_frame) {
++    if (!c.alternating) return c.on;
++    return (game_frame / c.period) % 2 == 1;
++}
++
++// Tells the caller of Update when the state at that frame is not the one it told last, and which it is. The first call always reports.
++class Alternator {
++public:
++    explicit Alternator(const Config& config) : config_(config) {}
++    bool Update(u64 game_frame, bool& on) {
++        on = OnAt(config_, game_frame);
++        if (told_ && on == last_) return false;
++        told_ = true;
++        last_ = on;
++        return true;
++    }
++
++private:
++    Config config_;
++    bool told_ = false, last_ = false;
++};
++
++inline std::string ChangeLine(bool on, u64 game_frame) {
++    return fmt::format("alloc cuts: {} at game frame {}", on ? "on" : "off", game_frame);
++}
++
++// ---- the runtime (common/alloc_cuts.cpp) ------------------------------------------------------------------------------------------
++
++// What the hot paths ask: the switch resolved at the last top-screen VBlank's game frame (on before the first)
++bool On();
++// The end of a top-screen VBlank: the alternation (logs `alloc cuts: on|off at game frame G` on a change)
++void OnTopVBlank(u32 game_frame);
++
++}  // namespace mh4n::alloc_cuts
+diff --git a/native/src/common/CMakeLists.txt b/native/src/common/CMakeLists.txt
+index 67c000c..6fa2331 100644
+--- a/native/src/common/CMakeLists.txt
++++ b/native/src/common/CMakeLists.txt
+@@ -1,5 +1,6 @@
+ mh4n_module(
+     SOURCES
++        alloc_cuts.cpp
+         alloc_probe.cpp
+         assert.cpp
+         core_probe.cpp
+diff --git a/native/src/common/alloc_cuts.cpp b/native/src/common/alloc_cuts.cpp
+new file mode 100644
+index 0000000..64c337e
+--- /dev/null
++++ b/native/src/common/alloc_cuts.cpp
+@@ -0,0 +1,47 @@
++// The runtime of MH4N_ALLOC_CUTS (MH4 Genesis S7-07, 0155): see mh4n/alloc_cuts.h.
++#include "mh4n/alloc_cuts.h"
++
++#include <atomic>
++#include <cstdlib>
++
++#include "mh4n/log.h"
++
++namespace mh4n::alloc_cuts {
++
++namespace {
++
++struct State {
++    Config config;
++    Alternator alternator;
++    std::atomic<bool> on;
++    explicit State(const Config& c) : config(c), alternator(c), on(OnAt(c, 0)) {}
++};
++
++State& Get() {
++    static State* state = [] {
++        const char* text = std::getenv("MH4N_ALLOC_CUTS");
++        auto* s = new State(Parse(text));  // (never freed: the threads may still read it while the process ends)
++        if (s->config.malformed) {
++            MH4N_LOG(Warning, "AllocCuts", "alloc cuts: MH4N_ALLOC_CUTS={} is none of 1, 0 and alt:<game frames>: on", text);
++        }
++        return s;
++    }();
++    return *state;
++}
++
++}  // namespace
++
++bool On() {
++    return Get().on.load(std::memory_order_relaxed);
++}
++
++void OnTopVBlank(u32 game_frame) {
++    State& s = Get();
++    bool on = true;
++    if (s.alternator.Update(game_frame, on)) {
++        s.on.store(on, std::memory_order_relaxed);
++        MH4N_LOG(Info, "AllocCuts", "{}", ChangeLine(on, game_frame));
++    }
++}
++
++}  // namespace mh4n::alloc_cuts
+diff --git a/native/src/display_mem/display_mem.cpp b/native/src/display_mem/display_mem.cpp
+index c33be6d..d9d81c6 100644
+--- a/native/src/display_mem/display_mem.cpp
++++ b/native/src/display_mem/display_mem.cpp
+@@ -6,6 +6,7 @@
+ #include "display_mem/display_mem.h"
+ #include "mh4n/core_probe.h"
+ #include "mh4n/sampler.h"
++#include "mh4n/alloc_cuts.h"
+ #include "mh4n/alloc_probe.h"
+ #include "mh4n/heap_info.h"
+ #include "mh4n/heap_lock_probe.h"
+@@ -289,6 +290,7 @@ void DisplayMemGpu::VBlank(u32 screen) {
+         }
+         if (screen == 0) {
+             heap_info::OnTopVBlank(link_ != nullptr ? link_->game_frame.load() : 0);  // (S7-07, 0151) MH4N_HEAP_INFO: the alternation and, every 600 VBlanks, the cost line of mallinfo
++            alloc_cuts::OnTopVBlank(link_ != nullptr ? link_->game_frame.load() : 0);  // (S7-07, 0155) MH4N_ALLOC_CUTS: the alternation
+             alloc_probe::OnTopVBlank(link_ != nullptr ? link_->game_frame.load() : 0);  // (S7-07, 0154) MH4N_ALLOC_PROBE: a window's end prints the allocations a game frame
+             heap_lock::OnTopVBlank(link_ != nullptr ? link_->game_frame.load() : 0);  // (S7-07, 0152) MH4N_HEAP_LOCK_PROBE: every 600 VBlanks a line for each thread that took newlib's heap lock
+         }
+diff --git a/native/src/gpu/native/native_gpu.cpp b/native/src/gpu/native/native_gpu.cpp
+index 91266d0..1d77455 100644
+--- a/native/src/gpu/native/native_gpu.cpp
++++ b/native/src/gpu/native/native_gpu.cpp
+@@ -64,6 +64,7 @@
+ #include "mh4n/gpu_passes.h"
+ #include "mh4n/front_probe.h"
+ #include "mh4n/small_cuts.h"
++#include "mh4n/alloc_cuts.h"
+ #include "mh4n/vtx_probe.h"
+ #include "mh4n/cpu_path_probe.h"
+ #if defined(__GLIBC__)
+@@ -7239,7 +7240,7 @@ private:
+         // into the twin, which then becomes the target (CommitPingPong, once the draw is recorded): only what the twin
+         // lacks outside that box is copied, not the rows that changed.
+         if (pingpong_box) {
+-            pingpong_ = PingPong{found, *pingpong_box, {}};  // (S7-02: `lazy` named, GCC 15's -Wmissing-field-initializers)
++            ResetPingPong(found, *pingpong_box);  // (S7-02: `lazy` named, GCC 15's -Wmissing-field-initializers; S7-07, 0155: ResetPingPong)
+             return found->image.get();
+         }
+         if (!found->twin_rows.empty()) {
+@@ -7286,6 +7287,21 @@ private:
+         // guest rows the twin was not given: other targets' dirty tiles cover them whole (PreparePingPong, gpu4)
+         std::vector<std::pair<u32, u32>> lazy;
+     };
++    // (S7-07, 0155) A draw's PingPong was made anew at each draw, and its vector of lazy rows with it: that vector was allocated again at each ping-pong draw that joined a row to it. With the cuts
++    // (MH4N_ALLOC_CUTS, mh4n/alloc_cuts.h) the fields are set and the vector is cleared, which keeps its storage; without them the struct is assigned as before. The same state either way.
++    void ResetPingPong(Target* target = nullptr, const rhi::Rect& box = rhi::Rect{}) {
++        if (alloc_cuts::On()) {
++            pingpong_.target = target;
++            pingpong_.box = box;
++            pingpong_.lazy.clear();
++        } else {
++            pingpong_ = PingPong{target, box, {}};
++        }
++    }
++    // (S7-07, 0155) PreparePingPong's working vectors, kept from call to call with the cuts on (they were locals: five allocations and more as they grew, at each ping-pong draw)
++    std::vector<rhi::ImageCopyRegion> pp_regions_;
++    std::vector<std::pair<u32, u32>> pp_rows_, pp_covering_, pp_merged_;
++    std::vector<std::pair<std::pair<u32, u32>, s32>> pp_spans_;
+ 
+     // Every fragment of the draw replaces the target's colour, whatever was there: no blending (or one that only takes the
+     // source), the whole colour written, no logic op, nothing the fragment stage may discard (alpha test Always, no
+@@ -7622,7 +7638,10 @@ private:
+         const rhi::Rect& box = pingpong_.box;
+         const u32 n = t.scale, w = t.width * n;
+         const s32 bx0 = box.x, bx1 = box.x + static_cast<s32>(box.width), by0 = box.y, by1 = box.y + static_cast<s32>(box.height);
+-        std::vector<rhi::ImageCopyRegion> regions;
++        const bool reuse = alloc_cuts::On();  // (S7-07, 0155) the working vectors are kept from call to call
++        std::vector<rhi::ImageCopyRegion> regions_local;
++        std::vector<rhi::ImageCopyRegion>& regions = reuse ? pp_regions_ : regions_local;
++        regions.clear();
+         auto add = [&](s32 x0, s32 y0, s32 x1, s32 y1) {
+             if (x1 <= x0 || y1 <= y0) return;
+             rhi::ImageCopyRegion region;
+@@ -7634,10 +7653,14 @@ private:
+         };
+         // (rows of tiles outside the box's rows that other targets' dirty tiles cover whole, and that the target's own
+         // draws since its last write-back did not touch, are left to those tiles: LazyTilesOn above)
+-        std::vector<std::pair<u32, u32>> rows = t.twin_rows;
++        std::vector<std::pair<u32, u32>> rows_local;
++        std::vector<std::pair<u32, u32>>& rows = reuse ? pp_rows_ : rows_local;
++        rows = t.twin_rows;  // (assigned: a kept vector keeps its storage)
+         pingpong_.lazy.clear();
+         if (LazyTilesOn() && t.height % 8 == 0 && !t.twin_rows.empty()) {
+-            std::vector<std::pair<u32, u32>> covering;  // guest memory of the dirty tiles that could be copied in
++            std::vector<std::pair<u32, u32>> covering_local;
++            std::vector<std::pair<u32, u32>>& covering = reuse ? pp_covering_ : covering_local;  // guest memory of the dirty tiles that could be copied in
++            covering.clear();
+             for (const auto& other : targets_) {
+                 if (other.get() != &t && DirtyOverlaps(*other, t.paddr, t.paddr + t.bytes) && CanCopyTiles(*other, t)) {
+                     covering.push_back(CopiedBytes(*other));
+@@ -7645,7 +7668,9 @@ private:
+             }
+             if (!covering.empty()) {
+                 std::sort(covering.begin(), covering.end());
+-                std::vector<std::pair<u32, u32>> merged;
++                std::vector<std::pair<u32, u32>> merged_local;
++                std::vector<std::pair<u32, u32>>& merged = reuse ? pp_merged_ : merged_local;
++                merged.clear();
+                 for (const auto& c : covering) {
+                     if (!merged.empty() && c.first <= merged.back().second) {
+                         merged.back().second = std::max(merged.back().second, c.second);
+@@ -7676,7 +7701,9 @@ private:
+         // (in rows outside twin_wide, the columns from twin_x1 on are the same in both: Target::TwinDiffers;
+         // MH4N_AB_FEATURE=columns: the whole rows, as before)
+         const bool narrow = !AbOffFor("columns");
+-        std::vector<std::pair<std::pair<u32, u32>, s32>> spans;  // (guest rows, right edge)
++        std::vector<std::pair<std::pair<u32, u32>, s32>> spans_local;
++        std::vector<std::pair<std::pair<u32, u32>, s32>>& spans = reuse ? pp_spans_ : spans_local;  // (guest rows, right edge)
++        spans.clear();
+         for (const auto& [first, last] : rows) {
+             u32 at = first;
+             for (const auto& [wa, wb] : t.twin_wide) {
+@@ -8213,7 +8240,7 @@ private:
+             FlushHeldCpuDraw();
+         }
+         self_sampled_ = false;
+-        pingpong_ = PingPong{};
++        ResetPingPong();  // (S7-07, 0155: the vector of lazy rows keeps its storage)
+         // The recording is opened (or submitted at its draw limit) only for a draw that is not left out for the hidden
+         // touch screen, below: the hidden touch screen's GX list, all of whose draws are left out, opened one that its
+         // end submitted with nothing in it, a vkQueueSubmit a frame for nothing (about 0.2 ms of this thread and a job of
+@@ -9037,7 +9064,7 @@ private:
+         if (result.ok() && !result->skipped) {
+             last_draw_target_ = LastDrawTarget{color_address, depth_address, desc.target.color, desc.target.depth, true};
+         }
+-        pingpong_ = PingPong{};
++        ResetPingPong();  // (S7-07, 0155: the vector of lazy rows keeps its storage)
+         section(frame_.compose_us, &frame_.compose_drain_us);
+         if (!result.ok()) {
+             MH4N_LOG(Error, kLog, "draw: {}", result.error());
+@@ -10531,6 +10558,17 @@ private:
+         return on;
+     }
+     // The renderer thread: the next decoded command's draws and interrupts, in order
++    // (S7-07, 0155) the body of ReplayAhead's draw callback with the cuts on
++    void ReplayDrawOne(const pica::DrawCall& call, const PicaFront::CpuResult& cpu, bool timing, u64& in_draws) {
++        ahead_cpu_ = cpu.present ? &cpu : nullptr;
++        const u64 draw_begin = timing ? cpu_breakdown::SteadyNs() : 0;
++        Draw(call);
++        ++replay_draws_;  // (always: the counter pica_front_draws proves the front ran)
++        replay_cpu_draws_ += cpu.ran ? 1 : 0;
++        ++front_draws_total_;
++        if (timing) in_draws += cpu_breakdown::SteadyNs() - draw_begin;
++        ahead_cpu_ = nullptr;
++    }
+     void ReplayAhead() {
+         const bool timing = cpu_breakdown::Enabled();  // (S7-07, 0136: the replay's own cost, the draws themselves left out)
+         // (S7-07, 0144) A command's outcome comes in chunks (PicaFront::Outcome): taken, replayed and given back one after the other until the one with `last`. Nothing of the draws' own
+@@ -10539,7 +10577,17 @@ private:
+             std::unique_ptr<PicaFront::Outcome> o = front_->Take();
+             const u64 take_end = timing ? cpu_breakdown::SteadyNs() : 0;
+             u64 in_draws = 0;
+-            const bool ok = PicaFront::Replay(
++            // (S7-07, 0155) The draw callback below captures `this`, `timing` and `&in_draws`: 24 bytes, which libstdc++'s std::function (the console's) does not keep in place (16): an allocation
++            // a chunk. With the cuts on it captures `this` and a pointer to a struct that holds the two: 16 bytes, and the same body (ReplayDrawOne). The same draws either way.
++            struct ReplayTiming {
++                bool timing;
++                u64* in_draws;
++            } replay_timing{timing, &in_draws};
++            const bool ok = alloc_cuts::On() ? PicaFront::Replay(
++                *o, mirror_, replay_list_serial_,
++                [this, &replay_timing](const pica::DrawCall& call, const PicaFront::CpuResult& cpu) { ReplayDrawOne(call, cpu, replay_timing.timing, *replay_timing.in_draws); },
++                [this](Interrupt id, u64 delay) { host_.SignalInterrupt(id, delay); })
++            : PicaFront::Replay(
+                 *o, mirror_, replay_list_serial_,
+                 [this, timing, &in_draws](const pica::DrawCall& call, const PicaFront::CpuResult& cpu) {
+                     ahead_cpu_ = cpu.present ? &cpu : nullptr;
+diff --git a/native/tests/alloc_cuts_test.cpp b/native/tests/alloc_cuts_test.cpp
+new file mode 100644
+index 0000000..f138bde
+--- /dev/null
++++ b/native/tests/alloc_cuts_test.cpp
+@@ -0,0 +1,62 @@
++// (MH4 Genesis S7-07, 0155) MH4N_ALLOC_CUTS=1|0|alt:<game frames>: the renderer's and the front's reused buffers, on unless said (mh4n/alloc_cuts.h): the parse, the alternation and the line.
++#include <doctest/doctest.h>
++
++#include <string>
++
++#include "mh4n/alloc_cuts.h"
++
++using namespace mh4n;
++using namespace mh4n::alloc_cuts;
++
++TEST_CASE("alloc cuts: on unless said, 1 and 0 are fixed, anything else is on and malformed") {
++    CHECK(Parse(nullptr).on);
++    CHECK(Parse("").on);
++    CHECK_FALSE(Parse(nullptr).malformed);
++    CHECK(Parse("1").on);
++    CHECK_FALSE(Parse("0").on);
++    CHECK_FALSE(Parse("0").malformed);
++    CHECK_FALSE(Parse("1").alternating);
++    for (const char* bad : {"x", "2", "on", "off", "alt", "alt:", "alt:0", "alt:x", "alt:5:6", "alt:-1", " 1", "10", "alt:99999999999999999999"}) {
++        INFO(bad);
++        const Config c = Parse(bad);
++        CHECK(c.malformed);
++        CHECK(c.on);
++        CHECK_FALSE(c.alternating);
++    }
++}
++
++TEST_CASE("alloc cuts: alt:<frames> starts off (the old code) and flips every <frames> game frames") {
++    const Config c = Parse("alt:300");
++    REQUIRE(c.alternating);
++    CHECK(c.period == 300);
++    CHECK_FALSE(OnAt(c, 0));
++    CHECK_FALSE(OnAt(c, 299));
++    CHECK(OnAt(c, 300));
++    CHECK(OnAt(c, 599));
++    CHECK_FALSE(OnAt(c, 600));
++    CHECK(OnAt(Parse("1"), 123456));
++    CHECK_FALSE(OnAt(Parse("0"), 123456));
++}
++
++TEST_CASE("alloc cuts: the alternator reports the first frame and each change, with the log line") {
++    Alternator a(Parse("alt:3"));
++    bool on = true;
++    std::string seen;
++    for (u64 f = 0; f < 9; ++f) {
++        if (a.Update(f, on)) seen += ChangeLine(on, f) + ";";
++        CHECK(on == OnAt(Parse("alt:3"), f));
++    }
++    CHECK(seen == "alloc cuts: off at game frame 0;alloc cuts: on at game frame 3;alloc cuts: off at game frame 6;");
++    Alternator fixed(Parse("1"));
++    CHECK(fixed.Update(0, on));
++    CHECK(on);
++    CHECK_FALSE(fixed.Update(1000, on));
++    Alternator skip(Parse("alt:10"));
++    CHECK(skip.Update(0, on));
++    CHECK_FALSE(skip.Update(9, on));
++    CHECK(skip.Update(15, on));
++    CHECK(on);
++    CHECK_FALSE(skip.Update(19, on));
++    CHECK(skip.Update(45, on));  // 45 / 10 = 4: off again
++    CHECK_FALSE(on);
++}
