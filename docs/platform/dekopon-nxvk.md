@@ -3,8 +3,10 @@
 Receta verificada en E11 para el NRO de control de G03, compilado en Windows con Docker. Las fuentes y los builds viven en el volumen `mh4g-g03`; los registros y artefactos, en `artifacts/G03-20261120/`. Todo lo hace `tools/g03_dekopon.sh`.
 
 **Limpieza del 30 de noviembre de 2026.** Se borró `/work/dekopon`, el árbol de control de E11 con su build (6,9 GB), porque ya nada lo usa.
-- **Lo que queda en el volumen:** `dekopon-g06` (el híbrido, que salió de una copia de ese árbol; [`tools/g06_hybrid.sh`](../../tools/g06_hybrid.sh)), `nxvk` (lo usa el nativo) y las carpetas `g06-*`.
+- **Lo que queda en el volumen:** `nxvk` (lo usa el nativo) y las carpetas `g06-*`.
 - **Para rehacer el control:** `fetch` y `build`, como dicen los comandos de abajo. Hace falta también para preparar un `dekopon-g06` nuevo desde cero.
+
+**Limpieza del 9 de diciembre de 2026.** Se borró `/work/dekopon-g06`, el árbol y el build del híbrido de los sprints 2 a 5 (46 GB), porque mh4n lo reemplazó en S7. Para volver a él: rehacer el control y después `prepare` y `build` de [`tools/g06_hybrid.sh`](../../tools/g06_hybrid.sh).
 
 ## Comandos
 
