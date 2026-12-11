@@ -1,0 +1,679 @@
+S7-08 / 0172 (new in this folder; applies after 0171): the touch screen's state, the layouts of its two states, the settings.ini key and the menu's row (pure parts; the live wiring is 0173).
+What. include/mh4n/touch_screen.h (new): touchscreen::Toggle (shown/hidden, armed only for the layouts that are toggled, Request/RequestFlip), R3Held and EdgeDetector (a held button is one press), ParseStart/StartName (hidden|corner, and oculta|esquina for the file), ParseScript (MH4N_TOUCH_SCRIPT="f1500:corner;f1700:hidden;f1900:toggle"). horizon_display/touch_layout.h (new): Armed (single and overlay are toggled; large, stacked and side keep their layout), ModeFor (hidden = single, shown = overlay), BottomDrawn (the bottom screen is drawn only while shown), StartShown (--touch wins, else overlay starts shown and single hidden). include/mh4n/settings.h: Settings.touch (default hidden), the key tactil=oculta|esquina (read, written), ToArguments gives --touch hidden|corner with the others, Effective reads --touch from the command line, DescribeEffective adds the touch screen. include/mh4n/menu_model.h: Row::Touch after the edge smoothing, "Pantalla táctil" with "oculta" / "en una esquina", the hint "actual: ..." like the other rows (7 rows).
+Why. S7-08: R3 shows or hides the touch screen live, the L3 menu has the option, the start state comes from settings.ini (a start with no arguments) or from a runner option (nxlink).
+How to turn off. Nothing changes until 0173 uses it; with the default settings the touch screen is hidden, which is today's --layout single.
+Verified (PC): tests/touch_screen_test.cpp (10 cases, 94 assertions: state, R3's edge, the words, the layouts' rectangles in 1280x720 for both states, the touch mapping through each with LayoutTouch, the draw decision, the script); settings_test.cpp (19 cases, 30341 assertions) and menu_model_test.cpp (18 cases, 2537 assertions) with the new cases; every one red first against a stub (artifacts/S7-08-20261210/logs/red-touch_screen.txt, red-touch_armed.txt, red-settings-menu.txt).
+NOT verified: the Switch syntax of the files that include these headers is checked in 0173.
+Section 7: include/mh4n/touch_screen.h, horizon_display/touch_layout.h and the tests are ours; settings.h and menu_model.h are ours (S7-06t, ADR-007); nothing of khorne-hub's is changed. The tree built from this folder is a MODIFIED version of khorne-hub's material, under GPL-3.0-or-later with the additional terms of section 7 (ADDITIONAL-TERMS in this folder): it is not the official version and it is not made or endorsed by khorne-hub. Checklist: README.md.
+diff --git a/native/include/mh4n/menu_model.h b/native/include/mh4n/menu_model.h
+index 12ed952..7174f65 100644
+--- a/native/include/mh4n/menu_model.h
++++ b/native/include/mh4n/menu_model.h
+@@ -2,7 +2,7 @@
+ // repeats of the buttons that drive it. Pure (no libnx, no Vulkan, no clock of its own), so the PC tests it (tests/menu_model_test.cpp).
+ //
+ // The list: Resolución (2x or 3x), FSR (Sí or No), Nitidez de FSR (0.0 to 1.0 in steps of 0.1, greyed out while FSR is No), Suavizado de bordes
+-// (Sí or No), and the actions Aplicar and Cancelar. Every choice applies LIVE (S7-06w, 0099): Aplicar asks the renderer to change while the game runs
++// (Sí or No), Pantalla táctil (oculta or en una esquina: S7-08, what R3 flips too), and the actions Aplicar and Cancelar. Every choice applies LIVE (S7-06w, 0099): Aplicar asks the renderer to change while the game runs
+ // and writes settings.ini for the next start from the Switch's menu. Up and down walk the rows (skipping a greyed one, wrapping), left and right
+ // change a value, A flips a yes/no or the resolution, or accepts an action, B and L3 close without applying. A value that is not what runs shows the
+ // one that runs ("actual: 2x") until Aplicar. The text is Latin-1 only (the font's range), kept in UTF-8: no multiplication sign, arrow or em dash,
+@@ -35,8 +35,8 @@ enum Button : u32 {
+ };
+ inline constexpr u32 kDirections = kUp | kDown | kLeft | kRight;
+ 
+-enum class Row : u8 { Resolution, Fsr, Sharpness, Aa, Apply, Cancel };
+-inline constexpr int kRowCount = 6;
++enum class Row : u8 { Resolution, Fsr, Sharpness, Aa, Touch, Apply, Cancel };
++inline constexpr int kRowCount = 7;
+ inline constexpr std::size_t kMaxColumns = 48;
+ 
+ enum class Action : u8 { None, Close, Apply };
+@@ -117,6 +117,7 @@ public:
+                       ? Tenths(running_.sharpness)
+                       : "");
+         value_row(Row::Aa, "Suavizado de bordes", YesNo(pending_.aa), pending_.aa != running_.aa ? YesNo(running_.aa) : "");
++        value_row(Row::Touch, "Pantalla táctil", TouchText(pending_.touch), pending_.touch != running_.touch ? TouchText(running_.touch) : "");
+         lines.push_back({"", Style::Normal});
+         lines.push_back({"Aplicar", sel(Row::Apply) ? Style::Selected : Style::Normal});
+         lines.push_back({"Cancelar", sel(Row::Cancel) ? Style::Selected : Style::Normal});
+@@ -136,6 +137,7 @@ private:
+     }
+     static std::string Scale(const settings::Settings& s) { return std::to_string(s.scale) + "x"; }
+     static std::string YesNo(bool v) { return v ? "Sí" : "No"; }
++    static std::string TouchText(bool v) { return v ? "en una esquina" : "oculta"; }
+     static std::string Tenths(float v) {
+         const int t = settings::SharpnessTenths(v);
+         return std::to_string(t / 10) + "." + std::to_string(t % 10);
+@@ -168,6 +170,9 @@ private:
+         case Row::Aa:
+             pending_.aa = direction == 0 ? !pending_.aa : direction > 0;
+             break;
++        case Row::Touch:
++            pending_.touch = direction == 0 ? !pending_.touch : direction > 0;
++            break;
+         default:
+             break;
+         }
+diff --git a/native/include/mh4n/settings.h b/native/include/mh4n/settings.h
+index 5d4126e..b36047a 100644
+--- a/native/include/mh4n/settings.h
++++ b/native/include/mh4n/settings.h
+@@ -5,13 +5,14 @@
+ //     fsr=off           on or off (the menu's default is off: MH4N_FSR=1 or 0 are given explicitly)
+ //     fsr_sharpness=0.8 0.0 to 1.0, in steps of 0.1 (MH4N_FSR_SHARPNESS)
+ //     aa=on             on or off, the edge smoothing (MH4N_AA=0 turns it off)
++//     tactil=oculta     oculta or esquina, the touch screen (S7-08): hidden, or over a corner of the top screen (the runner's --touch hidden|corner); R3 flips it in the game
+ // Reading is tolerant: an unknown key, a line that is not key=value, a comment (# or ;) and a value that is not understood are ignored (the
+ // default stays), a scale is clamped to 2..3 and a sharpness to 0..1.
+ //
+ // WHO WINS. The command line wins over the file, and the environment (`--env MH4N_FSR=0`) over the file:
+ //   - the file's options are put BEFORE the command line's (MergeArguments) and the runner's parser keeps the last value of an option;
+ //   - the file's variables are set with setenv(name, value, overwrite = 0) after every `--env`, so they never replace one;
+-//   - ToArguments always gives --scale and the three variables with explicit values, so the start never depends on the renderer's defaults.
++//   - ToArguments always gives --scale, --touch and the three variables with explicit values, so the start never depends on the renderer's defaults.
+ // Effective works out which values will run, for the line "mh4n-switch: settings ..." and for the menu's "ahora ..." text.
+ //
+ // With NO arguments the NRO starts from DefaultCommandLine (the game with the console's devices and layout) plus the file: that is how it
+@@ -29,6 +30,7 @@
+ #include <string_view>
+ #include <vector>
+ 
++#include "mh4n/touch_screen.h"
+ #include "mh4n/types.h"
+ 
+ namespace mh4n::settings {
+@@ -51,6 +53,7 @@ struct Settings {
+     bool fsr = false;
+     float sharpness = kDefaultSharpness;
+     bool aa = true;
++    bool touch = false;
+     friend bool operator==(const Settings&, const Settings&) = default;
+ };
+ 
+@@ -145,6 +148,9 @@ inline Settings Parse(std::string_view text) {
+             if (const int w = detail::ParseWord(value); w >= 0) s.fsr = w == 1;
+         } else if (key == "aa") {
+             if (const int w = detail::ParseWord(value); w >= 0) s.aa = w == 1;
++        } else if (key == "tactil") {
++            bool shown = s.touch;
++            if (touchscreen::ParseStart(detail::Lower(value).c_str(), &shown)) s.touch = shown;
+         } else if (key == "fsr_sharpness") {
+             double d = 0;
+             if (detail::ParseDouble(value, &d)) s.sharpness = RoundSharpness(d);
+@@ -158,11 +164,12 @@ inline std::string Serialize(const Settings& s) {
+     std::snprintf(sharpness, sizeof sharpness, "%.1f", static_cast<double>(s.sharpness));
+     std::string out;
+     out += "# MH4 Genesis: the picture of the game. The in-game menu (L3) writes this file; it is read when the game starts.\n";
+-    out += "# scale: 2 or 3. fsr, aa: on or off. fsr_sharpness: 0.0 to 1.0. The command line of the program wins over this file.\n";
++    out += "# scale: 2 or 3. fsr, aa: on or off. fsr_sharpness: 0.0 to 1.0. tactil: oculta o esquina (R3 lo cambia en el juego). The command line of the program wins over this file.\n";
+     out += "scale=" + std::to_string(s.scale) + "\n";
+     out += std::string("fsr=") + (s.fsr ? "on" : "off") + "\n";
+     out += std::string("fsr_sharpness=") + sharpness + "\n";
+     out += std::string("aa=") + (s.aa ? "on" : "off") + "\n";
++    out += std::string("tactil=") + (s.touch ? "esquina" : "oculta") + "\n";
+     return out;
+ }
+ 
+@@ -181,7 +188,7 @@ inline Settings RendererDefaults() {
+ // depends on the renderer's own defaults, which stay what they are for the runs that give none of them.
+ inline Arguments ToArguments(const Settings& s) {
+     Arguments out;
+-    out.args = {"--scale", std::to_string(s.scale)};
++    out.args = {"--scale", std::to_string(s.scale), "--touch", touchscreen::StartName(s.touch)};
+     char sharpness[16];
+     std::snprintf(sharpness, sizeof sharpness, "%.1f", static_cast<double>(s.sharpness));
+     out.env.push_back({"MH4N_FSR", s.fsr ? "1" : "0"});
+@@ -208,6 +215,10 @@ inline Settings Effective(const Settings& file, const std::vector<std::string>&
+                           const char* env_aa) {
+     Settings s = file;
+     for (std::size_t i = 0; i + 1 < command_line.size(); ++i) {
++        if (command_line[i] == "--touch") {
++            bool shown = s.touch;
++            if (touchscreen::ParseStart(command_line[i + 1].c_str(), &shown)) s.touch = shown;
++        }
+         if (command_line[i] == "--scale") {
+             u64 n = 0;
+             if (detail::ParseUnsigned(command_line[i + 1], &n)) {
+@@ -267,6 +278,7 @@ inline std::string DescribeEffective(const Settings& s, Source source, bool file
+     line += ": scale " + std::to_string(s.scale) + ", FSR " + (s.fsr ? "on" : "off");
+     if (s.fsr) line += std::string(" (sharpness ") + sharpness + ")";
+     line += std::string(", edge smoothing ") + (s.aa ? "on" : "off");
++    line += std::string(", touch screen ") + (s.touch ? "in a corner" : "hidden");
+     return line;
+ }
+ 
+diff --git a/native/include/mh4n/touch_screen.h b/native/include/mh4n/touch_screen.h
+new file mode 100644
+index 0000000..43409b4
+--- /dev/null
++++ b/native/include/mh4n/touch_screen.h
+@@ -0,0 +1,130 @@
++// (MH4 Genesis S7-08) The touch screen shown or hidden, live: the state, R3's edge, the words of the start option and of settings.ini, and
++// a script of changes by game frame for the PC. Pure (no libnx, no Vulkan, no clock), so the PC tests it (tests/touch_screen_test.cpp).
++//
++// Hidden is today's `--layout single` (the touch screen is not drawn at all); shown is the top screen as large as it fits with the touch
++// screen in a corner of it (`--layout overlay`). R3 (the right stick pressed) flips it, the L3 menu has a row for it, `--touch hidden|corner`
++// says how a run starts, and `tactil=oculta|esquina` in settings.ini how the NRO opened from the Switch's menu starts.
++#pragma once
++
++#include <algorithm>
++#include <atomic>
++#include <cstdlib>
++#include <string>
++#include <string_view>
++#include <vector>
++
++#include "mh4n/types.h"
++
++namespace mh4n::touchscreen {
++
++// The state of the run: written by the pad thread (R3), the menu and the PC script, read by the presenter's layout source on every composition.
++class Toggle {
++public:
++    bool Shown() const { return shown_.load(std::memory_order_relaxed); }
++    // True when the state changed.
++    bool Set(bool shown) {
++        if (shown_.exchange(shown, std::memory_order_relaxed) == shown) return false;
++        changes_.fetch_add(1, std::memory_order_relaxed);
++        return true;
++    }
++    // The new state.
++    bool Flip() {
++        bool was = shown_.load(std::memory_order_relaxed);
++        while (!shown_.compare_exchange_weak(was, !was, std::memory_order_relaxed)) {
++        }
++        changes_.fetch_add(1, std::memory_order_relaxed);
++        return !was;
++    }
++    u32 Changes() const { return changes_.load(std::memory_order_relaxed); }
++
++    // Whether the layout of this run is one that is toggled (single or overlay: horizon_display/touch_layout.h). R3, the menu and the
++    // PC script go through Request and RequestFlip, which do nothing when it is not: a run with `large` keeps its layout.
++    void SetArmed(bool armed) { armed_.store(armed, std::memory_order_relaxed); }
++    bool Armed() const { return armed_.load(std::memory_order_relaxed); }
++    // True when the state changed.
++    bool Request(bool shown) { return Armed() && Set(shown); }
++    // True when the state changed (an armed run always changes).
++    bool RequestFlip() {
++        if (!Armed()) return false;
++        Flip();
++        return true;
++    }
++
++private:
++    std::atomic<bool> armed_{false};
++    std::atomic<bool> shown_{false};
++    std::atomic<u32> changes_{0};
++};
++
++inline Toggle& State() {
++    static Toggle t;
++    return t;
++}
++
++// The right stick's click in the console's held-buttons word (HidNpadButton_StickR, input_map.h's kNpadStickR).
++inline constexpr u64 kStickRBit = 1ull << 5;
++inline bool R3Held(u64 npad_held) { return (npad_held & kStickRBit) != 0; }
++
++// A held button is one press: true only on the read where it goes down.
++class EdgeDetector {
++public:
++    bool Update(bool held) {
++        const bool edge = held && !previous_;
++        previous_ = held;
++        return edge;
++    }
++
++private:
++    bool previous_ = false;
++};
++
++// `hidden` or `corner` (and, for the settings file, `oculta` or `esquina`). False for anything else, and `shown` is left alone.
++inline bool ParseStart(const char* text, bool* shown) {
++    if (text == nullptr) return false;
++    const std::string_view v(text);
++    if (v == "hidden" || v == "oculta") {
++        *shown = false;
++        return true;
++    }
++    if (v == "corner" || v == "esquina") {
++        *shown = true;
++        return true;
++    }
++    return false;
++}
++
++inline const char* StartName(bool shown) { return shown ? "corner" : "hidden"; }
++
++// MH4N_TOUCH_SCRIPT="f1500:corner;f1700:hidden;f1900:toggle": the changes the PC makes at those game frames (a PC aid, like MH4N_LIVE_SCRIPT).
++struct Step {
++    enum class Action { Hidden, Corner, Toggle };
++    u32 frame = 0;
++    Action action = Action::Hidden;
++};
++
++inline std::vector<Step> ParseScript(const char* text) {
++    std::vector<Step> out;
++    if (text == nullptr) return out;
++    std::string_view rest(text);
++    while (!rest.empty()) {
++        const std::size_t semi = rest.find(';');
++        const std::string_view item = rest.substr(0, semi);
++        rest = semi == std::string_view::npos ? std::string_view{} : rest.substr(semi + 1);
++        const std::size_t colon = item.find(':');
++        if (item.size() < 4 || item[0] != 'f' || colon == std::string_view::npos) continue;
++        const std::string_view number = item.substr(1, colon - 1);
++        const std::string_view word = item.substr(colon + 1);
++        if (number.empty() || number.size() > 9 || !std::all_of(number.begin(), number.end(), [](char c) { return c >= '0' && c <= '9'; })) continue;
++        Step step;
++        step.frame = static_cast<u32>(std::strtoul(std::string(number).c_str(), nullptr, 10));
++        if (word == "hidden") step.action = Step::Action::Hidden;
++        else if (word == "corner") step.action = Step::Action::Corner;
++        else if (word == "toggle") step.action = Step::Action::Toggle;
++        else continue;
++        out.push_back(step);
++    }
++    std::stable_sort(out.begin(), out.end(), [](const Step& a, const Step& b) { return a.frame < b.frame; });
++    return out;
++}
++
++}  // namespace mh4n::touchscreen
+diff --git a/native/src/horizon_display/touch_layout.h b/native/src/horizon_display/touch_layout.h
+new file mode 100644
+index 0000000..4836f3c
+--- /dev/null
++++ b/native/src/horizon_display/touch_layout.h
+@@ -0,0 +1,34 @@
++// (MH4 Genesis S7-08) Which layout each state of the touch screen has, and whether the bottom screen is drawn in it.
++//
++// Hidden is `single` (the bottom screen is not in the layout: the presenter says ScreenHidden(1) and the renderer leaves its draws out), shown
++// is `overlay` (the bottom screen over a corner of the top one). Only those two layouts are toggled: a run with `large`, `stacked` or `side` keeps
++// its layout and R3 does nothing there. Pure.
++#pragma once
++
++#include <optional>
++
++#include "screen_layout/screen_layout.h"
++
++namespace mh4n::horizon_display {
++
++inline bool Armed(screen_layout::Mode configured) {
++    return configured == screen_layout::Mode::Single || configured == screen_layout::Mode::Overlay;
++}
++
++inline screen_layout::Mode ModeFor(screen_layout::Mode configured, bool shown) {
++    if (!Armed(configured)) return configured;
++    return shown ? screen_layout::Mode::Overlay : screen_layout::Mode::Single;
++}
++
++// The decision the presenter publishes (touch_hidden = !bottom_shown) in a layout of that mode, without composing it.
++inline bool BottomDrawn(screen_layout::Mode configured, bool shown) {
++    return ModeFor(configured, shown) != screen_layout::Mode::Single;
++}
++
++// The state a run starts in: `--touch` if given, else what the layout always did (overlay shows the touch screen, single hides it).
++inline bool StartShown(screen_layout::Mode configured, std::optional<bool> from_option) {
++    if (from_option.has_value()) return *from_option;
++    return configured == screen_layout::Mode::Overlay;
++}
++
++}  // namespace mh4n::horizon_display
+diff --git a/native/tests/menu_model_test.cpp b/native/tests/menu_model_test.cpp
+index 219c1ba..cd4f9fd 100644
+--- a/native/tests/menu_model_test.cpp
++++ b/native/tests/menu_model_test.cpp
+@@ -62,7 +62,7 @@ TEST_CASE("menu: it opens on the resolution, with what runs as the values to cha
+ 
+ TEST_CASE("menu: down and up walk the rows, wrapping, and skip the sharpness while FSR is off") {
+     Menu m(Base());
+-    const Row order[] = {Row::Fsr, Row::Sharpness, Row::Aa, Row::Apply, Row::Cancel, Row::Resolution};
++    const Row order[] = {Row::Fsr, Row::Sharpness, Row::Aa, Row::Touch, Row::Apply, Row::Cancel, Row::Resolution};
+     for (Row r : order) {
+         m.Press(kDown);
+         CHECK(m.Selected() == r);
+@@ -358,3 +358,76 @@ TEST_CASE("font8x8: DecodeUtf8 reads one or two bytes and says what it cannot re
+     CHECK(d.length == 1);
+     CHECK(d.code_point == '?');
+ }
++
++// ---- (MH4 Genesis S7-08) the touch screen's row: "Pantalla táctil: oculta / en una esquina" ----
++
++TEST_CASE("menu: the touch screen row sits after the edge smoothing, changes with left, right and A, and starts from what runs") {
++    Menu m(Base());
++    CHECK_FALSE(m.Pending().touch);
++    for (int i = 0; i < 4; ++i) m.Press(kDown);  // resolution -> fsr -> sharpness -> aa -> touch
++    REQUIRE(m.Selected() == Row::Touch);
++    m.Press(kRight);
++    CHECK(m.Pending().touch);
++    CHECK(m.Dirty());
++    m.Press(kRight);
++    CHECK(m.Pending().touch);  // it stops at the end
++    m.Press(kLeft);
++    CHECK_FALSE(m.Pending().touch);
++    m.Press(kAccept);
++    CHECK(m.Pending().touch);  // A flips
++    m.Press(kAccept);
++    CHECK_FALSE(m.Pending().touch);
++    Settings shown = Base();
++    shown.touch = true;
++    Menu from(shown);
++    CHECK(from.Pending().touch);
++    CHECK_FALSE(from.Dirty());
++}
++
++TEST_CASE("menu: the touch screen row's text in Spanish, with what runs as a hint, within 48 columns and Latin-1 only") {
++    Menu m(Base());
++    const std::string closed = Joined(m);
++    CHECK(closed.find("Pantalla táctil") != std::string::npos);
++    CHECK(closed.find("oculta") != std::string::npos);
++    CHECK(closed.find("en una esquina") == std::string::npos);  // only the value that is chosen, as the other rows do
++    for (int i = 0; i < 4; ++i) m.Press(kDown);
++    const std::string selected = Joined(m);
++    CHECK(selected.find("< oculta >") != std::string::npos);
++    m.Press(kRight);
++    const std::string changed = Joined(m);
++    CHECK(changed.find("< en una esquina >") != std::string::npos);
++    CHECK(changed.find("actual: oculta") != std::string::npos);
++    for (const Line& line : m.Lines()) {
++        std::size_t at = 0, chars = 0;
++        while (at < line.text.size()) {
++            const mh4n::font8x8::Decoded d = mh4n::font8x8::DecodeUtf8(line.text, at);
++            REQUIRE(d.length > 0);
++            at += d.length;
++            ++chars;
++            CHECK(d.code_point <= 0xFF);
++            CHECK(mh4n::font8x8::HasGlyph(d.code_point));
++        }
++        CHECK(chars <= kMaxColumns);
++    }
++}
++
++TEST_CASE("menu: Aplicar with only the touch screen changed is an apply, and Cancelar forgets it") {
++    Menu m(Base());
++    for (int i = 0; i < 4; ++i) m.Press(kDown);
++    m.Press(kRight);
++    m.Press(kDown);  // Aplicar
++    REQUIRE(m.Selected() == Row::Apply);
++    CHECK(m.Press(kAccept) == Action::Apply);
++    CHECK(m.Pending().touch);
++    m.NoteApplied(true);
++    CHECK(m.Running().touch);
++    CHECK_FALSE(m.Dirty());
++    m.Press(kUp);  // back to the touch row
++    m.Press(kLeft);
++    CHECK(m.Dirty());
++    m.Press(kDown);
++    m.Press(kDown);  // Cancelar
++    REQUIRE(m.Selected() == Row::Cancel);
++    CHECK(m.Press(kAccept) == Action::Close);
++    CHECK(m.Pending().touch);  // back to what runs
++}
+diff --git a/native/tests/settings_test.cpp b/native/tests/settings_test.cpp
+index cc7853f..ba0c916 100644
+--- a/native/tests/settings_test.cpp
++++ b/native/tests/settings_test.cpp
+@@ -114,7 +114,7 @@ TEST_CASE("settings: Serialize then Parse gives the same settings, and the file
+ TEST_CASE("settings: ToArguments always gives explicit values: --scale N and the three variables, so the start never depends on the renderer's defaults") {
+     Settings s;  // the defaults: 2x, FSR off, 0.8, smoothing on
+     Arguments a = ToArguments(s);
+-    CHECK(a.args == std::vector<std::string>{"--scale", "2"});
++    CHECK(a.args == std::vector<std::string>{"--scale", "2", "--touch", "hidden"});
+     CHECK(a.env.size() == 3);
+     CHECK(HasEnv(a, "MH4N_FSR", "0"));
+     CHECK(HasEnv(a, "MH4N_FSR_SHARPNESS", "0.8"));
+@@ -125,7 +125,7 @@ TEST_CASE("settings: ToArguments always gives explicit values: --scale N and the
+     s.aa = false;
+     s.sharpness = 0.5f;
+     a = ToArguments(s);
+-    CHECK(a.args == std::vector<std::string>{"--scale", "3"});
++    CHECK(a.args == std::vector<std::string>{"--scale", "3", "--touch", "hidden"});
+     CHECK(a.env.size() == 3);
+     CHECK(HasEnv(a, "MH4N_FSR", "1"));
+     CHECK(HasEnv(a, "MH4N_FSR_SHARPNESS", "0.5"));
+@@ -210,7 +210,7 @@ TEST_CASE("settings: PlanStart reads the file only when the program starts with
+         CHECK(plan.file_found);
+         CHECK(plan.applied.scale == 3);
+         CHECK_FALSE(plan.applied.fsr);
+-        CHECK(plan.from_file.args == std::vector<std::string>{"--scale", "3"});
++        CHECK(plan.from_file.args == std::vector<std::string>{"--scale", "3", "--touch", "hidden"});
+         CHECK(HasEnv(plan.from_file, "MH4N_FSR", "0"));
+         CHECK(HasEnv(plan.from_file, "MH4N_AA", "0"));
+     }
+@@ -285,3 +285,42 @@ TEST_CASE("settings: the default command line parses, has no time limit and a st
+     CHECK(plan.stop_frame >= 4000000000u);  // 60 frames a second for more than two years
+ }
+ #endif
++
++// ---- (MH4 Genesis S7-08) the touch screen's key: tactil=oculta|esquina, and --touch hidden|corner ----
++
++TEST_CASE("settings: the touch screen is hidden by default, tactil=oculta|esquina is read, anything else is ignored") {
++    CHECK_FALSE(Settings{}.touch);
++    CHECK(Parse("tactil=esquina\n").touch);
++    CHECK_FALSE(Parse("tactil=oculta\n").touch);
++    CHECK(Parse("TACTIL = Esquina \n").touch);
++    CHECK_FALSE(Parse("tactil=raro\n").touch);          // not a word: the default stays
++    CHECK(Parse("tactil=oculta\ntactil=esquina\n").touch);  // the last line wins
++    CHECK_FALSE(RendererDefaults().touch);
++}
++
++TEST_CASE("settings: the touch screen is written as tactil= and read back; the file stays ASCII with LF") {
++    Settings s;
++    CHECK(Serialize(s).find("tactil=oculta\n") != std::string::npos);
++    s.touch = true;
++    const std::string text = Serialize(s);
++    CHECK(text.find("tactil=esquina\n") != std::string::npos);
++    CHECK(Parse(text) == s);
++    for (const char c : text) CHECK(static_cast<unsigned char>(c) < 0x80);
++    CHECK(text.find('\r') == std::string::npos);
++}
++
++TEST_CASE("settings: --touch from the file, and what the command line says about it wins in Effective") {
++    Settings s;
++    s.touch = true;
++    CHECK(ToArguments(s).args == std::vector<std::string>{"--scale", "2", "--touch", "corner"});
++    CHECK(Effective(s, {}, nullptr, nullptr, nullptr).touch);
++    CHECK_FALSE(Effective(s, {"--touch", "hidden"}, nullptr, nullptr, nullptr).touch);
++    CHECK(Effective(Settings{}, {"--touch", "corner"}, nullptr, nullptr, nullptr).touch);
++    CHECK_FALSE(Effective(s, {"--touch", "sideways"}, nullptr, nullptr, nullptr).touch == false);  // a bad word changes nothing
++    const std::string line = DescribeEffective(s, Source::DefaultStart, true);
++    CHECK(line.find("touch screen in a corner") != std::string::npos);
++    CHECK(DescribeEffective(Settings{}, Source::DefaultStart, true).find("touch screen hidden") != std::string::npos);
++    const StartPlan plan = PlanStart(true, true, "tactil=esquina\n");
++    CHECK(plan.applied.touch);
++    CHECK(plan.from_file.args == std::vector<std::string>{"--scale", "2", "--touch", "corner"});
++}
+diff --git a/native/tests/touch_screen_test.cpp b/native/tests/touch_screen_test.cpp
+new file mode 100644
+index 0000000..f25f29b
+--- /dev/null
++++ b/native/tests/touch_screen_test.cpp
+@@ -0,0 +1,188 @@
++// R3 shows or hides the touch screen, live (MH4 Genesis S7-08): the state machine, the R3 edge, the layouts of both states, the touch
++// through each, the bottom screen's draw decision and the test script. Pure: no console, no game data; synthetic points.
++#include <doctest/doctest.h>
++
++#if !__has_include("platform.h")
++TEST_CASE("touch_screen_test needs the port's platform.h (the repository around native/)" * doctest::skip()) {}
++#else
++
++#include <optional>
++
++#include "horizon_devices/layout_touch.h"
++#include "horizon_display/touch_layout.h"
++#include "mh4n/touch_screen.h"
++
++using namespace mh4n;
++namespace ts = mh4n::touchscreen;
++namespace sl = mh4n::screen_layout;
++
++namespace {
++
++sl::Layout LayoutFor(sl::Mode configured, bool shown) {
++    Port::ScreenOverlay overlay;
++    overlay.height = 160.0f / 720.0f;
++    overlay.opacity = 1.0f;
++    overlay.corner = Port::ScreenOverlay::Corner::BottomRight;
++    overlay = sl::ClampOverlay(overlay);
++    sl::Inputs in;
++    in.window_w = 1280;
++    in.window_h = 720;
++    in.mode = horizon_display::ModeFor(configured, shown);
++    in.overlay = overlay;
++    return sl::Compute(in);
++}
++
++}  // namespace
++
++TEST_CASE("touch screen state: hidden at the start, changes are reported once") {
++    ts::Toggle t;
++    CHECK_FALSE(t.Shown());
++    CHECK(t.Set(true));
++    CHECK(t.Shown());
++    CHECK_FALSE(t.Set(true));  // no change
++    CHECK_FALSE(t.Flip());     // Flip returns the new state: hidden
++    CHECK_FALSE(t.Shown());
++    CHECK(t.Flip());
++    CHECK(t.Shown());
++    CHECK(t.Changes() == 3);   // Set(true), Flip, Flip
++}
++
++TEST_CASE("R3: a held button toggles once, each new press toggles again, L3 is not R3") {
++    CHECK(ts::R3Held(1ull << 5));
++    CHECK_FALSE(ts::R3Held(1ull << 4));  // L3
++    CHECK_FALSE(ts::R3Held(0));
++    ts::EdgeDetector edge;
++    int toggles = 0;
++    for (int frame = 0; frame < 30; ++frame) toggles += edge.Update(true) ? 1 : 0;  // held 30 reads
++    CHECK(toggles == 1);
++    CHECK_FALSE(edge.Update(false));
++    CHECK(edge.Update(true));
++    CHECK_FALSE(edge.Update(true));
++    CHECK_FALSE(edge.Update(false));
++    CHECK(edge.Update(true));
++}
++
++TEST_CASE("the start option: hidden or corner, the Spanish words of the file too") {
++    bool shown = true;
++    CHECK(ts::ParseStart("hidden", &shown));
++    CHECK_FALSE(shown);
++    CHECK(ts::ParseStart("corner", &shown));
++    CHECK(shown);
++    CHECK(ts::ParseStart("oculta", &shown));
++    CHECK_FALSE(shown);
++    CHECK(ts::ParseStart("esquina", &shown));
++    CHECK(shown);
++    shown = true;
++    CHECK_FALSE(ts::ParseStart("sideways", &shown));
++    CHECK_FALSE(ts::ParseStart("", &shown));
++    CHECK_FALSE(ts::ParseStart(nullptr, &shown));
++    CHECK(shown);  // a bad word leaves the answer alone
++    CHECK(std::string(ts::StartName(false)) == "hidden");
++    CHECK(std::string(ts::StartName(true)) == "corner");
++}
++
++TEST_CASE("the layout mode of each state: single hidden, overlay shown; other layouts are not toggled") {
++    using horizon_display::Armed;
++    using horizon_display::ModeFor;
++    CHECK(Armed(sl::Mode::Single));
++    CHECK(Armed(sl::Mode::Overlay));
++    CHECK_FALSE(Armed(sl::Mode::Large));
++    CHECK_FALSE(Armed(sl::Mode::Stacked));
++    CHECK_FALSE(Armed(sl::Mode::Side));
++    CHECK(ModeFor(sl::Mode::Single, false) == sl::Mode::Single);
++    CHECK(ModeFor(sl::Mode::Single, true) == sl::Mode::Overlay);
++    CHECK(ModeFor(sl::Mode::Overlay, false) == sl::Mode::Single);
++    CHECK(ModeFor(sl::Mode::Overlay, true) == sl::Mode::Overlay);
++    CHECK(ModeFor(sl::Mode::Large, true) == sl::Mode::Large);
++    CHECK(ModeFor(sl::Mode::Large, false) == sl::Mode::Large);
++}
++
++TEST_CASE("the rectangles of both states in the 1280x720 window") {
++    const sl::Layout hidden = LayoutFor(sl::Mode::Single, false);
++    CHECK(hidden.top_shown);
++    CHECK_FALSE(hidden.bottom_shown);
++    CHECK(hidden.top.Height() == 720);
++    CHECK(hidden.top.Width() == 1200);
++    const sl::Layout shown = LayoutFor(sl::Mode::Single, true);
++    CHECK(shown.top_shown);
++    CHECK(shown.bottom_shown);
++    CHECK(shown.top.Height() == 720);  // the top screen is as large as it fits in both
++    CHECK(shown.top.Width() == 1200);
++    CHECK(shown.bottom.Height() == 160);
++    CHECK(shown.bottom.Width() >= 212);
++    CHECK(shown.bottom.Width() <= 214);
++    CHECK(shown.bottom.right == 1280);   // the corner: bottom right
++    CHECK(shown.bottom.bottom == 720);
++}
++
++TEST_CASE("the touch through each state: nothing while hidden, the screen's pixels in the corner") {
++    horizon_devices::LayoutTouch lt;
++    const sl::Layout hidden = LayoutFor(sl::Mode::Single, false);
++    const sl::Layout shown = LayoutFor(sl::Mode::Single, true);
++    // hidden: any finger is nothing (even where the corner will be)
++    CHECK_FALSE(lt.Update(hidden, true, 1200, 650).down);
++    lt.Update(hidden, false, 0, 0);
++    // shown: the middle of the corner is the middle of the 320x240 screen
++    const u32 cx = (shown.bottom.left + shown.bottom.right) / 2, cy = (shown.bottom.top + shown.bottom.bottom) / 2;
++    const horizon_devices::Touch t = lt.Update(shown, true, cx, cy);
++    CHECK(t.down);
++    CHECK(t.x >= 158);
++    CHECK(t.x <= 162);
++    CHECK(t.y >= 118);
++    CHECK(t.y <= 122);
++    lt.Update(shown, false, 0, 0);
++    // shown: a finger on the top screen is no touch
++    CHECK_FALSE(lt.Update(shown, true, 300, 300).down);
++    lt.Update(shown, false, 0, 0);
++    // a finger held while the touch screen is hidden again ends
++    CHECK(lt.Update(shown, true, cx, cy).down);
++    CHECK_FALSE(lt.Update(hidden, true, cx, cy).down);
++}
++
++TEST_CASE("the bottom screen's draw decision: drawn only while shown, and always in a layout that is not toggled") {
++    using horizon_display::BottomDrawn;
++    CHECK_FALSE(BottomDrawn(sl::Mode::Single, false));
++    CHECK(BottomDrawn(sl::Mode::Single, true));
++    CHECK(BottomDrawn(sl::Mode::Overlay, true));
++    CHECK_FALSE(BottomDrawn(sl::Mode::Overlay, false));
++    CHECK(BottomDrawn(sl::Mode::Large, false));  // large shows it beside the top one: R3 does nothing there
++}
++
++TEST_CASE("the start state: --touch wins, else the overlay layout starts shown and single hidden") {
++    using horizon_display::StartShown;
++    CHECK_FALSE(StartShown(sl::Mode::Single, std::nullopt));
++    CHECK(StartShown(sl::Mode::Overlay, std::nullopt));  // today's --layout overlay shows it
++    CHECK(StartShown(sl::Mode::Single, true));
++    CHECK_FALSE(StartShown(sl::Mode::Overlay, false));
++}
++
++TEST_CASE("the test script: frame:action steps in order, bad steps skipped") {
++    const std::vector<ts::Step> steps = ts::ParseScript("f1700:hidden;f1500:corner;f1900:toggle;junk;f20:sideways;f:corner");
++    REQUIRE(steps.size() == 3);
++    CHECK(steps[0].frame == 1500);
++    CHECK(steps[0].action == ts::Step::Action::Corner);
++    CHECK(steps[1].frame == 1700);
++    CHECK(steps[1].action == ts::Step::Action::Hidden);
++    CHECK(steps[2].frame == 1900);
++    CHECK(steps[2].action == ts::Step::Action::Toggle);
++    CHECK(ts::ParseScript("").empty());
++    CHECK(ts::ParseScript(nullptr).empty());
++}
++
++TEST_CASE("a run whose layout is not toggled ignores R3, the menu and the script; an armed one follows them") {
++    ts::Toggle t;
++    CHECK_FALSE(t.Armed());
++    CHECK_FALSE(t.Request(true));
++    CHECK_FALSE(t.RequestFlip());
++    CHECK_FALSE(t.Shown());
++    t.SetArmed(true);
++    CHECK(t.Armed());
++    CHECK(t.Request(true));
++    CHECK(t.Shown());
++    CHECK_FALSE(t.Request(true));  // already there: nothing changed
++    CHECK(t.RequestFlip());
++    CHECK_FALSE(t.Shown());
++    CHECK(t.Changes() == 2);
++}
++
++#endif

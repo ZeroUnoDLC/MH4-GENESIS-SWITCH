@@ -1,0 +1,227 @@
+S7-08 / 0173 (new in this folder; applies after 0172): R3 shows or hides the touch screen live; the bottom screen is drawn only while it is shown; the menu applies it; --touch.
+What. horizon_display/horizon_display.cpp: the option --touch hidden|corner (ParseConfig; a bad word is refused); the layout source of the presenter takes its mode from touchscreen::State() on every composition (ModeFor: single hidden, overlay shown), so the layout, the touch map (the layout slot is republished at each composition) and the presenter's ScreenHidden(1) -- which the display asks every VBlank and passes to the renderer's SetTouchScreenShown, which leaves the touch screen's draws out -- follow it live; the state starts from --touch or the layout's own (single hidden, overlay shown) and is armed only for single and overlay (any other layout ignores R3 and --touch, with a warning); the renderer's start hints (--gpu-bottom-1x's default, FSR's top factor) are computed from the layout that SHOWS the touch screen, once, so that when R3 shows it it is drawn at 1x on Horizon and not at the internal scale (hidden still wins over 1x: nothing is drawn while it is hidden); the start line says the state. horizon_menu/menu_pad.cpp: the pad thread (which reads the pad every 16 ms even with the menu closed) turns R3 (HidNpadButton_StickR) into one press (EdgeDetector) and calls Controller::FlipTouch when the menu is closed. horizon_menu/menu_controller.{h,cpp}: Controller::SetTouch/FlipTouch (the state, one log line, presenter.RequestRedraw so it shows at once even with the game paused); the menu opens from what shows now, Aplicar applies the row (and writes tactil= with the others); MH4N_TOUCH_SCRIPT="f1500:corner;f1700:hidden;f1900:toggle" (a PC aid: the changes at those game frames, as R3 makes them; needs the menu not left out).
+Why. S7-08 goal 1 and 2: R3 shows or hides the touch screen, hidden (today's --layout single, which the NRO opened from the Switch's menu uses) costs nothing: it is the same layout, the same decision, the same draws left out.
+How to turn off. Do not press R3 and leave the row on "oculta": the touch screen stays hidden and the run is today's --layout single. `--touch hidden` says it on a command line; MH4N_MENU=0 leaves the menu (and R3) out.
+Verified (PC, the real entry path, the runner with --display --display-dump, G2 village at 2x, deterministic): --touch corner: the log says "touch screen: corner at the start" and the composed picture shows the touch screen in the bottom right corner over the 1200x720 top screen (artifacts/S7-08-20261210/img/tcorner-last.png); MH4N_TOUCH_SCRIPT=f2000:corner;f2090:hidden;f2120:toggle: the log shows "the touch screen is shown" / "hidden: its draws are left out" from the renderer after each change, and the top screen's shot at f2100 is byte-identical to the one of the corner run; the menu (MH4N_MENU_SHOW with MH4N_MENU_PRESS down x4, right, down, accept): "touch screen shown in a corner (menu)" and the file written with tactil=esquina. Switch syntax of the three files with the NRO's flags: 0 warnings.
+NOT verified: R3 on the console (the pad read, the cost of the first frames after showing it: the compositor gets a frame with no bottom picture until the display builds it, one VBlank), --gpu-bottom-1x's 1x on Horizon after R3 (the PC's default is off outside Horizon).
+Section 7: horizon_display.cpp, menu_pad.cpp and menu_controller.* are ours (S7-02, S7-06t); nothing of khorne-hub's is changed. The tree built from this folder is a MODIFIED version of khorne-hub's material, under GPL-3.0-or-later with the additional terms of section 7 (ADDITIONAL-TERMS in this folder): it is not the official version and it is not made or endorsed by khorne-hub. Checklist: README.md.
+diff --git a/native/src/horizon_display/horizon_display.cpp b/native/src/horizon_display/horizon_display.cpp
+index ae4e466..0637674 100644
+--- a/native/src/horizon_display/horizon_display.cpp
++++ b/native/src/horizon_display/horizon_display.cpp
+@@ -54,6 +54,7 @@
+ #include "gpu/native/fsr1.h"
+ #include "horizon_display/bottom_scale.h"
+ #include "horizon_display/top_width.h"
++#include "horizon_display/touch_layout.h"
+ #include "horizon_display/view_fields.h"
+ #include "mh4n/dsp_counters.h"
+ #include "mh4n/host_thread_cpu.h"
+@@ -65,6 +66,7 @@
+ #include "mh4n/present.h"
+ #include "mh4n/registry.h"
+ #include "mh4n/runtime.h"
++#include "mh4n/touch_screen.h"
+ #include "platform/platform_native.h"
+ #include "screen_layout/layout_slot.h"
+ #include "screen_layout/screen_layout.h"
+@@ -89,6 +91,7 @@ struct Config {
+     screen_layout::Mode mode = screen_layout::Mode::Large;
+     float large_ratio = 4.0f;
+     Port::ScreenOverlay overlay;
++    std::optional<bool> touch;  // (S7-08) --touch hidden|corner: the touch screen shown at the start (unset: the layout's own)
+     bool linear = false;
+     bool vsync = true;
+     double stats_seconds = 1.0;
+@@ -275,6 +278,9 @@ MH4N_OPTION("runner", "--display", "",
+ MH4N_OPTION("runner", "--layout", "large|overlay|stacked|side|single",
+             "--display: where the screens go in the window (default large: the top screen 2.67x and the bottom one 0.67x beside it in "
+             "1280x720; overlay: the top screen as large as the window allows, the bottom one over it in a corner)");
++MH4N_OPTION("runner", "--touch", "hidden|corner",
++            "--display --layout single|overlay (S7-08): how the touch screen starts, hidden (the top screen alone: --layout single) or over a corner of the top screen "
++            "(--layout overlay, with --bottom-height and --bottom-corner); R3 shows or hides it in the game. Default: hidden with --layout single, shown with --layout overlay");
+ MH4N_OPTION("runner", "--large-ratio", "F",
+             "--display --layout large: how many times smaller than the top screen's scale the bottom screen is (default 4: Azahar's large "
+             "screen proportion)");
+@@ -305,6 +311,15 @@ bool ParseConfig(const Options& options, Config* config, std::string* error) {
+         *error = e.what();
+         return false;
+     }
++    if (options.Has("--touch")) {
++        const std::string touch = options.GetString("--touch", "");
++        bool shown = false;
++        if (!touchscreen::ParseStart(touch.c_str(), &shown)) {
++            *error = "--touch " + touch + ": hidden or corner";
++            return false;
++        }
++        config->touch = shown;
++    }
+     config->overlay.opacity = 1.0f;
+     if (config->mode == screen_layout::Mode::Overlay && config->overlay.height <= 0.0f) {
+         *error = "--bottom-height must be above 0 for --layout overlay (0 is Azahar's plain custom layout, which is not a window layout)";
+@@ -366,9 +381,19 @@ void MakeBackend(Runtime& rt) {
+     }
+     // (S7-05, 0071) How big this layout shows the bottom screen, for the renderer's default of --gpu-bottom-1x (mh4n/bottom_1x.h): the
+     // renderer is made after this step (runtime.devices) and reads it then. The layout's own function gives it (bottom_scale.h).
+-    bottom1x::ShownHint() = BottomShown(LayoutInputs(s.config.mode, s.config.overlay, s.config.large_ratio, 0));
++    // (S7-08) A run that can show the touch screen (--layout single or overlay: R3, the menu) tells the renderer about the layout that SHOWS it, since
++    // this is read once: hidden still wins over 1x (bottom_1x.h, TurnAfterTopTransfer), so while it is hidden nothing is drawn, and when R3 shows it
++    // it is drawn at 1x (it is shown at 0.67x) and not at the internal scale. The top screen is as large in both (1200x720).
++    const bool armed = Armed(s.config.mode);
++    touchscreen::State().SetArmed(armed);
++    touchscreen::State().Set(StartShown(s.config.mode, s.config.touch));
++    if (!armed && s.config.touch.has_value()) {
++        MH4N_LOG(Warning, kLog, "--touch {} needs --layout single or overlay: ignored (this layout keeps its own)", touchscreen::StartName(*s.config.touch));
++    }
++    const screen_layout::Mode hint_mode = ModeFor(s.config.mode, true);
++    bottom1x::ShownHint() = BottomShown(LayoutInputs(hint_mode, s.config.overlay, s.config.large_ratio, 0));
+     // (S7-06s, 0096) and how big it shows the top screen, for FSR 1 in the renderer (gpu/native/fsr1.h)
+-    gpu::native::fsr1::ShownHint() = TopShown(LayoutInputs(s.config.mode, s.config.overlay, s.config.large_ratio, 0));
++    gpu::native::fsr1::ShownHint() = TopShown(LayoutInputs(hint_mode, s.config.overlay, s.config.large_ratio, 0));
+     const auto t0 = std::chrono::steady_clock::now();
+ #if defined(__SWITCH__)
+     // NVK refuses to make a device unless this is set (Dekopon does the same, vk_platform.cpp; the entry sets it too).
+@@ -423,7 +448,7 @@ void StartPresenter(Runtime& rt) {
+     Runtime* runtime = &rt;
+     swapchain::LayoutSource layout = [config, runtime]() {
+         swapchain::LayoutRequest request;
+-        request.inputs.mode = config.mode;
++        request.inputs.mode = ModeFor(config.mode, touchscreen::State().Shown());  // (S7-08: R3, the menu and MH4N_TOUCH_SCRIPT change it live)
+         request.inputs.aspect_ratio = "default";
+         request.inputs.overlay = config.overlay;
+         request.inputs.large_ratio = config.large_ratio;
+@@ -481,6 +506,8 @@ void StartPresenter(Runtime& rt) {
+     MH4N_LOG(Info, kLog, "presenter: swapchain {}x{}, present mode {}, made in {:.0f} ms; layout {}", st.extent_width, st.extent_height,
+              st.present_mode, std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count(),
+              screen_layout::ModeName(config.mode));
++    MH4N_LOG(Info, kLog, "touch screen: {} at the start{}", touchscreen::StartName(touchscreen::State().Shown()),
++             touchscreen::State().Armed() ? " (R3 and the menu show or hide it)" : " (this layout is not toggled: R3 does nothing)");
+     if (!config.present_log.empty()) {
+         const rhi::Result<void> opened = s.presenter->SetPresentLog(config.present_log);
+         if (!opened) {
+diff --git a/native/src/horizon_menu/menu_controller.cpp b/native/src/horizon_menu/menu_controller.cpp
+index 2e3e105..981bc1d 100644
+--- a/native/src/horizon_menu/menu_controller.cpp
++++ b/native/src/horizon_menu/menu_controller.cpp
+@@ -11,6 +11,7 @@
+ #include "mh4n/log.h"
+ #include "mh4n/menu_state.h"
+ #include "mh4n/registry.h"
++#include "mh4n/touch_screen.h"
+ 
+ namespace mh4n::horizon_menu {
+ 
+@@ -81,7 +82,9 @@ void Controller::OpenLocked() {
+         return;
+     }
+     // what runs now is the renderer's: it read the environment when it started and the menu may have changed it since
+-    menu_ = menu::Menu(options_.control != nullptr ? SettingsOf(options_.control->Current()) : settings::Settings{});
++    settings::Settings running = options_.control != nullptr ? SettingsOf(options_.control->Current()) : settings::Settings{};
++    running.touch = touchscreen::State().Shown();  // (S7-08: what shows now, R3 may have changed it since the menu was last open)
++    menu_ = menu::Menu(running);
+     applying_ = false;
+     menu::Gate().Opened();  // first: from here the game's next reading is empty
+     if (options_.pause_game && !runtime_.Clock().Paused()) {
+@@ -125,14 +128,29 @@ void Controller::Close() {
+     CloseLocked();
+ }
+ 
++bool Controller::SetTouch(bool shown, const char* why) {
++    if (!touchscreen::State().Request(shown)) {
++        return false;
++    }
++    MH4N_LOG(Info, kLog, "touch screen {} ({})", shown ? "shown in a corner" : "hidden", why);
++    presenter_.RequestRedraw();
++    return true;
++}
++
++bool Controller::FlipTouch(const char* why) {
++    return SetTouch(!touchscreen::State().Shown(), why);
++}
++
+ void Controller::StartApply() {
+     const settings::Settings pending = menu_.Pending();
+     saved_ = WriteFile(options_.file, settings::Serialize(pending));  // (read only by a start with no arguments: harmless in any other run)
+     MH4N_LOG(Info, kLog, "settings {} {}", options_.file, saved_ ? "written" : "NOT written");
+     if (options_.control == nullptr) {
++        SetTouch(pending.touch, "menu");
+         menu_.NoteTimedOut();
+         return;
+     }
++    SetTouch(pending.touch, "menu");
+     apply_serial_ = options_.control->Request(LiveOf(pending));
+     apply_started_ = std::chrono::steady_clock::now();
+     applying_ = true;
+@@ -257,6 +275,22 @@ void Install(Runtime& runtime, swapchain::Presenter& presenter, std::shared_ptr<
+ 
+     auto controller = std::make_shared<Controller>(runtime, presenter, std::move(backend), std::move(options));
+     runtime.OnFrame([controller](u32, u64) { controller->Poll(); });  // (the answer is looked at here too, where there is no pad thread)
++    // (S7-08, a PC aid, and the live toggles of the gates) MH4N_TOUCH_SCRIPT="f1500:corner;f1700:hidden;f1900:toggle": the touch screen's changes at
++    // those game frames, as R3 would make them
++    if (auto steps = std::make_shared<std::vector<touchscreen::Step>>(touchscreen::ParseScript(std::getenv("MH4N_TOUCH_SCRIPT"))); !steps->empty()) {
++        auto next = std::make_shared<std::size_t>(0);
++        MH4N_LOG(Info, kLog, "MH4N_TOUCH_SCRIPT: {} step(s)", steps->size());
++        runtime.OnFrame([controller, steps, next](u32 frame, u64) {
++            while (*next < steps->size() && (*steps)[*next].frame <= frame) {
++                const touchscreen::Step step = (*steps)[(*next)++];
++                const bool changed = step.action == touchscreen::Step::Action::Toggle
++                                         ? controller->FlipTouch("MH4N_TOUCH_SCRIPT")
++                                         : controller->SetTouch(step.action == touchscreen::Step::Action::Corner, "MH4N_TOUCH_SCRIPT");
++                MH4N_LOG(Info, kLog, "MH4N_TOUCH_SCRIPT at game frame {}: touch screen {}{}", frame,
++                         touchscreen::State().Shown() ? "shown" : "hidden", changed ? "" : " (no change)");
++            }
++        });
++    }
+ #if defined(__SWITCH__)
+     auto stop_pad = std::make_shared<std::function<void()>>(StartPadThread(*controller));
+     runtime.OnFinish([controller, stop_pad] {
+diff --git a/native/src/horizon_menu/menu_controller.h b/native/src/horizon_menu/menu_controller.h
+index 7b06f67..9bd8fce 100644
+--- a/native/src/horizon_menu/menu_controller.h
++++ b/native/src/horizon_menu/menu_controller.h
+@@ -50,6 +50,10 @@ public:
+     void Close();
+     // The buttons pressed since the last call (menu::Button bits). Any thread. Closed: only L3 does something (it opens the menu).
+     void Press(u32 pressed);
++    // (S7-08) Shows or hides the touch screen (R3, the menu's row, MH4N_TOUCH_SCRIPT): the state, then the presenter composes again at once so that the
++    // layout, the touch and the renderer's decision follow without waiting for a game frame. True when it changed (false in a run whose layout is not toggled).
++    bool SetTouch(bool shown, const char* why);
++    bool FlipTouch(const char* why);
+     // Looks at the renderer's answer to Aplicar (any thread, about every 16 ms; cheap when nothing is being applied).
+     void Poll();
+     // The run is over: the layer goes away and the clock is left alone. Before the presenter is stopped.
+diff --git a/native/src/horizon_menu/menu_pad.cpp b/native/src/horizon_menu/menu_pad.cpp
+index 1038f77..21d0135 100644
+--- a/native/src/horizon_menu/menu_pad.cpp
++++ b/native/src/horizon_menu/menu_pad.cpp
+@@ -11,9 +11,12 @@
+ #include "horizon_menu/menu_pad.h"
+ #include "mh4n/host_thread_name.h"
+ #include "mh4n/menu_model.h"
++#include "mh4n/touch_screen.h"
+ 
+ namespace mh4n::horizon_menu {
+ 
++static_assert(touchscreen::kStickRBit == HidNpadButton_StickR);
++
+ namespace {
+ 
+ // The console's buttons held (the d-pad and the left stick's four directions, A, B, and L3) as the menu's.
+@@ -39,11 +42,16 @@ std::function<void()> StartPadThread(Controller& controller) {
+         PadState pad;
+         padInitializeDefault(&pad);
+         menu::Repeater repeater;
++        touchscreen::EdgeDetector r3;  // (S7-08) R3 shows or hides the touch screen once per press, with the menu closed
+         const auto start = std::chrono::steady_clock::now();
+         while (!stop->load()) {
+             padUpdate(&pad);
+             const u64 now_ms = static_cast<u64>(std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - start).count());
+-            const u32 pressed = repeater.Update(MenuButtons(padGetButtons(&pad)), now_ms);
++            const u64 held = padGetButtons(&pad);
++            if (r3.Update(touchscreen::R3Held(held)) && !controller.IsOpen()) {
++                controller.FlipTouch("R3");
++            }
++            const u32 pressed = repeater.Update(MenuButtons(held), now_ms);
+             if (pressed != 0) {
+                 controller.Press(pressed);
+             }

@@ -1,0 +1,365 @@
+S7-08 / 0174 (new in this folder; applies after 0173): the minimap on the top screen while the touch screen is hidden (MH4N_TOP_MINIMAP=auto|on|off, MH4N_PANEL_TRACE=1).
+What. include/mh4n/top_minimap.h (new, pure): the map is panel type 6; WithoutMap (type 6 -> 0, the map's covered bits cleared, everything else as it is), the switch (auto = while the touch screen is hidden, default; on; off), Hider (writes once, keeps the quest's own block, and gives it back as it was when the touch screen is shown again, only where our block still is). port/src/hooks.cpp TopMinimapStep, called before the original of QuestHud::updatePanels (0x00b92e24, every frame the small panels run) and after QuestFlow::startQuest: reads the six u16 types at QUEST_PANELS+0x7a and the byte at +0xb1, asks the Hider and writes the block back. MH4N_PANEL_TRACE=1 logs "panels (panels|quest start): block <six types covered 0x..> -> <...>" at each rewrite and at each quest start. Only the quest's slot block is written: nothing writes the save object or the saved arrangement. Guarded by __has_include: a build without mh4n/ (Azahar's) gets two empty functions (read, not compiled in this block).
+Why. S7-08 goal 3: with the touch screen hidden the map panel is seen by nobody; the game shows its minimap on the top screen when no slot holds the map (E195: the director removed the map in Customize Panels and it appeared on top). The HUD decides it each frame from the query 0x00b84f38(6) over the slot block (EUR addresses 0x00b829a0, 0x00b84570, 0x005edfc8), so the block after the quest-start copy is what counts. The director's own save has entry 0 = 0,0,13,1,0,16 after removing the map (0 = an empty slot), which the game plays with.
+How to turn off. MH4N_TOP_MINIMAP=off (the block is left as the game made it); the default auto does nothing while the touch screen is shown.
+Verified (PC): tests/top_minimap_test.cpp (6 cases, 49 assertions; red first against a stub, artifacts/S7-08-20261210/logs/red-top_minimap.txt): the transform of the default arrangement in both forms, of a customised entry and of the right column, the switch, the trace line, the Hider across R3 in the middle of a quest and a new quest's block. The real entry path with the default (auto), with MH4N_TOP_MINIMAP=off and with MH4N_PANEL_TRACE=1, each a 3x gate run in the village (no quest: the block is not read): the log prints the mode line, and the top screen is 52/52 identical to the E85 reference (artifacts/S7-07o-20261210/p2-e85) in each. `on` was not run.
+NOT verified: everything that needs a quest: the PC cannot reach one cheaply. On the console MH4N_PANEL_TRACE=1 says the six types before and after at each quest start; that the minimap then shows on the top screen, and that the map panel comes back when R3 shows the touch screen, is for the console session. The meaning of the branch the HUD takes when the query says no map (0x00b98ddc, 0x005a7f90) was read statically only.
+Section 7: include/mh4n/top_minimap.h and the test are ours; port/src/hooks.cpp is khorne-hub's 4u-native code (the port's hooks): this patch adds one function and two calls in it and two guarded includes; nothing else of it changes. The tree built from this folder is a MODIFIED version of khorne-hub's material, under GPL-3.0-or-later with the additional terms of section 7 (ADDITIONAL-TERMS in this folder): it is not the official version and it is not made or endorsed by khorne-hub. Checklist: README.md.
+diff --git a/native/include/mh4n/top_minimap.h b/native/include/mh4n/top_minimap.h
+new file mode 100644
+index 0000000..e282d0d
+--- /dev/null
++++ b/native/include/mh4n/top_minimap.h
+@@ -0,0 +1,121 @@
++// (MH4 Genesis S7-08) The minimap on the top screen while the touch screen is hidden.
++//
++// The game shows its minimap on the top screen when none of the quest's touch panels is the map (the director saw it on the console on 10 December,
++// E195, after removing the map in Customize Panels). Each frame the quest HUD asks the panel block (six u16 panel types at [getter 0x001287a4] + 0x7a,
++// and at +0xb1 a bit per slot that the panel before it covers) whether a slot holds type 6, the map, and decides the top screen's minimap from the
++// answer (docs/research/s7-08-minimapa.md of the task's notes). With the touch screen hidden the map panel is not seen by anybody, so the block the
++// QUEST holds is rewritten without it: type 6 becomes 0 (an empty slot, as the game saves it itself: a customised entry has 0 in the slots of a removed
++// panel) and the map's covered bits go. Only that block is touched: never the save object, never the saved arrangement. When the touch screen is shown
++// again in the middle of the quest the block we wrote is put back as it was, so the map panel returns at once.
++//
++// Pure (no game memory): the hook in port/src/hooks.cpp reads and writes the block and asks this what to write. Tests: tests/top_minimap_test.cpp.
++#pragma once
++
++#include <cstdio>
++#include <string>
++
++#include "mh4n/types.h"
++
++namespace mh4n::topminimap {
++
++// MH4N_TOP_MINIMAP: auto (while the touch screen is hidden: the default), on (always), off (never: the block is left as the game made it).
++enum class Mode { Auto, On, Off };
++
++inline Mode ParseMode(const char* text, bool* known) {
++    *known = true;
++    if (text == nullptr || *text == '\0') return Mode::Auto;
++    const std::string v = text;
++    if (v == "auto") return Mode::Auto;
++    if (v == "on") return Mode::On;
++    if (v == "off") return Mode::Off;
++    *known = false;
++    return Mode::Auto;
++}
++
++inline const char* ModeName(Mode mode) {
++    return mode == Mode::On ? "on" : mode == Mode::Off ? "off" : "auto";
++}
++
++// Whether the map panel is taken out of the quest's block now.
++inline bool Hides(Mode mode, bool touch_shown) {
++    return mode == Mode::On || (mode == Mode::Auto && !touch_shown);
++}
++
++inline constexpr u32 kSlots = 6;
++inline constexpr u16 kMapType = 6;      // the map: two slots tall, in slots 0-1 or 3-4
++inline constexpr u8 kSlotBits = 0x3F;   // the six low bits of +0xb1 are the slots; the rest is not ours
++
++struct Block {
++    u16 types[kSlots] = {};
++    u8 covered = 0;  // +0xb1
++    friend bool operator==(const Block&, const Block&) = default;
++};
++
++inline bool HasMap(const Block& block) {
++    for (u32 i = 0; i < kSlots; ++i) {
++        if (block.types[i] == kMapType) return true;
++    }
++    return false;
++}
++
++// The block without the map: its slots empty (0) and no longer marked covered; every other slot and bit as it was.
++inline Block WithoutMap(const Block& block) {
++    Block out = block;
++    for (u32 i = 0; i < kSlots; ++i) {
++        if (block.types[i] == kMapType) {
++            out.types[i] = 0;
++            out.covered = static_cast<u8>(out.covered & ~(1u << i));
++        }
++    }
++    return out;
++}
++
++// "6,6,13,1,1,16 covered 0x12": the line of MH4N_PANEL_TRACE=1
++inline std::string Describe(const Block& block) {
++    char text[96];
++    std::snprintf(text, sizeof text, "%u,%u,%u,%u,%u,%u covered 0x%02x", block.types[0], block.types[1], block.types[2], block.types[3],
++                  block.types[4], block.types[5], block.covered);
++    return text;
++}
++
++// The state of one run: what the block was before we rewrote it, and what we wrote, so that the way back puts the first one only where the second
++// still is (a new quest's start copies its own block over ours: that one is never overwritten with an old one).
++class Hider {
++public:
++    struct Result {
++        bool write = false;
++        Block block;
++    };
++
++    // `current`: the block as the game holds it now; `hide`: Hides(mode, touch screen shown). Returns what to write, if anything.
++    Result Step(const Block& current, bool hide) {
++        Result r;
++        if (hide) {
++            if (HasMap(current)) {
++                saved_ = current;
++                written_ = WithoutMap(current);
++                active_ = true;
++                r.write = true;
++                r.block = written_;
++            }
++            return r;
++        }
++        if (active_) {
++            active_ = false;
++            if (current == written_) {
++                r.write = true;
++                r.block = saved_;
++            }
++        }
++        return r;
++    }
++
++    bool Active() const { return active_; }
++
++private:
++    Block saved_;
++    Block written_;
++    bool active_ = false;
++};
++
++}  // namespace mh4n::topminimap
+diff --git a/native/tests/top_minimap_test.cpp b/native/tests/top_minimap_test.cpp
+new file mode 100644
+index 0000000..a3eb317
+--- /dev/null
++++ b/native/tests/top_minimap_test.cpp
+@@ -0,0 +1,109 @@
++// The minimap on the top screen while the touch screen is hidden (MH4 Genesis S7-08): the transform of the quest's panel slots, the switch and the
++// hider's state machine. Pure; synthetic slot blocks (the types are the panel types of the research note, no game data).
++#include <doctest/doctest.h>
++
++#include <string>
++
++#include "mh4n/top_minimap.h"
++
++using namespace mh4n;
++namespace tmm = mh4n::topminimap;
++
++namespace {
++tmm::Block B(u16 a, u16 b, u16 c, u16 d, u16 e, u16 f, u8 covered) {
++    tmm::Block block;
++    block.types[0] = a, block.types[1] = b, block.types[2] = c, block.types[3] = d, block.types[4] = e, block.types[5] = f;
++    block.covered = covered;
++    return block;
++}
++}  // namespace
++
++TEST_CASE("top minimap: the map is panel type 6, in any slot") {
++    CHECK(tmm::HasMap(B(6, 6, 13, 1, 1, 16, 0x12)));
++    CHECK(tmm::HasMap(B(6, 0, 13, 1, 0, 15, 0)));
++    CHECK(tmm::HasMap(B(13, 1, 0, 6, 0, 16, 0)));  // the right column too
++    CHECK_FALSE(tmm::HasMap(B(0, 0, 13, 1, 0, 16, 0)));
++    CHECK_FALSE(tmm::HasMap(B(7, 7, 7, 7, 7, 7, 0)));
++}
++
++TEST_CASE("top minimap: removing the map empties its slots and leaves everything else as it is") {
++    // the default arrangement as the slot block holds it once the game has marked the covered slots (+0xb1 = 0x12)
++    CHECK(tmm::WithoutMap(B(6, 6, 13, 1, 1, 16, 0x12)) == B(0, 0, 13, 1, 1, 16, 0x10));  // the map's covered bit goes, the camera pad's stays
++    // the same arrangement as it is copied at a quest's start (covered bits not set yet)
++    CHECK(tmm::WithoutMap(B(6, 6, 13, 1, 1, 16, 0)) == B(0, 0, 13, 1, 1, 16, 0));
++    // the form a customised entry saves (0 in the slot a tall panel covers)
++    CHECK(tmm::WithoutMap(B(6, 0, 13, 1, 0, 15, 0)) == B(0, 0, 13, 1, 0, 15, 0));
++    // the map in the right column
++    CHECK(tmm::WithoutMap(B(13, 1, 0, 6, 6, 16, 0x12)) == B(13, 1, 0, 0, 0, 16, 0x02));
++    // no map: the same block
++    CHECK(tmm::WithoutMap(B(0, 0, 13, 1, 0, 16, 0)) == B(0, 0, 13, 1, 0, 16, 0));
++    // only the six low bits of the covered byte are slots; the rest is not touched
++    CHECK(tmm::WithoutMap(B(6, 6, 13, 1, 1, 16, 0xD2)).covered == 0xD0);
++}
++
++TEST_CASE("top minimap: the switch: auto follows the touch screen, on and off do not") {
++    bool known = false;
++    CHECK(tmm::ParseMode(nullptr, &known) == tmm::Mode::Auto);
++    CHECK(known);
++    CHECK(tmm::ParseMode("", &known) == tmm::Mode::Auto);
++    CHECK(tmm::ParseMode("auto", &known) == tmm::Mode::Auto);
++    CHECK(tmm::ParseMode("on", &known) == tmm::Mode::On);
++    CHECK(known);
++    CHECK(tmm::ParseMode("off", &known) == tmm::Mode::Off);
++    CHECK(known);
++    CHECK(tmm::ParseMode("sideways", &known) == tmm::Mode::Auto);
++    CHECK_FALSE(known);
++    CHECK(tmm::Hides(tmm::Mode::Auto, false));
++    CHECK_FALSE(tmm::Hides(tmm::Mode::Auto, true));
++    CHECK(tmm::Hides(tmm::Mode::On, true));
++    CHECK(tmm::Hides(tmm::Mode::On, false));
++    CHECK_FALSE(tmm::Hides(tmm::Mode::Off, false));
++    CHECK_FALSE(tmm::Hides(tmm::Mode::Off, true));
++    CHECK(std::string(tmm::ModeName(tmm::Mode::Auto)) == "auto");
++    CHECK(std::string(tmm::ModeName(tmm::Mode::Off)) == "off");
++}
++
++TEST_CASE("top minimap: the trace line says the six types and the covered byte") {
++    CHECK(tmm::Describe(B(6, 6, 13, 1, 1, 16, 0x12)) == "6,6,13,1,1,16 covered 0x12");
++    CHECK(tmm::Describe(B(0, 0, 13, 1, 0, 15, 0)) == "0,0,13,1,0,15 covered 0x00");
++}
++
++TEST_CASE("top minimap: the hider writes once, keeps the quest's block, and gives the map back when the touch screen is shown") {
++    tmm::Hider h;
++    const tmm::Block quest = B(6, 6, 13, 1, 1, 16, 0);
++    // hidden: the block that holds the map is rewritten, once
++    tmm::Hider::Result r = h.Step(quest, true);
++    CHECK(r.write);
++    CHECK(r.block == tmm::WithoutMap(quest));
++    CHECK(h.Active());
++    // the frames after: the block is ours, nothing to do
++    CHECK_FALSE(h.Step(tmm::WithoutMap(quest), true).write);
++    CHECK_FALSE(h.Step(tmm::WithoutMap(quest), true).write);
++    // R3 in the middle of the quest: the original block comes back, once
++    r = h.Step(tmm::WithoutMap(quest), false);
++    CHECK(r.write);
++    CHECK(r.block == quest);
++    CHECK_FALSE(h.Active());
++    CHECK_FALSE(h.Step(quest, false).write);
++    // hidden again: rewritten again
++    CHECK(h.Step(quest, true).write);
++}
++
++TEST_CASE("top minimap: a new quest's block is taken as it comes, and a block that is not ours is never overwritten on the way back") {
++    tmm::Hider h;
++    const tmm::Block first = B(6, 6, 13, 1, 1, 16, 0);
++    const tmm::Block second = B(6, 0, 7, 7, 7, 7, 0);
++    CHECK(h.Step(first, true).write);
++    // the next quest's start copies its own block over ours: it has a map again, and is rewritten
++    const tmm::Hider::Result again = h.Step(second, true);
++    CHECK(again.write);
++    CHECK(again.block == tmm::WithoutMap(second));
++    // shown while the block in the game is something else than what we wrote: left alone
++    CHECK_FALSE(h.Step(B(1, 2, 3, 4, 5, 6, 0), false).write);
++    CHECK_FALSE(h.Active());
++    // shown with nothing hidden: nothing
++    CHECK_FALSE(h.Step(second, false).write);
++    // a block with no map while hiding: nothing to hide
++    CHECK_FALSE(h.Step(B(0, 0, 13, 1, 0, 16, 0), true).write);
++    CHECK_FALSE(h.Active());
++}
+diff --git a/port/src/hooks.cpp b/port/src/hooks.cpp
+index 3db18b0..6df4399 100644
+--- a/port/src/hooks.cpp
++++ b/port/src/hooks.cpp
+@@ -37,6 +37,14 @@
+ #define PACE_MARK(kind, value) ((void)0)
+ #define PACE_GAME_FRAME(value) ((void)0)
+ #endif
++// (MH4 Genesis S7-08) the minimap on the top screen: only in the native build, which has mh4n/ (the Azahar build has neither the touch screen toggle nor this)
++#if __has_include("mh4n/top_minimap.h")
++#include "mh4n/top_minimap.h"
++#include "mh4n/touch_screen.h"
++namespace topminimap = mh4n::topminimap;
++namespace touchscreen = mh4n::touchscreen;
++#define MH4N_HAVE_TOP_MINIMAP 1
++#endif
+ 
+ // Guest memory is read and written like recompiled code does, in the mode the build selects
+ // (RC_PAGED for Azahar's page table, flat otherwise: see tools/recomp/runtime/recomp.h).
+@@ -1860,6 +1868,8 @@ void CallGame(RCtx* ctx, u32 function, u32 arg) {
+ u32 quest_start_held = 0;
+ 
+ /// QuestFlow::startQuest(this).
++void TopMinimapStep(RCtx* ctx, const char* where);  // (S7-08, below with the quest panels)
++
+ void StartQuest(RCtx* ctx, RFunc original) {
+     const u32 holder = rd32(ctx, QUEST_HOLDER);
+     const u32 id = NextQuestId(ctx);
+@@ -1878,6 +1888,7 @@ void StartQuest(RCtx* ctx, RFunc original) {
+         quest_start_held = 0;
+     }
+     original(ctx);
++    TopMinimapStep(ctx, "quest start");
+ }
+ 
+ // ── The wait after a quest is complete (docs/research/second-screen.md, "Skipping the wait
+@@ -2004,8 +2015,69 @@ void NoteTouchScreenObject(float x, float y) {
+     }
+ }
+ 
++// (MH4 Genesis S7-08) The minimap on the top screen while the touch screen is hidden. The game shows it there when no slot of the quest's panel block holds
++// the map (type 6); with the touch screen hidden nobody sees that panel, so the block is rewritten without it (mh4n/top_minimap.h), in the quest's own
++// block only: nothing writes the save object. MH4N_TOP_MINIMAP=auto|on|off (default auto: while the touch screen is hidden), MH4N_PANEL_TRACE=1 logs the
++// six types before and after every rewrite and at each quest's start.
++#ifdef MH4N_HAVE_TOP_MINIMAP
++topminimap::Block ReadPanelBlock(RCtx* ctx) {
++    topminimap::Block block;
++    for (u32 slot = 0; slot < PANEL_SLOTS; ++slot) {
++        block.types[slot] = static_cast<u16>(rd16(ctx, QUEST_PANELS + PANEL_TYPES + 2 * slot));
++    }
++    block.covered = static_cast<u8>(rd8(ctx, QUEST_PANELS + PANEL_HIDDEN));
++    return block;
++}
++
++/// The line of the start-up log: what MH4N_TOP_MINIMAP and MH4N_PANEL_TRACE say (a run's log proves the switch was read).
++std::string TopMinimapLine() {
++    bool known = true;
++    const char* text = std::getenv("MH4N_TOP_MINIMAP");
++    const topminimap::Mode m = topminimap::ParseMode(text, &known);
++    const char* trace = std::getenv("MH4N_PANEL_TRACE");
++    return fmt::format("top minimap: {} (the map panel is taken out of the quest's block while the touch screen is {}){}{}", topminimap::ModeName(m),
++                       m == topminimap::Mode::Auto ? "hidden" : m == topminimap::Mode::On ? "hidden or shown" : "never",
++                       known ? "" : fmt::format(" [MH4N_TOP_MINIMAP={} is not auto, on or off: auto is used]", text),
++                       trace != nullptr && std::string_view(trace) == "1" ? ", MH4N_PANEL_TRACE=1: the block is logged" : "");
++}
++
++void TopMinimapStep(RCtx* ctx, const char* where) {
++    static topminimap::Hider hider;
++    static const topminimap::Mode mode = [] {
++        bool known = true;
++        return topminimap::ParseMode(std::getenv("MH4N_TOP_MINIMAP"), &known);
++    }();
++    static const bool trace = [] {
++        const char* text = std::getenv("MH4N_PANEL_TRACE");
++        return text != nullptr && std::string_view(text) == "1";
++    }();
++    if (mode == topminimap::Mode::Off && !hider.Active() && !trace) {
++        return;
++    }
++    const topminimap::Block current = ReadPanelBlock(ctx);
++    const bool hide = topminimap::Hides(mode, touchscreen::State().Shown());
++    const topminimap::Hider::Result result = hider.Step(current, hide && mode != topminimap::Mode::Off);
++    if (result.write) {
++        for (u32 slot = 0; slot < PANEL_SLOTS; ++slot) {
++            wr16(ctx, QUEST_PANELS + PANEL_TYPES + 2 * slot, result.block.types[slot]);
++        }
++        wr8(ctx, QUEST_PANELS + PANEL_HIDDEN, result.block.covered);
++    }
++    if (trace && (result.write || std::string_view(where) == "quest start")) {
++        LogInfo("panels ({}): block {} -> {} (touch screen {}, top minimap {})", where, topminimap::Describe(current),
++                topminimap::Describe(result.write ? result.block : current), touchscreen::State().Shown() ? "shown" : "hidden",
++                topminimap::ModeName(mode));
++    }
++}
++
++#else
++void TopMinimapStep(RCtx*, const char*) {}
++std::string TopMinimapLine() { return {}; }
++#endif
++
+ /// QuestHud::updatePanels(): the quest's small touch panels, once a frame while they are up.
+ void QuestPanels(RCtx* ctx, RFunc original) {
++    TopMinimapStep(ctx, "panels");
+     original(ctx);
+     quest_panels_ran = true;
+     quest_map_slot = -1;
+@@ -4045,6 +4117,9 @@ std::vector<std::string> Install(const RCodeInfo& info) {
+         log.push_back(fmt::format("skip after a quest on {} (a tap on the touch screen's button {})",
+                                   PadName(options.skip_button), options.skip_panel));
+     }
++    if (const std::string line = TopMinimapLine(); !line.empty()) {  // (S7-08)
++        log.push_back(line);
++    }
+     if (options.skip_end_buttons) {
+         log.push_back(fmt::format("the end of the wait after a quest on {} held {:.1f} s, with every port "
+                                   "player's say-so",
