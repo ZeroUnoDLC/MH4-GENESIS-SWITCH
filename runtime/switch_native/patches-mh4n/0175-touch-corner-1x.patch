@@ -1,0 +1,193 @@
+S7-09 / 0175 (new in this folder; applies after 0174): the touch screen's corner is 1x by default: --bottom-height 240/720, so 320x240 in the 1280x720 window (it was 160/720: 213x160, 0.67x).
+What. include/mh4n/touch_screen.h: touchscreen::kCornerHeight = 240/720 (pure constant). horizon_display/horizon_display.cpp ParseConfig: --bottom-height defaults to it (it was 160.0 / 720.0 written in place) and its help text says so; a comment there and the example of the log text in include/mh4n/bottom_1x.h say 1x (no code change in bottom_1x.h). Nothing else changes: the layout (screen_layout::Compute, overlay at the bottom right, the top screen 1200x720 centred at x 40..1240), the touch map (screen_layout::TouchTracker through the layout slot), the renderer's start hint (bottom1x::ShownHint, now 1.00x, still "at most 1x" so --gpu-bottom-1x's default stays ON on Horizon from 3x) and FSR's top factor (3.00, independent of the corner) all read the same config.overlay and follow. Tests: touch_screen_test (the corner's rectangle 320x240 at x 960..1280, y 480..720, no crop; the touch at the corner's centre, corners and one pixel outside) and bottom_scale_test (shown at exactly 1.00x, and Decide keeps 1x on) now pin the new default; the old one stays reachable with --bottom-height 0.2222.
+Why. S7-09a: the director found the corner (213x160 at 0.67x) too small to read on the console (session 16). At 1x every pixel of the touch screen is shown as it is. At 1x the bottom picture is the renderer's 320x240 image (bottom 1x, E122) shown 1:1 by the compositor: no scaling at all, nearest filter (the default of --filter; at 1:1 the sample falls on the texel centres, so linear would give the same pixels).
+How to turn off. --bottom-height 0.2222 (the old size, 213x160). R3 and --layout single (the default of the NRO's menu) still hide the touch screen: nothing is drawn then and the run is today's single layout.
+Verified (PC, real entry path, G2 village at 3x, deterministic): the composed picture of --touch corner shows the corner at x 960..1280, y 480..720, i.e. 320x240 (measured on the 1280x720 picture against the top screen's own shot: the differences lie in x 960..1240 over the top picture, and the part over the black bar x 1240..1280 is non-black from y 480; the corner reaches the window's right and bottom borders); with --gpu-bottom-1x on --touch corner the 320x240 corner is byte-identical to the touch screen's own 320x240 shot (no scaling); the top screen's shots are 52/52 identical to the E85 reference with the touch screen hidden (default), traced, shown from the start and toggled by script; G1 svc 083bb72d ipc 221f8e01 state 3263684a; the seven live toggles of S7-08 52/52; Switch syntax of horizon_display.cpp with the NRO's flags and the NRO build: 0 warnings.
+NOT verified: the console (R3 on the console shows it at 1x; the cost of the 1x picture at 3x was measured before at 0.67x, the picture drawn is the same 320x240 image); with the PC's default (bottom 1x off outside Horizon) the corner is the 3x picture sampled down (nearest), as with the old size; the L3 menu panel is centred and blended over the composed picture, so it still covers the corner while it is open (as before).
+Section 7: horizon_display.cpp and touch_screen.h are ours (S7-02, S7-08); nothing of khorne-hub's is changed. The tree built from this folder is a MODIFIED version of khorne-hub's material, under GPL-3.0-or-later with the additional terms of section 7 (ADDITIONAL-TERMS in this folder): it is not the official version and it is not made or endorsed by khorne-hub. Checklist: README.md.
+diff --git a/native/include/mh4n/bottom_1x.h b/native/include/mh4n/bottom_1x.h
+index 1d68a8e..abc0f4e 100644
+--- a/native/include/mh4n/bottom_1x.h
++++ b/native/include/mh4n/bottom_1x.h
+@@ -143,7 +143,7 @@ constexpr double kShownLimit = 1.0 + 1e-9;
+ 
+ struct Decision {
+     bool on = false;
+-    std::string text;  // the line the renderer logs: "on (the default on Horizon: the bottom screen is shown at 0.67x)"
++    std::string text;  // the line the renderer logs: "on (the default on Horizon: the bottom screen is shown at 0.67x, or at 1.00x in the touch screen's corner)"
+ };
+ 
+ // `given`: --gpu-bottom-1x was on the command line, with `given_on` its value (ParseOnOff). `horizon`: built for the console.
+diff --git a/native/include/mh4n/touch_screen.h b/native/include/mh4n/touch_screen.h
+index 43409b4..df8804e 100644
+--- a/native/include/mh4n/touch_screen.h
++++ b/native/include/mh4n/touch_screen.h
+@@ -17,6 +17,10 @@
+ 
+ namespace mh4n::touchscreen {
+ 
++// (S7-09) The touch screen's corner height in the overlay, as a fraction of the window (--bottom-height's default): 240 of the 720 rows, so in the
++// 1280x720 window the corner is 320x240, the 3DS touch screen at exactly 1x (every pixel of it is shown as it is; it was 160 rows, 0.67x: 213x160).
++inline constexpr float kCornerHeight = 240.0f / 720.0f;
++
+ // The state of the run: written by the pad thread (R3), the menu and the PC script, read by the presenter's layout source on every composition.
+ class Toggle {
+ public:
+diff --git a/native/src/horizon_display/horizon_display.cpp b/native/src/horizon_display/horizon_display.cpp
+index 0637674..21e5561 100644
+--- a/native/src/horizon_display/horizon_display.cpp
++++ b/native/src/horizon_display/horizon_display.cpp
+@@ -285,7 +285,7 @@ MH4N_OPTION("runner", "--large-ratio", "F",
+             "--display --layout large: how many times smaller than the top screen's scale the bottom screen is (default 4: Azahar's large "
+             "screen proportion)");
+ MH4N_OPTION("runner", "--bottom-height", "F",
+-            "--display --layout overlay: the bottom screen's height as a fraction of the window's (default 0.2222: 160 of 720 pixels)");
++            "--display --layout overlay: the bottom screen's height as a fraction of the window's (default 0.3333: 240 of 720 pixels, the touch screen at 1x: 320x240)");
+ MH4N_OPTION("runner", "--bottom-corner", "tl|tr|bl|br", "--display --layout overlay: the bottom screen's corner (default br)");
+ MH4N_OPTION("runner", "--filter", "nearest|linear", "--display: how the screens are sampled into the window (default nearest)");
+ MH4N_OPTION("runner", "--vsync", "on|off", "--display: FIFO (on, the default) or MAILBOX/IMMEDIATE (off)");
+@@ -304,7 +304,7 @@ bool ParseConfig(const Options& options, Config* config, std::string* error) {
+         return false;
+     }
+     try {
+-        config->overlay.height = static_cast<float>(options.GetDouble("--bottom-height", 160.0 / 720.0));
++        config->overlay.height = static_cast<float>(options.GetDouble("--bottom-height", static_cast<double>(touchscreen::kCornerHeight)));
+         config->large_ratio = std::max(1.0f, static_cast<float>(options.GetDouble("--large-ratio", 4.0)));
+         config->stats_seconds = options.GetDouble("--stats", 1.0);
+     } catch (const OptionError& e) {
+@@ -383,7 +383,7 @@ void MakeBackend(Runtime& rt) {
+     // renderer is made after this step (runtime.devices) and reads it then. The layout's own function gives it (bottom_scale.h).
+     // (S7-08) A run that can show the touch screen (--layout single or overlay: R3, the menu) tells the renderer about the layout that SHOWS it, since
+     // this is read once: hidden still wins over 1x (bottom_1x.h, TurnAfterTopTransfer), so while it is hidden nothing is drawn, and when R3 shows it
+-    // it is drawn at 1x (it is shown at 0.67x) and not at the internal scale. The top screen is as large in both (1200x720).
++    // it is drawn at 1x (it is shown at 1x, 320x240: S7-09, touchscreen::kCornerHeight) and not at the internal scale. The top screen is as large in both (1200x720).
+     const bool armed = Armed(s.config.mode);
+     touchscreen::State().SetArmed(armed);
+     touchscreen::State().Set(StartShown(s.config.mode, s.config.touch));
+diff --git a/native/tests/bottom_scale_test.cpp b/native/tests/bottom_scale_test.cpp
+index 1bd490f..907ad07 100644
+--- a/native/tests/bottom_scale_test.cpp
++++ b/native/tests/bottom_scale_test.cpp
+@@ -6,13 +6,14 @@
+ 
+ #include "horizon_display/bottom_scale.h"
+ #include "mh4n/bottom_1x.h"
++#include "mh4n/touch_screen.h"
+ 
+ using namespace mh4n;
+ using screen_layout::Mode;
+ 
+ namespace {
+-// The runner's defaults (horizon_display.cpp ParseConfig): --bottom-height 160/720, corner br, opacity 1, --large-ratio 4.
+-bottom1x::Shown Default(Mode mode, float large_ratio = 4.0f, float bottom_height = 160.0f / 720.0f) {
++// The runner's defaults (horizon_display.cpp ParseConfig): --bottom-height 240/720 (touchscreen::kCornerHeight), corner br, opacity 1, --large-ratio 4.
++bottom1x::Shown Default(Mode mode, float large_ratio = 4.0f, float bottom_height = touchscreen::kCornerHeight) {
+     Port::ScreenOverlay overlay;
+     overlay.height = bottom_height;
+     overlay.opacity = 1.0f;
+@@ -33,12 +34,15 @@ TEST_CASE("bottom_scale: the director's layout (large) shows the bottom screen a
+     CHECK(Near(s.y, 0.67));
+ }
+ 
+-TEST_CASE("bottom_scale: overlay at its default height (160 of 720) shows it at 0.67x") {
++TEST_CASE("bottom_scale: overlay at its default height (240 of 720) shows it at exactly 1x, and 1x is still 'at most 1x' for the renderer") {
+     const bottom1x::Shown s = Default(Mode::Overlay);
+     CHECK(s.known);
+     CHECK(s.visible);
+-    CHECK(Near(s.x, 0.67));
+-    CHECK(Near(s.y, 0.67));
++    CHECK(s.x == doctest::Approx(1.0).epsilon(1e-9));
++    CHECK(s.y == doctest::Approx(1.0).epsilon(1e-9));
++    const bottom1x::Decision d = bottom1x::Decide(false, false, true, s, 3, 3);
++    CHECK(d.on);
++    CHECK(d.text.find("1.00x") != std::string::npos);
+ }
+ 
+ TEST_CASE("bottom_scale: stacked and side show it above 1x") {
+@@ -64,6 +68,7 @@ TEST_CASE("bottom_scale: the layout's options move it: a larger --large-ratio is
+     CHECK(Near(Default(Mode::Large, 2.0f).x, 1.14));  // (400 + 160) wide: 2.29x, the bottom 160 of it: above 1x, off by default
+     CHECK(Near(Default(Mode::Overlay, 4.0f, 0.5f).y, 1.5));
+     CHECK(Near(Default(Mode::Overlay, 4.0f, 0.3333f).y, 1.0));
++    CHECK(Near(Default(Mode::Overlay, 4.0f, 160.0f / 720.0f).y, 0.67));  // the old default, still reachable with --bottom-height
+ }
+ 
+ TEST_CASE("bottom_scale: what the default makes of each layout at 3x on Horizon (the table of the patch's header)") {
+@@ -83,7 +88,7 @@ TEST_CASE("bottom_scale: what the default makes of each layout at 3x on Horizon
+ namespace {
+ mh4n::gpu::native::fsr1::Shown DefaultTop(Mode mode, unsigned top_width = 0, float large_ratio = 4.0f) {
+     Port::ScreenOverlay overlay;
+-    overlay.height = 160.0f / 720.0f;
++    overlay.height = touchscreen::kCornerHeight;
+     overlay.opacity = 1.0f;
+     overlay.corner = Port::ScreenOverlay::Corner::BottomRight;
+     overlay = screen_layout::ClampOverlay(overlay);
+diff --git a/native/tests/touch_screen_test.cpp b/native/tests/touch_screen_test.cpp
+index f25f29b..4f3a882 100644
+--- a/native/tests/touch_screen_test.cpp
++++ b/native/tests/touch_screen_test.cpp
+@@ -20,7 +20,7 @@ namespace {
+ 
+ sl::Layout LayoutFor(sl::Mode configured, bool shown) {
+     Port::ScreenOverlay overlay;
+-    overlay.height = 160.0f / 720.0f;
++    overlay.height = ts::kCornerHeight;
+     overlay.opacity = 1.0f;
+     overlay.corner = Port::ScreenOverlay::Corner::BottomRight;
+     overlay = sl::ClampOverlay(overlay);
+@@ -108,11 +108,53 @@ TEST_CASE("the rectangles of both states in the 1280x720 window") {
+     CHECK(shown.bottom_shown);
+     CHECK(shown.top.Height() == 720);  // the top screen is as large as it fits in both
+     CHECK(shown.top.Width() == 1200);
+-    CHECK(shown.bottom.Height() == 160);
+-    CHECK(shown.bottom.Width() >= 212);
+-    CHECK(shown.bottom.Width() <= 214);
++    // (S7-09) the corner is the 3DS touch screen at exactly 1x: 320x240, every pixel of it shown as it is
++    CHECK(shown.bottom.Height() == 240);
++    CHECK(shown.bottom.Width() == 320);
+     CHECK(shown.bottom.right == 1280);   // the corner: bottom right
+     CHECK(shown.bottom.bottom == 720);
++    CHECK(shown.bottom.left == 960);
++    CHECK(shown.bottom.top == 480);
++    CHECK(shown.bottom_crop.left == 0.0f);   // the whole screen, none of it cropped
++    CHECK(shown.bottom_crop.right == 1.0f);
++    CHECK(shown.bottom_crop.top == 0.0f);
++    CHECK(shown.bottom_crop.bottom == 1.0f);
++}
++
++TEST_CASE("the corner's default height is 240 of 720 (1x of 320x240 at 1280x720), the same for the layout of the run and of the hint") {
++    CHECK(ts::kCornerHeight == 240.0f / 720.0f);
++    CHECK(static_cast<int>(ts::kCornerHeight * 720.0f + 0.5f) == 240);
++    // the corner lies inside the window: it reaches over the top screen's right edge (the top is 1200 wide) up to the window's border
++    const sl::Layout shown = LayoutFor(sl::Mode::Single, true);
++    CHECK(shown.bottom.right <= 1280);
++    CHECK(shown.bottom.bottom <= 720);
++    CHECK(shown.bottom.left >= shown.top.left);
++}
++
++TEST_CASE("a touch at the corner's centre is the touch screen's centre, its corners are the screen's corners, one pixel out is nothing") {
++    horizon_devices::LayoutTouch lt;
++    const sl::Layout shown = LayoutFor(sl::Mode::Single, true);
++    REQUIRE(shown.bottom.Width() == 320);
++    REQUIRE(shown.bottom.Height() == 240);
++    const auto tap = [&](u32 x, u32 y) {
++        const horizon_devices::Touch t = lt.Update(shown, true, x, y);
++        lt.Update(shown, false, 0, 0);
++        return t;
++    };
++    const horizon_devices::Touch centre = tap(1120, 600);
++    CHECK(centre.down);
++    CHECK(centre.x == 160);
++    CHECK(centre.y == 120);
++    const horizon_devices::Touch tl = tap(960, 480);
++    CHECK(tl.down);
++    CHECK(tl.x == 0);
++    CHECK(tl.y == 0);
++    const horizon_devices::Touch br = tap(1279, 719);
++    CHECK(br.down);
++    CHECK(br.x == 319);
++    CHECK(br.y == 239);
++    CHECK_FALSE(tap(959, 600).down);   // left of the corner: on the top screen
++    CHECK_FALSE(tap(1120, 479).down);  // above it
+ }
+ 
+ TEST_CASE("the touch through each state: nothing while hidden, the screen's pixels in the corner") {
