@@ -1,6 +1,6 @@
 # S7-07, sesión de consola 16 (con S7-08): las palancas de NVK a 3×, R3 y el minimapa
 
-Estado: **pendiente**. Guía del 10 de diciembre para la única sesión del bloque 16 de S7-07 ([E196](../EXPERIMENTOS.md)) y del bloque 1 de S7-08 ([E197](../EXPERIMENTOS.md)), que comparten el NRO.
+Estado: **hecha en parte** (10 de diciembre; [E198](../EXPERIMENTOS.md)). Corrieron R1, R2 y R3. **R4, T1 y T2 no corrieron:** el director pausó la meta de 3× a 60. Sin compresión no se gana nada que se pueda leer; el *subtiling* trajo errores y parpadeos. R3, el botón, anda, y el minimapa aparece arriba; la esquina es chica para leer. Guía del 10 de diciembre para la única sesión del bloque 16 de S7-07 ([E196](../EXPERIMENTOS.md)) y del bloque 1 de S7-08 ([E197](../EXPERIMENTOS.md)), que comparten el NRO.
 
 **Lo que trae el NRO:**
 
