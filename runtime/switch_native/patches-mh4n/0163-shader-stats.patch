@@ -1,0 +1,811 @@
+S7-07 / 0163 (new in this folder; applies after 0162): MH4N_SHADER_STATS=1|<n>: the compiler's statistics of every pipeline made while it is on, and a census of the draws by pipeline.
+What. include/mh4n/shader_stats.h (pure: the switch, NVK's statistic names, a SPIR-V scan for the depth write, a GLSL scan for a discard that can be taken, the lines, the Census); plume (third_party/rhi/plume/patched: its patch 25, patches/25-pipeline-executable-properties.diff, README row and mh4n_patch_list.h): VK_KHR_pipeline_executable_properties as one more optional device extension a caller can name, its feature in the device's chain, RenderDeviceCapabilities::pipelineExecutableInfo, and graphics pipelines made with VK_PIPELINE_CREATE_CAPTURE_STATISTICS_BIT_KHR when it is set; gpu/backend/core/device.cpp names the extension only with MH4N_SHADER_STATS on; rhi.h and core/pipelines.cpp Pipeline::Statistics (vkGetPipelineExecutablePropertiesKHR and vkGetPipelineExecutableStatisticsKHR: the integer statistics of each executable); gpu/native/pipeline_builder.cpp (one line a pipeline made: `shader stats: key=<hash> uber=0|1 discard=0|1 frag_depth=0|1 | vertex: instrs=.. cycles=.. gprs=.. warps=.. spills=.. fills=.. spills_reg=.. fills_reg=.. code=.. slm=.. | fragment: ..`, and the census's entry), gpu/native/compose.cpp (a draw counted into its pipeline, where it is prepared) and native_gpu.cpp (every n screen transfers, default 600: `shader census: frames=F draws/f=.. pipelines=K unknown_draws/f=.. discard_draws/f=.. frag_depth_draws/f=.. uber_draws/f=..` and the busiest twenty pipelines with their numbers). `discard` is the fragment GLSL's (a `discard` that is not the alpha test Always's `if (false) discard;`: the SPIR-V keeps that branch, so a SPIR-V scan said every shader discards on the PC's first run), `frag_depth` the SPIR-V's (DepthReplacing or a BuiltIn FragDepth decoration), `uber` the ubershader fallback.
+Cached pipelines (Part 1.3): NVK serialises the statistics with the shader (nvk_shader_serialize writes `shader->info`: nouveau/vulkan/nvk_shader.c:1371; the statistics read it, :1424-1488), and the runtime does not look at the capture flag (vk_pipeline.c has no CAPTURE_STATISTICS test), so a pipeline that comes out of the driver's cache on the console, from the list at startup, has its statistics too: only the assembly and NIR strings are lost (:1384-1385). The probe makes nothing else (no cache bypass) and costs one query call set per pipeline created, off the draw path.
+Why. M0 says the compiler's numbers exist; E193's field at 3x needs to know which fragment shaders are heavy and how many draws use them (the ubershader, discard, the depth write: the passes that stop the early depth test).
+How to turn off. Without MH4N_SHADER_STATS the extension is not asked for, no capture flag is set and the census is one branch in Prepare. Its own cost on the PC (see 0162's number: all the new probes together): median 3.855 ms a game frame with MH4N_GPU_TARGETS=60 MH4N_GPU_PASSES=60 MH4N_SHADER_STATS=1 MH4N_MEM_TYPES=1 all on, against 3.700 with none (the same runner; one run each, two at a time, 4 fps on lavapipe: +0.15 ms, within the run-to-run spread of 0.1-0.2 ms between runs of the same build in this block).
+Verified (PC): tests/shader_stats_test.cpp (7 cases, 63 assertions; red first: 6 cases and 39 assertions against the stub, then one case and 5 assertions for the GLSL scan); on the PC's lavapipe the device does not offer the extension, so the run says `no statistics (the driver gave none)` per pipeline and the census has the draws by pipeline (the G2 village at 3x: 273 pipelines, 144.5 draws a frame, 0.0-0.5 of them with the ubershader, 10 with a depth write; its busiest pipelines are 31.5, 17.5 and 10.5 draws a frame); the statistics' path through the driver is NOT exercised on the PC.
+NOT verified: the console (NVK's statistics, through the code above). The Switch build compiles with the NRO's flags and no warning (this block's NRO).
+Section 7: include/mh4n/shader_stats.h and the test are ours; third_party/rhi/plume (renderbag's plume, MIT, with 4u-native's patches), gpu/backend/{core,sync}/ and rhi.h, gpu/native/{pipeline_builder,compose,native_gpu}.cpp are 4u-native's (khorne-hub): this patch changes them (GPL-3.0-or-later with the additional terms of section 7, as the rest of those files; plume's own licence is the MIT of third_party/rhi/plume/pristine/LICENSE). The tree built from this folder is a MODIFIED version of khorne-hub's material, under GPL-3.0-or-later with the additional terms of section 7 (ADDITIONAL-TERMS in this folder): it is not the official version and it is not made or endorsed by khorne-hub. Checklist: README.md.
+diff --git a/native/include/mh4n/shader_stats.h b/native/include/mh4n/shader_stats.h
+new file mode 100644
+index 0000000..3ac4798
+--- /dev/null
++++ b/native/include/mh4n/shader_stats.h
+@@ -0,0 +1,224 @@
++// (MH4 Genesis S7-07, 0163) The compiler's statistics of the pipelines, and a census of the draws by pipeline. Off unless MH4N_SHADER_STATS is set.
++//
++// M0 (docs/platform/s7-07-nxvk-maxwell-m0.md): NAK widens 16-bit maths to 32 on the GM20B and exposes its statistics through VK_KHR_pipeline_executable_properties
++// (nvk_shader.c nvk_shader_get_executable_statistics): the instruction count, the static cycles, the GPRs, the warps per SM, the spills and fills, the code size.
++// E193 left the field at 3x ~16 ms over, with the fragment shaders the suspect: this says which pipelines are heavy and how many draws use each.
++//
++//   MH4N_SHADER_STATS=1      on, with a census every kDefaultWindow screen transfers; =<n> (2 to 100000) the same, every n.
++// With it on, the device is made with VK_KHR_pipeline_executable_properties (core/device.cpp, plume's feature chain) and the graphics pipelines are created
++// with CAPTURE_STATISTICS; each pipeline made while it is on logs one line:
++//   shader stats: key=<pipeline key hash> uber=0|1 discard=0|1 frag_depth=0|1 | vertex: instrs=.. cycles=.. gprs=.. warps=.. spills=.. fills=.. spills_reg=.. fills_reg=.. code=.. slm=.. | fragment: ...
++// NVK serialises the statistics with the shader (nvk_shader_serialize writes `info`), so a pipeline that comes out of the driver's cache on the console has them
++// too: only the assembly and NIR strings are lost. `discard` and `frag_depth` come from the fragment stage's SPIR-V (OpKill, OpTerminateInvocation or
++// OpDemoteToHelperInvocation; DepthReplacing or a BuiltIn FragDepth decoration); `uber` is the ubershader fallback.
++// Every window the census lines say the draws by pipeline, the busiest twenty with their statistics, and how many draws a frame used discard, wrote the depth or
++// used the ubershader:
++//   shader census: frames=F draws/f=.. pipelines=K unknown_draws/f=.. discard_draws/f=.. frag_depth_draws/f=.. uber_draws/f=..
++//   shader census: #N key=<hash> draws/f=.. uber=.. discard=.. frag_depth=.. fragment: instrs=.. gprs=.. warps=.. spills=.. fills=..
++// A draw is counted once, where it is recorded (a map lookup under a mutex: a probe, off the default path).
++//
++// This file is pure: tests/shader_stats_test.cpp drives it with synthetic statistics and SPIR-V.
++#pragma once
++
++#include <algorithm>
++#include <cstdlib>
++#include <mutex>
++#include <string>
++#include <unordered_map>
++#include <vector>
++
++#include <fmt/format.h>
++
++#include "mh4n/types.h"
++
++namespace mh4n::shader_stats {
++
++inline constexpr u32 kDefaultWindow = 600;
++inline constexpr size_t kCensusLines = 20;
++
++struct Mode {
++    bool on = false;
++    u32 window = 0;  // screen transfers per census
++};
++
++inline Mode ParseMode(const char* text) {
++    Mode m;
++    if (text == nullptr || *text == '\0') return m;
++    char* end = nullptr;
++    const long long v = std::strtoll(text, &end, 10);
++    if (end == text || *end != '\0' || v <= 0 || v > 100000) return m;
++    m.on = true;
++    m.window = v == 1 ? kDefaultWindow : static_cast<u32>(v);
++    return m;
++}
++inline const Mode& Current() {
++    static const Mode mode = ParseMode(std::getenv("MH4N_SHADER_STATS"));
++    return mode;
++}
++inline bool Enabled() {
++    return Current().on;
++}
++
++struct Stats {
++    u64 instrs = 0, cycles = 0, warps = 0, spills = 0, fills = 0, spills_reg = 0, fills_reg = 0, code = 0, gprs = 0, slm = 0;
++    bool valid = false;
++};
++
++// One executable of a pipeline (a stage) with the numbers the driver gave.
++struct Executable {
++    std::string name;
++    Stats stats;
++};
++
++// NVK's statistic names (nvk_shader_get_executable_statistics); false for a name that is not one of them
++inline bool NoteStatistic(const std::string& name, u64 value, Stats& s) {
++    struct Entry {
++        const char* name;
++        u64 Stats::*field;
++    };
++    static constexpr Entry kEntries[] = {{"Instruction count", &Stats::instrs}, {"Static cycle count", &Stats::cycles}, {"Max warps/SM", &Stats::warps},
++                                         {"Spills to memory", &Stats::spills}, {"Fills from memory", &Stats::fills},   {"Spills to reg", &Stats::spills_reg},
++                                         {"Fills from reg", &Stats::fills_reg}, {"Code size", &Stats::code},           {"Number of GPRs", &Stats::gprs},
++                                         {"SLM size", &Stats::slm}};
++    for (const Entry& e : kEntries) {
++        if (name == e.name) {
++            s.*(e.field) = value;
++            s.valid = true;
++            return true;
++        }
++    }
++    return false;
++}
++
++struct FragmentFacts {
++    bool discard = false, frag_depth = false, uber = false;
++};
++
++// The fragment stage's SPIR-V: whether it can discard (OpKill 252, OpTerminateInvocation 4416, OpDemoteToHelperInvocation 5380) and whether it writes the depth
++// (OpExecutionMode DepthReplacing, mode 12; OpDecorate BuiltIn (11) FragDepth (22)). A module that is torn is read as far as its instructions are whole.
++inline FragmentFacts ScanFragment(const u32* words, size_t count) {
++    FragmentFacts f;
++    if (words == nullptr || count <= 5) return f;
++    size_t at = 5;  // past the header
++    while (at < count) {
++        const u32 head = words[at];
++        const u32 opcode = head & 0xFFFFu, length = head >> 16;
++        if (length == 0 || at + length > count) break;
++        if (opcode == 252 || opcode == 4416 || opcode == 5380) f.discard = true;
++        if (opcode == 16 && length >= 3 && words[at + 2] == 12) f.frag_depth = true;
++        if (opcode == 71 && length >= 4 && words[at + 2] == 11 && words[at + 3] == 22) f.frag_depth = true;
++        at += length;
++    }
++    return f;
++}
++
++// The fragment stage's GLSL: whether it has a discard that can be taken. The generator writes the alpha test as `if (false) discard;` when the function is Always (a constant the SPIR-V
++// keeps as a branch, so the SPIR-V scan above says every shader discards; NAK folds it): that line is not counted.
++inline bool GlslDiscards(const std::string& glsl) {
++    size_t at = 0;
++    while (at <= glsl.size()) {
++        size_t end = glsl.find('\n', at);
++        if (end == std::string::npos) end = glsl.size();
++        const std::string line = glsl.substr(at, end - at);
++        const size_t first = line.find_first_not_of(" \t\r");
++        const size_t last = line.find_last_not_of(" \t\r");
++        const std::string trimmed = first == std::string::npos ? std::string() : line.substr(first, last - first + 1);
++        if (trimmed.find("discard") != std::string::npos && trimmed != "if (false) discard;") return true;
++        at = end + 1;
++    }
++    return false;
++}
++
++inline std::string StatsText(const Executable& e) {
++    if (!e.stats.valid) return fmt::format("{}: none", e.name);
++    const Stats& s = e.stats;
++    return fmt::format("{}: instrs={} cycles={} gprs={} warps={} spills={} fills={} spills_reg={} fills_reg={} code={} slm={}", e.name, s.instrs, s.cycles, s.gprs, s.warps, s.spills,
++                       s.fills, s.spills_reg, s.fills_reg, s.code, s.slm);
++}
++
++inline std::string PipelineLine(u64 key_hash, const std::vector<Executable>& executables, const FragmentFacts& facts) {
++    std::string line = fmt::format("shader stats: key={:016x} uber={} discard={} frag_depth={} |", key_hash, facts.uber ? 1 : 0, facts.discard ? 1 : 0, facts.frag_depth ? 1 : 0);
++    if (executables.empty()) {
++        return line + " no statistics (the driver gave none)";
++    }
++    for (size_t i = 0; i < executables.size(); ++i) {
++        line += (i == 0 ? " " : " | ") + StatsText(executables[i]);
++    }
++    return line;
++}
++
++// The draws by pipeline. Register is called when a pipeline is made, NoteDraw where a draw uses one (the pointer is the pipeline's), TakeLines at the end of a window.
++class Census {
++public:
++    void Register(const void* pipeline, u64 key_hash, std::vector<Executable> executables, const FragmentFacts& facts) {
++        std::lock_guard lock(mutex_);
++        Entry& e = entries_[pipeline];
++        e.key_hash = key_hash;
++        e.executables = std::move(executables);
++        e.facts = facts;
++        e.draws = 0;
++    }
++    void NoteDraw(const void* pipeline) {
++        std::lock_guard lock(mutex_);
++        const auto it = entries_.find(pipeline);
++        if (it == entries_.end()) {
++            ++unknown_;
++        } else {
++            ++it->second.draws;
++        }
++    }
++    std::vector<std::string> TakeLines(u32 frames) {
++        std::lock_guard lock(mutex_);
++        const double f = frames > 0 ? static_cast<double>(frames) : 1.0;
++        std::vector<const Entry*> used;
++        u64 draws = unknown_, discard = 0, depth = 0, uber = 0;
++        for (const auto& [pipeline, e] : entries_) {
++            (void)pipeline;
++            draws += e.draws;
++            if (e.draws == 0) continue;
++            used.push_back(&e);
++            if (e.facts.discard) discard += e.draws;
++            if (e.facts.frag_depth) depth += e.draws;
++            if (e.facts.uber) uber += e.draws;
++        }
++        std::sort(used.begin(), used.end(), [](const Entry* a, const Entry* b) { return a->draws != b->draws ? a->draws > b->draws : a->key_hash < b->key_hash; });
++        std::vector<std::string> lines;
++        lines.push_back(fmt::format("shader census: frames={} draws/f={:.1f} pipelines={} unknown_draws/f={:.1f} discard_draws/f={:.1f} frag_depth_draws/f={:.1f} uber_draws/f={:.1f}",
++                                    frames, static_cast<double>(draws) / f, entries_.size(), static_cast<double>(unknown_) / f, static_cast<double>(discard) / f,
++                                    static_cast<double>(depth) / f, static_cast<double>(uber) / f));
++        for (size_t i = 0; i < used.size() && i < kCensusLines; ++i) {
++            const Entry& e = *used[i];
++            std::string stage = "no fragment statistics";
++            for (const Executable& x : e.executables) {
++                if (x.name == "fragment" && x.stats.valid) {
++                    stage = fmt::format("fragment: instrs={} gprs={} warps={} spills={} fills={}", x.stats.instrs, x.stats.gprs, x.stats.warps, x.stats.spills, x.stats.fills);
++                }
++            }
++            lines.push_back(fmt::format("shader census: #{} key={:016x} draws/f={:.1f} uber={} discard={} frag_depth={} {}", i + 1, e.key_hash, static_cast<double>(e.draws) / f,
++                                        e.facts.uber ? 1 : 0, e.facts.discard ? 1 : 0, e.facts.frag_depth ? 1 : 0, stage));
++        }
++        for (auto& [pipeline, e] : entries_) {
++            (void)pipeline;
++            e.draws = 0;
++        }
++        unknown_ = 0;
++        return lines;
++    }
++    static Census& Global() {
++        static Census census;
++        return census;
++    }
++
++private:
++    struct Entry {
++        u64 key_hash = 0;
++        std::vector<Executable> executables;
++        FragmentFacts facts;
++        u64 draws = 0;
++    };
++    std::mutex mutex_;
++    std::unordered_map<const void*, Entry> entries_;
++    u64 unknown_ = 0;
++};
++
++}  // namespace mh4n::shader_stats
+diff --git a/native/src/gpu/backend/core/device.cpp b/native/src/gpu/backend/core/device.cpp
+index 7715c2f..3d2b969 100644
+--- a/native/src/gpu/backend/core/device.cpp
++++ b/native/src/gpu/backend/core/device.cpp
+@@ -562,6 +562,10 @@ Result<std::shared_ptr<Backend>> CreateBackend(std::shared_ptr<Instance> instanc
+         VK_EXT_SAMPLE_LOCATIONS_EXTENSION_NAME,
+         VK_EXT_LOAD_STORE_OP_NONE_EXTENSION_NAME,
+     };
++    // (S7-07, 0163) the compiler's statistics of the pipelines, only with MH4N_SHADER_STATS on: the extension is not asked for otherwise
++    if (const char* stats = std::getenv("MH4N_SHADER_STATS"); stats != nullptr && *stats != '\0' && *stats != '0') {
++        extensions.push_back(VK_KHR_PIPELINE_EXECUTABLE_PROPERTIES_EXTENSION_NAME);
++    }
+     if (!mask.Has(Cap::Interlock)) extensions.push_back(VK_EXT_FRAGMENT_SHADER_INTERLOCK_EXTENSION_NAME);
+     if (!mask.Has(Cap::IndexUint8)) extensions.push_back(VK_EXT_INDEX_TYPE_UINT8_EXTENSION_NAME);
+     if (!mask.Has(Cap::CustomBorderColor)) extensions.push_back(VK_EXT_CUSTOM_BORDER_COLOR_EXTENSION_NAME);
+diff --git a/native/src/gpu/backend/core/pipelines.cpp b/native/src/gpu/backend/core/pipelines.cpp
+index 71a1160..89ffd62 100644
+--- a/native/src/gpu/backend/core/pipelines.cpp
++++ b/native/src/gpu/backend/core/pipelines.cpp
+@@ -195,6 +195,51 @@ Result<std::shared_ptr<BindingSet>> Backend::CreateBindingSet(const BindingSetDe
+ Pipeline::Pipeline(std::unique_ptr<Impl> impl) : impl_(std::move(impl)) {}
+ Pipeline::~Pipeline() = default;
+ 
++// (S7-07, 0163)
++std::vector<Pipeline::ExecutableStatistics> Pipeline::Statistics() const {
++    std::vector<ExecutableStatistics> out;
++    if (impl_->compute || impl_->backend == nullptr || impl_->pipeline == nullptr ||
++        !impl_->backend->device_owner->getCapabilities().pipelineExecutableInfo || vkGetPipelineExecutablePropertiesKHR == nullptr ||
++        vkGetPipelineExecutableStatisticsKHR == nullptr) {
++        return out;
++    }
++    VkDevice device = impl_->backend->device->vk;
++    VkPipelineInfoKHR info = {};
++    info.sType = VK_STRUCTURE_TYPE_PIPELINE_INFO_KHR;
++    info.pipeline = static_cast<::plume::VulkanGraphicsPipeline*>(impl_->pipeline.get())->vk;
++    uint32_t count = 0;
++    if (vkGetPipelineExecutablePropertiesKHR(device, &info, &count, nullptr) != VK_SUCCESS || count == 0) {
++        return out;
++    }
++    std::vector<VkPipelineExecutablePropertiesKHR> properties(count);
++    for (VkPipelineExecutablePropertiesKHR& p : properties) p.sType = VK_STRUCTURE_TYPE_PIPELINE_EXECUTABLE_PROPERTIES_KHR;
++    if (vkGetPipelineExecutablePropertiesKHR(device, &info, &count, properties.data()) < 0) {
++        return out;
++    }
++    for (uint32_t i = 0; i < count; ++i) {
++        VkPipelineExecutableInfoKHR which = {};
++        which.sType = VK_STRUCTURE_TYPE_PIPELINE_EXECUTABLE_INFO_KHR;
++        which.pipeline = info.pipeline;
++        which.executableIndex = i;
++        uint32_t n = 0;
++        ExecutableStatistics e;
++        e.stage = properties[i].name;
++        if (vkGetPipelineExecutableStatisticsKHR(device, &which, &n, nullptr) == VK_SUCCESS && n > 0) {
++            std::vector<VkPipelineExecutableStatisticKHR> stats(n);
++            for (VkPipelineExecutableStatisticKHR& s : stats) s.sType = VK_STRUCTURE_TYPE_PIPELINE_EXECUTABLE_STATISTIC_KHR;
++            if (vkGetPipelineExecutableStatisticsKHR(device, &which, &n, stats.data()) >= 0) {
++                for (uint32_t k = 0; k < n; ++k) {
++                    if (stats[k].format == VK_PIPELINE_EXECUTABLE_STATISTIC_FORMAT_UINT64_KHR) {
++                        e.values.emplace_back(stats[k].name, stats[k].value.u64);
++                    }
++                }
++            }
++        }
++        out.push_back(std::move(e));
++    }
++    return out;
++}
++
+ bool Pipeline::IsCompute() const {
+     return impl_->compute;
+ }
+diff --git a/native/src/gpu/backend/rhi.h b/native/src/gpu/backend/rhi.h
+index 7253dee..51c2bc4 100644
+--- a/native/src/gpu/backend/rhi.h
++++ b/native/src/gpu/backend/rhi.h
+@@ -828,6 +828,13 @@ public:
+     Pipeline& operator=(const Pipeline&) = delete;
+ 
+     bool IsCompute() const;
++    // (S7-07, 0163) The compiler's statistics of each executable (stage) of the pipeline (VK_KHR_pipeline_executable_properties): the stage's name and the
++    // (name, value) pairs of the integer statistics the driver gives. Empty unless the device was made with the extension (MH4N_SHADER_STATS) and the pipeline is graphics.
++    struct ExecutableStatistics {
++        std::string stage;
++        std::vector<std::pair<std::string, u64>> values;
++    };
++    std::vector<ExecutableStatistics> Statistics() const;
+     Impl& impl() const { return *impl_; }
+ 
+ private:
+diff --git a/native/src/gpu/native/compose.cpp b/native/src/gpu/native/compose.cpp
+index 6af5856..8f7d1e2 100644
+--- a/native/src/gpu/native/compose.cpp
++++ b/native/src/gpu/native/compose.cpp
+@@ -1,6 +1,7 @@
+ // Written for this package from the design: nothing is copied from Azahar here.
+ #include "gpu/native/compose.h"
+ #include "gpu/shader/vertex_shader.h"
++#include "mh4n/shader_stats.h"
+ 
+ #include <algorithm>
+ #include <array>
+@@ -502,6 +503,7 @@ rhi::Result<DrawResult> DrawComposer::Prepare(const DrawDesc& d, PreparedDraw& p
+     }
+     prepared.d = &d;
+     prepared.pipeline = std::move(handle->pipeline);
++    if (shader_stats::Enabled()) shader_stats::Census::Global().NoteDraw(prepared.pipeline.get());  // (S7-07, 0163) MH4N_SHADER_STATS: the draws by pipeline
+     prepared.shadow_pass = shadow_pass;
+     {
+         using fragment::regenum::TextureType;
+diff --git a/native/src/gpu/native/native_gpu.cpp b/native/src/gpu/native/native_gpu.cpp
+index cbcb456..c8ee243 100644
+--- a/native/src/gpu/native/native_gpu.cpp
++++ b/native/src/gpu/native/native_gpu.cpp
+@@ -63,6 +63,7 @@
+ #include "mh4n/cpu_breakdown.h"
+ #include "mh4n/gpu_passes.h"
+ #include "mh4n/gpu_targets.h"
++#include "mh4n/shader_stats.h"
+ #include "mh4n/front_probe.h"
+ #include "mh4n/small_cuts.h"
+ #include "mh4n/alloc_cuts.h"
+@@ -2707,6 +2708,11 @@ private:
+                 MH4N_LOG(Info, kLog, "GPU targets: MH4N_GPU_TARGETS={}, one line every {} screen transfers and a line a target, busiest first: its size, formats, passes, draws and GPU time a frame (a timestamp where a pass begins on other attachments; the time runs to the next one, to the upright copy or to the frame's end)",
+                          gpu_targets::WindowVBlanks(), gpu_targets::WindowVBlanks());
+             }
++            // (S7-07, 0163) MH4N_SHADER_STATS=1|<n>: the compiler's statistics of each pipeline made from now on, and a census of the draws by pipeline every n screen transfers (shader_stats.h)
++            if (shader_stats::Enabled()) {
++                MH4N_LOG(Info, kLog, "shader stats: MH4N_SHADER_STATS on: a line for each pipeline made (the driver's statistics, whether its fragment stage can discard or writes the depth, the ubershader), and every {} screen transfers the census of the draws by pipeline (the busiest twenty) and the draws a frame that use discard, the depth or the ubershader",
++                         shader_stats::Current().window);
++            }
+             // Edge anti-aliasing of the top screen's picture (S7-06o, 0093; edge_aa.h): one fragment pass, FXAA's way, from the picture the
+             // renderer draws upright into the image the display publishes; on unless MH4N_AA=0 (exactly). A fixed built-in pipeline made with
+             // the screens' own (EnsureScreenPipeline): not a game pipeline, so no key and no stored shader of the game's changes.
+@@ -5576,6 +5582,18 @@ private:
+         }
+     }
+ 
++    // (S7-07, 0163) every MH4N_SHADER_STATS window: the census of the draws by pipeline
++    void CensusLine() {
++        if (!shader_stats::Enabled() || ++census_transfers_ < shader_stats::Current().window) {
++            return;
++        }
++        const u32 frames = census_transfers_;
++        census_transfers_ = 0;
++        for (const std::string& line : shader_stats::Census::Global().TakeLines(frames)) {
++            MH4N_LOG(Info, kLog, "{}", line);
++        }
++    }
++
+     // MH4N_GPU_FRAMES=<n>: that many; =auto: 2, or 3 while the GPU is the limit (AdaptGpuFrames); otherwise 2. (3 was
+     // tried as the default: on the Anbernic at 3x one pair of Arena hunts said better, the next no better, and the Galaxy
+     // at its 222 MHz cap was worse with it: 1% low 47.7 -> 39.5 FPS, intervals over 1.5 vsyncs 14.8 -> 19.1 %)
+@@ -6410,6 +6428,7 @@ private:
+         FlushRecording();
+         PassesLine();  // (S7-07, 0106)
+         TargetsLine();  // (S7-07, 0162)
++        CensusLine();   // (S7-07, 0163)
+         WorkLine();    // (S7-07, 0115)
+         if (picture) {
+             fixup_memo_.EndFrame();  // (S7-07, 0116) a game frame ends with its top screen's transfer
+@@ -10926,6 +10945,7 @@ private:
+     u64 owed_checks_ = 0, owed_compared_ = 0, owed_differ_ = 0;
+     u32 passes_transfers_ = 0;  // (S7-07, 0106) screen transfers since the last "gpu passes:" line
+     u32 targets_transfers_ = 0;  // (S7-07, 0162) ... and since the last "gpu targets:" lines
++    u32 census_transfers_ = 0;   // (S7-07, 0163) ... and since the last "shader census:" lines
+     fixup_work::Account fixup_account_;  // (S7-07, 0116) the fix-up passes' work, counted (MH4N_GPU_WORK): the window's
+     fixup_work::JobMemo fixup_memo_;     // ... and the identities of the jobs seen (MH4N_FIXUP_IDENT=1): the whole job, its data alone, its uniforms alone
+     fixup_work::JobMemo fixup_memo_data_, fixup_memo_uniforms_;
+diff --git a/native/src/gpu/native/pipeline_builder.cpp b/native/src/gpu/native/pipeline_builder.cpp
+index 51612b2..414fe8f 100644
+--- a/native/src/gpu/native/pipeline_builder.cpp
++++ b/native/src/gpu/native/pipeline_builder.cpp
+@@ -9,6 +9,7 @@
+ #include <cstdlib>
+ #include <cstring>
+ #include "mh4n/log.h"
++#include "mh4n/shader_stats.h"
+ #include "mh4n/spirv_target.h"
+ 
+ #include "gpu/backend/state/state.h"
+@@ -439,6 +440,21 @@ rhi::Result<std::shared_ptr<rhi::Pipeline>> PipelineBuilder::Build(const Pipelin
+         std::lock_guard lock(mutex_);
+         stats_.create_ms += create_ms;
+     }
++    if (created.ok() && shader_stats::Enabled()) {  // (S7-07, 0163) MH4N_SHADER_STATS: what the compiler made of it, and the census's entry for it
++        std::vector<shader_stats::Executable> executables;
++        for (const rhi::Pipeline::ExecutableStatistics& e : (*created)->Statistics()) {
++            shader_stats::Executable x;
++            x.name = e.stage;
++            for (const auto& [name, value] : e.values) shader_stats::NoteStatistic(name, value, x.stats);
++            executables.push_back(std::move(x));
++        }
++        shader_stats::FragmentFacts facts = shader_stats::ScanFragment(desc.fragment.spirv.data(), desc.fragment.spirv.size());
++        facts.discard = shader_stats::GlslDiscards(key.IsFallback() ? uber->glsl : specialised.glsl);  // (the SPIR-V keeps the alpha test Always's `if (false) discard;`)
++        facts.uber = key.IsFallback();
++        const u64 hash = key.Hash();
++        MH4N_LOG(Info, kLog, "{}", shader_stats::PipelineLine(hash, executables, facts));
++        shader_stats::Census::Global().Register(created->get(), hash, std::move(executables), facts);
++    }
+     if (Trace()) {
+         static std::mutex trace_mutex;
+         std::lock_guard trace_lock(trace_mutex);
+diff --git a/native/tests/shader_stats_test.cpp b/native/tests/shader_stats_test.cpp
+new file mode 100644
+index 0000000..52dda38
+--- /dev/null
++++ b/native/tests/shader_stats_test.cpp
+@@ -0,0 +1,165 @@
++// (MH4 Genesis S7-07, 0163) MH4N_SHADER_STATS: the compiler's statistics of every pipeline made while it is on, and a census of the draws by pipeline
++// (mh4n/shader_stats.h): the switch's parse, the statistics' names, the SPIR-V scan, the lines and the census.
++#include <doctest/doctest.h>
++
++#include <vector>
++
++#include "mh4n/shader_stats.h"
++
++using namespace mh4n::shader_stats;
++using mh4n::u32;
++using mh4n::u64;
++
++TEST_CASE("shader stats: 1 is on with the default census window, a number from 2 up is the window, anything else is off") {
++    CHECK_FALSE(ParseMode(nullptr).on);
++    CHECK_FALSE(ParseMode("").on);
++    CHECK_FALSE(ParseMode("0").on);
++    CHECK_FALSE(ParseMode("x").on);
++    CHECK_FALSE(ParseMode("-5").on);
++    CHECK_FALSE(ParseMode("100001").on);
++    CHECK(ParseMode("1").on);
++    CHECK(ParseMode("1").window == kDefaultWindow);
++    CHECK(ParseMode("300").on);
++    CHECK(ParseMode("300").window == 300);
++}
++
++TEST_CASE("shader stats: NVK's statistic names fill the numbers, the others are left") {
++    Stats s;
++    CHECK(NoteStatistic("Instruction count", 120, s));
++    CHECK(NoteStatistic("Static cycle count", 900, s));
++    CHECK(NoteStatistic("Max warps/SM", 24, s));
++    CHECK(NoteStatistic("Spills to memory", 3, s));
++    CHECK(NoteStatistic("Fills from memory", 4, s));
++    CHECK(NoteStatistic("Spills to reg", 5, s));
++    CHECK(NoteStatistic("Fills from reg", 6, s));
++    CHECK(NoteStatistic("Code size", 1920, s));
++    CHECK(NoteStatistic("Number of GPRs", 32, s));
++    CHECK(NoteStatistic("SLM size", 0, s));
++    CHECK_FALSE(NoteStatistic("Something else", 7, s));
++    CHECK(s.instrs == 120);
++    CHECK(s.cycles == 900);
++    CHECK(s.warps == 24);
++    CHECK(s.spills == 3);
++    CHECK(s.fills == 4);
++    CHECK(s.spills_reg == 5);
++    CHECK(s.fills_reg == 6);
++    CHECK(s.code == 1920);
++    CHECK(s.gprs == 32);
++    CHECK(s.valid);
++}
++
++namespace {
++// a SPIR-V module of words: the header (5 words) and the instructions given
++std::vector<u32> Module(const std::vector<std::vector<u32>>& instructions) {
++    std::vector<u32> words = {0x07230203u, 0x00010300u, 0u, 100u, 0u};
++    for (const std::vector<u32>& i : instructions) words.insert(words.end(), i.begin(), i.end());
++    return words;
++}
++constexpr u32 Op(u32 code, u32 count) { return (count << 16) | code; }
++}  // namespace
++
++TEST_CASE("shader stats: the scan finds discard, a depth write and nothing else") {
++    const std::vector<u32> plain = Module({{Op(15, 4), 4, 1, 0x6e69616d}, {Op(16, 3), 1, 7}});  // OpEntryPoint, OpExecutionMode OriginUpperLeft(7)
++    CHECK_FALSE(ScanFragment(plain.data(), plain.size()).discard);
++    CHECK_FALSE(ScanFragment(plain.data(), plain.size()).frag_depth);
++    const std::vector<u32> kill = Module({{Op(252, 1)}});  // OpKill
++    CHECK(ScanFragment(kill.data(), kill.size()).discard);
++    const std::vector<u32> terminate = Module({{Op(4416, 1)}});  // OpTerminateInvocation
++    CHECK(ScanFragment(terminate.data(), terminate.size()).discard);
++    const std::vector<u32> demote = Module({{Op(5380, 1)}});  // OpDemoteToHelperInvocation
++    CHECK(ScanFragment(demote.data(), demote.size()).discard);
++    const std::vector<u32> replacing = Module({{Op(16, 3), 1, 12}});  // OpExecutionMode %1 DepthReplacing
++    CHECK(ScanFragment(replacing.data(), replacing.size()).frag_depth);
++    CHECK_FALSE(ScanFragment(replacing.data(), replacing.size()).discard);
++    const std::vector<u32> builtin = Module({{Op(71, 4), 9, 11, 22}});  // OpDecorate %9 BuiltIn FragDepth
++    CHECK(ScanFragment(builtin.data(), builtin.size()).frag_depth);
++    const std::vector<u32> other_builtin = Module({{Op(71, 4), 9, 11, 15}});  // BuiltIn FragCoord
++    CHECK_FALSE(ScanFragment(other_builtin.data(), other_builtin.size()).frag_depth);
++    // a damaged module (an instruction that runs past the end, a zero length) is read as far as it goes and does not loop
++    const std::vector<u32> torn = {0x07230203u, 0x00010300u, 0u, 100u, 0u, Op(252, 9)};
++    CHECK_FALSE(ScanFragment(torn.data(), torn.size()).discard);
++    const std::vector<u32> zero = {0x07230203u, 0x00010300u, 0u, 100u, 0u, 0u, Op(252, 1)};
++    CHECK_FALSE(ScanFragment(zero.data(), zero.size()).discard);
++    CHECK_FALSE(ScanFragment(nullptr, 0).discard);
++}
++
++TEST_CASE("shader stats: the line of a pipeline") {
++    Executable vs{"vertex", {}};
++    vs.stats.valid = true;
++    vs.stats.instrs = 300;
++    vs.stats.gprs = 40;
++    vs.stats.warps = 20;
++    Executable fs{"fragment", {}};
++    fs.stats.valid = true;
++    fs.stats.instrs = 120;
++    fs.stats.cycles = 900;
++    fs.stats.gprs = 32;
++    fs.stats.warps = 24;
++    fs.stats.spills = 1;
++    fs.stats.fills = 2;
++    fs.stats.code = 1920;
++    FragmentFacts facts;
++    facts.discard = true;
++    facts.frag_depth = false;
++    facts.uber = false;
++    CHECK(PipelineLine(0x1badc0de2f4e6a8bull, {vs, fs}, facts) ==
++          "shader stats: key=1badc0de2f4e6a8b uber=0 discard=1 frag_depth=0 | vertex: instrs=300 cycles=0 gprs=40 warps=20 spills=0 fills=0 spills_reg=0 fills_reg=0 code=0 slm=0 | "
++          "fragment: instrs=120 cycles=900 gprs=32 warps=24 spills=1 fills=2 spills_reg=0 fills_reg=0 code=1920 slm=0");
++    CHECK(PipelineLine(1, {}, facts) == "shader stats: key=0000000000000001 uber=0 discard=1 frag_depth=0 | no statistics (the driver gave none)");
++}
++
++TEST_CASE("shader stats: the census counts draws by pipeline, tells the discard, depth and ubershader ones, and a window empties it") {
++    Census census;
++    int a = 0, b = 0, c = 0, unknown = 0;
++    Executable fs{"fragment", {}};
++    fs.stats.valid = true;
++    fs.stats.instrs = 100;
++    fs.stats.gprs = 24;
++    fs.stats.warps = 32;
++    FragmentFacts plain, discards, depth, uber;
++    discards.discard = true;
++    depth.frag_depth = true;
++    uber.uber = true;
++    census.Register(&a, 0xA, {fs}, plain);
++    census.Register(&b, 0xB, {fs}, discards);
++    census.Register(&c, 0xC, {fs}, uber);
++    for (int i = 0; i < 6; ++i) census.NoteDraw(&a);
++    for (int i = 0; i < 3; ++i) census.NoteDraw(&b);
++    census.NoteDraw(&c);
++    census.NoteDraw(&unknown);  // a pipeline the census was not told of (made before the switch was on): counted apart
++    const std::vector<std::string> lines = census.TakeLines(2);
++    REQUIRE(lines.size() == 4);
++    CHECK(lines[0] == "shader census: frames=2 draws/f=5.5 pipelines=3 unknown_draws/f=0.5 discard_draws/f=1.5 frag_depth_draws/f=0.0 uber_draws/f=0.5");
++    CHECK(lines[1] == "shader census: #1 key=000000000000000a draws/f=3.0 uber=0 discard=0 frag_depth=0 fragment: instrs=100 gprs=24 warps=32 spills=0 fills=0");
++    CHECK(lines[2] == "shader census: #2 key=000000000000000b draws/f=1.5 uber=0 discard=1 frag_depth=0 fragment: instrs=100 gprs=24 warps=32 spills=0 fills=0");
++    CHECK(lines[3] == "shader census: #3 key=000000000000000c draws/f=0.5 uber=1 discard=0 frag_depth=0 fragment: instrs=100 gprs=24 warps=32 spills=0 fills=0");
++    const std::vector<std::string> next = census.TakeLines(1);
++    REQUIRE(next.size() == 1);
++    CHECK(next[0] == "shader census: frames=1 draws/f=0.0 pipelines=3 unknown_draws/f=0.0 discard_draws/f=0.0 frag_depth_draws/f=0.0 uber_draws/f=0.0");
++}
++
++TEST_CASE("shader stats: the census lists twenty pipelines at most, the busiest first") {
++    Census census;
++    std::vector<int> pipes(30);
++    Executable fs{"fragment", {}};
++    fs.stats.valid = true;
++    for (size_t i = 0; i < pipes.size(); ++i) {
++        census.Register(&pipes[i], 100 + i, {fs}, FragmentFacts{});
++        for (size_t d = 0; d <= i; ++d) census.NoteDraw(&pipes[i]);
++    }
++    const std::vector<std::string> lines = census.TakeLines(1);
++    REQUIRE(lines.size() == 21);
++    CHECK(lines[1].find("key=0000000000000081") != std::string::npos);  // 100 + 29 = 129 = 0x81: 30 draws
++    CHECK(lines[20].find("key=000000000000006e") != std::string::npos);  // the twentieth: 100 + 10 = 110 = 0x6e, 11 draws
++}
++
++TEST_CASE("shader stats: a fragment shader discards when its text has a discard that is not behind a constant false") {
++    CHECK_FALSE(GlslDiscards(""));
++    CHECK_FALSE(GlslDiscards("void main() {\nif (false) discard;\ncolor = vec4(1.0);\n}\n"));  // the alpha test Always (WriteAlphaTestCondition)
++    CHECK_FALSE(GlslDiscards("  if (false) discard;  \n"));
++    CHECK(GlslDiscards("if (alpha_output_3 < alphatest_ref) discard;\n"));
++    CHECK(GlslDiscards("if (alpha_test_discards(func)) discard;\n"));
++    CHECK(GlslDiscards("if (!(gl_FragCoord.x >= float(scissor_x1))) discard;\n"));
++    CHECK(GlslDiscards("if (false) discard;\nif (x) { discard; }\n"));
++    CHECK(GlslDiscards("discard; }"));
++}
+diff --git a/native/third_party/rhi/plume/README.md b/native/third_party/rhi/plume/README.md
+index 2876236..bd64067 100644
+--- a/native/third_party/rhi/plume/README.md
++++ b/native/third_party/rhi/plume/README.md
+@@ -40,7 +40,7 @@ write a patch instead.
+ 
+ Patches 01 to 07 are the files of `docs/research/rhi-spike-evidence/patches/`, byte for byte (their sha256 is in
+ that folder's `SHA256SUMS`); they were made one on top of another (01, 02, 04 and 03, 05, 06, 07 chains), so
+-they are applied in number order only. 08 to 24 were written for this repository. The changed-line figures
++they are applied in number order only. 08 to 25 were written for this repository. The changed-line figures
+ are `git diff --numstat` (added plus removed).
+ 
+ | No. | File | What | Lines |
+@@ -69,6 +69,7 @@ are `git diff --numstat` (added plus removed).
+ | 22 | `22-pipeline-results.diff` | `VulkanShader::result`, `VulkanComputePipeline::result` and `VulkanGraphicsPipeline::result`: the `VkResult` creation returned, which the RHI's errors name | 6 |
+ | 23 | `23-submit-result.diff` | `VulkanCommandQueue::lastSubmitResult`: the `VkResult` a failed `vkQueueSubmit` returned, so the RHI can tell a lost device (`VK_ERROR_DEVICE_LOST`) and stop instead of waiting forever for a submission that never went | 2 |
+ | 24 | `24-win32-shared-memory.diff` | one more optional device extension a caller can name: `VK_KHR_external_memory_win32` (images whose memory the PC app's OpenGL reads through an NT handle) | 3 |
++| 25 | `25-pipeline-executable-properties.diff` | one more optional device extension a caller can name: `VK_KHR_pipeline_executable_properties` (and its feature); with it enabled, `RenderDeviceCapabilities::pipelineExecutableInfo` is set and graphics pipelines are made with `CAPTURE_STATISTICS`, so the compiler's statistics of a pipeline can be read (S7-07, MH4N_SHADER_STATS) | 22 |
+ 
+ `RenderTextureLayout::PRESENT` (`VK_IMAGE_LAYOUT_PRESENT_SRC_KHR`) exists at the pinned commit
+ (`plume_render_interface_types.h`, `toImageLayout` in `plume_vulkan.cpp`), so no patch adds it.
+diff --git a/native/third_party/rhi/plume/patched/mh4n_patch_list.h b/native/third_party/rhi/plume/patched/mh4n_patch_list.h
+index 3fe5fb9..a0afddd 100644
+--- a/native/third_party/rhi/plume/patched/mh4n_patch_list.h
++++ b/native/third_party/rhi/plume/patched/mh4n_patch_list.h
+@@ -3,7 +3,7 @@
+ 
+ namespace mh4n_rhi_plume {
+ inline constexpr const char* kPlumeCommit = "0ce184b19270e49236afbb74052a6b267494b86b";
+-inline constexpr unsigned kPatchCount = 24;
++inline constexpr unsigned kPatchCount = 25;
+ inline constexpr const char* kPatchFiles[] = {
+     "01-p7-mutable-format-zero-attachment.diff",
+     "02-p2-fragment-shader-interlock.diff",
+@@ -28,6 +28,7 @@ inline constexpr const char* kPatchFiles[] = {
+     "21-implied-transfer-queue.diff",
+     "22-pipeline-results.diff",
+     "23-submit-result.diff",
+-    "24-win32-shared-memory.diff"
++    "24-win32-shared-memory.diff",
++    "25-pipeline-executable-properties.diff"
+ };
+ }  // namespace mh4n_rhi_plume
+diff --git a/native/third_party/rhi/plume/patched/plume_render_interface_types.h b/native/third_party/rhi/plume/patched/plume_render_interface_types.h
+index 191bbdb..2856cdb 100644
+--- a/native/third_party/rhi/plume/patched/plume_render_interface_types.h
++++ b/native/third_party/rhi/plume/patched/plume_render_interface_types.h
+@@ -1858,6 +1858,10 @@ namespace plume {
+         // customBorderColorWithoutFormat: the colour is not tied to an image format).
+         bool customBorderColor = false;
+ 
++        // mh4n (patch 25): VK_KHR_pipeline_executable_properties and its feature are enabled (the caller named the extension in
++        // VulkanDeviceExtras::optionalExtensions): graphics pipelines are made with CAPTURE_STATISTICS.
++        bool pipelineExecutableInfo = false;
++
+         // Bindless resources.
+         bool descriptorIndexing = false;
+         bool scalarBlockLayout = false;
+diff --git a/native/third_party/rhi/plume/patched/plume_vulkan.cpp b/native/third_party/rhi/plume/patched/plume_vulkan.cpp
+index 56ae80a..47b5a6f 100644
+--- a/native/third_party/rhi/plume/patched/plume_vulkan.cpp
++++ b/native/third_party/rhi/plume/patched/plume_vulkan.cpp
+@@ -97,6 +97,8 @@ namespace plume {
+         VK_KHR_PRESENT_ID_EXTENSION_NAME,
+         VK_KHR_PRESENT_WAIT_EXTENSION_NAME,
+         VK_GOOGLE_DISPLAY_TIMING_EXTENSION_NAME,
++        // mh4n (patch 25): the compiler's statistics of a pipeline; only when the caller names it.
++        VK_KHR_PIPELINE_EXECUTABLE_PROPERTIES_EXTENSION_NAME,
+         // mh4n (patch 24): memory shared with the same driver's OpenGL on Windows (an NT handle); only when the caller
+         // names it.
+         "VK_KHR_external_memory_win32",
+@@ -1778,6 +1780,9 @@ namespace plume {
+         pipelineInfo.pDynamicState = &dynamicState;
+         pipelineInfo.layout = pipelineLayout->vk;
+         pipelineInfo.renderPass = renderPass;
++        if (device->capabilities.pipelineExecutableInfo) {
++            pipelineInfo.flags |= VK_PIPELINE_CREATE_CAPTURE_STATISTICS_BIT_KHR;  // mh4n (patch 25): vkGetPipelineExecutableStatisticsKHR asks for it
++        }
+ 
+         VkResult res = vkCreateGraphicsPipelines(device->vk, device->pipelineCache, 1, &pipelineInfo, nullptr, &vk);
+         if (res != VK_SUCCESS) {
+@@ -4246,6 +4251,15 @@ namespace plume {
+             featuresChain = &customBorderColorFeatures;
+         }
+ 
++        // mh4n (patch 25): VK_KHR_pipeline_executable_properties, when the caller named it and the device offers it.
++        VkPhysicalDevicePipelineExecutablePropertiesFeaturesKHR executableFeatures = {};
++        const bool executableFound = supportedOptionalExtensions.find(VK_KHR_PIPELINE_EXECUTABLE_PROPERTIES_EXTENSION_NAME) != supportedOptionalExtensions.end();
++        if (executableFound) {
++            executableFeatures.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PIPELINE_EXECUTABLE_PROPERTIES_FEATURES_KHR;
++            executableFeatures.pNext = featuresChain;
++            featuresChain = &executableFeatures;
++        }
++
+         VkPhysicalDevicePortabilitySubsetFeaturesKHR portabilityFeatures = {};
+         const bool portabilityFound = supportedOptionalExtensions.find(VK_KHR_PORTABILITY_SUBSET_EXTENSION_NAME) != supportedOptionalExtensions.end();
+         if (portabilityFound) {
+@@ -4360,6 +4374,12 @@ namespace plume {
+             createDeviceChain = &customBorderColorFeatures;
+         }
+ 
++        const bool executableSupported = executableFound && executableFeatures.pipelineExecutableInfo;
++        if (executableSupported) {
++            executableFeatures.pNext = createDeviceChain;
++            createDeviceChain = &executableFeatures;
++        }
++
+         if (portabilityFound) {
+             portabilityFeatures.pNext = createDeviceChain;
+             createDeviceChain = &portabilityFeatures;
+@@ -4610,6 +4630,7 @@ namespace plume {
+         capabilities.fragmentShaderInterlock = interlockSupported;
+         capabilities.indexTypeUint8 = indexTypeUint8Supported;
+         capabilities.customBorderColor = customBorderColorSupported && customBorderColorFeatures.customBorderColorWithoutFormat;
++        capabilities.pipelineExecutableInfo = executableSupported;  // mh4n (patch 25)
+         capabilities.descriptorIndexing = descriptorIndexingSupported;
+         capabilities.scalarBlockLayout = scalarBlockLayoutSupported;
+         capabilities.bufferDeviceAddress = bufferDeviceAddressSupported;
+diff --git a/native/third_party/rhi/plume/patches/25-pipeline-executable-properties.diff b/native/third_party/rhi/plume/patches/25-pipeline-executable-properties.diff
+new file mode 100644
+index 0000000..f9d30d8
+--- /dev/null
++++ b/native/third_party/rhi/plume/patches/25-pipeline-executable-properties.diff
+@@ -0,0 +1,76 @@
++One more optional device extension a caller can name: VK_KHR_pipeline_executable_properties, with its feature (pipelineExecutableInfo), and, on a device that has it enabled, every graphics pipeline made
++with VK_PIPELINE_CREATE_CAPTURE_STATISTICS_BIT_KHR (RenderDeviceCapabilities::pipelineExecutableInfo): the compiler's statistics of a pipeline (instructions, registers, spills, code size) can then be read.
++
++diff --git a/plume_render_interface_types.h b/plume_render_interface_types.h
++--- a/plume_render_interface_types.h
+++++ b/plume_render_interface_types.h
++@@ -1858,6 +1858,10 @@
++         // customBorderColorWithoutFormat: the colour is not tied to an image format).
++         bool customBorderColor = false;
++ 
+++        // mh4n (patch 25): VK_KHR_pipeline_executable_properties and its feature are enabled (the caller named the extension in
+++        // VulkanDeviceExtras::optionalExtensions): graphics pipelines are made with CAPTURE_STATISTICS.
+++        bool pipelineExecutableInfo = false;
+++
++         // Bindless resources.
++         bool descriptorIndexing = false;
++         bool scalarBlockLayout = false;
++diff --git a/plume_vulkan.cpp b/plume_vulkan.cpp
++--- a/plume_vulkan.cpp
+++++ b/plume_vulkan.cpp
++@@ -97,6 +97,8 @@
++         VK_KHR_PRESENT_ID_EXTENSION_NAME,
++         VK_KHR_PRESENT_WAIT_EXTENSION_NAME,
++         VK_GOOGLE_DISPLAY_TIMING_EXTENSION_NAME,
+++        // mh4n (patch 25): the compiler's statistics of a pipeline; only when the caller names it.
+++        VK_KHR_PIPELINE_EXECUTABLE_PROPERTIES_EXTENSION_NAME,
++         // mh4n (patch 24): memory shared with the same driver's OpenGL on Windows (an NT handle); only when the caller
++         // names it.
++         "VK_KHR_external_memory_win32",
++@@ -1778,6 +1780,9 @@
++         pipelineInfo.pDynamicState = &dynamicState;
++         pipelineInfo.layout = pipelineLayout->vk;
++         pipelineInfo.renderPass = renderPass;
+++        if (device->capabilities.pipelineExecutableInfo) {
+++            pipelineInfo.flags |= VK_PIPELINE_CREATE_CAPTURE_STATISTICS_BIT_KHR;  // mh4n (patch 25): vkGetPipelineExecutableStatisticsKHR asks for it
+++        }
++ 
++         VkResult res = vkCreateGraphicsPipelines(device->vk, device->pipelineCache, 1, &pipelineInfo, nullptr, &vk);
++         if (res != VK_SUCCESS) {
++@@ -4246,6 +4251,15 @@
++             featuresChain = &customBorderColorFeatures;
++         }
++ 
+++        // mh4n (patch 25): VK_KHR_pipeline_executable_properties, when the caller named it and the device offers it.
+++        VkPhysicalDevicePipelineExecutablePropertiesFeaturesKHR executableFeatures = {};
+++        const bool executableFound = supportedOptionalExtensions.find(VK_KHR_PIPELINE_EXECUTABLE_PROPERTIES_EXTENSION_NAME) != supportedOptionalExtensions.end();
+++        if (executableFound) {
+++            executableFeatures.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PIPELINE_EXECUTABLE_PROPERTIES_FEATURES_KHR;
+++            executableFeatures.pNext = featuresChain;
+++            featuresChain = &executableFeatures;
+++        }
+++
++         VkPhysicalDevicePortabilitySubsetFeaturesKHR portabilityFeatures = {};
++         const bool portabilityFound = supportedOptionalExtensions.find(VK_KHR_PORTABILITY_SUBSET_EXTENSION_NAME) != supportedOptionalExtensions.end();
++         if (portabilityFound) {
++@@ -4360,6 +4374,12 @@
++             createDeviceChain = &customBorderColorFeatures;
++         }
++ 
+++        const bool executableSupported = executableFound && executableFeatures.pipelineExecutableInfo;
+++        if (executableSupported) {
+++            executableFeatures.pNext = createDeviceChain;
+++            createDeviceChain = &executableFeatures;
+++        }
+++
++         if (portabilityFound) {
++             portabilityFeatures.pNext = createDeviceChain;
++             createDeviceChain = &portabilityFeatures;
++@@ -4610,6 +4630,7 @@
++         capabilities.fragmentShaderInterlock = interlockSupported;
++         capabilities.indexTypeUint8 = indexTypeUint8Supported;
++         capabilities.customBorderColor = customBorderColorSupported && customBorderColorFeatures.customBorderColorWithoutFormat;
+++        capabilities.pipelineExecutableInfo = executableSupported;  // mh4n (patch 25)
++         capabilities.descriptorIndexing = descriptorIndexingSupported;
++         capabilities.scalarBlockLayout = scalarBlockLayoutSupported;
++         capabilities.bufferDeviceAddress = bufferDeviceAddressSupported;

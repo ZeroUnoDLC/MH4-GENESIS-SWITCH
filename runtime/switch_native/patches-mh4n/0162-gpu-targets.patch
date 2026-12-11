@@ -1,0 +1,588 @@
+S7-07 / 0162 (new in this folder; applies after 0161): MH4N_GPU_TARGETS=<VBlanks>: the GPU's time by render target.
+What. include/mh4n/gpu_targets.h (pure: the switch's parse, SplitTargets, Totals, FormatLines); Recorder::MarkTarget (gpu/backend/sync/timestamps.cpp, rhi.h) and Backend::SetTargetTimes / TakeTargetTimes; core/impl.h (targets_on, target_draws); sync/impl.h (a pool and the marks of a frame); targets/ops.cpp BeginTargetPass (a pass that begins on other attachments calls MarkTarget; a pass that continues on the same ones does not) and core/recorder.cpp Draw and DrawIndexed (one relaxed atomic add into the target in force, only with the switch on); gpu/native/native_gpu.cpp (the switch's start line and TargetsLine, every n screen transfers beside PassesLine). Where a pass begins on other attachments one GPU timestamp is written (the frame's own pool of 256 at most (one per pass: the G2 village at 3x writes about 10 a frame) queries; the sections' pool is the 0106's, and SetTargetTimes turns the sections on, as a section's mark ends a target's time); the time from a mark to the next mark, to the first section mark after it (the upright copy) or to the frame's end is that target's. A target is the size, the colour VkFormat and the depth VkFormat (up to 64 per window). Lines, busiest first: `gpu targets: vblanks=60 frames=F total_ms=T targets_ms=S rest_ms=R` and `gpu target: 768x1536 (guest 256x512 at 3x) colour fmt 37 + depth fmt 129: passes/f=.. draws/f=.. ms/f=.. us/draw=..` (a size that the scale does not divide is told `not a multiple of N: 1x`: a shadow map).
+Why. E193: the field at 3x is ~16 ms over and the scene is one number in `gpu passes:`. The render targets of the scene on the PC (Part 0.1, G2 village window at 3x, the same on the console, the translator's own work): nine targets a frame, 768x1536 (guest 256x512 at 3x) colour + depth (0.50 passes and 111-122 draws a frame: the scene), the same size without depth (2.5 passes, 12.5-12.7 draws: screen filters and copies at the scale), 1200x720 (guest 400x240: the top screen, 1 pass, 1 draw), 192x384, 96x192, 48x96 and 384x768 (guest 64x128, 32x64, 16x32, 128x256 at 3x: small offscreen targets, 0.5-2 passes and 0.5-3 draws each) and, at 1x as the scale does not divide them, 128x128 (a shadow map: 5-6 draws, 0.5 passes) and 1280x720 (the presenter, 0.12-0.15 passes, no draws); only the 1200x720 and the 1280x720 end on the screen. So the scale applies to every offscreen target but the shadow maps and the 1x ones: the filters and the small ones are at 3x. (The PC's ms/f of each is lavapipe's CPU time, not a GPU time: the console says it.)
+How to turn off. Without MH4N_GPU_TARGETS nothing is written (the cost is one relaxed load in BeginTargetPass, Draw and DrawIndexed). Its own cost on the PC (G2 village, 3x, RT on, front on; lavapipe, a CPU renderer: the GPU's cost of a timestamp is not readable there; a mark is one BOTTOM_OF_PIPE write where a pass already ends): the renderer thread's render_cpu median 3.855 ms a game frame with MH4N_GPU_TARGETS=60 MH4N_GPU_PASSES=60 MH4N_SHADER_STATS=1 MH4N_MEM_TYPES=1 all on, against 3.700 with none (the same runner; one run each, two at a time, 4 fps on lavapipe: +0.15 ms, within the run-to-run spread of 0.1-0.2 ms between runs of the same build in this block).
+Verified (PC): tests/gpu_targets_test.cpp (7 cases, 96 assertions; red first: 7 cases and 13 assertions failed against the stub); the lines above from the run.
+NOT verified: the console (timestamps on the GM20B: whether a mark per pass costs measurable GPU time there is the session's R2).
+Section 7: include/mh4n/gpu_targets.h and the test are ours; gpu/backend/{sync,targets,core}/ and rhi.h are 4u-native's (from the N2 modules, khorne-hub) and gpu/native/native_gpu.cpp too: this patch changes them (GPL-3.0-or-later with the additional terms of section 7, as the rest of those files). The tree built from this folder is a MODIFIED version of khorne-hub's material, under GPL-3.0-or-later with the additional terms of section 7 (ADDITIONAL-TERMS in this folder): it is not the official version and it is not made or endorsed by khorne-hub. Checklist: README.md.
+diff --git a/native/include/mh4n/gpu_targets.h b/native/include/mh4n/gpu_targets.h
+new file mode 100644
+index 0000000..d5116a5
+--- /dev/null
++++ b/native/include/mh4n/gpu_targets.h
+@@ -0,0 +1,156 @@
++// (MH4 Genesis S7-07, 0162) The GPU's time by render target, off unless MH4N_GPU_TARGETS=<VBlanks> is set.
++//
++// 0106's MH4N_GPU_PASSES splits a screen's frame by KIND of work (the scene, the upright copy, the edge AA, ...): the scene was one number. E193 left the
++// field at 3x with ~16 ms of GPU to find and a scale that applies to every target (shadow maps aside), so this splits the scene by the TARGET each pass draws
++// into. Where a pass begins on another colour or depth image (Recorder::BeginTargetPass: not a pass that continues on the same attachments), one GPU timestamp is
++// written (Recorder::MarkTarget); the time from a mark to the next one, to the first section mark after it (0106's marks: the upright copy begins there) or to the
++// frame's end is that target's. Draws are counted into the target in force (Recorder::Draw / DrawIndexed). A target is its size, its colour format and its depth
++// format, the way the device has them (the VkFormat numbers): one line per target, busiest first, every N screen transfers:
++//   gpu targets: vblanks=N frames=F total_ms=T targets_ms=S rest_ms=R
++//   gpu target: 1200x720 (guest 400x240 at 3x) colour fmt 37 + depth fmt 126: passes/f=.. draws/f=.. ms/f=.. us/draw=..
++// `frames` are the screens' frames read in the window (the top screen's and the touch screen's each count), as in `gpu passes:`; `rest_ms` is what is no target's
++// (the time before a frame's first pass, between a section and the next pass, the sections). The sum of `targets_ms` and the part of the other sections' that
++// is not the scene is `total_ms` of `gpu passes:`; `targets_ms` is to be compared with its `other_ms` (the scene), which also holds the gaps between the passes.
++//
++// This file is pure: tests/gpu_targets_test.cpp drives it with synthetic ticks.
++#pragma once
++
++#include <algorithm>
++#include <array>
++#include <cstddef>
++#include <cstdlib>
++#include <string>
++#include <vector>
++
++#include <fmt/format.h>
++
++#include "mh4n/types.h"
++
++namespace mh4n::gpu_targets {
++
++inline constexpr size_t kMaxSlots = 64;   // the targets one window tells apart; the ones after are the last slot's
++inline constexpr size_t kMaxMarks = 256;  // marks of one frame; the passes after are not written
++template <typename T> using SlotArray = std::array<T, kMaxSlots>;
++
++// MH4N_GPU_TARGETS=<VBlanks>: the window (0 or anything that is not a positive number up to 100000: off)
++inline u32 ParseWindow(const char* text) {
++    if (text == nullptr || *text == '\0') {
++        return 0;
++    }
++    char* end = nullptr;
++    const long long value = std::strtoll(text, &end, 10);
++    if (end == text || *end != '\0' || value <= 0 || value > 100000) {
++        return 0;
++    }
++    return static_cast<u32>(value);
++}
++inline u32 WindowVBlanks() {
++    static const u32 window = ParseWindow(std::getenv("MH4N_GPU_TARGETS"));
++    return window;
++}
++inline bool Enabled() {
++    return WindowVBlanks() != 0;
++}
++
++struct Key {
++    u32 width = 0, height = 0;
++    u32 color_format = 0, depth_format = 0;  // VkFormat numbers; 0: none
++    bool operator==(const Key&) const = default;
++};
++
++struct Mark {
++    u32 slot;  // the registry's index of the target the pass draws into
++    u64 tick;  // raw
++};
++
++// One frame: the ticks of its begin and end, its converted time, the target marks in the order they were written and the ticks of the section marks (the
++// frame's other kinds of work: they end a target's time). Each mark's time runs to the next mark, the first cut after it or the end, whichever is first. A tick
++// outside [begin, end] is taken as the nearest one; a frame whose end is not after its begin, or with no time, has nothing. The share is the frame's time in
++// proportion to the ticks.
++inline SlotArray<u64> SplitTargets(u64 begin_tick, u64 end_tick, u64 frame_ns, const Mark* marks, size_t count, const u64* cuts, size_t cut_count) {
++    SlotArray<u64> out{};
++    if (end_tick <= begin_tick || frame_ns == 0) {
++        return out;
++    }
++    const u64 total_ticks = end_tick - begin_tick;
++    for (size_t i = 0; i < count; ++i) {
++        const u64 from = std::clamp(marks[i].tick, begin_tick, end_tick);
++        u64 to = i + 1 < count ? std::clamp(marks[i + 1].tick, from, end_tick) : end_tick;
++        for (size_t c = 0; c < cut_count; ++c) {
++            const u64 cut = std::clamp(cuts[c], begin_tick, end_tick);
++            if (cut > from && cut < to) {
++                to = cut;
++            }
++        }
++        const size_t slot = std::min<size_t>(marks[i].slot, kMaxSlots - 1);
++        out[slot] += static_cast<u64>(static_cast<unsigned __int128>(to - from) * frame_ns / total_ticks);
++    }
++    return out;
++}
++
++struct SlotTotals {
++    Key key;
++    u64 ns = 0, draws = 0, passes = 0;
++};
++
++struct Window {
++    u64 frames = 0, total_ns = 0, targets_ns = 0;
++    std::vector<SlotTotals> slots;  // in the order the targets were first seen
++};
++
++class Totals {
++public:
++    // One frame: `keys` is the registry (the slot numbers' meaning, as it stood when the frame was read), `ns`, `draws` and `passes` are per slot.
++    void Add(const std::vector<Key>& keys, const SlotArray<u64>& ns, const SlotArray<u64>& draws, const SlotArray<u64>& passes, u64 frame_ns) {
++        ++window_.frames;
++        window_.total_ns += frame_ns;
++        for (size_t s = 0; s < kMaxSlots && s < keys.size(); ++s) {
++            if (ns[s] == 0 && draws[s] == 0 && passes[s] == 0) {
++                continue;
++            }
++            window_.targets_ns += ns[s];
++            auto it = std::find_if(window_.slots.begin(), window_.slots.end(), [&](const SlotTotals& t) { return t.key == keys[s]; });
++            if (it == window_.slots.end()) {
++                window_.slots.push_back(SlotTotals{keys[s], 0, 0, 0});
++                it = window_.slots.end() - 1;
++            }
++            it->ns += ns[s];
++            it->draws += draws[s];
++            it->passes += passes[s];
++        }
++    }
++    Window Take() {
++        Window out = std::move(window_);
++        window_ = Window{};
++        return out;
++    }
++
++private:
++    Window window_;
++};
++
++// The window's lines: the totals, then a line per target, the busiest first. `scale` is the renderer's internal scale: a size that it divides is told as its guest size.
++inline std::vector<std::string> FormatLines(const Window& w, u32 vblanks, u32 scale) {
++    const double frames = w.frames > 0 ? static_cast<double>(w.frames) : 1.0;
++    std::vector<std::string> lines;
++    lines.push_back(fmt::format("gpu targets: vblanks={} frames={} total_ms={:.2f} targets_ms={:.2f} rest_ms={:.2f}", vblanks, w.frames,
++                                static_cast<double>(w.total_ns) / 1e6, static_cast<double>(w.targets_ns) / 1e6,
++                                static_cast<double>(w.total_ns > w.targets_ns ? w.total_ns - w.targets_ns : 0) / 1e6));
++    std::vector<SlotTotals> sorted = w.slots;
++    std::stable_sort(sorted.begin(), sorted.end(), [](const SlotTotals& a, const SlotTotals& b) { return a.ns > b.ns; });
++    for (const SlotTotals& t : sorted) {
++        const u32 s = scale > 0 ? scale : 1;
++        const std::string guest = t.key.width % s == 0 && t.key.height % s == 0
++                                      ? fmt::format("guest {}x{} at {}x", t.key.width / s, t.key.height / s, s)
++                                      : fmt::format("not a multiple of {}: 1x", s);
++        std::string formats;
++        if (t.key.color_format != 0) formats += fmt::format("colour fmt {}", t.key.color_format);
++        if (t.key.depth_format != 0) formats += fmt::format("{}depth fmt {}", formats.empty() ? "" : " + ", t.key.depth_format);
++        lines.push_back(fmt::format("gpu target: {}x{} ({}) {}: passes/f={:.2f} draws/f={:.1f} ms/f={:.2f} us/draw={:.0f}", t.key.width, t.key.height, guest,
++                                    formats, static_cast<double>(t.passes) / frames, static_cast<double>(t.draws) / frames,
++                                    static_cast<double>(t.ns) / 1e6 / frames, t.draws > 0 ? static_cast<double>(t.ns) / 1e3 / static_cast<double>(t.draws) : 0.0));
++    }
++    return lines;
++}
++
++}  // namespace mh4n::gpu_targets
+diff --git a/native/src/gpu/backend/core/impl.h b/native/src/gpu/backend/core/impl.h
+index 79da484..312cd17 100644
+--- a/native/src/gpu/backend/core/impl.h
++++ b/native/src/gpu/backend/core/impl.h
+@@ -97,6 +97,8 @@ struct Backend::Impl : std::enable_shared_from_this<Backend::Impl> {
+     ~Impl();
+ 
+     std::atomic<bool> work_on{false};  // (S7-07, 0115) Backend::SetWorkTimes
++    std::atomic<bool> targets_on{false};   // (S7-07, 0162) Backend::SetTargetTimes: the draws are counted into the target in force
++    std::atomic<u64> target_draws{0};      // (the draws recorded since the last MarkTarget; taken by it)
+ 
+     // (S7-07, 0119) Where the rings live and how their writes are flushed: from the environment when the backend is made (a test may change it
+     // before it makes a ring), and said once, with the first ring.
+diff --git a/native/src/gpu/backend/core/recorder.cpp b/native/src/gpu/backend/core/recorder.cpp
+index e260183..bb937c6 100644
+--- a/native/src/gpu/backend/core/recorder.cpp
++++ b/native/src/gpu/backend/core/recorder.cpp
+@@ -505,6 +505,7 @@ void Recorder::Draw(u32 vertex_count, u32 instance_count, u32 first_vertex, u32
+     if (impl_->vulkan_list()->activeRenderPass == VK_NULL_HANDLE) Tally().render_passes.fetch_add(1, std::memory_order_relaxed);
+     cpu_breakdown::NoteCmd(cpu_breakdown::Cmd::Draw, true);
+     if (impl_->work != nullptr) impl_->WorkDraw();  // (S7-07, 0115)
++    if (impl_->backend->targets_on.load(std::memory_order_relaxed)) impl_->backend->target_draws.fetch_add(1, std::memory_order_relaxed);  // (S7-07, 0162)
+     const u32 query = BeginDrawQuery(*impl_->vulkan_list());
+     impl_->vulkan_list()->drawInstanced(vertex_count, instance_count, first_vertex, first_instance);
+     EndDrawQuery(*impl_->vulkan_list(), query);
+@@ -517,6 +518,7 @@ void Recorder::DrawIndexed(u32 index_count, u32 instance_count, u32 first_index,
+     if (impl_->vulkan_list()->activeRenderPass == VK_NULL_HANDLE) Tally().render_passes.fetch_add(1, std::memory_order_relaxed);
+     cpu_breakdown::NoteCmd(cpu_breakdown::Cmd::Draw, true);
+     if (impl_->work != nullptr) impl_->WorkDraw();  // (S7-07, 0115)
++    if (impl_->backend->targets_on.load(std::memory_order_relaxed)) impl_->backend->target_draws.fetch_add(1, std::memory_order_relaxed);  // (S7-07, 0162)
+     const u32 query = BeginDrawQuery(*impl_->vulkan_list());
+     impl_->vulkan_list()->drawIndexedInstanced(index_count, instance_count, first_index, vertex_offset, first_instance);
+     EndDrawQuery(*impl_->vulkan_list(), query);
+diff --git a/native/src/gpu/backend/rhi.h b/native/src/gpu/backend/rhi.h
+index d166481..7253dee 100644
+--- a/native/src/gpu/backend/rhi.h
++++ b/native/src/gpu/backend/rhi.h
+@@ -50,6 +50,10 @@ struct Window;
+ namespace mh4n::gpu_work {
+ struct Window;
+ }
++// (S7-07, 0162) ... and of Backend::TakeTargetTimes(): mh4n/gpu_targets.h
++namespace mh4n::gpu_targets {
++struct Window;
++}
+ 
+ namespace mh4n::gpu::rhi {
+ 
+@@ -1100,6 +1104,10 @@ public:
+     // `section` (a number of the caller's: mh4n/gpu_passes.h names the renderer's). Written outside a pass, between the frame's marks; nothing
+     // without a frame open or with the times off. The sums come out of Backend::TakeSectionTimes().
+     void MarkSection(u32 section);
++    // (S7-07, 0162) With Backend::SetTargetTimes(true): a timestamp where a pass begins on other attachments (BeginTargetPass calls it; a pass that continues on the same ones
++    // does not): the frame's GPU time from here to the next one, to the next section mark or to the End belongs to the target (its size and the VkFormats of its colour and depth
++    // images; 0 for none), and the draws recorded until the next one are counted into it. Nothing without a frame open or with the times off. The sums come out of Backend::TakeTargetTimes().
++    void MarkTarget(u32 width, u32 height, u32 color_format, u32 depth_format);
+     // (S7-07, 0115) With Backend::SetWorkTimes(true): from here to the next MarkWork (or the end of this list, or the next operation of a kind) the GPU's
+     // time of this recorder's submission belongs to `cat` (a mh4n/gpu_work.h Cat); a role, as the screen transfer's passes and the presenter's
+     // composition are: the operations inside it do not take the time from it (they are counted under their own kind). Written in the list being
+@@ -1216,6 +1224,10 @@ public:
+     // the sections add up to the frames' time. Nothing, and no mark is written, unless SetSectionTimes(true) was called before the frame began.
+     void SetSectionTimes(bool on);
+     gpu_passes::Window TakeSectionTimes();
++    // (S7-07, 0162) The time by render target of every frame read since the last call (mh4n/gpu_targets.h): MarkTarget's marks and the sections' (SetTargetTimes(true) turns the
++    // sections on too: a section's mark ends a target's time). Nothing is written unless it was called before the frame began.
++    void SetTargetTimes(bool on);
++    gpu_targets::Window TakeTargetTimes();
+     // (S7-07, 0115) The GPU's work by kind over every submission (mh4n/gpu_work.h): with it on, each submission is bracketed by two timestamps
+     // and the recorder's operations write marks between them; the submissions read since the last call are summed and taken. Nothing is
+     // written, and nothing read, unless SetWorkTimes(true) was called before the recorder began.
+diff --git a/native/src/gpu/backend/sync/impl.h b/native/src/gpu/backend/sync/impl.h
+index 53f7b43..a4d44ce 100644
+--- a/native/src/gpu/backend/sync/impl.h
++++ b/native/src/gpu/backend/sync/impl.h
+@@ -9,6 +9,7 @@
+ #include "gpu/backend/core/impl.h"
+ #include "gpu/backend/sync/sync.h"
+ #include "mh4n/gpu_passes.h"
++#include "mh4n/gpu_targets.h"
+ #include "mh4n/gpu_work.h"
+ 
+ namespace mh4n::gpu::rhi {
+@@ -36,6 +37,10 @@ struct FrameQuery {
+     // and the section each mark names, in the order they were written
+     std::unique_ptr<::plume::RenderQueryPool> section_pool;
+     std::vector<u32> marks;
++    // (S7-07, 0162) the targets' timestamps (a pool of its own, as the sections' are), the registry slot of each mark and the draws counted into it
++    std::unique_ptr<::plume::RenderQueryPool> target_pool;
++    std::vector<u32> tmarks;
++    std::vector<u64> tdraws;
+ };
+ 
+ struct SyncData {
+@@ -65,6 +70,11 @@ struct SyncData {
+     bool work_on = false;
+     gpu_work::Totals work_totals;
+     std::vector<std::unique_ptr<::plume::RenderQueryPool>> spare_section_pools;
++    // (S7-07, 0162) the time by render target (Recorder::MarkTarget, Backend::SetTargetTimes): the registry of the targets seen (a slot per size and format pair)
++    bool targets_on = false;
++    std::vector<gpu_targets::Key> target_keys;
++    gpu_targets::Totals target_totals;
++    std::vector<std::unique_ptr<::plume::RenderQueryPool>> spare_target_pools;
+     sync::TickRate tick_rate;  // made with the queue's timestampValidBits when the timestamps are checked (S7-05)
+     sync::GpuClock gpu_clock;  // the same ticks on the CPU's clock, for the pacing trace only (S7-05, 0067)
+     bool gpu_clock_logged = false;  // the line "GPU timeline: ..." of the first frames
+diff --git a/native/src/gpu/backend/sync/timestamps.cpp b/native/src/gpu/backend/sync/timestamps.cpp
+index b1e33c8..f592857 100644
+--- a/native/src/gpu/backend/sync/timestamps.cpp
++++ b/native/src/gpu/backend/sync/timestamps.cpp
+@@ -139,6 +139,25 @@ void HarvestFrames(Backend::Impl& backend, SyncData& data, bool fresh) {
+                     const u64 frame_ns = ticks[1] > ticks[0] ? ticks[1] - ticks[0] : 0;
+                     data.section_totals.Add(gpu_passes::SplitFrame(written[0], written[1], frame_ns, marks.data(), n), frame_ns);
+                     data.section_totals.AddSpan(ticks[0], ticks[1]);  // (S7-07, 0108) the gap between the frames: this one's begin after the last one's end
++                    if (data.targets_on) {  // (S7-07, 0162) the same frame by target: the target marks' ticks, and the sections' as the cuts
++                        const size_t nt = std::min(frame.tmarks.size(), gpu_targets::kMaxMarks);
++                        std::array<gpu_targets::Mark, gpu_targets::kMaxMarks> tm{};
++                        std::array<u64, gpu_targets::kMaxMarks> traw{};
++                        bool have = nt > 0 && frame.target_pool != nullptr &&
++                                    vkGetQueryPoolResults(backend.device->vk, static_cast<::plume::VulkanQueryPool*>(frame.target_pool.get())->vk, 0,
++                                                          static_cast<uint32_t>(nt), sizeof(u64) * nt, traw.data(), sizeof(u64), VK_QUERY_RESULT_64_BIT) == VK_SUCCESS;
++                        gpu_targets::SlotArray<u64> tns{}, tdr{}, tpa{};
++                        if (have) {
++                            for (size_t i = 0; i < nt; ++i) {
++                                tm[i] = gpu_targets::Mark{frame.tmarks[i], traw[i]};
++                                const size_t slot = std::min<size_t>(frame.tmarks[i], gpu_targets::kMaxSlots - 1);
++                                tdr[slot] += frame.tdraws[i];
++                                ++tpa[slot];
++                            }
++                            tns = gpu_targets::SplitTargets(written[0], written[1], frame_ns, tm.data(), nt, raw.data(), n);
++                        }
++                        data.target_totals.Add(data.target_keys, tns, tdr, tpa, frame_ns);
++                    }
+                 }
+             } else if (++data.unrun_frames <= 3) {
+                 MH4N_LOG(Error, "RHI",
+@@ -158,6 +177,9 @@ void HarvestFrames(Backend::Impl& backend, SyncData& data, bool fresh) {
+             if (frame.section_pool != nullptr && data.spare_section_pools.size() < kSparePools) {
+                 data.spare_section_pools.push_back(std::move(frame.section_pool));
+             }
++            if (frame.target_pool != nullptr && data.spare_target_pools.size() < kSparePools) {
++                data.spare_target_pools.push_back(std::move(frame.target_pool));
++            }
+             it = data.frames.erase(it);
+         } else {
+             ++it;
+@@ -277,6 +299,20 @@ void Recorder::MarkFrame(FrameMark mark) {
+                 frame.section_pool.reset();
+             }
+         }
++        if (data.targets_on) {  // (S7-07, 0162)
++            if (!data.spare_target_pools.empty()) {
++                frame.target_pool = std::move(data.spare_target_pools.back());
++                data.spare_target_pools.pop_back();
++            } else {
++                frame.target_pool = backend->device_owner->createQueryPool(static_cast<uint32_t>(gpu_targets::kMaxMarks));
++            }
++            if (frame.target_pool != nullptr && static_cast<::plume::VulkanQueryPool*>(frame.target_pool.get())->vk != VK_NULL_HANDLE) {
++                r.list->resetQueryPool(frame.target_pool.get(), 0, static_cast<uint32_t>(gpu_targets::kMaxMarks));
++            } else {
++                frame.target_pool.reset();
++            }
++            backend->target_draws.store(0, std::memory_order_relaxed);  // (the draws before the frame are no target's)
++        }
+         const u64 id = frame.id;
+         data.current_frame = id;
+         data.frames.push_back(std::move(frame));
+@@ -306,6 +342,9 @@ void Recorder::MarkFrame(FrameMark mark) {
+         return;
+     }
+     r.list->writeTimestamp(frame->pool.get(), 1);
++    if (data.targets_on && !frame->tdraws.empty()) {  // (S7-07, 0162) the last target's draws end with the frame
++        frame->tdraws.back() = backend->target_draws.exchange(0, std::memory_order_relaxed);
++    }
+     frame->end_marked = true;
+     const u64 id = frame->id;
+     data.current_frame = 0;
+@@ -347,6 +386,60 @@ void Recorder::MarkSection(u32 section) {
+     frame->marks.push_back(section);
+ }
+ 
++// (S7-07, 0162) a timestamp where a pass begins on other attachments: the target's time runs to the next mark, the next section's mark or the frame's end
++void Recorder::MarkTarget(u32 width, u32 height, u32 color_format, u32 depth_format) {
++    Recorder::Impl& r = *impl_;
++    if (!r.backend->targets_on.load(std::memory_order_relaxed)) {
++        return;
++    }
++    SyncData& data = SyncState(*r.backend);
++    std::lock_guard lock(data.frame_mutex);
++    FrameQuery* frame = data.targets_on ? Find(data, data.current_frame) : nullptr;
++    if (frame == nullptr || frame->target_pool == nullptr || frame->tmarks.size() >= gpu_targets::kMaxMarks) {
++        return;
++    }
++    const u64 drawn = r.backend->target_draws.exchange(0, std::memory_order_relaxed);
++    if (!frame->tdraws.empty()) {
++        frame->tdraws.back() = drawn;  // the draws of the target that ends here
++    }
++    const gpu_targets::Key key{width, height, color_format, depth_format};
++    size_t slot = 0;
++    while (slot < data.target_keys.size() && !(data.target_keys[slot] == key)) {
++        ++slot;
++    }
++    if (slot == data.target_keys.size()) {
++        if (slot < gpu_targets::kMaxSlots) {
++            data.target_keys.push_back(key);
++        } else {
++            slot = gpu_targets::kMaxSlots - 1;  // (more kinds than a window tells apart: they share the last)
++        }
++    }
++    r.list->writeTimestamp(frame->target_pool.get(), static_cast<uint32_t>(frame->tmarks.size()));
++    frame->tmarks.push_back(static_cast<u32>(slot));
++    frame->tdraws.push_back(0);
++}
++
++// (S7-07, 0162)
++void Backend::SetTargetTimes(bool on) {
++    SyncData& data = SyncState(*impl_);
++    std::lock_guard lock(data.frame_mutex);
++    data.targets_on = on;
++    if (on) {
++        data.sections_on = true;  // (a section's mark ends a target's time)
++    }
++    impl_->targets_on.store(on, std::memory_order_relaxed);
++}
++
++gpu_targets::Window Backend::TakeTargetTimes() {
++    Backend::Impl& backend = *impl_;
++    SyncData& data = SyncState(backend);
++    std::lock_guard lock(data.frame_mutex);
++    if (TimestampsUsable(backend, data)) {
++        sync::HarvestFrames(backend, data);
++    }
++    return data.target_totals.Take();
++}
++
+ // (S7-07, 0115)
+ void Backend::SetWorkTimes(bool on) {
+     SyncData& data = SyncState(*impl_);
+diff --git a/native/src/gpu/backend/targets/ops.cpp b/native/src/gpu/backend/targets/ops.cpp
+index 665c521..d75c5dd 100644
+--- a/native/src/gpu/backend/targets/ops.cpp
++++ b/native/src/gpu/backend/targets/ops.cpp
+@@ -409,6 +409,11 @@ void Recorder::BeginTargetPass(const TargetPassDesc& desc) {
+         return;
+     }
+     Settle(r);
++    // (S7-07, 0162) MH4N_GPU_TARGETS: a pass on other attachments begins here: the GPU's time of the frame up to the next one is this target's
++    if (r.backend->targets_on.load(std::memory_order_relaxed)) {
++        MarkTarget(first.width, first.height, color != nullptr ? static_cast<u32>(color->vk_format) : 0u,
++                   depth != nullptr ? static_cast<u32>(depth->vk_format) : 0u);
++    }
+     if (color != nullptr) Acquire(r, *color);
+     if (depth != nullptr) Acquire(r, *depth);
+     pass.framebuffer = GetFramebuffer(*r.backend, color, depth);
+diff --git a/native/src/gpu/native/native_gpu.cpp b/native/src/gpu/native/native_gpu.cpp
+index c94d3f6..cbcb456 100644
+--- a/native/src/gpu/native/native_gpu.cpp
++++ b/native/src/gpu/native/native_gpu.cpp
+@@ -62,6 +62,7 @@
+ #include "mh4n/ab_switches.h"
+ #include "mh4n/cpu_breakdown.h"
+ #include "mh4n/gpu_passes.h"
++#include "mh4n/gpu_targets.h"
+ #include "mh4n/front_probe.h"
+ #include "mh4n/small_cuts.h"
+ #include "mh4n/alloc_cuts.h"
+@@ -2700,6 +2701,12 @@ private:
+                 MH4N_LOG(Info, kLog, "GPU passes: MH4N_GPU_PASSES={}, one line every {} screen transfers with the GPU's time of the scene, the upright copy, the edge AA, FSR, the snapshot and the hand-over copies",
+                          gpu_passes::WindowVBlanks(), gpu_passes::WindowVBlanks());
+             }
++            // (S7-07, 0162) MH4N_GPU_TARGETS=<n>: the GPU's time by render target, one set of lines every n screen transfers (gpu_targets.h)
++            if (gpu_targets::Enabled()) {
++                backend_->SetTargetTimes(true);
++                MH4N_LOG(Info, kLog, "GPU targets: MH4N_GPU_TARGETS={}, one line every {} screen transfers and a line a target, busiest first: its size, formats, passes, draws and GPU time a frame (a timestamp where a pass begins on other attachments; the time runs to the next one, to the upright copy or to the frame's end)",
++                         gpu_targets::WindowVBlanks(), gpu_targets::WindowVBlanks());
++            }
+             // Edge anti-aliasing of the top screen's picture (S7-06o, 0093; edge_aa.h): one fragment pass, FXAA's way, from the picture the
+             // renderer draws upright into the image the display publishes; on unless MH4N_AA=0 (exactly). A fixed built-in pipeline made with
+             // the screens' own (EnsureScreenPipeline): not a game pipeline, so no key and no stored shader of the game's changes.
+@@ -5558,6 +5565,17 @@ private:
+         MH4N_LOG(Info, kLog, "{}", gpu_passes::FormatLine(backend_->TakeSectionTimes(), gpu_passes::WindowVBlanks()));
+     }
+ 
++    // (S7-07, 0162) every MH4N_GPU_TARGETS screen transfers: the GPU's time by render target of the frames read since the last lines
++    void TargetsLine() {
++        if (!gpu_targets::Enabled() || ++targets_transfers_ < gpu_targets::WindowVBlanks()) {
++            return;
++        }
++        targets_transfers_ = 0;
++        for (const std::string& line : gpu_targets::FormatLines(backend_->TakeTargetTimes(), gpu_targets::WindowVBlanks(), scale_)) {
++            MH4N_LOG(Info, kLog, "{}", line);
++        }
++    }
++
+     // MH4N_GPU_FRAMES=<n>: that many; =auto: 2, or 3 while the GPU is the limit (AdaptGpuFrames); otherwise 2. (3 was
+     // tried as the default: on the Anbernic at 3x one pair of Arena hunts said better, the next no better, and the Galaxy
+     // at its 222 MHz cap was worse with it: 1% low 47.7 -> 39.5 FPS, intervals over 1.5 vsyncs 14.8 -> 19.1 %)
+@@ -6391,6 +6409,7 @@ private:
+         }
+         FlushRecording();
+         PassesLine();  // (S7-07, 0106)
++        TargetsLine();  // (S7-07, 0162)
+         WorkLine();    // (S7-07, 0115)
+         if (picture) {
+             fixup_memo_.EndFrame();  // (S7-07, 0116) a game frame ends with its top screen's transfer
+@@ -10906,6 +10925,7 @@ private:
+     // MH4N_OWED_CHECK: the snapshots taken, the old way's copy of the one being checked, its entry, the totals
+     u64 owed_checks_ = 0, owed_compared_ = 0, owed_differ_ = 0;
+     u32 passes_transfers_ = 0;  // (S7-07, 0106) screen transfers since the last "gpu passes:" line
++    u32 targets_transfers_ = 0;  // (S7-07, 0162) ... and since the last "gpu targets:" lines
+     fixup_work::Account fixup_account_;  // (S7-07, 0116) the fix-up passes' work, counted (MH4N_GPU_WORK): the window's
+     fixup_work::JobMemo fixup_memo_;     // ... and the identities of the jobs seen (MH4N_FIXUP_IDENT=1): the whole job, its data alone, its uniforms alone
+     fixup_work::JobMemo fixup_memo_data_, fixup_memo_uniforms_;
+diff --git a/native/tests/gpu_targets_test.cpp b/native/tests/gpu_targets_test.cpp
+new file mode 100644
+index 0000000..2d59fea
+--- /dev/null
++++ b/native/tests/gpu_targets_test.cpp
+@@ -0,0 +1,101 @@
++// (MH4 Genesis S7-07, 0162) MH4N_GPU_TARGETS: the GPU's time by render target, from a timestamp where a pass on another target begins (mh4n/gpu_targets.h): the
++// switch's parse, the split of one frame, the window's totals and the lines.
++#include <doctest/doctest.h>
++
++#include "mh4n/gpu_targets.h"
++
++using namespace mh4n::gpu_targets;
++using mh4n::u64;
++
++TEST_CASE("gpu targets: the switch is a number of VBlanks, anything else is off") {
++    CHECK(ParseWindow(nullptr) == 0);
++    CHECK(ParseWindow("") == 0);
++    CHECK(ParseWindow("0") == 0);
++    CHECK(ParseWindow("x") == 0);
++    CHECK(ParseWindow("-3") == 0);
++    CHECK(ParseWindow("60") == 60);
++    CHECK(ParseWindow("100000") == 100000);
++    CHECK(ParseWindow("100001") == 0);
++}
++
++TEST_CASE("gpu targets: a frame's time goes to the target of the last mark, up to the next mark, a section's cut or the end") {
++    // frame ticks 1000..2000 = 10 ms (10000000 ns): 1 tick = 10000 ns
++    const Mark marks[] = {{0, 1100}, {1, 1500}, {0, 1700}};
++    const u64 cuts[] = {1900};  // a section (the upright copy) begins at 1900
++    const SlotArray<u64> ns = SplitTargets(1000, 2000, 10'000'000, marks, 3, cuts, 1);
++    CHECK(ns[0] == (400 + 200) * 10000);  // 1100..1500 and 1700..1900 (cut at 1900)
++    CHECK(ns[1] == 200 * 10000);          // 1500..1700
++    u64 sum = 0;
++    for (u64 v : ns) sum += v;
++    CHECK(sum == 800 * 10000);  // 1000..1100 (before the first mark) and 1900..2000 (after the cut) are no target's
++}
++
++TEST_CASE("gpu targets: a mark outside the frame is taken as the nearest tick, and a frame with no time has nothing") {
++    const Mark marks[] = {{2, 500}, {3, 5000}};
++    const SlotArray<u64> ns = SplitTargets(1000, 2000, 1'000'000, marks, 2, nullptr, 0);
++    CHECK(ns[2] == 1'000'000);  // 500 is taken as 1000 (the frame's begin) and the next mark, 5000, as 2000 (its end): the whole frame
++    CHECK(ns[3] == 0);
++    const SlotArray<u64> none = SplitTargets(2000, 2000, 1'000'000, marks, 2, nullptr, 0);
++    for (u64 v : none) CHECK(v == 0);
++}
++
++TEST_CASE("gpu targets: the window adds frames up per target key and Take empties it") {
++    Totals totals;
++    std::vector<Key> keys = {{1200, 720, 37, 126}, {1024, 1024, 37, 0}};
++    SlotArray<u64> ns{}, draws{}, passes{};
++    ns[0] = 6'000'000; draws[0] = 50; passes[0] = 2;
++    ns[1] = 1'000'000; draws[1] = 4; passes[1] = 1;
++    totals.Add(keys, ns, draws, passes, 10'000'000);
++    totals.Add(keys, ns, draws, passes, 12'000'000);
++    const Window w = totals.Take();
++    CHECK(w.frames == 2);
++    CHECK(w.total_ns == 22'000'000);
++    CHECK(w.targets_ns == 14'000'000);
++    REQUIRE(w.slots.size() == 2);
++    CHECK(w.slots[0].key == keys[0]);
++    CHECK(w.slots[0].ns == 12'000'000);
++    CHECK(w.slots[0].draws == 100);
++    CHECK(w.slots[0].passes == 4);
++    CHECK(w.slots[1].draws == 8);
++    CHECK(totals.Take().frames == 0);
++}
++
++TEST_CASE("gpu targets: a key seen under another slot number in the next window is the same target") {
++    Totals totals;
++    SlotArray<u64> ns{}, draws{}, passes{};
++    ns[0] = 1'000'000; draws[0] = 1; passes[0] = 1;
++    totals.Add({{960, 720, 37, 0}}, ns, draws, passes, 5'000'000);
++    SlotArray<u64> ns2{}, draws2{}, passes2{};
++    ns2[3] = 2'000'000; draws2[3] = 2; passes2[3] = 1;
++    totals.Add({{1, 1, 1, 0}, {1, 1, 2, 0}, {1, 1, 3, 0}, {960, 720, 37, 0}}, ns2, draws2, passes2, 5'000'000);
++    const Window w = totals.Take();
++    size_t found = 0;
++    for (const SlotTotals& s : w.slots) {
++        if (s.key == Key{960, 720, 37, 0}) {
++            ++found;
++            CHECK(s.ns == 3'000'000);
++            CHECK(s.draws == 3);
++        }
++    }
++    CHECK(found == 1);
++}
++
++TEST_CASE("gpu targets: the lines name the target by its size, its guest size and its formats, busiest first") {
++    Window w;
++    w.frames = 2;
++    w.total_ns = 20'000'000;
++    w.targets_ns = 14'000'000;
++    w.slots.push_back({{1024, 1024, 37, 0}, 2'000'000, 8, 2});
++    w.slots.push_back({{1200, 720, 37, 126}, 12'000'000, 100, 4});
++    const std::vector<std::string> lines = FormatLines(w, 60, 3);
++    REQUIRE(lines.size() == 3);
++    CHECK(lines[0] == "gpu targets: vblanks=60 frames=2 total_ms=20.00 targets_ms=14.00 rest_ms=6.00");
++    CHECK(lines[1] == "gpu target: 1200x720 (guest 400x240 at 3x) colour fmt 37 + depth fmt 126: passes/f=2.00 draws/f=50.0 ms/f=6.00 us/draw=120");
++    CHECK(lines[2] == "gpu target: 1024x1024 (not a multiple of 3: 1x) colour fmt 37: passes/f=1.00 draws/f=4.0 ms/f=1.00 us/draw=250");
++}
++
++TEST_CASE("gpu targets: an empty window has its one line and no target") {
++    const std::vector<std::string> lines = FormatLines(Window{}, 60, 1);
++    REQUIRE(lines.size() == 1);
++    CHECK(lines[0] == "gpu targets: vblanks=60 frames=0 total_ms=0.00 targets_ms=0.00 rest_ms=0.00");
++}

@@ -1,0 +1,438 @@
+S7-07 / 0165 (new in this folder; applies after 0164): MH4N_TEV_ROUND=1|0|alt:<frames>: E85's TEV colour without the per-stage rounding, behind a switch (default 1: as before).
+What. include/mh4n/tev_round.h (pure: Parse, RoundedAt, Line); gpu/fragment/key.h and key.cpp (kUserTevColorUnrounded = bit 30 of UserConfig::raw, next to kUserShadersAsBefore's bit 31; SetTevColorUnrounded / TevColorUnrounded, an atomic; MakeKey sets the bit while it is on); gpu/fragment/generator.cpp (ColorUnrounded(): the specialised shaders of a marked key, not the ubershader and not an as-before key): a stage's colour is `vec3 color_output_N = <combiner>` with no byteround (the stage still saturates to [0, 1] and applies its scale), the alpha keeps its rounding (it feeds the alpha test and the blend), Dot3_RGBA's alpha, which is its colour result, is rounded on its own (`byteround(color_output_N[0])`), Rounded() no longer takes the previous stage's colour (or the combiner buffer's, which a stage's output made) for a rounded value, and the final colour is rounded at the end (WriteOutput); gpu/native/native_gpu.cpp (the start line `tev round: on|off at game frame G` and UpdateTevRound, at a recording's start: the renderer thread makes the fragment keys, and a change invalidates the fragment state and the ready-key serial). `alt:<frames>`: rounding on for the first <frames> game frames, then off for <frames>, ...
+Where it comes from. The hybrid's E85 (runtime/dekopon patches 0005 and 0006; docs/research/s7-05-mejoras-gpu-nativo.md row 1): ~4 ms a frame in the field at 3x at 461 MHz, not bit-identical (6.5-9.1 |d| in the field against a baseline of 6.1-9.4). The native generator already skips the roundings that are the identity (Rounded(): a bit-exact skip); this removes the ones that are not.
+The key and the pipelines. The bit is in the key (key.h: MH4N_FIELD_HASH(user) is in the key's hash and the list's codec stores the user word whole), so a pipeline is never shared between the variants, and both coexist in one process, in the table and in keys.bin. How many a flip forces (PC, the G2 village route at 3x, no probe): the default and MH4N_TEV_ROUND=0 each end with 317 keys known (two runs of each: 317 and 317), and MH4N_TEV_ROUND=alt:300 with 466: every key has a twin, since the bit is in the key even where the text of the two variants is the same (glslang's result is shared by the text's hash, SpirvStore, but the driver builds each one), so a flip makes up to as many more pipelines as the route has keys, 317 here (alt draws each variant for half of the route, hence 466 and not 634). The list (keys.bin) stores the key whole, with its user word, so a run that starts from a list that has them precompiles them at startup, as it does the others: the warm-up is a run with MH4N_TEV_ROUND=0 through the route until `pipelines pending 0` (the list is saved at the end). On the PC (lavapipe, 4 workers, three or four runs at once) 283 pipelines took ~190 s of wall time spread over the route; the console's list has ~3469 keys, so the twins of a whole list would be as many again: the warm-up of the route is what the session needs. The ubershader (a draw whose pipeline is not built yet) keeps the exact text in both variants.
+Image (E85 is not bit-identical; the default stays 1). MH4N_TEV_ROUND=0 against the default, on the 52 village shots at 3x (frames 2300-2351, deterministic): 0 of 52 identical; max difference per channel R 89, G 73, B 106; 389,531 to 393,388 of 864,000 pixels differ (45 %); mean |d| per channel over the image 1.06 (the exact reference's consecutive shots, 51 pairs, differ by 10.0, so it is a tenth of the scene's own change between frames); of the pixels that differ, most are 1, 4 or 8 steps (a one-step error of a stage multiplied by a scale of 1, 4 or 8 of the stages after it): 19 % of all pixels differ by 8 or more in their largest channel, 0.18 % by 16 or more, 0.016 % by 32 or more. The heavy G2 window (43 shots, frames 1500-2340 every 20, on against off): max per channel R 96, G 76, B 123; 127,845 to 623,187 of 864,000 pixels differ; mean |d| median 1.03, 2.44 at the worst. The worst pairs (reference, E85, difference x8) are in artifacts/S7-07n-20261209/e85-worst-village and e85-worst-g2 for the director.
+How to turn off. MH4N_TEV_ROUND=1 or unset (nothing changes: the 52 village shots of the default are identical to the reference, 52/52, and so are the runs with the other probes, the ring path and with the recording thread off).
+Verified (PC): tests/tev_round_test.cpp (9 cases, 71 assertions; red first: 8 cases and 19 assertions against the stubs: the parse and the alternation, the generated GLSL with and without the rounding for a Modulate stage, Dot3_RGBA, a stage that reads the previous stage's red in its alpha and one that reads its alpha, the final rounding, the key's hash and bit, MakeKey's bit); the gates of the PC: MH4N_TEV_ROUND=alt:7: the 26 shots of frames drawn with the rounding on are identical to the reference (the 26 that differ are 2305-2311, 2319-2325, 2333-2339 and 2347-2351, the phases that began at game frames 2303, 2317, 2331 and 2345; the shot lags the draw by two frames); MH4N_TEV_ROUND=0: 0 of 52, as E85 is not exact
+NOT verified: the console (the speed of E85 there: the session's R1; the pipelines the first flip makes it compile).
+Section 7: include/mh4n/tev_round.h and the test are ours; gpu/fragment/{key.h,key.cpp,generator.cpp} (N2-08, khorne-hub) and gpu/native/native_gpu.cpp are 4u-native's: this patch changes them (GPL-3.0-or-later with the additional terms of section 7, as the rest of those files). The tree built from this folder is a MODIFIED version of khorne-hub's material, under GPL-3.0-or-later with the additional terms of section 7 (ADDITIONAL-TERMS in this folder): it is not the official version and it is not made or endorsed by khorne-hub. Checklist: README.md.
+diff --git a/native/include/mh4n/tev_round.h b/native/include/mh4n/tev_round.h
+new file mode 100644
+index 0000000..a419182
+--- /dev/null
++++ b/native/include/mh4n/tev_round.h
+@@ -0,0 +1,62 @@
++// (MH4 Genesis S7-07, 0165) MH4N_TEV_ROUND: whether each TEV stage's colour is rounded to 8 bits (the PICA's) or only the final colour is: E85's cut.
++//
++// The hybrid's E85 (docs/EXPERIMENTOS.md) took the byte rounding off every stage's COLOUR, kept the rounding of the alpha (it feeds the alpha test and the blend) and of the final colour, and
++// saved ~4 ms a frame in the field at 3x at 461 MHz; it is not bit-identical (the last bit of a stage's colour changes: E85's image numbers were 6.5-9.1 |d| against a baseline of 6.1-9.4).
++// The native renderer rounds each stage's colour but skips the roundings that are the identity (generator.cpp Rounded). With the rounding off the generator (fragment/generator.cpp, the
++// specialised shaders only: the ubershader keeps the exact text) writes a stage's colour with no rounding (a stage still saturates to [0, 1]), rounds Dot3_RGBA's alpha on its own, and
++// rounds the final colour; the key carries the bit (fragment::kUserTevColorUnrounded in the user word, as kUserShadersAsBefore does), so the two variants are other pipelines and
++// one run can draw both: the second one's pipelines are made when it first draws (or from the list, for a run that did before).
++//
++// MH4N_TEV_ROUND=1 (or unset): the rounding on, as before (the default). =0: off. alt:<frames>: on for the first <frames> game frames, then off for <frames>, ... (the renderer changes
++// it at a recording's start and logs `tev round: on|off at game frame G`). Anything else: on, and `malformed`.
++#pragma once
++
++#include <cstdlib>
++#include <cstring>
++#include <string>
++
++#include <fmt/format.h>
++
++#include "mh4n/types.h"
++
++namespace mh4n::tev_round {
++
++struct Mode {
++    bool unrounded = false;  // a plain 0
++    bool alternating = false, malformed = false;
++    u32 period = 0;
++};
++
++inline Mode Parse(const char* text) {
++    Mode m;
++    if (text == nullptr || *text == '\0' || std::strcmp(text, "1") == 0) return m;
++    if (std::strcmp(text, "0") == 0) {
++        m.unrounded = true;
++        return m;
++    }
++    if (std::strncmp(text, "alt:", 4) == 0) {
++        const char* p = text + 4;
++        u64 v = 0;
++        const char* q = p;
++        for (; *q >= '0' && *q <= '9' && q - p < 9; ++q) v = v * 10 + static_cast<u64>(*q - '0');
++        if (q != p && *q == '\0' && v > 0) {
++            m.alternating = true;
++            m.period = static_cast<u32>(v);
++            return m;
++        }
++    }
++    m.malformed = true;
++    return m;
++}
++
++// Whether the per-stage rounding is on at this game frame
++inline bool RoundedAt(const Mode& m, u32 game_frame) {
++    if (m.alternating) return (game_frame / m.period) % 2 == 0;
++    return !m.unrounded;
++}
++
++inline std::string Line(bool rounded, u32 game_frame) {
++    return fmt::format("tev round: {} at game frame {}", rounded ? "on" : "off", game_frame);
++}
++
++}  // namespace mh4n::tev_round
+diff --git a/native/src/gpu/fragment/generator.cpp b/native/src/gpu/fragment/generator.cpp
+index 9469541..7021b60 100644
+--- a/native/src/gpu/fragment/generator.cpp
++++ b/native/src/gpu/fragment/generator.cpp
+@@ -544,6 +544,11 @@ private:
+     // A key MakeKey made as before gpu5 (MH4N_AB_FEATURE=shaders): its TEV text as before.
+     bool AsBefore() const { return (applied_.user.raw & kUserShadersAsBefore) != 0; }
+ 
++    // Ours (S7-07, 0165; MH4N_TEV_ROUND=0, E85): a key MakeKey marked as without the per-stage rounding of the colour. Only the specialised shaders (the ubershader reads its key from the
++    // uniforms and keeps the exact text), and not a key as before gpu5 (its text is every rounding). The stage's colour is not rounded (it still saturates to [0, 1] with the scale), the
++    // alpha is (it feeds the alpha test and the blend), Dot3_RGBA's alpha, which is its colour result, is rounded on its own, and the final colour is rounded at the end.
++    bool ColorUnrounded() const { return e_.specialised() && !AsBefore() && (applied_.user.raw & kUserTevColorUnrounded) != 0; }
++
+     // Ours (specialised mode): a stage's operand that is already a byterounded value, k * (1.0 / 255.0) for a whole k in
+     // [0, 255] as `byteround` computes it, read through a modifier that only picks channels. Such a value is in [0, 1],
+     // so the clamp gives it back, and byteround of it gives it back bit for bit (k * 255 is within an ulp of a whole
+@@ -577,8 +582,9 @@ private:
+         }
+         switch (source.literal) {
+         case 0x0:  // PrimaryColor (rounded_primary_color)
+-        case 0xF:  // Previous (combiner_output)
+             return true;
++        case 0xF:  // Previous (combiner_output): with the colour unrounded (MH4N_TEV_ROUND=0) only its alpha is a rounded value
++            return !ColorUnrounded() || !reads_rgb;
+         case 0xD:  // PreviousBuffer (combiner_buffer)
+             return (!reads_rgb || buffer_rounded_[0]) && (!reads_alpha || buffer_rounded_[1]);
+         default: return false;
+@@ -623,6 +629,8 @@ private:
+             // value rounded already, which the rounding gives back as it is).
+             if (color_op.known && color_op.literal == kOpReplace && Rounded(color_sources[0], color_modifiers[0], false)) {
+                 e_.Raw(fmt::format("vec3 color_output_{} = color_results_1;\n", index));
++            } else if (ColorUnrounded()) {  // (S7-07, 0165)
++                e_.Raw(fmt::format("vec3 color_output_{} = {};\n", index, ColorCombinerText(color_op)));
+             } else {
+                 e_.Raw(fmt::format("vec3 color_output_{} = byteround({});\n", index, ColorCombinerText(color_op)));
+             }
+@@ -633,7 +641,11 @@ private:
+                 e_.Eq(color_op, kOpDot3Rgba),
+                 [&] {
+                     // The result of the Dot3_RGBA operation is also placed to the alpha component.
+-                    e_.Raw(fmt::format("alpha_output_{0} = color_output_{0}[0];\n", index));
++                    if (ColorUnrounded()) {  // (S7-07, 0165) the colour result is not rounded: its copy in the alpha is
++                        e_.Raw(fmt::format("alpha_output_{0} = byteround(color_output_{0}[0]);\n", index));
++                    } else {
++                        e_.Raw(fmt::format("alpha_output_{0} = color_output_{0}[0];\n", index));
++                    }
+                 },
+                 [&] {
+                     for (u32 i = 0; i < 3; ++i) {
+@@ -669,7 +681,7 @@ private:
+                     e_.Raw(half == 0 ? "next_combiner_buffer.rgb = combiner_output.rgb;\n" : "next_combiner_buffer.a = combiner_output.a;\n");
+                 });
+                 if (update.known && update.value) {
+-                    next_buffer_rounded_[half] = true;  // (a stage's output: byterounded)
++                    next_buffer_rounded_[half] = !(half == 0 && ColorUnrounded());  // (a stage's output: byterounded, but for the colour with MH4N_TEV_ROUND=0)
+                 }
+             }
+         }
+@@ -722,7 +734,7 @@ private:
+         // stage's output is byterounded already (Rounded), so only what fog changed after it is rounded again.
+         const Value fog_mode = e_.Field(kw::kTexRaw, 12, 3);
+         const Cond density = e_.Eq(e_.Field(kw::kGas, 0, 1), 1);
+-        if (e_.specialised() && !AsBefore() && fog_mode.known && density.known && !density.value &&
++        if (e_.specialised() && !AsBefore() && !ColorUnrounded() && fog_mode.known && density.known && !density.value &&
+             fog_mode.literal != kFogModeGas) {
+             if (fog_mode.literal == kFogModeFog) {
+                 e_.Raw("combiner_output.rgb = byteround(combiner_output.rgb);\n");
+diff --git a/native/src/gpu/fragment/key.cpp b/native/src/gpu/fragment/key.cpp
+index 53d2e87..d534b5f 100644
+--- a/native/src/gpu/fragment/key.cpp
++++ b/native/src/gpu/fragment/key.cpp
+@@ -250,6 +250,9 @@ FragmentKey MakeKey(const pica::PicaState& state, const FeatureRegistry& feature
+     if (ShadersAsBefore()) {
+         key.user.raw |= kUserShadersAsBefore;
+     }
++    if (TevColorUnrounded()) {  // (S7-07, 0165)
++        key.user.raw |= kUserTevColorUnrounded;
++    }
+     return key;
+ }
+ 
+@@ -263,6 +266,16 @@ bool ShadersAsBefore() {
+     return g_shaders_as_before.load(std::memory_order_relaxed);
+ }
+ 
++namespace {
++std::atomic<bool> g_tev_color_unrounded{false};
++}
++void SetTevColorUnrounded(bool on) {
++    g_tev_color_unrounded.store(on, std::memory_order_relaxed);
++}
++bool TevColorUnrounded() {
++    return g_tev_color_unrounded.load(std::memory_order_relaxed);
++}
++
+ void FramebufferConfig::ApplyProfile(const DeviceProfile& profile) {
+     // Emulate the logic op in the shader if needed and not supported.
+     if (!profile.logic_op && alphablend_enable() == 0) {
+diff --git a/native/src/gpu/fragment/key.h b/native/src/gpu/fragment/key.h
+index c2d93f8..9cc1f32 100644
+--- a/native/src/gpu/fragment/key.h
++++ b/native/src/gpu/fragment/key.h
+@@ -342,6 +342,12 @@ void SetShadersAsBefore(bool on);
+ bool ShadersAsBefore();
+ inline constexpr u32 kUserShadersAsBefore = 1u << 31;
+ 
++// (S7-07, 0165) MH4N_TEV_ROUND=0 (E85): the TEV stages' colour is not rounded at each stage (mh4n/tev_round.h): while it is on, MakeKey marks the key (UserConfig bit 30) and the generator
++// writes such a key's stages without the colour's byte rounding; the marked keys are other pipelines, so one run draws both ways.
++void SetTevColorUnrounded(bool on);
++bool TevColorUnrounded();
++inline constexpr u32 kUserTevColorUnrounded = 1u << 30;
++
+ // ---- the key ---------------------------------------------------------------------------------------
+ 
+ struct FragmentKey {
+diff --git a/native/src/gpu/native/native_gpu.cpp b/native/src/gpu/native/native_gpu.cpp
+index e26f8bd..b74d9db 100644
+--- a/native/src/gpu/native/native_gpu.cpp
++++ b/native/src/gpu/native/native_gpu.cpp
+@@ -63,6 +63,7 @@
+ #include "mh4n/cpu_breakdown.h"
+ #include "mh4n/gpu_passes.h"
+ #include "mh4n/gpu_targets.h"
++#include "mh4n/tev_round.h"
+ #include "mh4n/mem_types.h"
+ #include "mh4n/shader_stats.h"
+ #include "mh4n/front_probe.h"
+@@ -2865,6 +2866,16 @@ private:
+         if (const char* v = std::getenv("MH4N_SHADERS_BEFORE"); v != nullptr && *v == '1') {
+             fragment::SetShadersAsBefore(true);
+         }
++        // (S7-07, 0165) MH4N_TEV_ROUND=1|0|alt:<frames> (tev_round.h): the TEV stages' colour rounded at each stage (the default) or only at the end (E85); the key carries it
++        if (tev_round_mode_.malformed) {
++            MH4N_LOG(Warning, kLog, "tev round: MH4N_TEV_ROUND={} is none of 1, 0 and alt:<frames>: on", std::getenv("MH4N_TEV_ROUND"));
++        }
++        {
++            const u32 frame = pacing::g_game_frame.load(std::memory_order_relaxed);
++            tev_rounded_ = tev_round::RoundedAt(tev_round_mode_, frame);
++            fragment::SetTevColorUnrounded(!tev_rounded_);
++            MH4N_LOG(Info, kLog, "{}", tev_round::Line(tev_rounded_, frame));
++        }
+         // Precise invalidation: a flush, an invalidate or a GPU write marks only the textures in its range (the game
+         // flushes what it writes, as the 3DS's GPU needs). MH4N_TEXTURE_CHECK_ALL=1: every texture on any of them.
+         texture::TextureCache::Config cache_config;
+@@ -3205,6 +3216,7 @@ private:
+         UpdateSmallCuts();  // (S7-07, 0139) MH4N_SMALL_CUTS: the small cuts all on or all off, switched at a recording's start
+         UpdatePlace();  // (S7-07, 0148) MH4N_PICA_PLACE: the renderer's own priority and core at a frame boundary, the front's told
+         UpdateChunkMode();  // (S7-07, 0144) MH4N_PICA_CHUNK=alt:<frames>: the front's chunk size, read by it at its next command
++        UpdateTevRound();   // (S7-07, 0165) MH4N_TEV_ROUND=alt:<frames>: the TEV colour's rounding, switched at a recording's start
+         uniform_ring_->BeginRecording();
+         ++recording_serial_;
+         if (trace_.active) {
+@@ -10573,6 +10585,21 @@ private:
+         std::call_once(told, [&] { MH4N_LOG(Info, kLog, "{}", d.line); });
+         return d;
+     }
++    // (S7-07, 0165) MH4N_TEV_ROUND (tev_round.h): read once; an alternating mode is applied by the renderer at a recording's start, as the fragment key is made on its thread (FragmentState::Update):
++    // the keys made from then on carry the other bit, so their pipelines are the other variant's (made on first use, or already built from the list)
++    const tev_round::Mode tev_round_mode_ = tev_round::Parse(std::getenv("MH4N_TEV_ROUND"));
++    bool tev_rounded_ = true;
++    void UpdateTevRound() {
++        if (!tev_round_mode_.alternating || fragment_state_ == nullptr) return;
++        const u32 frame = pacing::g_game_frame.load(std::memory_order_relaxed);
++        const bool rounded = tev_round::RoundedAt(tev_round_mode_, frame);
++        if (rounded == tev_rounded_) return;
++        tev_rounded_ = rounded;
++        fragment::SetTevColorUnrounded(!rounded);
++        fragment_state_->Invalidate();  // (the cached key of the state is the other variant's)
++        ++ready_frag_serial_;           // (S7-07, 0138: FragmentKeyHash's key is another)
++        MH4N_LOG(Info, kLog, "{}", tev_round::Line(rounded, frame));
++    }
+     // (S7-07, 0144) MH4N_PICA_CHUNK (pica_chunk.h): the draws after which the front publishes an outcome. Read once; an alternating mode is applied by the renderer at a recording's start
+     // (UpdateChunkMode), the front reads the size when it starts its next command.
+     const pica_chunk::Mode chunk_mode_ = pica_chunk::Parse(std::getenv("MH4N_PICA_CHUNK"));
+diff --git a/native/tests/tev_round_test.cpp b/native/tests/tev_round_test.cpp
+new file mode 100644
+index 0000000..dfbe904
+--- /dev/null
++++ b/native/tests/tev_round_test.cpp
+@@ -0,0 +1,181 @@
++// (MH4 Genesis S7-07, 0165) MH4N_TEV_ROUND: E85's TEV colour without the per-stage rounding, behind a switch, and its place in the fragment key. The switch's parse and its alternation
++// (mh4n/tev_round.h), the generated GLSL with and without the rounding for synthetic TEV configurations, and the key's bit.
++#include <doctest/doctest.h>
++
++#include <memory>
++#include <string>
++
++#include "gpu/fragment/generator.h"
++#include "gpu/fragment/key.h"
++#include "gpu/fragment/profile.h"
++#include "gpu/pica/state.h"
++#include "mh4n/tev_round.h"
++
++using namespace mh4n;
++using namespace mh4n::gpu::fragment;
++namespace re = mh4n::gpu::fragment::regenum;
++namespace pica = mh4n::gpu::pica;
++
++namespace {
++
++enum : u32 { kPrimary = 0, kConstant = 14, kPrevious = 15, kReplace = 0, kModulate = 1, kDot3Rgba = 7 };
++
++struct StageSpec {
++    u32 color_src[3] = {kPrevious, kPrevious, kPrevious};
++    u32 alpha_src[3] = {kPrevious, kPrevious, kPrevious};
++    u32 color_mod[3] = {0, 0, 0};
++    u32 alpha_mod[3] = {0, 0, 0};
++    u32 color_op = kReplace, alpha_op = kReplace;
++    TevStageConfigRaw Raw() const {
++        TevStageConfigRaw raw;
++        raw.sources_raw = color_src[0] | (color_src[1] << 4) | (color_src[2] << 8) | (alpha_src[0] << 16) | (alpha_src[1] << 20) | (alpha_src[2] << 24);
++        raw.modifiers_raw = color_mod[0] | (color_mod[1] << 4) | (color_mod[2] << 8) | (alpha_mod[0] << 12) | (alpha_mod[1] << 16) | (alpha_mod[2] << 20);
++        raw.ops_raw = color_op | (alpha_op << 16);
++        raw.scales_raw = 0;
++        return raw;
++    }
++};
++
++FragmentKey KeyOf(std::initializer_list<StageSpec> stages, bool unrounded) {
++    FragmentKey key;
++    key.framebuffer.set_alpha_test_func(re::CompareFunc::Always);
++    key.framebuffer.set_logic_op(re::LogicOp::Copy);
++    key.framebuffer.requested_logic_op = re::LogicOp::Copy;
++    key.framebuffer.set_depthmap_enable(re::DepthBuffering::ZBuffering);
++    key.texture.set_texture0_type(re::TextureType::Texture2D);
++    u32 i = 0;
++    for (const StageSpec& s : stages) {
++        TevStageConfigRaw raw = s.Raw();
++        if (raw.color_op() == re::TevOperation::Dot3_RGBA) {  // MakeKey's canonical form (alpha is the colour result)
++            raw.sources_raw &= 0xFFF;
++            raw.modifiers_raw &= 0xFFF;
++            raw.ops_raw &= 0xF;
++        }
++        key.texture.tev_stages[i++] = raw;
++    }
++    if (unrounded) key.user.raw |= kUserTevColorUnrounded;
++    return key;
++}
++
++std::string Glsl(std::initializer_list<StageSpec> stages, bool unrounded) {
++    return GenerateSpecialisedGlsl(KeyOf(stages, unrounded), DeviceProfile{}, ShaderPass::Normal);
++}
++bool Has(const std::string& text, const char* part) {
++    return text.find(part) != std::string::npos;
++}
++
++StageSpec Modulate() {
++    StageSpec s;
++    s.color_src[0] = kPrimary;
++    s.color_src[1] = kConstant;
++    s.alpha_src[0] = kPrimary;
++    s.alpha_src[1] = kConstant;
++    s.color_op = kModulate;
++    s.alpha_op = kModulate;
++    return s;
++}
++
++std::unique_ptr<pica::PicaState> NewState() {
++    auto state = std::make_unique<pica::PicaState>();
++    state->regs.fill(0);
++    state->regs[freg::kLightingDisable] = 1;
++    state->dirty.Reset();
++    return state;
++}
++
++}  // namespace
++
++TEST_CASE("tev round: unset or 1 keeps the rounding on, 0 turns it off, anything else keeps it on and is malformed") {
++    CHECK(tev_round::Parse(nullptr).unrounded == false);
++    CHECK(tev_round::Parse("").unrounded == false);
++    CHECK(tev_round::Parse("1").unrounded == false);
++    CHECK(tev_round::Parse("0").unrounded == true);
++    CHECK_FALSE(tev_round::Parse("0").alternating);
++    CHECK_FALSE(tev_round::Parse("0").malformed);
++    for (const char* bad : {"2", "on", "off", "alt", "alt:", "alt:0", "alt:x", "alt:5:6", "-1", " 1"}) {
++        INFO(bad);
++        const tev_round::Mode m = tev_round::Parse(bad);
++        CHECK(m.malformed);
++        CHECK_FALSE(m.unrounded);
++        CHECK_FALSE(m.alternating);
++    }
++}
++
++TEST_CASE("tev round: alt starts with the rounding on and changes every <frames> game frames") {
++    const tev_round::Mode m = tev_round::Parse("alt:300");
++    REQUIRE(m.alternating);
++    CHECK(m.period == 300);
++    CHECK(tev_round::RoundedAt(m, 0));
++    CHECK(tev_round::RoundedAt(m, 299));
++    CHECK_FALSE(tev_round::RoundedAt(m, 300));
++    CHECK_FALSE(tev_round::RoundedAt(m, 599));
++    CHECK(tev_round::RoundedAt(m, 600));
++    CHECK(tev_round::RoundedAt(tev_round::Parse("1"), 12345));
++    CHECK_FALSE(tev_round::RoundedAt(tev_round::Parse("0"), 0));
++}
++
++TEST_CASE("tev round: the log line") {
++    CHECK(tev_round::Line(true, 600) == "tev round: on at game frame 600");
++    CHECK(tev_round::Line(false, 0) == "tev round: off at game frame 0");
++}
++
++TEST_CASE("tev round: a Modulate stage's colour is rounded at the stage with the rounding on and left alone with it off; its alpha is rounded in both") {
++    const std::string on = Glsl({Modulate()}, false), off = Glsl({Modulate()}, true);
++    CHECK(Has(on, "vec3 color_output_0 = byteround("));
++    CHECK(Has(off, "vec3 color_output_0 = "));
++    CHECK_FALSE(Has(off, "vec3 color_output_0 = byteround("));
++    CHECK(Has(on, "alpha_output_0 = byteround("));
++    CHECK(Has(off, "alpha_output_0 = byteround("));
++    CHECK(Has(off, "combiner_output = vec4(clamp(color_output_0"));  // the stage still saturates
++}
++
++TEST_CASE("tev round: the final colour is rounded at the end with the rounding off") {
++    const std::string on = Glsl({Modulate()}, false), off = Glsl({Modulate()}, true);
++    CHECK_FALSE(Has(on, "combiner_output = byteround(combiner_output);"));  // (the last stage's output is rounded already: only fog would round again)
++    CHECK(Has(off, "combiner_output = byteround(combiner_output);"));
++}
++
++TEST_CASE("tev round: Dot3_RGBA's alpha, the colour result, is rounded on its own with the rounding off") {
++    StageSpec dot;
++    dot.color_src[0] = kPrimary;
++    dot.color_src[1] = kConstant;
++    dot.color_op = kDot3Rgba;
++    const std::string on = Glsl({dot}, false), off = Glsl({dot}, true);
++    CHECK(Has(on, "alpha_output_0 = color_output_0[0];"));
++    CHECK(Has(off, "alpha_output_0 = byteround(color_output_0[0]);"));
++}
++
++TEST_CASE("tev round: what the previous stage's output is known to be changes with the rounding off") {
++    StageSpec read_red;  // stage 1: its alpha is the red of the previous output (a colour channel: rounded with the rounding on, not with it off)
++    read_red.alpha_mod[0] = 2;  // SourceRed
++    StageSpec read_alpha;  // stage 1: its colour is the previous output's alpha (.aaa), its alpha is the previous output's alpha (rounded in both; not a pass-through stage)
++    read_alpha.color_mod[0] = 2;  // SourceAlpha
++    const std::string on = Glsl({Modulate(), read_red}, false), off = Glsl({Modulate(), read_red}, true);
++    CHECK(Has(on, "alpha_output_1 = alpha_results_1;"));
++    CHECK(Has(off, "alpha_output_1 = byteround(clamp(alpha_results_1"));
++    const std::string on_a = Glsl({Modulate(), read_alpha}, false), off_a = Glsl({Modulate(), read_alpha}, true);
++    CHECK(Has(on_a, "alpha_output_1 = alpha_results_1;"));
++    CHECK(Has(off_a, "alpha_output_1 = alpha_results_1;"));
++}
++
++TEST_CASE("tev round: the key carries the bit, so a pipeline is never shared between the two") {
++    const FragmentKey a = KeyOf({Modulate()}, false), b = KeyOf({Modulate()}, true);
++    CHECK(HashKey(a) != HashKey(b));
++    CHECK_FALSE(a == b);
++    CHECK((b.user.raw & kUserTevColorUnrounded) != 0);
++    CHECK((a.user.raw & kUserTevColorUnrounded) == 0);
++    CHECK(kUserTevColorUnrounded != kUserShadersAsBefore);
++}
++
++TEST_CASE("tev round: MakeKey sets the bit while the switch is on, and not after") {
++    auto state = NewState();
++    FeatureRegistry empty;
++    SetTevColorUnrounded(false);
++    CHECK((MakeKey(*state, empty).user.raw & kUserTevColorUnrounded) == 0);
++    SetTevColorUnrounded(true);
++    CHECK(TevColorUnrounded());
++    CHECK((MakeKey(*state, empty).user.raw & kUserTevColorUnrounded) != 0);
++    SetTevColorUnrounded(false);
++    CHECK_FALSE(TevColorUnrounded());
++    CHECK((MakeKey(*state, empty).user.raw & kUserTevColorUnrounded) == 0);
++}

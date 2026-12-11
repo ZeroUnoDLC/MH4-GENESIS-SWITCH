@@ -1,0 +1,384 @@
+S7-07 / 0164 (new in this folder; applies after 0163): MH4N_MEM_TYPES=1|<n>: the memory type VMA chose for each class of resource, and the bytes.
+What. include/mh4n/mem_types.h (pure: the switch, the Registry, the lines); gpu/backend/core/buffers.cpp (CreateBuffer: the class, the allocation's size and whether it is a dedicated allocation, vmaGetAllocationInfo2; CreateRing marks the buffer it makes a ring) and gpu/backend/targets/images.cpp (MakeImage), counted when a resource is made and taken off in the destructor (core/impl.h, targets/impl.h); native_gpu.cpp (the start line and MemTypesLine, every n screen transfers (default 600), only when the lines changed since the last time, so it says it once after the load and again when a scale change or a scene remakes the targets). Classes: image colour target, image depth target, image shadow, image texture, buffer ring: <name>, buffer upload, buffer readback, buffer device vertex|uniform|other. Lines: `mem types: image colour target: n=31 mb=57.28 dedicated=0 type0=31/57.28` and a total.
+Why. E177: moving the rings from the upload memory to the host's cached memory cut a 13 ms compute cost by 90 %; NVK maps HOST_COHERENT memory uncached for the GPU and compresses an image only in a dedicated, non-shared allocation (nvk_device_memory.c:171-211; block 15, Part 0.2 and 0.3). What VMA picks from plume's flags, by reading (vk_mem_alloc.h:3943-4090, plume_vulkan.cpp:930-975 and :1105-1116): images (usage UNKNOWN, preferred DEVICE_LOCAL) the first type, 0 (cached); a buffer of the DEFAULT heap type 0; the UPLOAD heap (sequential-write: not preferred HOST_CACHED) type 1 (coherent); the READBACK heap and the rings in host memory (the Horizon default) type 0. This line says what a run really got, and the dedicated count says whether any colour or depth target can be compressed.
+How to turn off. Without MH4N_MEM_TYPES nothing is counted (one static bool in CreateBuffer and MakeImage).
+Verified (PC): tests/mem_types_test.cpp (4 cases, 20 assertions; red first: 4 cases and 12 assertions against the stub); the PC's lines (lavapipe: one memory type): image colour target n=60 65.55 MB, image depth target n=1 4.50 MB, image texture n=118 32.93 MB, buffer ring: native vertices 40 MB (the only dedicated allocation), the other rings 1-8 MB, buffer upload 3.30 MB, image shadow n=2 0.06 MB; all in type 0 (the PC has one type)
+NOT verified: the console (the types it gives are the session's R2).
+Section 7: include/mh4n/mem_types.h and the test are ours; gpu/backend/core/{buffers.cpp,impl.h}, gpu/backend/targets/{images.cpp,impl.h} and gpu/native/native_gpu.cpp are 4u-native's (khorne-hub): this patch changes them (GPL-3.0-or-later with the additional terms of section 7, as the rest of those files). The tree built from this folder is a MODIFIED version of khorne-hub's material, under GPL-3.0-or-later with the additional terms of section 7 (ADDITIONAL-TERMS in this folder): it is not the official version and it is not made or endorsed by khorne-hub. Checklist: README.md.
+diff --git a/native/include/mh4n/mem_types.h b/native/include/mh4n/mem_types.h
+new file mode 100644
+index 0000000..6036c49
+--- /dev/null
++++ b/native/include/mh4n/mem_types.h
+@@ -0,0 +1,125 @@
++// (MH4 Genesis S7-07, 0164) The memory type each class of resource lives in, off unless MH4N_MEM_TYPES is set.
++//
++// VMA picks the memory type of a buffer or an image from the preferences plume gives it (plume_vulkan.cpp: VulkanBuffer, VulkanTexture), and on the console's two types (0: device local,
++// host visible, host CACHED; 1: device local, host visible, host COHERENT) the choice decides whether the GPU reads through its caches: NVK maps host-coherent memory uncached for the
++// GPU (E177: the rings in cached memory cut a 13 ms compute cost by 90 %). This tells, from the allocations a run makes, which class got which type, the bytes and how many were a
++// dedicated allocation (the one case NVK compresses an image in: nvk_device_memory.c). A class is a kind of resource:
++//   image colour target, image depth target, image shadow, image texture (sampled only); buffer ring: <name>, buffer upload (staging), buffer readback,
++//   buffer device vertex|uniform|other
++//   mem types: <class>: n=<live resources> mb=<live MB> dedicated=<of them> type<i>=<n>/<MB> ...
++//   mem types: total: n=.. mb=..
++// MH4N_MEM_TYPES=1: every kDefaultWindow screen transfers, and only when something changed since the last lines (so after the load it says it once, and again when a scale change or
++// a scene remakes the targets); =<n> (2 to 100000) every n. A resource is counted when it is made and taken off when it is destroyed.
++//
++// This file is pure: tests/mem_types_test.cpp drives it.
++#pragma once
++
++#include <cstdlib>
++#include <map>
++#include <mutex>
++#include <string>
++#include <vector>
++
++#include <fmt/format.h>
++
++#include "mh4n/types.h"
++
++namespace mh4n::mem_types {
++
++inline constexpr u32 kDefaultWindow = 600;
++
++struct Mode {
++    bool on = false;
++    u32 window = 0;
++};
++inline Mode ParseMode(const char* text) {
++    Mode m;
++    if (text == nullptr || *text == '\0') return m;
++    char* end = nullptr;
++    const long long v = std::strtoll(text, &end, 10);
++    if (end == text || *end != '\0' || v <= 0 || v > 100000) return m;
++    m.on = true;
++    m.window = v == 1 ? kDefaultWindow : static_cast<u32>(v);
++    return m;
++}
++inline const Mode& Current() {
++    static const Mode mode = ParseMode(std::getenv("MH4N_MEM_TYPES"));
++    return mode;
++}
++inline bool Enabled() {
++    return Current().on;
++}
++
++class Registry {
++public:
++    void Add(const std::string& cls, u32 type, u64 bytes, bool dedicated) {
++        std::lock_guard lock(mutex_);
++        Row& r = RowOf(cls);
++        ++r.count;
++        r.bytes += bytes;
++        r.dedicated += dedicated ? 1 : 0;
++        Per& p = r.types[type];
++        ++p.count;
++        p.bytes += bytes;
++    }
++    void Remove(const std::string& cls, u32 type, u64 bytes, bool dedicated) {
++        std::lock_guard lock(mutex_);
++        Row& r = RowOf(cls);
++        if (r.count > 0) --r.count;
++        r.bytes -= bytes < r.bytes ? bytes : r.bytes;
++        if (dedicated && r.dedicated > 0) --r.dedicated;
++        Per& p = r.types[type];
++        if (p.count > 0) --p.count;
++        p.bytes -= bytes < p.bytes ? bytes : p.bytes;
++    }
++    // The lines: a line per class with something live (in the order the classes were first seen) and a total. only_changed: nothing when they are the lines given last time.
++    std::vector<std::string> Lines(bool only_changed) {
++        std::lock_guard lock(mutex_);
++        std::vector<std::string> lines;
++        u64 count = 0, bytes = 0;
++        for (const std::string& name : order_) {
++            const Row& r = rows_.at(name);
++            if (r.count == 0) continue;
++            std::string per;
++            for (const auto& [type, p] : r.types) {
++                if (p.count > 0) per += fmt::format(" type{}={}/{:.2f}", type, p.count, static_cast<double>(p.bytes) / (1 << 20));
++            }
++            lines.push_back(fmt::format("mem types: {}: n={} mb={:.2f} dedicated={}{}", name, r.count, static_cast<double>(r.bytes) / (1 << 20), r.dedicated, per));
++            count += r.count;
++            bytes += r.bytes;
++        }
++        lines.push_back(fmt::format("mem types: total: n={} mb={:.2f}", count, static_cast<double>(bytes) / (1 << 20)));
++        std::string joined;
++        for (const std::string& l : lines) joined += l + "\n";
++        if (only_changed && joined == last_) return {};
++        last_ = joined;
++        return lines;
++    }
++    static Registry& Global() {
++        static Registry registry;
++        return registry;
++    }
++
++private:
++    struct Per {
++        u64 count = 0, bytes = 0;
++    };
++    struct Row {
++        u64 count = 0, bytes = 0, dedicated = 0;
++        std::map<u32, Per> types;
++    };
++    Row& RowOf(const std::string& cls) {
++        auto it = rows_.find(cls);
++        if (it == rows_.end()) {
++            order_.push_back(cls);
++            it = rows_.emplace(cls, Row{}).first;
++        }
++        return it->second;
++    }
++    std::mutex mutex_;
++    std::map<std::string, Row> rows_;
++    std::vector<std::string> order_;
++    std::string last_;
++};
++
++}  // namespace mh4n::mem_types
+diff --git a/native/src/gpu/backend/core/buffers.cpp b/native/src/gpu/backend/core/buffers.cpp
+index 486dbd3..858b660 100644
+--- a/native/src/gpu/backend/core/buffers.cpp
++++ b/native/src/gpu/backend/core/buffers.cpp
+@@ -11,6 +11,7 @@
+ #include "mh4n/cpu_breakdown.h"
+ #include "gpu/backend/core/ring_alloc.h"
+ #include "mh4n/log.h"
++#include "mh4n/mem_types.h"
+ 
+ namespace mh4n::gpu::rhi {
+ 
+@@ -134,6 +135,9 @@ void RingAllocator::Retire(TimelineValue completed) {
+ // ---- Buffer --------------------------------------------------------------------------------------
+ 
+ Buffer::Impl::~Impl() {
++    if (!mem_class.empty()) {
++        mem_types::Registry::Global().Remove(mem_class, memory_type, mem_bytes, mem_dedicated);  // (S7-07, 0164)
++    }
+     if (mapped != nullptr && buffer != nullptr) {
+         buffer->unmap();
+     }
+@@ -209,6 +213,7 @@ void Buffer::Invalidate(u64 offset, u64 size) const {
+ namespace {
+ // CreateRing's choice for the buffer it makes (RingInHostMemory below): an Upload buffer in the host's cached memory
+ thread_local bool t_ring_in_host_memory = false;
++thread_local bool t_creating_ring = false;  // (S7-07, 0164) CreateRing is making the buffer: MH4N_MEM_TYPES names it a ring
+ }  // namespace
+ 
+ Result<std::shared_ptr<Buffer>> Backend::CreateBuffer(const BufferDesc& desc) {
+@@ -247,6 +252,19 @@ Result<std::shared_ptr<Buffer>> Backend::CreateBuffer(const BufferDesc& desc) {
+     vmaGetAllocationMemoryProperties(impl_->device->allocator, impl->vulkan()->allocation, &memory_flags);
+     impl->memory_flags = memory_flags;  // (S7-07, 0116)
+     impl->memory_type = impl->vulkan()->allocationInfo.memoryType;
++    if (mem_types::Enabled()) {  // (S7-07, 0164) MH4N_MEM_TYPES: the class, the type VMA chose, the bytes, and whether the allocation is dedicated
++        VmaAllocationInfo2 info2 = {};
++        vmaGetAllocationInfo2(impl_->device->allocator, impl->vulkan()->allocation, &info2);
++        impl->mem_class = t_creating_ring                        ? "buffer ring: " + desc.name
++                          : desc.heap == Heap::Upload            ? "buffer upload"
++                          : desc.heap == Heap::Readback          ? "buffer readback"
++                          : HasUsage(desc.usage, BufferUsage::Vertex) || HasUsage(desc.usage, BufferUsage::Index) ? "buffer device vertex"
++                          : HasUsage(desc.usage, BufferUsage::Uniform) ? "buffer device uniform"
++                                                                       : "buffer device other";
++        impl->mem_bytes = impl->vulkan()->allocationInfo.size;
++        impl->mem_dedicated = info2.dedicatedMemory != VK_FALSE;
++        mem_types::Registry::Global().Add(impl->mem_class, impl->memory_type, impl->mem_bytes, impl->mem_dedicated);
++    }
+     if (desc.heap != Heap::Device) {
+         impl->mapped = static_cast<u8*>(impl->buffer->map());
+         if (impl->mapped == nullptr) {
+@@ -613,7 +631,9 @@ Result<std::unique_ptr<Ring>> Backend::CreateRing(u64 size, BufferUsage usage, s
+     desc.usage = usage;
+     desc.name = std::move(name);
+     t_ring_in_host_memory = RingInHostMemory(policy, usage);
++    t_creating_ring = true;
+     Result<std::shared_ptr<Buffer>> buffer = CreateBuffer(desc);
++    t_creating_ring = false;
+     t_ring_in_host_memory = false;
+     if (!buffer.ok()) {
+         return Error{buffer.error()};
+diff --git a/native/src/gpu/backend/core/impl.h b/native/src/gpu/backend/core/impl.h
+index 312cd17..5f82d35 100644
+--- a/native/src/gpu/backend/core/impl.h
++++ b/native/src/gpu/backend/core/impl.h
+@@ -398,6 +398,10 @@ struct Buffer::Impl {
+     bool coherent = false; // (S7-07, 0105) the memory is host-coherent: Flush has nothing to do
+     u32 memory_flags = 0;  // (S7-07, 0116) the memory's VkMemoryPropertyFlags and its type's index (Buffer::MemoryFlags, MemoryType)
+     u32 memory_type = 0;
++    // (S7-07, 0164) MH4N_MEM_TYPES: what was counted when it was made (taken off again by the destructor)
++    std::string mem_class;
++    u64 mem_bytes = 0;
++    bool mem_dedicated = false;
+     // (S7-07, 0119) A ring's buffer: Flush hands the range to the ring (which returns true when it noted it for the submission), and FlushNow counts
+     // its calls in the ring's slot of RingFlushStats.
+     std::function<bool(u64, u64)> deferred_flush;
+diff --git a/native/src/gpu/backend/targets/images.cpp b/native/src/gpu/backend/targets/images.cpp
+index b6bd4d3..ae0834c 100644
+--- a/native/src/gpu/backend/targets/images.cpp
++++ b/native/src/gpu/backend/targets/images.cpp
+@@ -6,6 +6,7 @@
+ 
+ #include "gpu/backend/targets/impl.h"
+ #include "mh4n/cpu_breakdown.h"
++#include "mh4n/mem_types.h"
+ 
+ namespace mh4n::gpu::rhi {
+ 
+@@ -223,12 +224,24 @@ Result<std::shared_ptr<Image>> MakeImage(const std::shared_ptr<Backend::Impl>& b
+                                          static_cast<int>(stored))};
+     }
+     if (!desc.name.empty()) impl->texture->setName(desc.name);
++    if (mem_types::Enabled() && impl->vulkan()->allocation != nullptr) {  // (S7-07, 0164) MH4N_MEM_TYPES
++        VmaAllocationInfo2 info2 = {};
++        vmaGetAllocationInfo2(backend.device->allocator, impl->vulkan()->allocation, &info2);
++        impl->mem_class = desc.shadow_source ? "image shadow" : depth ? "image depth target" : target ? "image colour target" : "image texture";
++        impl->mem_type = impl->vulkan()->allocationInfo.memoryType;
++        impl->mem_bytes = impl->vulkan()->allocationInfo.size;
++        impl->mem_dedicated = info2.dedicatedMemory != VK_FALSE;
++        mem_types::Registry::Global().Add(impl->mem_class, impl->mem_type, impl->mem_bytes, impl->mem_dedicated);
++    }
+     return std::make_shared<Image>(std::move(impl));
+ }
+ 
+ } // namespace targets
+ 
+ Image::Impl::~Impl() {
++    if (!mem_class.empty()) {
++        mem_types::Registry::Global().Remove(mem_class, mem_type, mem_bytes, mem_dedicated);  // (S7-07, 0164)
++    }
+     if (backend == nullptr) return;
+     targets::EraseFramebuffers(*backend, id);
+     for (VkImageView view : views) {
+diff --git a/native/src/gpu/backend/targets/impl.h b/native/src/gpu/backend/targets/impl.h
+index dfc4563..a7eef38 100644
+--- a/native/src/gpu/backend/targets/impl.h
++++ b/native/src/gpu/backend/targets/impl.h
+@@ -57,6 +57,11 @@ struct Image::Impl {
+     // What the module recorded when it made the image (an image made without shadow_source has no storage usage).
+     u32 plume_flags = 0;           // ::plume::RenderTextureFlag bits
+     VkImageUsageFlags usage = 0;   // the Vulkan usage of an owned image (plume's: sampled, both transfers, + the flags)
++    // (S7-07, 0164) MH4N_MEM_TYPES: what was counted when it was made (taken off again by the destructor)
++    std::string mem_class;
++    u32 mem_type = 0;
++    u64 mem_bytes = 0;
++    bool mem_dedicated = false;
+     bool HasStorageUsage() const { return (plume_flags & ::plume::RenderTextureFlag::STORAGE) != 0; }
+ 
+     // Views, made on first use (indexed by ImageView).
+diff --git a/native/src/gpu/native/native_gpu.cpp b/native/src/gpu/native/native_gpu.cpp
+index c8ee243..e26f8bd 100644
+--- a/native/src/gpu/native/native_gpu.cpp
++++ b/native/src/gpu/native/native_gpu.cpp
+@@ -63,6 +63,7 @@
+ #include "mh4n/cpu_breakdown.h"
+ #include "mh4n/gpu_passes.h"
+ #include "mh4n/gpu_targets.h"
++#include "mh4n/mem_types.h"
+ #include "mh4n/shader_stats.h"
+ #include "mh4n/front_probe.h"
+ #include "mh4n/small_cuts.h"
+@@ -2708,6 +2709,11 @@ private:
+                 MH4N_LOG(Info, kLog, "GPU targets: MH4N_GPU_TARGETS={}, one line every {} screen transfers and a line a target, busiest first: its size, formats, passes, draws and GPU time a frame (a timestamp where a pass begins on other attachments; the time runs to the next one, to the upright copy or to the frame's end)",
+                          gpu_targets::WindowVBlanks(), gpu_targets::WindowVBlanks());
+             }
++            // (S7-07, 0164) MH4N_MEM_TYPES=1|<n>: the memory type of each class of resource, said when it changes, checked every n screen transfers (mem_types.h)
++            if (mem_types::Enabled()) {
++                MH4N_LOG(Info, kLog, "mem types: MH4N_MEM_TYPES on: a line for each class of resource (colour and depth targets, shadow maps, textures, the rings, the staging and readback buffers, the device's vertex, uniform and other buffers) with the memory type VMA chose and the bytes, every {} screen transfers when something changed",
++                         mem_types::Current().window);
++            }
+             // (S7-07, 0163) MH4N_SHADER_STATS=1|<n>: the compiler's statistics of each pipeline made from now on, and a census of the draws by pipeline every n screen transfers (shader_stats.h)
+             if (shader_stats::Enabled()) {
+                 MH4N_LOG(Info, kLog, "shader stats: MH4N_SHADER_STATS on: a line for each pipeline made (the driver's statistics, whether its fragment stage can discard or writes the depth, the ubershader), and every {} screen transfers the census of the draws by pipeline (the busiest twenty) and the draws a frame that use discard, the depth or the ubershader",
+@@ -5582,6 +5588,16 @@ private:
+         }
+     }
+ 
++    // (S7-07, 0164) every MH4N_MEM_TYPES window: the memory types by class of resource, when they changed
++    void MemTypesLine() {
++        if (!mem_types::Enabled() || ++mem_types_transfers_ < mem_types::Current().window) {
++            return;
++        }
++        mem_types_transfers_ = 0;
++        for (const std::string& line : mem_types::Registry::Global().Lines(true)) {
++            MH4N_LOG(Info, kLog, "{}", line);
++        }
++    }
+     // (S7-07, 0163) every MH4N_SHADER_STATS window: the census of the draws by pipeline
+     void CensusLine() {
+         if (!shader_stats::Enabled() || ++census_transfers_ < shader_stats::Current().window) {
+@@ -6429,6 +6445,7 @@ private:
+         PassesLine();  // (S7-07, 0106)
+         TargetsLine();  // (S7-07, 0162)
+         CensusLine();   // (S7-07, 0163)
++        MemTypesLine();  // (S7-07, 0164)
+         WorkLine();    // (S7-07, 0115)
+         if (picture) {
+             fixup_memo_.EndFrame();  // (S7-07, 0116) a game frame ends with its top screen's transfer
+@@ -10946,6 +10963,7 @@ private:
+     u32 passes_transfers_ = 0;  // (S7-07, 0106) screen transfers since the last "gpu passes:" line
+     u32 targets_transfers_ = 0;  // (S7-07, 0162) ... and since the last "gpu targets:" lines
+     u32 census_transfers_ = 0;   // (S7-07, 0163) ... and since the last "shader census:" lines
++    u32 mem_types_transfers_ = 0;  // (S7-07, 0164) ... and since the last "mem types:" check
+     fixup_work::Account fixup_account_;  // (S7-07, 0116) the fix-up passes' work, counted (MH4N_GPU_WORK): the window's
+     fixup_work::JobMemo fixup_memo_;     // ... and the identities of the jobs seen (MH4N_FIXUP_IDENT=1): the whole job, its data alone, its uniforms alone
+     fixup_work::JobMemo fixup_memo_data_, fixup_memo_uniforms_;
+diff --git a/native/tests/mem_types_test.cpp b/native/tests/mem_types_test.cpp
+new file mode 100644
+index 0000000..9b0b84c
+--- /dev/null
++++ b/native/tests/mem_types_test.cpp
+@@ -0,0 +1,55 @@
++// (MH4 Genesis S7-07, 0164) MH4N_MEM_TYPES: the memory type each class of resource lives in and the bytes (mh4n/mem_types.h): the switch's parse, the registry's sums
++// as resources come and go, and the lines.
++#include <doctest/doctest.h>
++
++#include "mh4n/mem_types.h"
++
++using namespace mh4n::mem_types;
++
++TEST_CASE("mem types: 1 is on with the default window, a number from 2 up is the window, anything else is off") {
++    CHECK_FALSE(ParseMode(nullptr).on);
++    CHECK_FALSE(ParseMode("").on);
++    CHECK_FALSE(ParseMode("0").on);
++    CHECK_FALSE(ParseMode("x").on);
++    CHECK_FALSE(ParseMode("100001").on);
++    CHECK(ParseMode("1").on);
++    CHECK(ParseMode("1").window == kDefaultWindow);
++    CHECK(ParseMode("90").window == 90);
++}
++
++TEST_CASE("mem types: the registry sums the live resources of a class by memory type, and takes the freed ones off") {
++    Registry r;
++    r.Add("image colour target", 0, 4u << 20, true);
++    r.Add("image colour target", 0, 2u << 20, false);
++    r.Add("image texture", 0, 1u << 20, false);
++    r.Add("buffer upload", 1, 512u << 10, false);
++    r.Remove("image colour target", 0, 2u << 20, false);
++    const std::vector<std::string> lines = r.Lines(false);
++    REQUIRE(lines.size() == 4);
++    CHECK(lines[0] == "mem types: image colour target: n=1 mb=4.00 dedicated=1 type0=1/4.00");
++    CHECK(lines[1] == "mem types: image texture: n=1 mb=1.00 dedicated=0 type0=1/1.00");
++    CHECK(lines[2] == "mem types: buffer upload: n=1 mb=0.50 dedicated=0 type1=1/0.50");
++    CHECK(lines[3] == "mem types: total: n=3 mb=5.50");
++}
++
++TEST_CASE("mem types: a class in two types names both, and a class with nothing live is not listed") {
++    Registry r;
++    r.Add("buffer device vertex", 0, 1u << 20, false);
++    r.Add("buffer device vertex", 1, 1u << 20, false);
++    r.Add("image depth target", 0, 1u << 20, true);
++    r.Remove("image depth target", 0, 1u << 20, true);
++    const std::vector<std::string> lines = r.Lines(false);
++    REQUIRE(lines.size() == 2);
++    CHECK(lines[0] == "mem types: buffer device vertex: n=2 mb=2.00 dedicated=0 type0=1/1.00 type1=1/1.00");
++    CHECK(lines[1] == "mem types: total: n=2 mb=2.00");
++}
++
++TEST_CASE("mem types: with only_changed the same lines are not given twice") {
++    Registry r;
++    r.Add("image texture", 0, 1u << 20, false);
++    CHECK(r.Lines(true).size() == 2);
++    CHECK(r.Lines(true).empty());
++    r.Add("image texture", 0, 1u << 20, false);
++    CHECK(r.Lines(true).size() == 2);
++    CHECK(r.Lines(false).size() == 2);  // (asked for all: given)
++}

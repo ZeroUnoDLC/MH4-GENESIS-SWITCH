@@ -1,0 +1,162 @@
+S7-07 / 0161 (new in this folder; applies after 0160): one startup line with what the device offers that bears on the GM20B's cost, NVK's two switches as the process has them, and the memory types.
+What. include/mh4n/m1_facts.h (the line's pure part: Facts, MemoryType, MemoryFlagsText, EnvText, FeatureLine) and gpu/backend/core/device.cpp (once, after the sorted list of extensions the device offers): shaderFloat16 (VkPhysicalDeviceShaderFloat16Int8Features, asked when the device is Vulkan 1.2 or offers VK_KHR_shader_float16_int8), shaderInt16 (the core features), storageInputOutput16 (VkPhysicalDevice16BitStorageFeatures) and pipelineExecutableInfo (VkPhysicalDevicePipelineExecutablePropertiesFeaturesKHR, asked when the device offers VK_KHR_pipeline_executable_properties: what the device OFFERS, whether or not this run enabled it), with getenv of NVK_DEBUG and NVK_SUBTILING_KNOB and the memory types (heap and DL|HV|HC|CA|LA words): `rhi: m1 device: shaderFloat16=no shaderInt16=yes storageInputOutput16=no pipelineExecutableInfo=yes NVK_DEBUG=<unset> NVK_SUBTILING_KNOB=<unset>; memory types: 0 (heap 0) DL|HV|CA, 1 (heap 0) DL|HV|HC`. Always on, once, a handful of driver queries at startup.
+NVK's switches (Part 1.5): NVK reads them in nvk_CreateInstance (NXVK a5841f80: nouveau/vulkan/nvk_instance.c:122 `os_get_option("NVK_DEBUG")`, :124 `os_get_option("NVK_SUBTILING_KNOB")`; os_get_option is getenv, util/os_misc.c:228-246), and the Switch entry sets every `--env NAME=VALUE` with ::setenv before the runner (and so its Vulkan instance) starts (runner/switch_entry.cpp:621): `--env NVK_DEBUG=no_zcull` (also no_compression, no_t210_subtiling; a list takes commas) and `--env NVK_SUBTILING_KNOB=<n>` reach NVK as they are, with no new setenv path. The line prints what getenv gives when the device is made, which is what NVK read.
+Why. M0 (docs/platform/s7-07-nxvk-maxwell-m0.md): NAK widens 16-bit maths to 32 on SM53, so no FP16 lever; the session wants it said by the device, not read from the source, and wants the memory types next to the per-class lines of 0164.
+How to turn off. It is one line, once; nothing to turn off.
+Verified (PC): tests/m1_facts_test.cpp (3 cases, 10 assertions; red first: 3 cases and 10 assertions failed against the stub); the PC's line (lavapipe): `rhi: m1 device: shaderFloat16=yes shaderInt16=yes storageInputOutput16=no pipelineExecutableInfo=no NVK_DEBUG=<unset> NVK_SUBTILING_KNOB=<unset>; memory types: 0 (heap 0) DL|HV|HC|CA`.
+NOT verified: the console (the line there is the session's first answer). The Switch build of device.cpp compiles with the NRO's flags and no warning (this block's NRO).
+Section 7: include/mh4n/m1_facts.h and the test are ours; src/gpu/backend/core/device.cpp is 4u-native's (khorne-hub): this patch changes it (GPL-3.0-or-later with the additional terms of section 7, as the rest of that file). The tree built from this folder is a MODIFIED version of khorne-hub's material, under GPL-3.0-or-later with the additional terms of section 7 (ADDITIONAL-TERMS in this folder): it is not the official version and it is not made or endorsed by khorne-hub. Checklist: README.md.
+diff --git a/native/include/mh4n/m1_facts.h b/native/include/mh4n/m1_facts.h
+new file mode 100644
+index 0000000..514a13d
+--- /dev/null
++++ b/native/include/mh4n/m1_facts.h
+@@ -0,0 +1,56 @@
++// (MH4 Genesis S7-07, 0161) The startup line of the M1 measurements, once and free: what the device offers that bears on the GM20B's cost
++// (packed FP16 does not exist on SM53, NAK widens 16-bit maths to 32: M0), the statistics a pipeline can give (VK_KHR_pipeline_executable_properties),
++// NVK's two switches as the process has them when the device is made (NVK reads NVK_DEBUG and NVK_SUBTILING_KNOB in nvk_CreateInstance, with
++// os_get_option, which is getenv: the runner's --env sets them before that), and the memory types. Pure: tests/m1_facts_test.cpp.
++//   rhi: m1 device: shaderFloat16=no shaderInt16=yes storageInputOutput16=no pipelineExecutableInfo=yes NVK_DEBUG=<unset> NVK_SUBTILING_KNOB=<unset>;
++//        memory types: 0 (heap 0) DL|HV|CA, 1 (heap 0) DL|HV|HC       (DL device local, HV host visible, HC host coherent, CA host cached, LA lazily allocated)
++#pragma once
++
++#include <string>
++#include <vector>
++
++#include <fmt/format.h>
++
++#include "mh4n/types.h"
++
++namespace mh4n::m1_facts {
++
++struct Facts {
++    bool shader_float16 = false, shader_int16 = false, storage_input_output16 = false, pipeline_executable_info = false;
++};
++struct MemoryType {
++    u32 heap = 0;
++    u32 flags = 0;  // VkMemoryPropertyFlags
++};
++
++// VkMemoryPropertyFlags as short words: 1 DL, 2 HV, 4 HC, 8 CA, 0x10 LA; "none" for none of them
++inline std::string MemoryFlagsText(u32 flags) {
++    std::string out;
++    const auto add = [&](u32 bit, const char* name) {
++        if ((flags & bit) != 0) out += (out.empty() ? "" : "|") + std::string(name);
++    };
++    add(0x1, "DL");
++    add(0x2, "HV");
++    add(0x4, "HC");
++    add(0x8, "CA");
++    add(0x10, "LA");
++    return out.empty() ? "none" : out;
++}
++
++inline std::string EnvText(const char* value) {
++    return value == nullptr || *value == '\0' ? std::string("<unset>") : std::string(value);
++}
++
++inline std::string FeatureLine(const Facts& f, const char* nvk_debug, const char* subtiling_knob, const std::vector<MemoryType>& types) {
++    const auto yn = [](bool b) { return b ? "yes" : "no"; };
++    std::string list;
++    for (size_t i = 0; i < types.size(); ++i) {
++        list += fmt::format("{}{} (heap {}) {}", i == 0 ? "" : ", ", i, types[i].heap, MemoryFlagsText(types[i].flags));
++    }
++    if (list.empty()) list = "none";
++    return fmt::format("rhi: m1 device: shaderFloat16={} shaderInt16={} storageInputOutput16={} pipelineExecutableInfo={} NVK_DEBUG={} NVK_SUBTILING_KNOB={}; memory types: {}",
++                       yn(f.shader_float16), yn(f.shader_int16), yn(f.storage_input_output16), yn(f.pipeline_executable_info), EnvText(nvk_debug),
++                       EnvText(subtiling_knob), list);
++}
++
++}  // namespace mh4n::m1_facts
+diff --git a/native/src/gpu/backend/core/device.cpp b/native/src/gpu/backend/core/device.cpp
+index ccca7ad..7715c2f 100644
+--- a/native/src/gpu/backend/core/device.cpp
++++ b/native/src/gpu/backend/core/device.cpp
+@@ -9,6 +9,7 @@
+ 
+ #include <fmt/format.h>
+ 
++#include "mh4n/m1_facts.h"
+ #include "gpu/backend/core/impl.h"
+ #include "gpu/backend/driver_hooks.h"
+ #include "mh4n/log.h"
+@@ -809,6 +810,34 @@ Result<std::shared_ptr<Backend>> CreateBackend(std::shared_ptr<Instance> instanc
+             names.emplace_back(n);
+         }
+         std::sort(names.begin(), names.end());
++        {  // (S7-07, 0161) the M1 line: the features that bear on the GM20B's cost, NVK's two switches as the process has them, and the memory types. Once, from the queries the device answers.
++            const auto offers = [&](const char* name) { return std::binary_search(names.begin(), names.end(), std::string(name)); };
++            m1_facts::Facts facts;
++            VkPhysicalDeviceFeatures base = {};
++            vkGetPhysicalDeviceFeatures(impl->physical_device, &base);
++            facts.shader_int16 = base.shaderInt16 != VK_FALSE;
++            VkPhysicalDevice16BitStorageFeatures storage16 = {};
++            VkPhysicalDeviceShaderFloat16Int8Features float16 = {};
++            VkPhysicalDevicePipelineExecutablePropertiesFeaturesKHR executable = {};
++            const bool have_float16 = c.api_version >= MakeApi(1, 2) || offers("KHR_shader_float16_int8");
++            const bool have_executable = offers("KHR_pipeline_executable_properties");
++            if (c.api_version >= MakeApi(1, 1)) {
++                Chain chain;
++                chain.Add(storage16, VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_16BIT_STORAGE_FEATURES);
++                if (have_float16) chain.Add(float16, VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_FLOAT16_INT8_FEATURES);
++                if (have_executable) chain.Add(executable, VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PIPELINE_EXECUTABLE_PROPERTIES_FEATURES_KHR);
++                VkPhysicalDeviceFeatures2 features2 = {};
++                features2.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2;
++                features2.pNext = chain.head;
++                vkGetPhysicalDeviceFeatures2(impl->physical_device, &features2);
++            }
++            facts.shader_float16 = float16.shaderFloat16 != VK_FALSE;
++            facts.storage_input_output16 = storage16.storageInputOutput16 != VK_FALSE;
++            facts.pipeline_executable_info = executable.pipelineExecutableInfo != VK_FALSE;
++            std::vector<m1_facts::MemoryType> kinds;
++            for (u32 t = 0; t < memory.memoryTypeCount; ++t) kinds.push_back({memory.memoryTypes[t].heapIndex, memory.memoryTypes[t].propertyFlags});
++            MH4N_LOG(Info, "RHI", "{}", m1_facts::FeatureLine(facts, std::getenv("NVK_DEBUG"), std::getenv("NVK_SUBTILING_KNOB"), kinds));
++        }
+         std::string line = fmt::format("rhi: device extensions offered ({}):", count);
+         for (const std::string& n : names) {
+             if (line.size() + n.size() > 220) {
+diff --git a/native/tests/m1_facts_test.cpp b/native/tests/m1_facts_test.cpp
+new file mode 100644
+index 0000000..041098e
+--- /dev/null
++++ b/native/tests/m1_facts_test.cpp
+@@ -0,0 +1,39 @@
++// (MH4 Genesis S7-07, 0161) The startup line of the M1 measurements: the device features that matter for the GM20B (FP16, 16-bit storage, the pipeline
++// executable statistics), NVK's own switches as the process has them, and the memory types (mh4n/m1_facts.h).
++#include <doctest/doctest.h>
++
++#include "mh4n/m1_facts.h"
++
++using namespace mh4n::m1_facts;
++
++TEST_CASE("m1 facts: the memory flags as short words") {
++    CHECK(MemoryFlagsText(0) == "none");
++    CHECK(MemoryFlagsText(0x1) == "DL");
++    CHECK(MemoryFlagsText(0x1 | 0x2 | 0x8) == "DL|HV|CA");
++    CHECK(MemoryFlagsText(0x1 | 0x2 | 0x4) == "DL|HV|HC");
++    CHECK(MemoryFlagsText(0x10) == "LA");
++}
++
++TEST_CASE("m1 facts: an environment variable's text is its value or <unset>") {
++    CHECK(EnvText(nullptr) == "<unset>");
++    CHECK(EnvText("") == "<unset>");
++    CHECK(EnvText("no_zcull,no_compression") == "no_zcull,no_compression");
++}
++
++TEST_CASE("m1 facts: the line has the four features, NVK's two switches and the types") {
++    Facts f;
++    f.shader_float16 = false;
++    f.shader_int16 = true;
++    f.storage_input_output16 = false;
++    f.pipeline_executable_info = true;
++    const std::vector<MemoryType> types = {{0, 0x1 | 0x2 | 0x8}, {0, 0x1 | 0x2 | 0x4}};
++    CHECK(FeatureLine(f, nullptr, nullptr, types) ==
++          "rhi: m1 device: shaderFloat16=no shaderInt16=yes storageInputOutput16=no pipelineExecutableInfo=yes NVK_DEBUG=<unset> "
++          "NVK_SUBTILING_KNOB=<unset>; memory types: 0 (heap 0) DL|HV|CA, 1 (heap 0) DL|HV|HC");
++    f.shader_float16 = true;
++    f.storage_input_output16 = true;
++    f.pipeline_executable_info = false;
++    CHECK(FeatureLine(f, "no_zcull", "3", {}) ==
++          "rhi: m1 device: shaderFloat16=yes shaderInt16=yes storageInputOutput16=yes pipelineExecutableInfo=no NVK_DEBUG=no_zcull "
++          "NVK_SUBTILING_KNOB=3; memory types: none");
++}

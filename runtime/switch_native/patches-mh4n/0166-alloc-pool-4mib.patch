@@ -1,0 +1,78 @@
+S7-07 / 0166 (new in this folder; applies after 0165): the renderer's memory pool reserves 4 MiB, not 8.
+What. include/mh4n/alloc_pool.h: ReserveBytes (what each thread's pool reserves) moves from common/alloc_pool.cpp to the header, so that a test reads it; the renderer's goes from 8 MiB to 4 (main 4, present 2, record 2, the front 1: as before).
+Why. E193: the console used at most 1085 KB of the renderer's 8 MiB (peak 1085 KB, live 790 KB); the PC's heaviest G2 window peaked at 3.2 MB of live blocks (E192, 276 pages of the classes' own peaks = 4.3 MiB). A reservation is the heap's memory on Horizon whether its pages are carved or not (used heap for MH4N_HEAP_INFO=cheap and the memory budgets). What does not fit is the system heap's, counted as fallback/f.
+Verified (PC): tests/alloc_pool_test.cpp (one case; red first: 1 case and 1 assertion failed against the old 8 MiB; green 10 cases, 18344 assertions); the heavy G2 window at 3x, render thread on, front on, with the 4 MiB pool: THE CRITERION FAILS at 4 MiB: fallback/f 6.1-6.4 (of ~771 served a frame, 0.8 %: those blocks go to newlib as before), live 3.0 MB, peak 3.1 MB, reserved 4096 KB; with 8 MiB the same route had fallback/f 0.00 (p1n3: reserved 8192 KB, peak 3205 KB). The reason: the PC peak of 3.2 MB is the sum of the live blocks, and the reservation is in pages of one class each; E192's pages at the classes' own peaks are 276 pages of 16 KiB = 4.3 MiB, more than 4. 5 MiB (320 pages) covers them with 16 % of headroom; this patch keeps the 4 MiB the director asked for; the console's `alloc pool:` line (fallback/f of mh4n-render) in session 15 decides whether a later block moves it to 5 MiB.
+How to turn off. MH4N_ALLOC_POOL=0 (no pool).
+NOT verified: the console.
+Section 7: include/mh4n/alloc_pool.h, common/alloc_pool.cpp and the test are ours (0158); nothing of 4u-native's is changed (the patch applies to a version modified by the others). The tree built from this folder is a MODIFIED version of khorne-hub's material, under GPL-3.0-or-later with the additional terms of section 7 (ADDITIONAL-TERMS in this folder): it is not the official version and it is not made or endorsed by khorne-hub. Checklist: README.md.
+diff --git a/native/include/mh4n/alloc_pool.h b/native/include/mh4n/alloc_pool.h
+index d235900..357b0e3 100644
+--- a/native/include/mh4n/alloc_pool.h
++++ b/native/include/mh4n/alloc_pool.h
+@@ -190,6 +190,22 @@ private:
+ 
+ inline constexpr u32 kRender = 1, kPica = 2, kRecord = 4, kPresent = 8, kMain = 16;
+ 
++// What each thread's reservation is (bytes), from the PC's live set of the blocks of up to 1024 bytes in the G2 village at 2x (block 14, Part 0: the most at once, in pages of the
++// classes' own peaks): the renderer 276 pages (4.3 MiB; 3.2 MB of blocks), mh4n-main 62 (1.0), mh4n-record 64 (1.0), mh4n-present 55 (0.9), the front 23 (0.4). What does not fit is the
++// system heap's (counted: fallback/f). A reservation is the heap's memory on Horizon whether its pages are carved or not: used heap for MH4N_HEAP_INFO=cheap and for the memory budgets.
++// (S7-07, 0165) The renderer's went from 8 MiB (twice its peak) to 4: the console used at most 1085 KB of it (E193), the PC's heaviest window peaked at 3.2 MB.
++inline constexpr std::size_t ReserveBytes(u32 bit) {
++    constexpr std::size_t kMiB = 1024 * 1024;
++    switch (bit) {
++        case kRender: return 4 * kMiB;
++        case kMain: return 4 * kMiB;
++        case kPresent: return 2 * kMiB;
++        case kRecord: return 2 * kMiB;
++        case kPica: return 1 * kMiB;
++        default: return 1 * kMiB;
++    }
++}
++
+ struct Spec {
+     u32 threads = kRender;   // the threads that get a pool
+     bool alternating = false;
+diff --git a/native/src/common/alloc_pool.cpp b/native/src/common/alloc_pool.cpp
+index 09adc05..4d48774 100644
+--- a/native/src/common/alloc_pool.cpp
++++ b/native/src/common/alloc_pool.cpp
+@@ -35,20 +35,6 @@ unsigned BitIndex(u32 bit) {
+     return i;
+ }
+ 
+-// What each thread's reservation is (bytes), from the PC's live set of the blocks of up to 1024 bytes in the G2 village at 2x (block 14, Part 0: the most at once, in pages of the classes' own peaks):
+-// the renderer 276 pages (4.3 MiB; 3.2 MB of blocks), mh4n-main 62 (1.0), mh4n-record 64 (1.0), mh4n-present 55 (0.9), the front 23 (0.4). About twice that, so that another scene's set still fits; what does
+-// not fit is the system heap's (counted: fallback/f). A reservation is the heap's memory on Horizon whether its pages are carved or not: used heap for MH4N_HEAP_INFO=cheap and for the memory budgets.
+-std::size_t ReserveBytes(u32 bit) {
+-    constexpr std::size_t kMiB = 1024 * 1024;
+-    switch (bit) {
+-        case kRender: return 8 * kMiB;
+-        case kMain: return 4 * kMiB;
+-        case kPresent: return 2 * kMiB;
+-        case kRecord: return 2 * kMiB;
+-        case kPica: return 1 * kMiB;
+-        default: return 1 * kMiB;
+-    }
+-}
+ 
+ Pool* Register(u32 bit, const char* name, std::size_t bytes) {
+     std::lock_guard<std::mutex> lock(g_registry_mutex);
+diff --git a/native/tests/alloc_pool_test.cpp b/native/tests/alloc_pool_test.cpp
+index 7b548b5..8945536 100644
+--- a/native/tests/alloc_pool_test.cpp
++++ b/native/tests/alloc_pool_test.cpp
+@@ -274,3 +274,14 @@ TEST_CASE("alloc pool: the global operator delete routes by address, whatever th
+     CHECK(TryAllocate(40) == a);
+     CHECK(TryFree(a));
+ }
++
++// (S7-07, 0165) What each thread reserves: the renderer's 4 MiB (the console used at most 1085 KB of the 8 it had, E193; the PC's heaviest window peaked at 3.2 MB), the others as before.
++TEST_CASE("alloc pool: the reservations by thread: the renderer's is 4 MiB") {
++    constexpr std::size_t kMiB = 1024 * 1024;
++    CHECK(ReserveBytes(kRender) == 4 * kMiB);
++    CHECK(ReserveBytes(kMain) == 4 * kMiB);
++    CHECK(ReserveBytes(kPresent) == 2 * kMiB);
++    CHECK(ReserveBytes(kRecord) == 2 * kMiB);
++    CHECK(ReserveBytes(kPica) == 1 * kMiB);
++    CHECK(ReserveBytes(0) == 1 * kMiB);
++}
