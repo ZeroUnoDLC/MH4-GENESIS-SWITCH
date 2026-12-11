@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # MH4 Genesis, the player's build tool: the steps that run INSIDE the container (S7-09b).
-# Called by mh4g-build.sh / mh4g-build.ps1. Stages: fetch, nxvk, main. Prints only hashes and sizes of the player's files.
+# Called by mh4g-build.sh. Stages: fetch, nxvk, main. Prints only hashes and sizes of the player's files.
 # Mounts: /tools and /runtime (this repository, read-only), /work /src /g04 /code (the tool's own volumes), /nxvk (ro),
 # /in/base-dir and /in/update-dir (the player's files, read-only), /out (the output folder).
 set -euo pipefail
@@ -160,6 +160,14 @@ stage_main() {
     # GIT_DIR points nowhere so the build's `git describe` fails and the program says revision "unknown": the revision of a
     # tree made here would be a hash of a local commit (date, author), a different NRO on every run
     GIT_DIR=/nonexistent OUT=/work/nro-out bash /tools/s6_native.sh runner-nro view
+    # the hbmenu icon: the game's own (its SMDH, 48x48 -> 256x256 JPEG), made here and never shipped; elf2nro puts it in the NRO
+    if core make-icon --icon-bin "$game/icon.bin" --out /work/icon.jpg; then
+        B=/work/build-mh4n-nro-view
+        /opt/devkitpro/tools/bin/elf2nro "$B/bin/mh4u_native_runner_nx.elf" /work/nro-out/send/dekopon-game.nro \
+            --icon=/work/icon.jpg --nacp="$B/runner/mh4u_native_runner.nacp"
+    else
+        echo "the generic icon stays"
+    fi
     cp /work/nro-out/send/dekopon-game.nro "$nro_dir/mh4g-genesis.nro"
     mkdir -p /out/sd/switch/mh4g/native/user-play
 

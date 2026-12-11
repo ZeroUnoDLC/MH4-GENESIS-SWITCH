@@ -24,7 +24,7 @@ Los dos rangos tocan los mismos ficheros de `native/src/cpu/` (`code_library.cpp
 
 ## Compilar los módulos (S6-07)
 
-Compilación cruzada en la PC, sin consola. La imagen es `mh4g-nxvk:a5841f80` (devkitA64 r29.2, GCC 15.2.0, libnx 4.12.0, CMake 3.31.6). Desde la raíz del repositorio, en Git Bash:
+Compilación cruzada en la PC, sin consola. (Desde S7-09d la imagen de las construcciones nuevas es `mh4g-build:s7-09d`: devkitA64 r30, GCC 16.1.0; ver docs/platform/dekopon-nxvk.md.) La imagen es `mh4g-nxvk:a5841f80` (devkitA64 r29.2, GCC 15.2.0, libnx 4.12.0, CMake 3.31.6). Desde la raíz del repositorio, en Git Bash:
 
 ```bash
 W=$(pwd -W); IMG=mh4g-nxvk:a5841f80; docker volume create mh4g-s6

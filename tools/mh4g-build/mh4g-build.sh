@@ -15,7 +15,7 @@ set -euo pipefail
 
 here=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 repo=$(cd "$here/../.." && pwd)
-IMAGE=mh4g-build:s7-09
+IMAGE=mh4g-build:s7-09d
 VOLUMES="mh4g-build-work mh4g-build-nxvk mh4g-build-src mh4g-build-gen mh4g-build-code"
 cmd=build; if [ "${1:-}" = hdpack ]; then cmd=hdpack; shift; fi
 base="" update="" out="$PWD/out" allow=0 jobs="" rebuild=0 clean=0 pack="" packname="" excludes=()

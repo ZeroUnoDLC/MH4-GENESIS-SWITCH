@@ -1,0 +1,34 @@
+Corresponding source of what this download carries (GPL section 6 offer)
+=======================================================================
+
+Written offer: for three years from the date of this download, on request through the project page
+(https://github.com/ZeroUnoDLC/MH4-GENESIS-SWITCH), we will give anyone the complete corresponding source of every GPL component
+below, at no more than the cost of the medium.
+
+Project (our own work and the patches)
+  Repository https://github.com/ZeroUnoDLC/MH4-GENESIS-SWITCH, the commit named in prebuilt/VERSIONS.txt:
+  runtime/switch_native/patches-mh4n/ (series 0001-0175, 0111 withdrawn), runtime/dekopon/patches/0004-recomp-nzcv-liveness.patch,
+  tools/s6_native.sh, tools/mh4g-build/ (this program, the scripts that build the prebuilt libraries and this bundle).
+
+Runtime (prebuilt/lib, prebuilt/obj)
+  4u-native cd1b36ed502c4a457497ee457ab64ebeae220bb4, folder mh4n/ (https://github.com/khorne-hub/4u-native), plus the series above.
+  Licence: GPL-3.0-or-later with additional terms (ADDITIONAL-TERMS).
+
+Python generators (snapshot/)
+  MH4UltimateDC 68251476c441ef0c716967b8345f1b89988dc3c8 plus patch 0004; MH4UltimateDC-native 4115c4ec4746ea5649bdff7ce0d68ec1a2ea933f
+  (https://github.com/CompaLarios18/MH4UltimateDC); 4u-native cd1b36ed (tools/) plus the series. They are Python sources: what you
+  run is the source.
+
+Vulkan driver (prebuilt/nxvk)
+  NXVK a5841f80f80567a15a27653ded53a50d565d28c9 (https://github.com/PalindromicBreadLoaf/nxvk, branch switch; Mesa 26.2.2).
+
+Toolchain (toolchain/): devkitPro devkitA64 r30, a trimmed copy of the Windows packages
+  devkita64-gcc 16.1.0-1, devkita64-binutils 2.46.0-1, devkita64-newlib 4.6.0.20260123-4, libnx 4.12.0-1, switch-tools 1.13.1-1
+  (the exact versions the packages report; see prebuilt/VERSIONS.txt). Their source and build scripts are published by devkitPro:
+  https://github.com/devkitPro/buildscripts and https://github.com/devkitPro/pacman-packages (the PKGBUILDs name the source archives and
+  patches of each package), libnx at https://github.com/switchbrew/libnx, switch-tools at https://github.com/switchbrew/switch-tools.
+  The tags of those repositories for these versions are to be confirmed by the maintainer before publication.
+  Files are unchanged except that unused parts of the install were left out.
+
+Python and PyInstaller
+  Python: https://www.python.org/downloads/ (PSF licence). PyInstaller 6.22.3: https://github.com/pyinstaller/pyinstaller.

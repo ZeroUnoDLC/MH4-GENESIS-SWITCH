@@ -42,22 +42,26 @@ The current work is in [sprint 7](docs/roadmap/SPRINT-07.md).
 
 - A Nintendo Switch 1 that runs homebrew.
 - Your own **decrypted** copy of Monster Hunter 4 Ultimate, **European release (EUR)**: the base game (`.3ds`, `.cci` or `.cxi`) and its **v1.1.0 update** (`.cia`). Decrypting is out of scope for this project.
-- A PC with **Docker** (Docker Desktop, or Docker Engine on Linux): about 20 GB of free disk, the network on the first build, and some time for it (12 minutes on a 32-thread PC, plus about half an hour the first time to build the Docker image; expect more on a smaller machine).
+- **Windows:** a PC with about 10 GB of free disk and some patience (8 minutes on a 32-thread PC; expect 15 to 30 on a laptop). **No Docker needed.**
+- **Linux or macOS:** a PC with **Docker** (Docker Engine, or Docker Desktop): about 20 GB of free disk, the network on the first build, and some time for it (12 minutes on a 32-thread PC, plus about half an hour the first time to build the Docker image).
 
 How you obtain and use your copy is up to you and to the law of your country.
 
-**What has been tested.** The tool has been run on **Windows 11 with Docker Desktop, from Git Bash**. The PowerShell script (`mh4g-build.ps1`), Linux and macOS are **not tested yet**. The build image exists only for `amd64` (checked in its manifest): on a Mac with Apple Silicon (and on Linux ARM) Docker runs it under emulation, which may be too slow to be usable; that has not been measured either.
+**What has been tested.** `mh4g-genesis.exe` has been run on Windows 11 (command line and window). The Docker script has been run on Windows 11 with Docker Desktop, from Git Bash. **Linux and macOS are not tested yet.** The Docker image exists only for `amd64`: on a Mac with Apple Silicon (and on Linux ARM) Docker runs it under emulation, which may be too slow to be usable; that has not been measured. The program the tool builds has **not** yet been tried on the console with this build route.
 
 ## Building your copy
 
-This project **distributes no build**, because a build contains code generated from your game. A tool in `tools/mh4g-build/` makes it on your own PC, in Docker, from your own files (read-only), and leaves a folder to copy to the SD card:
+This project **distributes no build**, because a build contains code generated from your game. Everything that depends on your game is made on your own PC, from your own files (read-only), and it leaves a folder to copy to the SD card.
+
+**Windows.** Download `mh4g-genesis` (a folder with `mh4g-genesis.exe`), unzip it anywhere, double-click `mh4g-genesis.exe`, choose your base game, your update and the SD card (or a folder), and press **Build**. Windows may warn that the program is not signed ("Windows protected your PC": More info, then Run anyway); the download comes with a list of hashes to check. The program carries a trimmed copy of the Switch compiler and libraries built by this project, with no game content. From a command line: `mh4g-genesis.exe --base "MH4U.3ds" --update "MH4U-update.cia" --sd E:` (or `--out C:\mh4g-out`; `--help` lists the rest).
+
+**Linux and macOS** use the Docker script in `tools/mh4g-build/`:
 
 ```
-Linux / macOS / Git Bash:  ./tools/mh4g-build/mh4g-build.sh --base "MH4U.3ds" --update "MH4U-update.cia" --out ~/mh4g-out
-Windows PowerShell:        .\tools\mh4g-build\mh4g-build.ps1 -Base "MH4U.3ds" -Update "MH4U-update.cia" -Out C:\mh4g-out
+./tools/mh4g-build/mh4g-build.sh --base "MH4U.3ds" --update "MH4U-update.cia" --out ~/mh4g-out
 ```
 
-Then copy the **content of `<out>/sd`** to the root of the SD card. The tool refuses an output folder inside this repository, checks the game's version and hashes before it builds anything, and prints only hashes and sizes of your files. See [`tools/mh4g-build/README.md`](tools/mh4g-build/README.md) and the [design](docs/platform/herramienta-mh4g-build.md) (in Spanish).
+With the Docker script (or `--out` in the program), copy the **content of `<out>/sd`** to the root of the SD card; with `--sd` or the window's SD option the program writes the card itself, skips files already identical there and never touches an existing `switch/mh4g/native/user-play` (your save). The tools check the game's version and hashes before it builds anything, and prints only hashes and sizes of your files. The NRO's icon in hbmenu is your game's own icon, made on your PC. See [`tools/mh4g-build/README.md`](tools/mh4g-build/README.md) and the [design](docs/platform/herramienta-mh4g-build.md) (in Spanish).
 
 **What is not included, and why.** No game files, no keys, no NRO, no Docker image and no generated C: the program links your game's own code, so it is yours alone. **Never share the NRO, the `game` folder or the tool's Docker volumes** (`mh4g-build-*`). A runtime without game content may be published later, after the license review in [section 18 of the plan](docs/PLAN.md).
 
@@ -66,9 +70,10 @@ Then copy the **content of `<out>/sd`** to the root of the SD card. The tool ref
 **No texture pack comes with this project.** Bring your own pack made for Azahar or Citra (a folder that holds the `tex1_…` PNG files, possibly in sub-folders) and convert it **once, on the PC**, into the single archive the console reads:
 
 ```
-Linux / macOS / Git Bash:  ./tools/mh4g-build/mh4g-build.sh hdpack --pack "/path/to/pack" --out ~/mh4g-out
-Windows PowerShell:        .\tools\mh4g-build\mh4g-build.ps1 hdpack -Pack "C:\path\to\pack" -Out C:\mh4g-out
+./tools/mh4g-build/mh4g-build.sh hdpack --pack "/path/to/pack" --out ~/mh4g-out
 ```
+
+For now this conversion needs the Docker script (on Windows, Docker Desktop and Git Bash); a tab for it in `mh4g-genesis.exe` is the next step.
 
 It writes `<out>/sd/switch/mh4g/native/hdpack/<name>.hdpk` (`--name` sets the name; the pack is only read). The archive holds BC7 textures with mipmaps, made at half size for the images that are four times the game's texture or more and at most 2048 pixels on the longest side; the conversion takes several minutes and, for a large community pack, the archive is about 1.4 GB. Copy that file into `switch/mh4g/native/hdpack/` on the SD card. Keep **one** `.hdpk` there: with several, the first one wins. `--exclude-dir NAME` (repeatable) leaves out a folder of the pack, for example an alternative sheet of button icons.
 

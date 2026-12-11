@@ -42,22 +42,26 @@ El trabajo actual está en el [sprint 7](docs/roadmap/SPRINT-07.md).
 
 - Una Nintendo Switch 1 que ejecute *homebrew*.
 - Una copia propia y **descifrada** de Monster Hunter 4 Ultimate, **versión europea (EUR)**: el juego base (`.3ds`, `.cci` o `.cxi`) y su **actualización v1.1.0** (`.cia`). Descifrar queda fuera de este proyecto.
-- Una PC con **Docker** (Docker Desktop, o Docker Engine en Linux): unos 20 GB de disco libre, red en la primera compilación y algo de tiempo (12 minutos en una PC de 32 hilos, más media hora la primera vez para construir la imagen de Docker; espera más en una máquina menor).
+- **Windows:** una PC con unos 10 GB de disco libre y algo de paciencia (8 minutos en una PC de 32 hilos; espera de 15 a 30 en un portátil). **No hace falta Docker.**
+- **Linux o macOS:** una PC con **Docker** (Docker Engine, o Docker Desktop): unos 20 GB de disco libre, red en la primera compilación y algo de tiempo (12 minutos en una PC de 32 hilos, más media hora la primera vez para construir la imagen de Docker).
 
 Cómo obtienes y usas tu copia depende de ti y de la ley de tu país.
 
-**Qué se probó.** La herramienta se ejecutó en **Windows 11 con Docker Desktop, desde Git Bash**. El *script* de PowerShell (`mh4g-build.ps1`), Linux y macOS **todavía no se probaron**. La imagen de compilación sólo existe para `amd64` (se comprobó en su manifiesto): en una Mac con Apple Silicon (y en Linux ARM) Docker la corre emulada, y puede ser demasiado lenta para usarse; tampoco se midió.
+**Qué se probó.** `mh4g-genesis.exe` se ejecutó en Windows 11 (línea de comandos y ventana). El *script* de Docker se ejecutó en Windows 11 con Docker Desktop, desde Git Bash. **Linux y macOS todavía no se probaron.** La imagen de Docker sólo existe para `amd64`: en una Mac con Apple Silicon (y en Linux ARM) Docker la corre emulada, y puede ser demasiado lenta para usarse; tampoco se midió. El programa que arma la herramienta **todavía no** se probó en la consola con esta ruta de construcción.
 
 ## Compilar tu copia
 
-Este proyecto **no distribuye ninguna compilación**, porque una compilación contiene código generado a partir de tu juego. Una herramienta en `tools/mh4g-build/` la hace en tu propia PC, en Docker, con tus archivos (sólo lectura), y deja una carpeta para copiar a la tarjeta SD:
+Este proyecto **no distribuye ninguna compilación**, porque una compilación contiene código generado a partir de tu juego. Todo lo que depende de tu juego se hace en tu propia PC, con tus archivos (sólo lectura), y deja una carpeta para copiar a la tarjeta SD.
+
+**Windows.** Descarga `mh4g-genesis` (una carpeta con `mh4g-genesis.exe`), descomprímela donde quieras, haz doble clic en `mh4g-genesis.exe`, elige tu juego base, tu actualización y la tarjeta SD (o una carpeta) y pulsa **Build**. Windows puede avisar que el programa no está firmado («Windows protegió su PC»: Más información, y luego Ejecutar de todas formas); la descarga trae una lista de hashes para comprobarla. El programa lleva una copia recortada del compilador y de las bibliotecas de la Switch, hechas por este proyecto, sin contenido del juego. Desde una línea de comandos: `mh4g-genesis.exe --base "MH4U.3ds" --update "MH4U-update.cia" --sd E:` (o `--out C:\mh4g-out`; `--help` lista el resto).
+
+**Linux y macOS** usan el *script* de Docker de `tools/mh4g-build/`:
 
 ```
-Linux / macOS / Git Bash:  ./tools/mh4g-build/mh4g-build.sh --base "MH4U.3ds" --update "MH4U-update.cia" --out ~/mh4g-out
-Windows PowerShell:        .\tools\mh4g-build\mh4g-build.ps1 -Base "MH4U.3ds" -Update "MH4U-update.cia" -Out C:\mh4g-out
+./tools/mh4g-build/mh4g-build.sh --base "MH4U.3ds" --update "MH4U-update.cia" --out ~/mh4g-out
 ```
 
-Después copia el **contenido de `<salida>/sd`** a la raíz de la tarjeta SD. La herramienta rechaza una carpeta de salida dentro de este repositorio, comprueba la versión y los hashes del juego antes de compilar nada, e imprime sólo hashes y tamaños de tus archivos. Mira [`tools/mh4g-build/README.md`](tools/mh4g-build/README.md) y el [diseño](docs/platform/herramienta-mh4g-build.md).
+Con el *script* de Docker (o `--out` en el programa), copia el **contenido de `<salida>/sd`** a la raíz de la tarjeta SD; con `--sd` o la opción de SD de la ventana el programa escribe la tarjeta él mismo, salta los archivos que ya son idénticos y nunca toca una `switch/mh4g/native/user-play` que ya exista (tu partida). Las herramientas comprueban la versión y los hashes del juego antes de compilar nada, e imprimen sólo hashes y tamaños de tus archivos. El ícono del NRO en hbmenu es el ícono de tu propio juego, hecho en tu PC. Mira [`tools/mh4g-build/README.md`](tools/mh4g-build/README.md) y el [diseño](docs/platform/herramienta-mh4g-build.md).
 
 **Qué no se incluye, y por qué.** Ni archivos del juego, ni claves, ni NRO, ni imagen de Docker, ni C generado: el programa enlaza el código de tu propio juego, así que es sólo tuyo. **Nunca compartas el NRO, la carpeta `game` ni los volúmenes de Docker de la herramienta** (`mh4g-build-*`). Un *runtime* sin contenido del juego podría publicarse más adelante, tras la revisión de licencias de la [sección 18 del plan](docs/PLAN.md).
 
@@ -66,9 +70,10 @@ Después copia el **contenido de `<salida>/sd`** a la raíz de la tarjeta SD. La
 **Este proyecto no trae ningún paquete de texturas.** Trae el tuyo, hecho para Azahar o Citra (una carpeta con los PNG `tex1_…`, quizá en subcarpetas), y conviértelo **una sola vez, en la PC**, en el archivo único que lee la consola:
 
 ```
-Linux / macOS / Git Bash:  ./tools/mh4g-build/mh4g-build.sh hdpack --pack "/ruta/al/paquete" --out ~/mh4g-out
-Windows PowerShell:        .\tools\mh4g-build\mh4g-build.ps1 hdpack -Pack "C:\ruta\al\paquete" -Out C:\mh4g-out
+./tools/mh4g-build/mh4g-build.sh hdpack --pack "/ruta/al/paquete" --out ~/mh4g-out
 ```
+
+Por ahora esta conversión necesita el *script* de Docker (en Windows, Docker Desktop y Git Bash); una pestaña para ella en `mh4g-genesis.exe` es el siguiente paso.
 
 Escribe `<salida>/sd/switch/mh4g/native/hdpack/<nombre>.hdpk` (`--name` fija el nombre; el paquete sólo se lee). El archivo lleva texturas BC7 con *mipmaps*, a la mitad del tamaño para las imágenes que son cuatro veces la textura del juego o más y con 2048 píxeles como máximo en el lado largo; la conversión tarda varios minutos y, con un paquete grande de la comunidad, el archivo pesa unos 1,4 GB. Copia ese archivo a `switch/mh4g/native/hdpack/` de la tarjeta SD. Deja **un solo** `.hdpk` ahí: si hay varios, gana el primero. `--exclude-dir NOMBRE` (repetible) deja fuera una carpeta del paquete, por ejemplo una hoja alternativa de íconos de botones.
 

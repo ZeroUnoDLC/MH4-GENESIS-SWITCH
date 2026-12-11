@@ -1,0 +1,29 @@
+MH4 Genesis (modified) - the Windows program that builds your own copy
+======================================================================
+
+This is a MODIFIED version of other people's work. It is NOT the official 4u-native and is not made or endorsed by khorne-hub.
+
+What this program is. It takes YOUR OWN decrypted copy of Monster Hunter 4 Ultimate (European release, version 1.1.0: the base game
+and its update) and builds, on your PC, a Nintendo Switch homebrew program (an .nro) and the game folder to copy to your SD card.
+It contains no game content and no program made from the game. The .nro it makes contains YOUR OWN GAME CODE (translated to C and
+linked in): NEVER share, upload or publish it, nor the 'game' folder.
+
+Credits (the same ones the Switch program shows when it opens)
+  - Runtime: 4u-native (MH4U for Android and PC) by khorne-hub, used here in a modified version. GPL-3.0-or-later with additional
+    terms under section 7 (ADDITIONAL-TERMS, in this folder). Official page: https://github.com/khorne-hub/4u-native
+  - Recompiler and native runtime: MH4UltimateDC by CompaLarios18 and its contributors (GPL-3.0-or-later).
+    https://github.com/CompaLarios18/MH4UltimateDC
+  - Azahar and Citra: parts of the runtime.
+  - Vulkan driver: NXVK by PalindromicBreadLoaf, built on Mesa (Mesa keeps its licences; the fork's additions are GPL-2.0-or-later).
+  - libnx and switch-tools by switchbrew (ISC); devkitA64 by devkitPro (GCC, binutils: GPL-3.0; newlib; libgcc and libstdc++ with the
+    GCC Runtime Library Exception).
+  - Single-screen mode places the menus where Heavenfall's single-screen mode puts them, by popzol and BlitzWOLF (GPL-3.0), without
+    Heavenfall's changes to the game.
+  - AMD FidelityFX Super Resolution 1 (MIT), font8x8 (public domain), lodepng, enet, fmt, plume, volk, xxHash, inih, basisu, bc7enc,
+    zlib, expat and others under their own licences (THIRD_PARTY_NOTICES of 4u-native).
+  - Python (PSF License) and PyInstaller (GPL-2.0 with the bootloader exception) run this program.
+  - Pillow (HPND licence) makes the icon from your game; Tcl/Tk (BSD-style licence) draws the window.
+
+Source code. Everything in this download that is GPL is offered with its complete corresponding source: see SOURCES.txt. The project
+repository holds the runtime tree, our patch series, the build scripts and this program's sources:
+  https://github.com/ZeroUnoDLC/MH4-GENESIS-SWITCH

@@ -1,6 +1,6 @@
 # Un .exe de Windows que construye el NRO del jugador, sin Docker (S7-09c, parte 0)
 
-Estado: **hallazgos, mediciones y diseño; nada construido.** Parte 0 de S7-09c, 11 de diciembre de 2026. El director eligió el `.exe` como camino principal para Windows porque la mayoría de los jugadores no va a instalar Docker; la herramienta de Docker ([herramienta-mh4g-build.md](herramienta-mh4g-build.md)) queda para Linux y macOS. **El NRO nunca se distribuye** (PLAN §18): el `.exe` lo enlaza en la PC del jugador, con el código de su propio juego.
+Estado: **construido y verificado en esta PC (S7-09d, 11 de diciembre de 2026; resultados en la sección 9).** La parte 0 (S7-09c) lo diseñó; el director aprobó todas las recomendaciones: **GCC 16.1 (devkitA64 r30) para todo**, *toolchain* recortado dentro del `.exe`, primera entrega sin firmar, Docker para Linux y macOS (el `.ps1` se retiró). **Falta para publicar:** la revisión de licencias de PLAN §18 (sección 6) y una sesión de consola con un NRO del `.exe`. El director informa que tiene el permiso de devkitPro para redistribuir su *toolchain* (*reported by the director on 11 December; the written record stays with the director*).
 
 Lo medido está en `artifacts/S7-09-20261210/exe/` (privado, ignorado por Git): `PROGRESS.md`, `logs/`, los *scripts* (`probe-nogame.sh`, `bench_compile.py`, `link_win.py`) y una carpeta `private/` con material derivado del juego que **no sale de ahí**. Lo que no se pudo comprobar va marcado **[?]**; las estimaciones, **[est.]**.
 
@@ -131,3 +131,35 @@ Para la revisión del director; **no es asesoría legal**. Qué se entrega: (i) 
 - **Tiempos en una PC normal:** estimados, no medidos; la memoria (6 GB con 8 trabajos) puede ser mucha para un portátil de 8 GB.
 - **`mh4n_hdpack` en Windows:** sin construir.
 - **Windows 11 con Git Bash fue lo único probado en S7-09b**; el `.exe` no se ejecutó nunca todavía, y no se corrió PowerShell.
+
+## 9. Resultados de S7-09d (el `.exe` construido y probado, 11 de diciembre de 2026)
+
+Con los volcados privados del director (sólo lectura), esta PC (32 hilos, Windows 11), una carpeta de salida fuera del repositorio. Registros en `artifacts/S7-09-20261210/exe/logs/`; todo lo derivado del juego queda en `artifacts/` y fuera de Git.
+
+**Qué es.** `mh4g-genesis.exe` (PyInstaller, **carpeta**, no un solo archivo: un solo archivo desempaquetaría ~300 MB de compilador en una carpeta temporal en cada ejecución y es la forma que más disparan los antivirus; además el compilador tiene que ser archivos de verdad). Sin argumentos abre una ventana `tkinter`; con argumentos es la línea de comandos (`--base --update --out|--sd [--jobs N] [--allow-unknown-romfs] [--work] [--keep-work] [--dry-run]`). Fuentes: `tools/mh4g-build/exe/` y `mh4g_build/{winbuild,winpipe,gui,drives,icon}.py`; los *scripts* que arman lo que lleva: `make_prebuilt.sh` (con la puerta `probe_nogame.sh`), `make_snapshot.py`, `make_toolchain.py`, `build_exe.py`. Pasos: comprobar formato, integridad (`verify_ncch`) y versión; `prepare_game`; `emit_game`; normalizar CRLF a LF; `pica_native`; compilar (trabajos según la memoria); `ar`; el enlace congelado; `nacptool`; `elf2nro` (con el ícono del juego); manifiesto; copiar a la SD saltando lo idéntico y sin tocar una `user-play` existente.
+
+**Trabajos según la memoria.** `trabajos = min(núcleos, ⌊(RAM − 2 GB) / 0,75 GB⌋)`, mínimo 1: 0,75 GB por trabajo (el `cc1` de GCC 16.1 midió mediana 0,47 y máximo 0,69 GB, S7-09c) y 2 GB de margen para el sistema. 8 GB → 8 trabajos; 4 GB → 2; `--jobs` lo fija, sin pasar de los núcleos.
+
+**El conjunto sin juego** (GCC 16.1, `make_prebuilt.sh`): 83 bibliotecas del *runtime*, 20 de NXVK/zlib/expat (hechas «gruesas», con los miembros **en el orden de las delgadas**: el enlazador toma los miembros en ese orden), 3 objetos, sin depuración y con fechas a cero: 79 MB, **108 archivos con su SHA-256** (`MANIFEST.sha256`), idéntico entre dos corridas. **Puerta:** `probe_nogame.sh`: el *runtime* compilado sin ninguna entrada del juego da **363 objetos, 0 diferencias** con la construcción real y **83 archivos con los mismos miembros** (`logs/probe16.log`).
+
+**Tamaños.** Descarga `mh4g-genesis-win64.zip`: **104 MB** (`SHA256SUMS.txt`). Instalado: 318 MB (el *toolchain* recortado 194 MB, el conjunto sin juego 78 MB, PyInstaller con Python y `tkinter` 37 MB, los generadores 6 MB, el `.exe` 2,9 MB). Durante la construcción: ~3,6 GB de trabajo (la carpeta del juego 2,6 GB, el C 0,33 GB, el código 0,33 GB) y 2,8 GB de salida.
+
+**Tiempos desde estado limpio** (carpeta de trabajo nueva, el `.exe` final, esta PC; sin contar la descarga):
+
+| Trabajos | Total | Código del juego (compilar) | C | Otros |
+|---|---|---|---|---|
+| 8 | **491 s** (8 min 12 s) | 309 s | 158 s | 24 s |
+| 4 | **624 s** (10 min 24 s) | 445 s | 158 s | 21 s |
+
+El NRO sale **idéntico** con 4 y con 8 trabajos (mismo SHA-256, 142 630 627 bytes con el ícono). Es la construcción más rápida que la de Docker (12 min 34 s), que además compila NXVK y el *runtime*. Estimación para un portátil **[est.]**: 15 a 30 min en total.
+
+**Verificación contra la herramienta de Docker con el mismo GCC 16.1** (`logs/compare-final.txt`):
+- el C del juego: **209 archivos idénticos** una vez cambiados CRLF por LF; `pica_native.c` idéntico;
+- los **210 objetos** del código del juego compilados con el GCC de Windows: **0 diferentes** de los del Docker (Linux);
+- NRO: mismo tamaño; las **97 305 direcciones de símbolos son idénticas**; `.rodata`, `.data`, `.eh_frame`, `.data.rel.ro`, `.gcc_except_table` y el segmento de recursos (ícono y NACP) idénticos. **No es idéntico byte a byte:** difieren 10 799 bytes (0,008 %): el *build-id* (20), y la **numeración de las ranuras de la GOT** (`.got` 3 164 bytes, 7 594 en los desplazamientos de `ldr` de `.text`, 1 en `.relr.dyn`). El enlazador de Windows (binutils 2.46 de devkitPro) las numera en otro orden. Prueba: un enlace en Linux con **las mismas entradas** (las bibliotecas sin juego y el `libcode.a` del `.exe`) da `.text` y `.got` **idénticos** a los de Docker; y el enlace de Windows es determinista (dos enlaces, el mismo SHA-256). Equivalente en lo funcional, pero **no probado en la consola**: es una de las razones de la sesión de consola que condiciona la publicación.
+- frente a la vista privada `view16/` (la construcción de Docker sin ícono): el mismo cuerpo y los mismos símbolos.
+
+**Rechazos y casos** (entradas sintéticas): un cifrado, un cartucho como actualización y un `.cia` truncado salen con estado 2 y mensaje en inglés y español, antes de compilar (el tercero destapó un fallo real: una excepción de la herramienta de volcados se escapaba como cierre del programa; ahora es un paso fallido con estado 2). Una `user-play` con un archivo dentro **sobrevive** (`kept`), un `code.bin` idéntico ya presente se **salta** (4 copiados, 1 idéntico) y un archivo ajeno de `game/` no se toca. La ventana: se abrió el `.exe` congelado, el botón **Build** corrió la ruta de comprobación (`--selftest-gui`), con la versión reconocida; **no se ejercitó** a mano una construcción completa desde la ventana ni la elección de una tarjeta SD real (no hay una conectada), ni el cuadro de aviso final.
+
+**Qué no se hizo:** la pestaña de texturas (`mh4n_hdpack.exe` para Windows): costaba más que el resto y se deja como el paso siguiente; hoy se convierte con el *script* de Docker. Tampoco se probó el `.exe` en otra PC, con antivirus, ni con una ruta con caracteres no ASCII. **Todavía no hay una sesión de consola** con un NRO del `.exe`.
+

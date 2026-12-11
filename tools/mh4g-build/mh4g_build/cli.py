@@ -3,7 +3,7 @@ import hashlib
 import os
 import sys
 
-from . import formats, hdpack, layout, messages, resources, romfs, versions
+from . import formats, hdpack, icon, layout, messages, resources, romfs, versions
 from .errors import Refusal
 
 
@@ -37,6 +37,7 @@ def _parser():
     p = sub.add_parser("jobs"); p.add_argument("--cpus", type=int, required=True); p.add_argument("--mem-gb", type=float, required=True)
     p = sub.add_parser("hdpack-check"); p.add_argument("--pack", required=True); p.add_argument("--name")
     p.add_argument("--exclude-dir", action="append", default=[])
+    p = sub.add_parser("make-icon"); p.add_argument("--icon-bin", required=True); p.add_argument("--out", required=True)
     sub.add_parser("credits")
     p = sub.add_parser("final-notice"); p.add_argument("--nro", required=True)
     return ap
@@ -75,6 +76,10 @@ def main(argv):
             print(f"name={name}")
             print("\n".join(hdpack.tool_args(excl)))
             print(f"found: {counts.png} png, {counts.dds} dds, {counts.ktx2} ktx2", file=sys.stderr)
+        elif args.cmd == "make-icon":
+            ok, note = icon.prepare_icon(args.icon_bin, args.out)
+            print(("icon: " if ok else "note: ") + note)
+            return 0 if ok else 3
         elif args.cmd == "credits":
             print(messages.credits(), end="")
         elif args.cmd == "final-notice":

@@ -2,6 +2,8 @@
 
 Tarea S7-01 de [ADR-005](../decisions/ADR-005-port-runtime-nativo-horizon.md), opción N2 (el director, 29 de noviembre de 2026): la serie de la etapa 1 ([receta](native-switch-build.md)) rebasada sobre la carpeta `mh4n/` de **4u-native `cd1b36ed`** (khorne-hub, v1.0.2). **Compilación cruzada y pruebas en la PC; no se ejecutó nada en la consola.** Los parches están en [`runtime/switch_native/patches-mh4n/`](../../runtime/switch_native/patches-mh4n/README.md) (con el aviso y la lista de cumplimiento de la sección 7); la serie de la etapa 1 queda intacta en `patches/`.
 
+**S7-09d (11 de diciembre de 2026): el compilador pasa a GCC 16.1.0.** Todo lo de abajo que dice `mh4g-nxvk:a5841f80` se hizo con devkitA64 r29.2 (GCC 15.2.0). Desde S7-09d las construcciones usan la imagen `mh4g-build:s7-09d` (devkitA64 r30, GCC 16.1.0, libnx 4.12.0; ver [dekopon-nxvk.md](dekopon-nxvk.md)) con el mismo `tools/s6_native.sh`, con los volúmenes de la herramienta (`mh4g-build-*`) para el árbol (`/work`), el código (`/code`) y NXVK (`/nxvk`), y `GIT_DIR=/nonexistent` para que la revisión salga «unknown». Script: `artifacts/S7-09-20261210/scripts/nro16.sh`. El NRO privado de la próxima sesión de consola está en `artifacts/S7-09-20261210/view16/`.
+
 ## Comandos
 
 `tools/s6_native.sh` con `BASE=mh4n` (por defecto `BASE=native`: la etapa 1, sin cambios, volumen `mh4g-s6`). Se eligió un selector y no un script nuevo porque las etapas (`prepare`, `code-switch`, `runner-nro`, `vkprobe`...) son las mismas; sólo cambian el commit esperado, la carpeta de parches, la etiqueta base y el volumen (`mh4g-s7`: árbol `/work/mh4n-src`, builds `/work/build-mh4n-*`). Desde la raíz, en Git Bash (`W=$(pwd -W)`, `IMG=mh4g-nxvk:a5841f80`):

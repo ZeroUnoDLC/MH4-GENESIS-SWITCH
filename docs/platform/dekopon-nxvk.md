@@ -8,6 +8,8 @@ Receta verificada en E11 para el NRO de control de G03, compilado en Windows con
 
 **Limpieza del 9 de diciembre de 2026.** Se borró `/work/dekopon-g06`, el árbol y el build del híbrido de los sprints 2 a 5 (46 GB), porque mh4n lo reemplazó en S7. Para volver a él: rehacer el control y después `prepare` y `build` de [`tools/g06_hybrid.sh`](../../tools/g06_hybrid.sh).
 
+**Nota de S7-09d (11 de diciembre de 2026): una sola cadena de compilación, devkitA64 r30 (GCC 16.1.0).** La imagen `mh4g-nxvk:a5841f80` de arriba (devkitA64 r29.2, GCC 15.2.0) queda como **historia**: todo lo que se construya desde ahora (NXVK, el *runtime*, el código del juego, el NRO) usa `mh4g-build:s7-09d`, que sale de `tools/mh4g-build/Dockerfile`: la misma base fijada por *digest* (`devkitpro/devkita64@sha256:1fc388c3…`, la última imagen publicada de devkitPro, de febrero de 2026) y, encima, `dkp-pacman -Syu devkitA64 devkita64-gcc devkita64-binutils`, con una **comprobación** de que quedan `devkitA64 r30-1`, `devkita64-gcc 16.1.0-1`, `devkita64-binutils 2.46.0-1` y `libnx 4.12.0-1` (si el repositorio cambia, la construcción falla). **No existe una imagen de devkitPro con GCC 16.1 en Docker Hub** (la última, `20260219`, es r29.2): por eso se mejora en la propia construcción. El NXVK construido con GCC 16.1 da el mismo número de avisos (8, los mismos) y su `libnvk.a` (delgada) otro SHA-256; el árbol del *runtime* da **0 avisos**.
+
 ## Comandos
 
 Desde la raíz, en Git Bash:
