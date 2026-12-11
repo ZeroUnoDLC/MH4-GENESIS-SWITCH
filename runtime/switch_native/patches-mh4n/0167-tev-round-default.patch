@@ -1,0 +1,128 @@
+S7-07 / 0167 (new in this folder; applies after 0166): E85 is the default of MH4N_TEV_ROUND.
+What. include/mh4n/tev_round.h (Parse: unset, empty, 0 and anything malformed are the rounding OFF (E85); 1 is the per-stage rounding as 0165 had it by default; alt:<frames> starts with it on, as before) and gpu/native/native_gpu.cpp (tev_rounded_ starts false; the start line and the malformed warning say the default). Our code is tev_round.h and the test; native_gpu.cpp is 4u-native's (khorne-hub).
+Why. Console session 15 (E195): E85 cuts the GPU at 3x by 1 to 1.7 ms (the field with edge smoothing 26.2 -> 24.5 ms, 35.8 -> 38.5 fps; the village about 1 ms), and the director saw nothing wrong in the image: the director decided E85 is the default. The console's pipeline list already holds both variants (the bit is in the key).
+How to turn off. MH4N_TEV_ROUND=1 brings back the per-stage rounding (the exact image of before: 52/52 of the 3x gate shots against S7-06p's p1 with MH4N_TEV_ROUND=1 (logs/gates3x-recount.txt)).
+Verified (PC): tests/tev_round_test.cpp (9 cases, 75 assertions; red first: 2 cases and 14 assertions failed against the old default); the start line `tev round: off at game frame N` with no variable (runs/nvk.stderr.txt); the default (E85) is 0/52 against p1 (as E85 is not bit-identical), kept as artifacts/S7-07o-20261210/p2-e85/ with its SHA256SUMS; against it the 3x gate gives 52/52 with every probe on, with the console's ring path forced (ring flush check: 0 findings), with the recording thread off and with MH4N_TEV_ROUND=0 written out; the six live toggles 52/52 (live-identity.txt); G1 svc 083bb72d ipc 221f8e01 state 3263684a.
+NOT verified: the console.
+Section 7: include/mh4n/tev_round.h and the test are ours; gpu/native/native_gpu.cpp is 4u-native's: this patch changes it (GPL-3.0-or-later with the additional terms of section 7, as the rest of that file). The tree built from this folder is a MODIFIED version of khorne-hub's material, under GPL-3.0-or-later with the additional terms of section 7 (ADDITIONAL-TERMS in this folder): it is not the official version and it is not made or endorsed by khorne-hub. Checklist: README.md.
+diff --git a/native/include/mh4n/tev_round.h b/native/include/mh4n/tev_round.h
+index a419182..f994e18 100644
+--- a/native/include/mh4n/tev_round.h
++++ b/native/include/mh4n/tev_round.h
+@@ -7,8 +7,9 @@
+ // rounds the final colour; the key carries the bit (fragment::kUserTevColorUnrounded in the user word, as kUserShadersAsBefore does), so the two variants are other pipelines and
+ // one run can draw both: the second one's pipelines are made when it first draws (or from the list, for a run that did before).
+ //
+-// MH4N_TEV_ROUND=1 (or unset): the rounding on, as before (the default). =0: off. alt:<frames>: on for the first <frames> game frames, then off for <frames>, ... (the renderer changes
+-// it at a recording's start and logs `tev round: on|off at game frame G`). Anything else: on, and `malformed`.
++// (S7-07, 0167) E85 IS THE DEFAULT since console session 15 (E195: it cuts the GPU at 3x by 1 to 1.7 ms and the director saw nothing wrong in the image).
++// MH4N_TEV_ROUND=0 (or unset): the rounding off (E85). =1: the rounding on, as 0165 had it by default. alt:<frames>: on for the first <frames> game frames, then off for <frames>, ... (the
++// renderer changes it at a recording's start and logs `tev round: on|off at game frame G`). Anything else: the default (off), and `malformed`.
+ #pragma once
+ 
+ #include <cstdlib>
+@@ -22,16 +23,16 @@
+ namespace mh4n::tev_round {
+ 
+ struct Mode {
+-    bool unrounded = false;  // a plain 0
++    bool unrounded = true;  // unset, a plain 0 and anything malformed (the default is E85); false only for a plain 1
+     bool alternating = false, malformed = false;
+     u32 period = 0;
+ };
+ 
+ inline Mode Parse(const char* text) {
+     Mode m;
+-    if (text == nullptr || *text == '\0' || std::strcmp(text, "1") == 0) return m;
+-    if (std::strcmp(text, "0") == 0) {
+-        m.unrounded = true;
++    if (text == nullptr || *text == '\0' || std::strcmp(text, "0") == 0) return m;
++    if (std::strcmp(text, "1") == 0) {
++        m.unrounded = false;
+         return m;
+     }
+     if (std::strncmp(text, "alt:", 4) == 0) {
+@@ -41,6 +42,7 @@ inline Mode Parse(const char* text) {
+         for (; *q >= '0' && *q <= '9' && q - p < 9; ++q) v = v * 10 + static_cast<u64>(*q - '0');
+         if (q != p && *q == '\0' && v > 0) {
+             m.alternating = true;
++            m.unrounded = false;  // (it starts with the rounding on)
+             m.period = static_cast<u32>(v);
+             return m;
+         }
+@@ -49,7 +51,7 @@ inline Mode Parse(const char* text) {
+     return m;
+ }
+ 
+-// Whether the per-stage rounding is on at this game frame
++// Whether the per-stage rounding is on at this game frame (an alternating mode starts on)
+ inline bool RoundedAt(const Mode& m, u32 game_frame) {
+     if (m.alternating) return (game_frame / m.period) % 2 == 0;
+     return !m.unrounded;
+diff --git a/native/src/gpu/native/native_gpu.cpp b/native/src/gpu/native/native_gpu.cpp
+index b74d9db..1c7c329 100644
+--- a/native/src/gpu/native/native_gpu.cpp
++++ b/native/src/gpu/native/native_gpu.cpp
+@@ -2866,9 +2866,9 @@ private:
+         if (const char* v = std::getenv("MH4N_SHADERS_BEFORE"); v != nullptr && *v == '1') {
+             fragment::SetShadersAsBefore(true);
+         }
+-        // (S7-07, 0165) MH4N_TEV_ROUND=1|0|alt:<frames> (tev_round.h): the TEV stages' colour rounded at each stage (the default) or only at the end (E85); the key carries it
++        // (S7-07, 0165) MH4N_TEV_ROUND=1|0|alt:<frames> (tev_round.h): the TEV stages' colour only rounded at the end (E85, the default since 0167) or at each stage; the key carries it
+         if (tev_round_mode_.malformed) {
+-            MH4N_LOG(Warning, kLog, "tev round: MH4N_TEV_ROUND={} is none of 1, 0 and alt:<frames>: on", std::getenv("MH4N_TEV_ROUND"));
++            MH4N_LOG(Warning, kLog, "tev round: MH4N_TEV_ROUND={} is none of 1, 0 and alt:<frames>: the default (off, E85)", std::getenv("MH4N_TEV_ROUND"));
+         }
+         {
+             const u32 frame = pacing::g_game_frame.load(std::memory_order_relaxed);
+@@ -10588,7 +10588,7 @@ private:
+     // (S7-07, 0165) MH4N_TEV_ROUND (tev_round.h): read once; an alternating mode is applied by the renderer at a recording's start, as the fragment key is made on its thread (FragmentState::Update):
+     // the keys made from then on carry the other bit, so their pipelines are the other variant's (made on first use, or already built from the list)
+     const tev_round::Mode tev_round_mode_ = tev_round::Parse(std::getenv("MH4N_TEV_ROUND"));
+-    bool tev_rounded_ = true;
++    bool tev_rounded_ = false;  // (E85 by default, 0167; the renderer's start sets it from the mode)
+     void UpdateTevRound() {
+         if (!tev_round_mode_.alternating || fragment_state_ == nullptr) return;
+         const u32 frame = pacing::g_game_frame.load(std::memory_order_relaxed);
+diff --git a/native/tests/tev_round_test.cpp b/native/tests/tev_round_test.cpp
+index dfbe904..b276115 100644
+--- a/native/tests/tev_round_test.cpp
++++ b/native/tests/tev_round_test.cpp
+@@ -85,18 +85,21 @@ std::unique_ptr<pica::PicaState> NewState() {
+ 
+ }  // namespace
+ 
+-TEST_CASE("tev round: unset or 1 keeps the rounding on, 0 turns it off, anything else keeps it on and is malformed") {
+-    CHECK(tev_round::Parse(nullptr).unrounded == false);
+-    CHECK(tev_round::Parse("").unrounded == false);
+-    CHECK(tev_round::Parse("1").unrounded == false);
++// (S7-07, 0167) E85 is the default (the director's decision after console session 15): unset or 0 leave the per-stage rounding off, 1 brings today's rounding back, anything else is the default and malformed.
++TEST_CASE("tev round: unset or 0 leaves the per-stage rounding off (E85), 1 turns it on, anything else is the default and is malformed") {
++    CHECK(tev_round::Parse(nullptr).unrounded == true);
++    CHECK(tev_round::Parse("").unrounded == true);
+     CHECK(tev_round::Parse("0").unrounded == true);
+-    CHECK_FALSE(tev_round::Parse("0").alternating);
+-    CHECK_FALSE(tev_round::Parse("0").malformed);
++    CHECK(tev_round::Parse("1").unrounded == false);
++    CHECK_FALSE(tev_round::Parse("1").alternating);
++    CHECK_FALSE(tev_round::Parse("1").malformed);
++    CHECK_FALSE(tev_round::Parse(nullptr).malformed);
++    CHECK_FALSE(tev_round::Parse("").malformed);
+     for (const char* bad : {"2", "on", "off", "alt", "alt:", "alt:0", "alt:x", "alt:5:6", "-1", " 1"}) {
+         INFO(bad);
+         const tev_round::Mode m = tev_round::Parse(bad);
+         CHECK(m.malformed);
+-        CHECK_FALSE(m.unrounded);
++        CHECK(m.unrounded);
+         CHECK_FALSE(m.alternating);
+     }
+ }
+@@ -112,6 +115,8 @@ TEST_CASE("tev round: alt starts with the rounding on and changes every <frames>
+     CHECK(tev_round::RoundedAt(m, 600));
+     CHECK(tev_round::RoundedAt(tev_round::Parse("1"), 12345));
+     CHECK_FALSE(tev_round::RoundedAt(tev_round::Parse("0"), 0));
++    CHECK_FALSE(tev_round::RoundedAt(tev_round::Parse(nullptr), 12345));  // (the default is E85)
++    CHECK_FALSE(tev_round::RoundedAt(tev_round::Parse("bogus"), 0));
+ }
+ 
+ TEST_CASE("tev round: the log line") {

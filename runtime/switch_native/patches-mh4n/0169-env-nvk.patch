@@ -1,0 +1,136 @@
+S7-07 / 0169 (new in this folder; applies after 0168): the Switch entry's `--env` accepts NVK_ variables.
+What. include/mh4n/env_option.h ParseEnvAssignment: the names that start with MH4N_ (the runner's) or MH4U_ (the port's) now also NVK_ (the Vulkan driver's own switches: NVK_DEBUG, NVK_SUBTILING_KNOB), exactly that prefix; NVK_I_WANT_A_BROKEN_VULKAN_DRIVER stays the entry's (it sets it itself, NVK makes no device without it) and is refused by --env; the refusal message names the three prefixes. runner/switch_entry.cpp: the comment of the option. The entry's call to ParseEnvAssignment and its ::setenv are unchanged (Switch only).
+Why. Block 15 claimed `--env NVK_DEBUG=...` reached NVK because it read the ::setenv (switch_entry.cpp:621) and missed the prefix filter: console session 15's third run (R3) refused ("only variables of the runner (MH4N_) and of the port's options (MH4U_) are set") and never ran. NVK reads NVK_DEBUG and NVK_SUBTILING_KNOB with getenv when its instance is made (nvk_instance.c:122-124), which comes after the entry's setenv.
+How to turn off. Do not pass an NVK_ variable.
+Verified (PC): tests/env_option_test.cpp (13 cases, 185 assertions; red first: 2 cases failed, the first on a REQUIRE). The PC runner has no --env (the entry that parses it is Switch-only), so the real-entry path was NOT run on the PC; what the PC shows is the second half, that a variable in the process environment before the runner starts is what NVK's getenv reads and what the startup line prints: `rhi: m1 device: ... NVK_DEBUG=no_compression NVK_SUBTILING_KNOB=0x20202020` (runs/nvk.stderr.txt; the PC's lavapipe ignores them).
+NOT verified: the entry's filter on the console (the session's first line `mh4n-switch: env NVK_DEBUG=no_compression` and the m1 line say it); the Switch syntax of switch_entry.cpp with the NRO's flags: 0 warnings.
+Section 7: include/mh4n/env_option.h and the test are ours; runner/switch_entry.cpp is ours (S6-09, the Horizon entry); nothing of khorne-hub's is changed. The tree built from this folder is a MODIFIED version of khorne-hub's material, under GPL-3.0-or-later with the additional terms of section 7 (ADDITIONAL-TERMS in this folder): it is not the official version and it is not made or endorsed by khorne-hub. Checklist: README.md.
+diff --git a/native/include/mh4n/env_option.h b/native/include/mh4n/env_option.h
+index 19e3e1b..8362049 100644
+--- a/native/include/mh4n/env_option.h
++++ b/native/include/mh4n/env_option.h
+@@ -5,9 +5,12 @@
+ // as many times as it is given and calls setenv before the runtime starts. What it accepts is decided here, by a pure function the
+ // PC can test (tests/env_option_test.cpp):
+ //   - the argument is NAME=VALUE: a name, a '=', and the value, which is everything after the first '=' and may be empty;
+-//   - the name starts with MH4N_ (the runner's) or MH4U_ (the port's: 4u-native's hooks read MH4U_WIDESCREEN, MH4U_WIDE_RENDER... when
+-//     they install, S7-06b, 0082) and goes on with letters, digits and '_' only. So a typo cannot change TZ, which the entry sets
+-//     for the golden runs, or the variables of the Vulkan driver that it sets itself, or anything else that is not the runner's or the port's.
++//   - the name starts with MH4N_ (the runner's), MH4U_ (the port's: 4u-native's hooks read MH4U_WIDESCREEN, MH4U_WIDE_RENDER... when
++//     they install, S7-06b, 0082) or NVK_ (the Vulkan driver's own switches: NVK reads NVK_DEBUG and NVK_SUBTILING_KNOB with getenv when the
++//     instance is made, which comes after the entry's setenv; S7-07, 0169: block 15 believed `--env NVK_DEBUG=...` worked and this filter refused it)
++//     and goes on with letters, digits and '_' only. So a typo cannot change TZ, which the entry sets for the golden runs, or anything else that is
++//     not the runner's, the port's or the driver's; and NVK_I_WANT_A_BROKEN_VULKAN_DRIVER, which the entry sets itself (NVK refuses to make a device
++//     without it), is the entry's: an --env of that name is refused.
+ // An argument that is not accepted ends the run at once (the entry's job): a variable that silently was not set would make a
+ // measurement mean something else.
+ #pragma once
+@@ -28,9 +31,11 @@ struct EnvAssignment {
+ inline EnvAssignment ParseEnvAssignment(const char* text) {
+     constexpr std::string_view kRunner = "MH4N_";
+     constexpr std::string_view kPort = "MH4U_";
++    constexpr std::string_view kDriver = "NVK_";
++    constexpr std::string_view kEntrysOwn = "NVK_I_WANT_A_BROKEN_VULKAN_DRIVER";
+     EnvAssignment out;
+     if (text == nullptr) {
+-        out.error = "--env needs an argument NAME=VALUE (the name starts with MH4N_ or MH4U_), and it was the last one";
++        out.error = "--env needs an argument NAME=VALUE (the name starts with MH4N_, MH4U_ or NVK_), and it was the last one";
+         return out;
+     }
+     const std::string_view argument(text);
+@@ -45,9 +50,16 @@ inline EnvAssignment ParseEnvAssignment(const char* text) {
+         out.error = "--env " + quoted + ": the argument is NAME=VALUE and has no name";
+         return out;
+     }
+-    const std::string_view prefix = name.substr(0, kRunner.size()) == kRunner ? kRunner : name.substr(0, kPort.size()) == kPort ? kPort : "";
++    const std::string_view prefix = name.substr(0, kRunner.size()) == kRunner   ? kRunner
++                                    : name.substr(0, kPort.size()) == kPort     ? kPort
++                                    : name.substr(0, kDriver.size()) == kDriver ? kDriver
++                                                                                 : "";
+     if (prefix.empty()) {
+-        out.error = "--env " + quoted + ": only variables of the runner (MH4N_) and of the port's options (MH4U_) are set";
++        out.error = "--env " + quoted + ": only variables of the runner (MH4N_), of the port's options (MH4U_) and of the Vulkan driver (NVK_) are set";
++        return out;
++    }
++    if (name == kEntrysOwn) {
++        out.error = "--env " + quoted + ": " + std::string(kEntrysOwn) + " is set by the entry itself (NVK makes no device without it)";
+         return out;
+     }
+     if (name.size() == prefix.size()) {
+diff --git a/native/runner/switch_entry.cpp b/native/runner/switch_entry.cpp
+index 51e3799..ae9fb71 100755
+--- a/native/runner/switch_entry.cpp
++++ b/native/runner/switch_entry.cpp
+@@ -18,9 +18,10 @@
+ //   - `--env NAME=VALUE` (entry only, S7-05, repeatable): the NRO receives arguments and no environment, and the runner's
+ //     measurement aids are variables (MH4N_GPU_COUNTERS=60...). Each one is set with setenv here, in the order given and before the
+ //     runtime starts, so before anything reads it (the readers are function-local statics, read at their first use). Only names
+-//     that start with MH4N_ or MH4U_ (the port's options, which 4u-native's hooks read from the environment when they install: the
+-//     widescreen ones are not live, so `--set` cannot give them; S7-06b, 0082) (mh4n/env_option.h): a typo cannot change TZ or the
+-//     driver's variables set by the entry itself. A name
++//     that start with MH4N_, MH4U_ (the port's options, which 4u-native's hooks read from the environment when they install: the
++//     widescreen ones are not live, so `--set` cannot give them; S7-06b, 0082) or NVK_ (the Vulkan driver's switches, NVK_DEBUG and
++//     NVK_SUBTILING_KNOB, read when its instance is made; S7-07, 0169) (mh4n/env_option.h): a typo cannot change TZ or the
++//     variable of the driver that the entry sets itself. A name
+ //     or an argument that is not accepted ends the run at once (status 2). One line per variable: "mh4n-switch: env NAME=VALUE";
+ //   - widescreen by default with `--layout single` (S7-06f, 0084; mh4n/widescreen_default.h): when the run's layout is single and
+ //     neither MH4U_WIDESCREEN nor MH4U_WIDE_RENDER is in the environment (by `--env` or already there), the entry sets
+diff --git a/native/tests/env_option_test.cpp b/native/tests/env_option_test.cpp
+index 5dc1ec6..ba2f0d7 100644
+--- a/native/tests/env_option_test.cpp
++++ b/native/tests/env_option_test.cpp
+@@ -40,7 +40,7 @@ TEST_CASE("env_option: the value is everything after the first '=', and may be e
+ }
+ 
+ TEST_CASE("env_option: a name that does not start with MH4N_ is refused, so TZ and the driver's variables stay the entry's") {
+-    for (const char* text : {"TZ=UTC0", "NVK_I_WANT_A_BROKEN_VULKAN_DRIVER=0", "PATH=/", "HOME=x", "MH4N=1", "MH4NX_A=1",
++    for (const char* text : {"TZ=UTC0", "PATH=/", "HOME=x", "MH4N=1", "MH4NX_A=1",
+                              "mh4n_gpu_counters=60", "XMH4N_A=1", "_MH4N_A=1"}) {
+         CAPTURE(text);
+         const EnvAssignment a = ParseEnvAssignment(text);
+@@ -100,6 +100,45 @@ TEST_CASE("env_option: MH4U_ is a prefix like MH4N_: no bare prefix, no lookalik
+     CHECK(foreign.error.find("MH4U_") != std::string::npos);
+ }
+ 
++// (S7-07, 0169) Block 15 claimed `--env NVK_DEBUG=...` reached NVK because the entry calls setenv; the entry's filter refused it ("only variables of the runner (MH4N_) and of the port's
++// options (MH4U_) are set") and console session 15's third run never ran. NVK reads NVK_DEBUG and NVK_SUBTILING_KNOB with getenv when the instance is made.
++TEST_CASE("env_option: a name of NVK_ (the Vulkan driver's own switches) is taken, exactly that prefix") {
++    const EnvAssignment a = ParseEnvAssignment("NVK_DEBUG=no_compression");
++    REQUIRE(a.ok);
++    CHECK(a.name == "NVK_DEBUG");
++    CHECK(a.value == "no_compression");
++    CHECK(a.error.empty());
++    const EnvAssignment b = ParseEnvAssignment("NVK_DEBUG=no_t210_subtiling");
++    REQUIRE(b.ok);
++    CHECK(b.value == "no_t210_subtiling");
++    const EnvAssignment c = ParseEnvAssignment("NVK_SUBTILING_KNOB=0x20202020");
++    REQUIRE(c.ok);
++    CHECK(c.name == "NVK_SUBTILING_KNOB");
++    CHECK(c.value == "0x20202020");
++    const EnvAssignment d = ParseEnvAssignment("NVK_DEBUG=");
++    REQUIRE(d.ok);
++    CHECK(d.value.empty());
++}
++
++TEST_CASE("env_option: NVK_ is a prefix like the others: no bare prefix, no lookalikes, same characters, and the variable the entry sets itself stays the entry's") {
++    for (const char* text : {"NVK=1", "NVK_=1", "NVKX_A=1", "nvk_debug=1", "XNVK_A=1", "_NVK_A=1", "NVK_A-B=1", "NVK_A B=1", "NVK_DEBUG", "MESA_DEBUG=1", "VK_ICD_FILENAMES=x"}) {
++        CAPTURE(text);
++        const EnvAssignment a = ParseEnvAssignment(text);
++        CHECK_FALSE(a.ok);
++        CHECK(a.error.find(text) != std::string::npos);
++    }
++    // the entry sets NVK_I_WANT_A_BROKEN_VULKAN_DRIVER=1 itself (NVK refuses to make a device without it): an --env cannot take it away
++    const EnvAssignment broken = ParseEnvAssignment("NVK_I_WANT_A_BROKEN_VULKAN_DRIVER=0");
++    CHECK_FALSE(broken.ok);
++    CHECK(broken.error.find("NVK_I_WANT_A_BROKEN_VULKAN_DRIVER") != std::string::npos);
++    // the refusal of a foreign name names the three prefixes
++    const EnvAssignment foreign = ParseEnvAssignment("TZ=UTC0");
++    CHECK_FALSE(foreign.ok);
++    CHECK(foreign.error.find("MH4N_") != std::string::npos);
++    CHECK(foreign.error.find("MH4U_") != std::string::npos);
++    CHECK(foreign.error.find("NVK_") != std::string::npos);
++}
++
+ TEST_CASE("env_option: MH4N_GAME_MIPS=0 reaches the renderer as the switch that turns the game's mipmaps off (S7-06n, 0092)") {
+     const EnvAssignment off = ParseEnvAssignment("MH4N_GAME_MIPS=0");
+     REQUIRE(off.ok);

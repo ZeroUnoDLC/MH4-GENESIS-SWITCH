@@ -1,6 +1,6 @@
 # S7-07, sesión de consola 15: ¿a dónde va la GPU a 3×?
 
-Estado: **hecha** (10 de diciembre; [E195](../EXPERIMENTOS.md)). **La imagen, bien.** **E85 baja la GPU a 3× entre 1 y 1,7 ms** (el campo con suavizado, 26,2 → 24,5 ms). En el campo, la escena es ~77 % de la GPU, y **el 100 % de los dibujos tiene un `discard` posible**. El depósito a 4 MiB no alcanza. **R3 no corrió**: el NRO no deja pasar `NVK_` por `--env`. **RJ:** sacando el panel del mapa, el minimapa aparece arriba. Guía del 10 de diciembre para la única sesión del decimoquinto bloque de S7-07 ([E194](../EXPERIMENTOS.md)).
+Estado: **hecha** (10 de diciembre; [E195](../EXPERIMENTOS.md)). **La imagen, bien.** **E85 baja la GPU a 3× entre 1 y 1,7 ms** (el campo con suavizado, 26,2 → 24,5 ms). En el campo, la escena es ~77 % de la GPU, y **el 100 % de los dibujos parecía tener un `discard` posible** (corregido en E196: era un error de la sonda). El depósito a 4 MiB no alcanza. **R3 no corrió**: el NRO no deja pasar `NVK_` por `--env`. **RJ:** sacando el panel del mapa, el minimapa aparece arriba. Guía del 10 de diciembre para la única sesión del decimoquinto bloque de S7-07 ([E194](../EXPERIMENTOS.md)).
 
 La meta de 3× subió a **60 parejos** (el director, 9 de diciembre), con 30 parejos como piso. En la [sesión 14](s7-07-consola-14.md) ([E193](../EXPERIMENTOS.md)), a 3× faltaban:
 

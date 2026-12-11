@@ -1,0 +1,200 @@
+S7-07 / 0171 (new in this folder; applies after 0170): MH4N_GPU_TARGETS covers the whole scene.
+What. include/mh4n/gpu_targets.h: SplitTargets takes a prelude slot (the time from the frame's begin to its first target mark, its first section mark or its end is that slot's: the texture uploads, clears and copies before the first pass, and a frame with no scene pass at all), SceneEndTick (the scene is the frame up to its first section mark: a target mark at or after it is a pass of the upright copy, the edge smoothing, FSR, the snapshot or the present, which are the sections' own), PreludeKey and its line `gpu target: before the first pass (texture uploads, clears, copies, a frame with no scene pass): ms/f=..`; gpu/backend/sync/timestamps.cpp (slot 0 of the registry is the prelude; the split passes it; a section's passes are not counted into a target). Backend code is 4u-native's.
+Why. E195's R2: `targets_ms` covered about half of the scene (~6.4 of ~15.2 ms a VBlank). Two causes in 0162's split: the stretch before the first mark was no target's, and a section's pass also wrote a mark (its time counted as a target and as its section: on the PC windows came to 104-108 % of the frame).
+How to turn off. Without MH4N_GPU_TARGETS nothing is written (as 0162).
+Verified (PC): tests/gpu_targets_test.cpp (11 cases, 125 assertions; red first: 2 cases then 2 cases failed against the stubs: logs/red-gpu_targets_prelude.txt and red-gpu_targets_scene.txt). On the PC (G2 village route, 3x, runs/c0 before and c2 after, scripts/cover16.py: targets plus the non-scene sections over the frame's total, per 60-frame window): before 41 of 78 windows off by more than 5 % (worst 95.8 %); after 10 of 78, all in loading windows with frames of 150 ms to 1.3 s; the steady village windows 97-100 % (w65-w77).
+NOT verified: the console (its windows, with the same split).
+Section 7: include/mh4n/gpu_targets.h and the test are ours; gpu/backend/sync/timestamps.cpp is 4u-native's (N2 modules, khorne-hub): this patch changes it (GPL-3.0-or-later with the additional terms of section 7, as the rest of that file). The tree built from this folder is a MODIFIED version of khorne-hub's material, under GPL-3.0-or-later with the additional terms of section 7 (ADDITIONAL-TERMS in this folder): it is not the official version and it is not made or endorsed by khorne-hub. Checklist: README.md.
+diff --git a/native/include/mh4n/gpu_targets.h b/native/include/mh4n/gpu_targets.h
+index d5116a5..a4a23db 100644
+--- a/native/include/mh4n/gpu_targets.h
++++ b/native/include/mh4n/gpu_targets.h
+@@ -58,6 +58,11 @@ struct Key {
+     bool operator==(const Key&) const = default;
+ };
+ 
++// The registry's slot for the time before a frame's first pass (0171): a key with no size and no format (a real target has a size)
++inline Key PreludeKey() {
++    return Key{};
++}
++
+ struct Mark {
+     u32 slot;  // the registry's index of the target the pass draws into
+     u64 tick;  // raw
+@@ -67,21 +72,35 @@ struct Mark {
+ // frame's other kinds of work: they end a target's time). Each mark's time runs to the next mark, the first cut after it or the end, whichever is first. A tick
+ // outside [begin, end] is taken as the nearest one; a frame whose end is not after its begin, or with no time, has nothing. The share is the frame's time in
+ // proportion to the ticks.
+-inline SlotArray<u64> SplitTargets(u64 begin_tick, u64 end_tick, u64 frame_ns, const Mark* marks, size_t count, const u64* cuts, size_t cut_count) {
++// (0171) With `prelude_slot`, the time from the frame's begin to its first mark, its first cut or its end, whichever is first, is that slot's: the work before the first pass
++// (texture uploads, clears, copies) and a frame that has no scene pass at all. Without one (kNoPrelude) that time is no target's, as 0162 had it.
++// (0171) The scene is the frame up to its first section mark (gpu_passes.h: the time before the first mark is Other's, the scene's; every section's mark is a non-scene pass's: the upright
++// copy, the edge smoothing, FSR, the present, the snapshot). A target mark at or after it is that section's own pass (it begins on other attachments too), not a scene target's.
++inline u64 SceneEndTick(u64 begin_tick, u64 end_tick, const u64* cuts, size_t cut_count) {
++    u64 scene_end = end_tick;
++    for (size_t c = 0; c < cut_count; ++c) {
++        scene_end = std::min(scene_end, std::clamp(cuts[c], begin_tick, end_tick));
++    }
++    return scene_end;
++}
++inline constexpr size_t kNoPrelude = ~size_t{0};
++inline SlotArray<u64> SplitTargets(u64 begin_tick, u64 end_tick, u64 frame_ns, const Mark* marks, size_t count, const u64* cuts, size_t cut_count, size_t prelude_slot = kNoPrelude) {
+     SlotArray<u64> out{};
+     if (end_tick <= begin_tick || frame_ns == 0) {
+         return out;
+     }
+     const u64 total_ticks = end_tick - begin_tick;
++    const u64 scene_end = SceneEndTick(begin_tick, end_tick, cuts, cut_count);
++    if (prelude_slot < kMaxSlots) {
++        const u64 to = std::min(count > 0 ? std::clamp(marks[0].tick, begin_tick, end_tick) : end_tick, scene_end);
++        out[prelude_slot] += static_cast<u64>(static_cast<unsigned __int128>(to - begin_tick) * frame_ns / total_ticks);
++    }
+     for (size_t i = 0; i < count; ++i) {
+         const u64 from = std::clamp(marks[i].tick, begin_tick, end_tick);
+-        u64 to = i + 1 < count ? std::clamp(marks[i + 1].tick, from, end_tick) : end_tick;
+-        for (size_t c = 0; c < cut_count; ++c) {
+-            const u64 cut = std::clamp(cuts[c], begin_tick, end_tick);
+-            if (cut > from && cut < to) {
+-                to = cut;
+-            }
++        if (from >= scene_end) {
++            continue;  // a section's pass
+         }
++        const u64 to = std::min(i + 1 < count ? std::clamp(marks[i + 1].tick, from, end_tick) : end_tick, scene_end);
+         const size_t slot = std::min<size_t>(marks[i].slot, kMaxSlots - 1);
+         out[slot] += static_cast<u64>(static_cast<unsigned __int128>(to - from) * frame_ns / total_ticks);
+     }
+@@ -139,6 +158,10 @@ inline std::vector<std::string> FormatLines(const Window& w, u32 vblanks, u32 sc
+     std::vector<SlotTotals> sorted = w.slots;
+     std::stable_sort(sorted.begin(), sorted.end(), [](const SlotTotals& a, const SlotTotals& b) { return a.ns > b.ns; });
+     for (const SlotTotals& t : sorted) {
++        if (t.key == PreludeKey()) {
++            lines.push_back(fmt::format("gpu target: before the first pass (texture uploads, clears, copies, a frame with no scene pass): ms/f={:.2f}", static_cast<double>(t.ns) / 1e6 / frames));
++            continue;
++        }
+         const u32 s = scale > 0 ? scale : 1;
+         const std::string guest = t.key.width % s == 0 && t.key.height % s == 0
+                                       ? fmt::format("guest {}x{} at {}x", t.key.width / s, t.key.height / s, s)
+diff --git a/native/src/gpu/backend/sync/timestamps.cpp b/native/src/gpu/backend/sync/timestamps.cpp
+index f592857..a79e9c7 100644
+--- a/native/src/gpu/backend/sync/timestamps.cpp
++++ b/native/src/gpu/backend/sync/timestamps.cpp
+@@ -147,14 +147,18 @@ void HarvestFrames(Backend::Impl& backend, SyncData& data, bool fresh) {
+                                     vkGetQueryPoolResults(backend.device->vk, static_cast<::plume::VulkanQueryPool*>(frame.target_pool.get())->vk, 0,
+                                                           static_cast<uint32_t>(nt), sizeof(u64) * nt, traw.data(), sizeof(u64), VK_QUERY_RESULT_64_BIT) == VK_SUCCESS;
+                         gpu_targets::SlotArray<u64> tns{}, tdr{}, tpa{};
+-                        if (have) {
++                        if (have || nt == 0) {  // (0171: a frame with no pass is its prelude's whole, up to its first cut)
++                            const u64 scene_end = gpu_targets::SceneEndTick(written[0], written[1], raw.data(), n);
+                             for (size_t i = 0; i < nt; ++i) {
+                                 tm[i] = gpu_targets::Mark{frame.tmarks[i], traw[i]};
++                                if (std::clamp(traw[i], written[0], written[1]) >= scene_end) {
++                                    continue;  // (0171: a pass of a non-scene section: its draws and its time are that section's)
++                                }
+                                 const size_t slot = std::min<size_t>(frame.tmarks[i], gpu_targets::kMaxSlots - 1);
+                                 tdr[slot] += frame.tdraws[i];
+                                 ++tpa[slot];
+                             }
+-                            tns = gpu_targets::SplitTargets(written[0], written[1], frame_ns, tm.data(), nt, raw.data(), n);
++                            tns = gpu_targets::SplitTargets(written[0], written[1], frame_ns, tm.data(), nt, raw.data(), n, /*prelude_slot=*/0);
+                         }
+                         data.target_totals.Add(data.target_keys, tns, tdr, tpa, frame_ns);
+                     }
+@@ -426,6 +430,9 @@ void Backend::SetTargetTimes(bool on) {
+     data.targets_on = on;
+     if (on) {
+         data.sections_on = true;  // (a section's mark ends a target's time)
++        if (data.target_keys.empty()) {
++            data.target_keys.push_back(gpu_targets::PreludeKey());  // (0171: slot 0 is the time before a frame's first pass)
++        }
+     }
+     impl_->targets_on.store(on, std::memory_order_relaxed);
+ }
+diff --git a/native/tests/gpu_targets_test.cpp b/native/tests/gpu_targets_test.cpp
+index 2d59fea..0db3140 100644
+--- a/native/tests/gpu_targets_test.cpp
++++ b/native/tests/gpu_targets_test.cpp
+@@ -99,3 +99,83 @@ TEST_CASE("gpu targets: an empty window has its one line and no target") {
+     REQUIRE(lines.size() == 1);
+     CHECK(lines[0] == "gpu targets: vblanks=60 frames=0 total_ms=0.00 targets_ms=0.00 rest_ms=0.00");
+ }
++
++// (S7-07, 0171) E195's R2 found `targets_ms` ~6.4 of ~15.2 ms per VBlank in the field: the time of a frame before its first pass (the texture uploads, the clears, the dummies, the copies of
++// the first draws) and the time of a frame with no scene pass at all were no target's. The prelude is a slot of its own (the registry's key with no size and no format).
++TEST_CASE("gpu targets: the time before the first pass is the prelude's, up to the first mark, the first cut or the end") {
++    // frame ticks 1000..2000 = 10 ms: 1 tick = 10000 ns
++    const Mark marks[] = {{1, 1300}, {2, 1700}};
++    const SlotArray<u64> ns = SplitTargets(1000, 2000, 10'000'000, marks, 2, nullptr, 0, /*prelude_slot=*/0);
++    CHECK(ns[0] == 300 * 10000);  // 1000..1300
++    CHECK(ns[1] == 400 * 10000);  // 1300..1700
++    CHECK(ns[2] == 300 * 10000);  // 1700..2000
++    u64 sum = 0;
++    for (u64 v : ns) sum += v;
++    CHECK(sum == 1000 * 10000);  // the whole frame
++    // a cut before the first mark ends the prelude there and the scene with it (the upright copy began: that time is the section's, not the scene's)
++    const u64 cuts[] = {1200};
++    const SlotArray<u64> cut = SplitTargets(1000, 2000, 10'000'000, marks, 2, cuts, 1, 0);
++    CHECK(cut[0] == 200 * 10000);
++    CHECK(cut[1] == 0);  // (both marks are after the cut: the section's passes, not the scene's)
++    CHECK(cut[2] == 0);
++    // a frame with no mark at all: the prelude is the frame up to the first cut
++    const SlotArray<u64> bare = SplitTargets(1000, 2000, 10'000'000, nullptr, 0, cuts, 1, 0);
++    CHECK(bare[0] == 200 * 10000);
++    const SlotArray<u64> whole = SplitTargets(1000, 2000, 10'000'000, nullptr, 0, nullptr, 0, 0);
++    CHECK(whole[0] == 1000 * 10000);
++    // without a prelude slot the time before the first mark is no target's, as before
++    const SlotArray<u64> before = SplitTargets(1000, 2000, 10'000'000, marks, 2, nullptr, 0);
++    CHECK(before[0] == 0);
++    CHECK(before[1] == 400 * 10000);
++    // a mark at the frame's begin leaves no prelude
++    const Mark at_begin[] = {{1, 1000}};
++    const SlotArray<u64> none = SplitTargets(1000, 2000, 10'000'000, at_begin, 1, nullptr, 0, 0);
++    CHECK(none[0] == 0);
++    CHECK(none[1] == 1000 * 10000);
++}
++
++TEST_CASE("gpu targets: the prelude is told by its name") {
++    Window w;
++    w.frames = 2;
++    w.total_ns = 20'000'000;
++    w.targets_ns = 14'000'000;
++    w.slots.push_back({Key{}, 3'000'000, 0, 0});
++    w.slots.push_back({{1200, 720, 37, 126}, 11'000'000, 100, 4});
++    const std::vector<std::string> lines = FormatLines(w, 60, 3);
++    REQUIRE(lines.size() == 3);
++    CHECK(lines[1] == "gpu target: 1200x720 (guest 400x240 at 3x) colour fmt 37 + depth fmt 126: passes/f=2.00 draws/f=50.0 ms/f=5.50 us/draw=110");
++    CHECK(lines[2] == "gpu target: before the first pass (texture uploads, clears, copies, a frame with no scene pass): ms/f=1.50");
++    CHECK(PreludeKey() == Key{});
++}
++
++// (S7-07, 0171) A pass of a non-scene section (the upright copy, the edge smoothing, the present) begins on other attachments too and wrote a target mark: on the PC `targets_ms` plus the
++// sections of `gpu passes:` came to 104-108 % of the frame, the sections' time counted twice. The scene is the frame up to its first section mark: marks after it are the sections' own.
++TEST_CASE("gpu targets: the scene is the frame up to the first section's mark: a target mark after it is the section's, not a target's") {
++    // frame ticks 1000..2000 = 10 ms: 1 tick = 10000 ns
++    const Mark marks[] = {{1, 1100}, {2, 1500}, {3, 1800}};
++    const u64 cuts[] = {1700, 1900};  // the upright copy at 1700, the next section at 1900
++    const SlotArray<u64> ns = SplitTargets(1000, 2000, 10'000'000, marks, 3, cuts, 2, /*prelude_slot=*/0);
++    CHECK(ns[0] == 100 * 10000);  // 1000..1100
++    CHECK(ns[1] == 400 * 10000);  // 1100..1500
++    CHECK(ns[2] == 200 * 10000);  // 1500..1700 (the cut)
++    CHECK(ns[3] == 0);            // its pass is the section's (1800 is after the first cut)
++    u64 sum = 0;
++    for (u64 v : ns) sum += v;
++    CHECK(sum == 700 * 10000);  // the scene: 1000..1700; the sections are 1700..2000
++    CHECK(SceneEndTick(1000, 2000, cuts, 2) == 1700);
++    CHECK(SceneEndTick(1000, 2000, nullptr, 0) == 2000);
++    const u64 odd[] = {1900, 1300};  // (the cuts need not be in order)
++    CHECK(SceneEndTick(1000, 2000, odd, 2) == 1300);
++    const u64 outside[] = {500};  // a cut outside the frame is its begin: no scene at all
++    CHECK(SceneEndTick(1000, 2000, outside, 1) == 1000);
++    const u64 late[] = {5000};
++    CHECK(SceneEndTick(1000, 2000, late, 1) == 2000);
++}
++
++TEST_CASE("gpu targets: a frame whose first mark is a section's has no scene target at all") {
++    const Mark marks[] = {{4, 1800}};
++    const u64 cuts[] = {1700};
++    const SlotArray<u64> ns = SplitTargets(1000, 2000, 10'000'000, marks, 1, cuts, 1, 0);
++    CHECK(ns[0] == 700 * 10000);  // the whole scene is the prelude's
++    CHECK(ns[4] == 0);
++}

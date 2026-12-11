@@ -1,0 +1,43 @@
+S7-07 / 0168 (new in this folder; applies after 0167): the renderer's memory pool reserves 8 MiB again.
+What. include/mh4n/alloc_pool.h ReserveBytes: the renderer's goes back from 4 MiB (0166) to 8 MiB; main 4, present 2, record 2 and the front 1 as before. Ours.
+Why. Console session 15 (E195): the 4 MiB pool was full the whole of R1 (3.75 MB live, 300-490 allocations a frame fell back to newlib's locked heap); session 14 at 8 MiB peaked at 1.1 MB. On the PC (G2 village at 3x, render thread on, MH4N_ALLOC_HIST=1 with the pool off, MH4N_TEV_ROUND=alt:300): the renderer thread's blocks of up to 1024 bytes live 67.6k = 3281 KB steady, peak 3412 KB, and 285 pages of 16 KiB at the classes' own peaks = 4560 KiB, more than 4 MiB.
+How to turn off. MH4N_ALLOC_POOL=0.
+Verified (PC): tests/alloc_pool_test.cpp (the case now says 8 MiB; red first: 1 case, 1 assertion; green 10 cases, 18344 assertions).
+NOT verified: the console.
+Section 7: include/mh4n/alloc_pool.h and the test are ours; nothing of 4u-native's is changed. The tree built from this folder is a MODIFIED version of khorne-hub's material, under GPL-3.0-or-later with the additional terms of section 7 (ADDITIONAL-TERMS in this folder): it is not the official version and it is not made or endorsed by khorne-hub. Checklist: README.md.
+diff --git a/native/include/mh4n/alloc_pool.h b/native/include/mh4n/alloc_pool.h
+index 357b0e3..0006fcd 100644
+--- a/native/include/mh4n/alloc_pool.h
++++ b/native/include/mh4n/alloc_pool.h
+@@ -194,10 +194,12 @@ inline constexpr u32 kRender = 1, kPica = 2, kRecord = 4, kPresent = 8, kMain =
+ // classes' own peaks): the renderer 276 pages (4.3 MiB; 3.2 MB of blocks), mh4n-main 62 (1.0), mh4n-record 64 (1.0), mh4n-present 55 (0.9), the front 23 (0.4). What does not fit is the
+ // system heap's (counted: fallback/f). A reservation is the heap's memory on Horizon whether its pages are carved or not: used heap for MH4N_HEAP_INFO=cheap and for the memory budgets.
+ // (S7-07, 0165) The renderer's went from 8 MiB (twice its peak) to 4: the console used at most 1085 KB of it (E193), the PC's heaviest window peaked at 3.2 MB.
++// (S7-07, 0168) Back to 8 MiB: console session 15 (E195) found the 4 MiB pool full the whole of R1 (3.75 MB live, 300-490 allocations a frame fell back to newlib's locked heap) with
++// MH4N_TEV_ROUND=alt:300 and the probes' tables; session 14's 8 MiB peaked at 1.1 MB on the console.
+ inline constexpr std::size_t ReserveBytes(u32 bit) {
+     constexpr std::size_t kMiB = 1024 * 1024;
+     switch (bit) {
+-        case kRender: return 4 * kMiB;
++        case kRender: return 8 * kMiB;
+         case kMain: return 4 * kMiB;
+         case kPresent: return 2 * kMiB;
+         case kRecord: return 2 * kMiB;
+diff --git a/native/tests/alloc_pool_test.cpp b/native/tests/alloc_pool_test.cpp
+index 8945536..8953dbf 100644
+--- a/native/tests/alloc_pool_test.cpp
++++ b/native/tests/alloc_pool_test.cpp
+@@ -275,10 +275,10 @@ TEST_CASE("alloc pool: the global operator delete routes by address, whatever th
+     CHECK(TryFree(a));
+ }
+ 
+-// (S7-07, 0165) What each thread reserves: the renderer's 4 MiB (the console used at most 1085 KB of the 8 it had, E193; the PC's heaviest window peaked at 3.2 MB), the others as before.
+-TEST_CASE("alloc pool: the reservations by thread: the renderer's is 4 MiB") {
++// (S7-07, 0168) What each thread reserves: the renderer's 8 MiB again (0165 had 4: console session 15 found it full the whole run with 300-490 allocations a frame falling back, 3.75 MB live), the others as before.
++TEST_CASE("alloc pool: the reservations by thread: the renderer's is 8 MiB") {
+     constexpr std::size_t kMiB = 1024 * 1024;
+-    CHECK(ReserveBytes(kRender) == 4 * kMiB);
++    CHECK(ReserveBytes(kRender) == 8 * kMiB);
+     CHECK(ReserveBytes(kMain) == 4 * kMiB);
+     CHECK(ReserveBytes(kPresent) == 2 * kMiB);
+     CHECK(ReserveBytes(kRecord) == 2 * kMiB);

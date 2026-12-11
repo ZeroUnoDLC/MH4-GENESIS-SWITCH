@@ -1,0 +1,376 @@
+S7-07 / 0170 (new in this folder; applies after 0169): the census of 0163 told the truth about the discards: by reason, and by the alpha test.
+What. include/mh4n/shader_stats.h: GlslDiscards no longer counts the word `discard` in comments or inside an identifier (StripComments, HasWord), DiscardReasons / GlslDiscardReasons (never, alpha test, scissor, other), AlphaTestFate (the PICA's function and the 8-bit reference decide the test for every alpha: Always, Never, `>= 0`, `<= 255`, `< 0`, `> 255`), Census::NoteAlphaTest and three new census lines per window: `shader census: discard sets draws/f: none=.. alpha=.. alpha+scissor=..`, `shader census: alpha test draws/f: always=.. never=.. provably_passes=.. provably_fails=.. needed=..`, `shader census: alpha test needed by function draws/f: GreaterThan=..`. gpu/native/pipeline_builder.cpp (the reasons of each pipeline's GLSL) and native_gpu.cpp (one NoteAlphaTest per draw, only with MH4N_SHADER_STATS).
+Why. E195 read 100 % of the draws as carrying a takeable discard. It was the probe: the generated fragment GLSL has comments that say `discard` (the output stage's: "the pipeline discards the colour ... a discard would lose"), and the scan counted them. The corrected census on the PC (G2 village route at 3x, 200-frame windows, MH4N_SHADER_STATS=200; runs/c0.stderr.txt): at the heavy end 144 draws/f, 99 with the alpha test Always (`if (false) discard;`, which NAK folds: its optimiser loop has constant folding and dead-code removal, and uses_kill comes only from the demote intrinsics that remain: nak_nir.c, from_nir.rs:3033-3047), 45 (32 %) with a GreaterThan alpha test whose reference the draw needs, 0 scissor discards in steady state (the Include mode has none in a specialised shader: generator.cpp WriteScissor), 10 draws/f write gl_FragDepth. So the safe set of discards to drop (a constant condition that survives to the compiler) is empty: no MH4N_DISCARD_TRIM was built.
+How to turn off. Without MH4N_SHADER_STATS nothing runs (one branch per draw, as 0163).
+Verified (PC): tests/shader_stats_test.cpp (11 cases, 118 assertions; red first: 4 cases failed against the stubs: logs/red-shader_stats_reasons.txt).
+NOT verified: the console's census (the same numbers are expected: the generator is the same). The Switch syntax check with the NRO's flags: 0 warnings.
+Section 7: include/mh4n/shader_stats.h and the test are ours; gpu/native/{pipeline_builder,native_gpu}.cpp are 4u-native's (khorne-hub): this patch changes them (GPL-3.0-or-later with the additional terms of section 7, as the rest of those files). The tree built from this folder is a MODIFIED version of khorne-hub's material, under GPL-3.0-or-later with the additional terms of section 7 (ADDITIONAL-TERMS in this folder): it is not the official version and it is not made or endorsed by khorne-hub. Checklist: README.md.
+diff --git a/native/include/mh4n/shader_stats.h b/native/include/mh4n/shader_stats.h
+index 3ac4798..0668168 100644
+--- a/native/include/mh4n/shader_stats.h
++++ b/native/include/mh4n/shader_stats.h
+@@ -21,7 +21,9 @@
+ #pragma once
+ 
+ #include <algorithm>
++#include <array>
+ #include <cstdlib>
++#include <string>
+ #include <mutex>
+ #include <string>
+ #include <unordered_map>
+@@ -90,10 +92,49 @@ inline bool NoteStatistic(const std::string& name, u64 value, Stats& s) {
+     return false;
+ }
+ 
++// (S7-07, 0170) The discards a fragment shader's text carries, by what they are for
++struct DiscardReasons {
++    bool never = false, alpha_test = false, scissor = false, other = false;
++    bool any() const { return never || alpha_test || scissor || other; }
++    // "none", or the reasons joined with '+': never, alpha, scissor, other
++    std::string Text() const {
++        std::string out;
++        const auto add = [&](bool on, const char* name) {
++            if (on) out += (out.empty() ? "" : "+") + std::string(name);
++        };
++        add(never, "never");
++        add(alpha_test, "alpha");
++        add(scissor, "scissor");
++        add(other, "other");
++        return out.empty() ? std::string("none") : out;
++    }
++};
++
+ struct FragmentFacts {
+     bool discard = false, frag_depth = false, uber = false;
++    bool reasons_known = false;
++    DiscardReasons reasons;
+ };
+ 
++// The alpha test `alpha OP ref` (the PICA's functions: 0 Never, 1 Always, 2 Equal, 3 NotEqual, 4 LessThan, 5 LessThanOrEqual, 6 GreaterThan, 7 GreaterThanOrEqual) over the 8-bit alpha
++// the TEV gives (0 to 255: every stage saturates; the generator's `int(combiner_output.a * 255.0)`): whether the function and the reference alone decide it for every alpha.
++enum class AlphaFate { Passes, Fails, Needed };
++inline AlphaFate AlphaTestFate(u32 func, u32 ref) {
++    switch (func) {
++        case 0: return AlphaFate::Fails;
++        case 1: return AlphaFate::Passes;
++        case 4: return ref == 0 ? AlphaFate::Fails : AlphaFate::Needed;     // a < 0
++        case 5: return ref >= 255 ? AlphaFate::Passes : AlphaFate::Needed;  // a <= 255
++        case 6: return ref >= 255 ? AlphaFate::Fails : AlphaFate::Needed;   // a > 255
++        case 7: return ref == 0 ? AlphaFate::Passes : AlphaFate::Needed;    // a >= 0
++        default: return AlphaFate::Needed;                                  // Equal and NotEqual are decided by the alpha; anything else is not a function
++    }
++}
++inline const char* AlphaFuncName(u32 func) {
++    static constexpr const char* kNames[] = {"Never", "Always", "Equal", "NotEqual", "LessThan", "LessThanOrEqual", "GreaterThan", "GreaterThanOrEqual"};
++    return func < 8 ? kNames[func] : "Unknown";
++}
++
+ // The fragment stage's SPIR-V: whether it can discard (OpKill 252, OpTerminateInvocation 4416, OpDemoteToHelperInvocation 5380) and whether it writes the depth
+ // (OpExecutionMode DepthReplacing, mode 12; OpDecorate BuiltIn (11) FragDepth (22)). A module that is torn is read as far as its instructions are whole.
+ inline FragmentFacts ScanFragment(const u32* words, size_t count) {
+@@ -112,21 +153,72 @@ inline FragmentFacts ScanFragment(const u32* words, size_t count) {
+     return f;
+ }
+ 
+-// The fragment stage's GLSL: whether it has a discard that can be taken. The generator writes the alpha test as `if (false) discard;` when the function is Always (a constant the SPIR-V
+-// keeps as a branch, so the SPIR-V scan above says every shader discards; NAK folds it): that line is not counted.
+-inline bool GlslDiscards(const std::string& glsl) {
++// The fragment stage's GLSL: the discards it has that can be taken, by what they are for. The generator writes the alpha test as `if (false) discard;` when the function is Always (a constant the
++// SPIR-V keeps as a branch, so the SPIR-V scan above says every shader discards; NAK folds it away before it decides the shader kills pixels: nak_nir.c's optimise loop has nir_opt_constant_folding,
++// nir_opt_dead_cf and nir_opt_if, and uses_kill is set from the demote intrinsics that are left, from_nir.rs): that line is not counted. Comments are not code (0170: E195's census counted
++// the generated GLSL's comments about discards, so it said 100 % of the draws could discard), and the word has to be the statement, not part of an identifier (alpha_test_discards).
++inline std::string StripComments(const std::string& glsl) {
++    std::string out;
++    out.reserve(glsl.size());
++    for (size_t i = 0; i < glsl.size(); ++i) {
++        if (glsl[i] == '/' && i + 1 < glsl.size() && glsl[i + 1] == '/') {
++            while (i < glsl.size() && glsl[i] != '\n') ++i;
++            if (i < glsl.size()) out += '\n';
++        } else if (glsl[i] == '/' && i + 1 < glsl.size() && glsl[i + 1] == '*') {
++            const size_t end = glsl.find("*/", i + 2);
++            if (end == std::string::npos) break;
++            for (size_t k = i; k < end; ++k) {
++                if (glsl[k] == '\n') out += '\n';
++            }
++            i = end + 1;
++        } else {
++            out += glsl[i];
++        }
++    }
++    return out;
++}
++
++inline bool HasWord(const std::string& text, const char* word) {
++    const size_t n = std::char_traits<char>::length(word);
++    const auto ident = [](char c) { return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_'; };
++    for (size_t at = text.find(word); at != std::string::npos; at = text.find(word, at + 1)) {
++        const bool before = at == 0 || !ident(text[at - 1]);
++        const bool after = at + n >= text.size() || !ident(text[at + n]);
++        if (before && after) return true;
++    }
++    return false;
++}
++
++inline DiscardReasons GlslDiscardReasons(const std::string& glsl) {
++    DiscardReasons r;
++    const std::string code = StripComments(glsl);
+     size_t at = 0;
+-    while (at <= glsl.size()) {
+-        size_t end = glsl.find('\n', at);
+-        if (end == std::string::npos) end = glsl.size();
+-        const std::string line = glsl.substr(at, end - at);
++    while (at <= code.size()) {
++        size_t end = code.find('\n', at);
++        if (end == std::string::npos) end = code.size();
++        const std::string line = code.substr(at, end - at);
++        at = end + 1;
+         const size_t first = line.find_first_not_of(" \t\r");
++        if (first == std::string::npos) continue;
+         const size_t last = line.find_last_not_of(" \t\r");
+-        const std::string trimmed = first == std::string::npos ? std::string() : line.substr(first, last - first + 1);
+-        if (trimmed.find("discard") != std::string::npos && trimmed != "if (false) discard;") return true;
+-        at = end + 1;
++        const std::string trimmed = line.substr(first, last - first + 1);
++        if (!HasWord(trimmed, "discard") || trimmed == "if (false) discard;") continue;
++        if (trimmed.rfind("discard;", 0) == 0 || trimmed == "if (true) discard;") {
++            r.never = true;  // the alpha test Never: the whole shader is `discard; }` (GenerateMain), or a constant true
++        } else if (trimmed.find("alphatest_ref") != std::string::npos || trimmed.find("alpha_test_discards") != std::string::npos ||
++                   trimmed.find("{ discard; }") != std::string::npos) {  // (the ubershader's Never test, on the alpha function's field: `if (<func is Never>) { discard; }`)
++            r.alpha_test = true;
++        } else if (trimmed.find("scissor_") != std::string::npos) {
++            r.scissor = true;
++        } else {
++            r.other = true;
++        }
+     }
+-    return false;
++    return r;
++}
++
++inline bool GlslDiscards(const std::string& glsl) {
++    return GlslDiscardReasons(glsl).any();
+ }
+ 
+ inline std::string StatsText(const Executable& e) {
+@@ -158,6 +250,16 @@ public:
+         e.facts = facts;
+         e.draws = 0;
+     }
++    // A draw's alpha test as the PICA state has it (the function and the 8-bit reference): counted once per draw, whatever its pipeline (the reference is a uniform, not in the key)
++    void NoteAlphaTest(u32 func, u32 ref) {
++        std::lock_guard lock(mutex_);
++        ++alpha_draws_;
++        switch (AlphaTestFate(func, ref)) {
++            case AlphaFate::Passes: ++(func == 1 ? alpha_always_ : alpha_passes_); break;
++            case AlphaFate::Fails: ++(func == 0 ? alpha_never_ : alpha_fails_); break;
++            case AlphaFate::Needed: ++alpha_needed_[func < 8 ? func : 7]; break;
++        }
++    }
+     void NoteDraw(const void* pipeline) {
+         std::lock_guard lock(mutex_);
+         const auto it = entries_.find(pipeline);
+@@ -197,11 +299,41 @@ public:
+             lines.push_back(fmt::format("shader census: #{} key={:016x} draws/f={:.1f} uber={} discard={} frag_depth={} {}", i + 1, e.key_hash, static_cast<double>(e.draws) / f,
+                                         e.facts.uber ? 1 : 0, e.facts.discard ? 1 : 0, e.facts.frag_depth ? 1 : 0, stage));
+         }
++        // (S7-07, 0170) the draws by the reason of their discard (the sets, as a draw has it: alpha+scissor is one set), and by what their alpha test decides
++        bool any_reasons = false;
++        std::unordered_map<std::string, u64> sets;
++        for (const auto& [pipeline, e] : entries_) {
++            (void)pipeline;
++            if (e.facts.reasons_known) any_reasons = true;
++            if (e.draws != 0 && e.facts.reasons_known) sets[e.facts.reasons.Text()] += e.draws;
++        }
++        if (any_reasons) {
++            std::vector<std::pair<std::string, u64>> ordered(sets.begin(), sets.end());
++            std::sort(ordered.begin(), ordered.end(), [](const auto& a, const auto& b) { return a.second != b.second ? a.second > b.second : a.first < b.first; });
++            std::string text = "shader census: discard sets draws/f:";
++            for (const auto& [name, n] : ordered) text += fmt::format(" {}={:.1f}", name, static_cast<double>(n) / f);
++            if (ordered.empty()) text += " none=0.0";
++            lines.push_back(text);
++            u64 needed = 0;
++            for (u64 n : alpha_needed_) needed += n;
++            lines.push_back(fmt::format("shader census: alpha test draws/f: always={:.1f} never={:.1f} provably_passes={:.1f} provably_fails={:.1f} needed={:.1f}",
++                                        static_cast<double>(alpha_always_) / f, static_cast<double>(alpha_never_) / f, static_cast<double>(alpha_passes_) / f,
++                                        static_cast<double>(alpha_fails_) / f, static_cast<double>(needed) / f));
++            if (needed != 0) {
++                std::string by = "shader census: alpha test needed by function draws/f:";
++                for (u32 func = 0; func < 8; ++func) {
++                    if (alpha_needed_[func] != 0) by += fmt::format(" {}={:.1f}", AlphaFuncName(func), static_cast<double>(alpha_needed_[func]) / f);
++                }
++                lines.push_back(by);
++            }
++        }
+         for (auto& [pipeline, e] : entries_) {
+             (void)pipeline;
+             e.draws = 0;
+         }
+         unknown_ = 0;
++        alpha_draws_ = alpha_always_ = alpha_never_ = alpha_passes_ = alpha_fails_ = 0;
++        alpha_needed_.fill(0);
+         return lines;
+     }
+     static Census& Global() {
+@@ -219,6 +351,8 @@ private:
+     std::mutex mutex_;
+     std::unordered_map<const void*, Entry> entries_;
+     u64 unknown_ = 0;
++    u64 alpha_draws_ = 0, alpha_always_ = 0, alpha_never_ = 0, alpha_passes_ = 0, alpha_fails_ = 0;
++    std::array<u64, 8> alpha_needed_{};
+ };
+ 
+ }  // namespace mh4n::shader_stats
+diff --git a/native/src/gpu/native/native_gpu.cpp b/native/src/gpu/native/native_gpu.cpp
+index 1c7c329..2a0d593 100644
+--- a/native/src/gpu/native/native_gpu.cpp
++++ b/native/src/gpu/native/native_gpu.cpp
+@@ -9004,6 +9004,10 @@ private:
+ 
+         // ---- the draw ----
+         desc.fragment = &key;
++        if (shader_stats::Enabled()) {  // (S7-07, 0170) MH4N_SHADER_STATS: the draw's alpha test (the function from the key, the reference from the register: a uniform, not in the key)
++            shader_stats::Census::Global().NoteAlphaTest(static_cast<u32>(key.framebuffer.alpha_test_func()),
++                                                         pica::BitsOf(state.regs[fragment::freg::kAlphaTest], 8, 8));
++        }
+         desc.needs = needs;
+         if (pull_draw) {
+             desc.needs.fixup_gs = false;  // done in the vertex stage
+diff --git a/native/src/gpu/native/pipeline_builder.cpp b/native/src/gpu/native/pipeline_builder.cpp
+index 414fe8f..72ef222 100644
+--- a/native/src/gpu/native/pipeline_builder.cpp
++++ b/native/src/gpu/native/pipeline_builder.cpp
+@@ -449,7 +449,9 @@ rhi::Result<std::shared_ptr<rhi::Pipeline>> PipelineBuilder::Build(const Pipelin
+             executables.push_back(std::move(x));
+         }
+         shader_stats::FragmentFacts facts = shader_stats::ScanFragment(desc.fragment.spirv.data(), desc.fragment.spirv.size());
+-        facts.discard = shader_stats::GlslDiscards(key.IsFallback() ? uber->glsl : specialised.glsl);  // (the SPIR-V keeps the alpha test Always's `if (false) discard;`)
++        facts.reasons = shader_stats::GlslDiscardReasons(key.IsFallback() ? uber->glsl : specialised.glsl);  // (the SPIR-V keeps the alpha test Always's `if (false) discard;`: the GLSL is read, without its comments, 0170)
++        facts.reasons_known = true;
++        facts.discard = facts.reasons.any();
+         facts.uber = key.IsFallback();
+         const u64 hash = key.Hash();
+         MH4N_LOG(Info, kLog, "{}", shader_stats::PipelineLine(hash, executables, facts));
+diff --git a/native/tests/shader_stats_test.cpp b/native/tests/shader_stats_test.cpp
+index 52dda38..9c1ce16 100644
+--- a/native/tests/shader_stats_test.cpp
++++ b/native/tests/shader_stats_test.cpp
+@@ -163,3 +163,118 @@ TEST_CASE("shader stats: a fragment shader discards when its text has a discard
+     CHECK(GlslDiscards("if (false) discard;\nif (x) { discard; }\n"));
+     CHECK(GlslDiscards("discard; }"));
+ }
++
++// (S7-07, 0170) E195's census said 100 % of the draws carry a takeable discard: the generated GLSL has COMMENTS that say "discard" (the output stage's: "the pipeline discards the colour with a
++// colour write mask of 0 ... the depth write that a discard would lose"), and the scan counted them. A comment is not a discard.
++TEST_CASE("shader stats: a word in a comment is not a discard") {
++    CHECK_FALSE(GlslDiscards("// target. NoOp returns `src`: the pipeline discards the colour with a colour write mask of 0, which keeps the\n// depth write that a discard would lose.\n"));
++    CHECK_FALSE(GlslDiscards("color = vec4(1.0); // a discard here would lose the depth write\n"));
++    CHECK_FALSE(GlslDiscards("/* discard; */ color = vec4(1.0);\n"));
++    CHECK_FALSE(GlslDiscards("float alpha_test_discards_count = 0.0;\nbool alpha_test_discards(uint func);\n"));  // (an identifier that contains the word is not the statement)
++    CHECK(GlslDiscards("if (a < b) discard; // the alpha test\n"));
++    CHECK(GlslDiscards("// discard in a comment\nif (alpha_test_discards(func)) discard;\n"));
++}
++
++TEST_CASE("shader stats: the discards of a shader by what they are for") {
++    const DiscardReasons none = GlslDiscardReasons("// discard\nif (false) discard;\ncolor = vec4(1.0);\n");
++    CHECK_FALSE(none.any());
++    CHECK(none.Text() == "none");
++
++    const DiscardReasons alpha = GlslDiscardReasons("if (int(combiner_output.a * 255.0) < alphatest_ref) discard;\n");
++    CHECK(alpha.alpha_test);
++    CHECK_FALSE(alpha.scissor);
++    CHECK_FALSE(alpha.never);
++    CHECK_FALSE(alpha.other);
++    CHECK(alpha.Text() == "alpha");
++
++    const DiscardReasons uber = GlslDiscardReasons("if (alpha_test_discards(alpha_func)) discard;\n");
++    CHECK(uber.alpha_test);
++    CHECK(uber.Text() == "alpha");
++
++    const DiscardReasons scissor = GlslDiscardReasons("if (!(gl_FragCoord.x >= float(scissor_x1) && gl_FragCoord.y >= float(scissor_y1))) discard;\n");
++    CHECK(scissor.scissor);
++    CHECK_FALSE(scissor.alpha_test);
++    CHECK(scissor.Text() == "scissor");
++
++    const DiscardReasons never = GlslDiscardReasons("void main() {\nrounded_primary_color = byteround(primary_color);\ndiscard; }");
++    CHECK(never.never);
++    CHECK_FALSE(never.alpha_test);
++    CHECK(never.Text() == "never");
++    CHECK(GlslDiscardReasons("if (true) discard;\n").never);
++    CHECK(GlslDiscardReasons("if ((fb_raw0 & 7u) == 0u) { discard; }\n").alpha_test);  // the ubershader's Never test: the alpha function's, decided at run time
++
++    const DiscardReasons both = GlslDiscardReasons("if (alpha_test_discards(f)) discard;\nif (!(gl_FragCoord.x >= float(scissor_x1))) discard;\n");
++    CHECK(both.alpha_test);
++    CHECK(both.scissor);
++    CHECK(both.Text() == "alpha+scissor");
++
++    const DiscardReasons other = GlslDiscardReasons("if (shadow_z > ref) discard;\n");
++    CHECK(other.other);
++    CHECK(other.Text() == "other");
++    CHECK(other.any());
++}
++
++// The alpha test's outcome from its function and reference alone: `alpha OP ref` over the 8-bit alpha the TEV can give (0 to 255: every stage saturates, WriteTevStage)
++TEST_CASE("shader stats: an alpha test whose outcome the function and the reference decide") {
++    constexpr u32 kNever = 0, kAlways = 1, kEqual = 2, kNotEqual = 3, kLess = 4, kLessEqual = 5, kGreater = 6, kGreaterEqual = 7;
++    CHECK(AlphaTestFate(kAlways, 0) == AlphaFate::Passes);
++    CHECK(AlphaTestFate(kAlways, 128) == AlphaFate::Passes);
++    CHECK(AlphaTestFate(kNever, 0) == AlphaFate::Fails);
++    CHECK(AlphaTestFate(kGreaterEqual, 0) == AlphaFate::Passes);   // a >= 0
++    CHECK(AlphaTestFate(kGreaterEqual, 1) == AlphaFate::Needed);
++    CHECK(AlphaTestFate(kLessEqual, 255) == AlphaFate::Passes);    // a <= 255
++    CHECK(AlphaTestFate(kLessEqual, 254) == AlphaFate::Needed);
++    CHECK(AlphaTestFate(kLess, 0) == AlphaFate::Fails);            // a < 0
++    CHECK(AlphaTestFate(kLess, 1) == AlphaFate::Needed);
++    CHECK(AlphaTestFate(kGreater, 255) == AlphaFate::Fails);       // a > 255
++    CHECK(AlphaTestFate(kGreater, 254) == AlphaFate::Needed);
++    CHECK(AlphaTestFate(kEqual, 0) == AlphaFate::Needed);
++    CHECK(AlphaTestFate(kEqual, 255) == AlphaFate::Needed);
++    CHECK(AlphaTestFate(kNotEqual, 0) == AlphaFate::Needed);
++    CHECK(AlphaTestFate(kNotEqual, 255) == AlphaFate::Needed);
++    CHECK(AlphaTestFate(kGreaterEqual, 128) == AlphaFate::Needed);
++    CHECK(AlphaTestFate(kLessEqual, 0) == AlphaFate::Needed);      // only alpha 0 passes
++    CHECK(AlphaTestFate(kGreater, 0) == AlphaFate::Needed);
++    CHECK(AlphaTestFate(99, 5) == AlphaFate::Needed);              // (not a function: nothing is claimed)
++}
++
++TEST_CASE("shader stats: the census says the draws by the reason of their discard and by the alpha test") {
++    Census census;
++    int a = 0, b = 0, c = 0, d = 0;
++    FragmentFacts none, alpha, alpha_scissor, uber;
++    none.reasons_known = alpha.reasons_known = alpha_scissor.reasons_known = uber.reasons_known = true;
++    alpha.discard = true;
++    alpha.reasons.alpha_test = true;
++    alpha_scissor.discard = true;
++    alpha_scissor.reasons.alpha_test = true;
++    alpha_scissor.reasons.scissor = true;
++    uber.uber = true;
++    uber.discard = true;
++    uber.reasons.alpha_test = true;
++    uber.reasons.scissor = true;
++    census.Register(&a, 0xA, {}, none);
++    census.Register(&b, 0xB, {}, alpha);
++    census.Register(&c, 0xC, {}, alpha_scissor);
++    census.Register(&d, 0xD, {}, uber);
++    for (int i = 0; i < 8; ++i) census.NoteDraw(&a);
++    for (int i = 0; i < 4; ++i) census.NoteDraw(&b);
++    for (int i = 0; i < 2; ++i) census.NoteDraw(&c);
++    census.NoteDraw(&d);
++    // 15 draws: 6 with the alpha test off (Always), 2 Greater-or-equal at 0 (passes), 1 Greater at 255 (fails), 4 Greater-or-equal at 128 (needed), 1 Not-equal at 7 (needed), 1 Equal at 255 (needed)
++    for (int i = 0; i < 6; ++i) census.NoteAlphaTest(1, 0);
++    for (int i = 0; i < 2; ++i) census.NoteAlphaTest(7, 0);
++    census.NoteAlphaTest(6, 255);
++    for (int i = 0; i < 4; ++i) census.NoteAlphaTest(7, 128);
++    census.NoteAlphaTest(3, 7);
++    census.NoteAlphaTest(2, 255);
++    const std::vector<std::string> lines = census.TakeLines(1);
++    REQUIRE(lines.size() == 1 + 4 + 2 + 1);
++    CHECK(lines[0] == "shader census: frames=1 draws/f=15.0 pipelines=4 unknown_draws/f=0.0 discard_draws/f=7.0 frag_depth_draws/f=0.0 uber_draws/f=1.0");
++    CHECK(lines[5] == "shader census: discard sets draws/f: none=8.0 alpha=4.0 alpha+scissor=3.0");
++    CHECK(lines[6] == "shader census: alpha test draws/f: always=6.0 never=0.0 provably_passes=2.0 provably_fails=1.0 needed=6.0");
++    CHECK(lines[7] == "shader census: alpha test needed by function draws/f: Equal=1.0 NotEqual=1.0 GreaterThanOrEqual=4.0");
++    // a window empties them
++    const std::vector<std::string> next = census.TakeLines(1);
++    CHECK(next.size() == 1 + 2);
++    CHECK(next[1] == "shader census: discard sets draws/f: none=0.0");
++}
