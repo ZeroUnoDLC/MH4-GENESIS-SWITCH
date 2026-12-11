@@ -20,44 +20,68 @@ The native build is **MH4 Genesis (modified version)**: it contains material fro
 
 ## Status (December 2026)
 
-The native route, tested on a Switch 1 in handheld mode:
+**The first playable version, for the European release only (EUR v1.1.0 with its update).** The native route, tested on a Switch 1 in handheld mode:
 
 - It boots and plays through the village and the field, with sound and controls.
-- An in-game menu changes the internal resolution (2× or 3×), AMD FSR 1 upscaling and its sharpness, and edge smoothing while you play. It keeps them in `settings.ini`.
-- Game frames per second, median of each run:
+- **2× runs at 60 frames per second** on the clocks tested: CPU 1020 MHz, GPU 460.8 MHz, memory 1331.2 MHz (E193 in the [experiment log](docs/EXPERIMENTOS.md)). **3× at 60 is not reached yet** and that work is paused.
+- Only **EUR v1.1.0** is supported. Any other version (the North American 1.3.0 included) is refused by the tool with a message.
 
-| Clocks | Resolution | Village | Field |
-|---|---|---|---|
-| CPU 1020 MHz, GPU 460.8 MHz | 2× | 35.4 | 36.3 |
-| CPU 1020 MHz, GPU 460.8 MHz | 3× | — | 25.2 |
-| sys-clk at its maximum | 3× | — | 33.5 |
-
-The clocks are set with sys-clk. The figures come from E165 and E167 in the [experiment log](docs/EXPERIMENTOS.md).
+**Controls and menus**
+- **L3** opens the picture menu (internal resolution 2× or 3×, AMD FSR 1 and its sharpness, edge smoothing). It is kept in `settings.ini`.
+- **R3** shows or hides the touch screen, a 320×240 corner at the bottom right of the picture.
+- **Save in the game before you quit.** To quit, hold **ZL + ZR + L + R + Plus + Minus** together, or press **HOME** and close the software.
+- Start it from hbmenu in **application mode**: hold **R** while you open a game, then pick the program. Applet mode (for example from the Album) has too little memory.
 
 **Not done yet:**
-- A steady 30 fps at 3× on the clocks above. The GPU is the limit there.
-- Docked mode, which has not been tested.
+- A steady 60 fps at 3× (paused). Docked mode has not been tested.
 - Long sessions through a full hunt and a save on the native route.
 
-The current work is the renderer's CPU cost, in [sprint 7](docs/roadmap/SPRINT-07.md).
+The current work is in [sprint 7](docs/roadmap/SPRINT-07.md).
 
 ## What you need
 
 - A Nintendo Switch 1 that runs homebrew.
-- Your own copy of Monster Hunter 4 Ultimate and its update. The reference is the North American release with update 1.3.0, the main profile of MH4UltimateDC. The European release with update 1.1.0 has less testing there, and none here.
-- To build it: a PC with Git and Docker. The recipes are written for Git Bash on Windows.
+- Your own **decrypted** copy of Monster Hunter 4 Ultimate, **European release (EUR)**: the base game (`.3ds`, `.cci` or `.cxi`) and its **v1.1.0 update** (`.cia`). Decrypting is out of scope for this project.
+- A PC with **Docker** (Docker Desktop, or Docker Engine on Linux): about 20 GB of free disk, the network on the first build, and some time for it (12 minutes on a 32-thread PC, plus about half an hour the first time to build the Docker image; expect more on a smaller machine).
 
 How you obtain and use your copy is up to you and to the law of your country.
 
-## Building
+**What has been tested.** The tool has been run on **Windows 11 with Docker Desktop, from Git Bash**. The PowerShell script (`mh4g-build.ps1`), Linux and macOS are **not tested yet**. The build image exists only for `amd64` (checked in its manifest): on a Mac with Apple Silicon (and on Linux ARM) Docker runs it under emulation, which may be too slow to be usable; that has not been measured either.
 
-There is no guided build for players yet. Building it today is a developer workflow:
+## Building your copy
 
-1. Check out the upstream trees at the pinned commits: MH4UltimateDC, 4u-native `cd1b36ed` and NXVK.
-2. Extract the game's files from your own copy into a Docker volume.
-3. Apply this repository's patch series and build the NRO in a devkitA64 image with `tools/s6_native.sh`.
+This project **distributes no build**, because a build contains code generated from your game. A tool in `tools/mh4g-build/` makes it on your own PC, in Docker, from your own files (read-only), and leaves a folder to copy to the SD card:
 
-The recipes are in Spanish: the [native build](docs/platform/native-switch-build-mh4n.md) and the [patch series](runtime/switch_native/patches-mh4n/README.md). Everything generated from your game stays on your machine: never commit it or share it.
+```
+Linux / macOS / Git Bash:  ./tools/mh4g-build/mh4g-build.sh --base "MH4U.3ds" --update "MH4U-update.cia" --out ~/mh4g-out
+Windows PowerShell:        .\tools\mh4g-build\mh4g-build.ps1 -Base "MH4U.3ds" -Update "MH4U-update.cia" -Out C:\mh4g-out
+```
+
+Then copy the **content of `<out>/sd`** to the root of the SD card. The tool refuses an output folder inside this repository, checks the game's version and hashes before it builds anything, and prints only hashes and sizes of your files. See [`tools/mh4g-build/README.md`](tools/mh4g-build/README.md) and the [design](docs/platform/herramienta-mh4g-build.md) (in Spanish).
+
+**What is not included, and why.** No game files, no keys, no NRO, no Docker image and no generated C: the program links your game's own code, so it is yours alone. **Never share the NRO, the `game` folder or the tool's Docker volumes** (`mh4g-build-*`). A runtime without game content may be published later, after the license review in [section 18 of the plan](docs/PLAN.md).
+
+### Texture packs
+
+**No texture pack comes with this project.** Bring your own pack made for Azahar or Citra (a folder that holds the `tex1_…` PNG files, possibly in sub-folders) and convert it **once, on the PC**, into the single archive the console reads:
+
+```
+Linux / macOS / Git Bash:  ./tools/mh4g-build/mh4g-build.sh hdpack --pack "/path/to/pack" --out ~/mh4g-out
+Windows PowerShell:        .\tools\mh4g-build\mh4g-build.ps1 hdpack -Pack "C:\path\to\pack" -Out C:\mh4g-out
+```
+
+It writes `<out>/sd/switch/mh4g/native/hdpack/<name>.hdpk` (`--name` sets the name; the pack is only read). The archive holds BC7 textures with mipmaps, made at half size for the images that are four times the game's texture or more and at most 2048 pixels on the longest side; the conversion takes several minutes and, for a large community pack, the archive is about 1.4 GB. Copy that file into `switch/mh4g/native/hdpack/` on the SD card. Keep **one** `.hdpk` there: with several, the first one wins. `--exclude-dir NAME` (repeatable) leaves out a folder of the pack, for example an alternative sheet of button icons.
+
+The console also reads loose PNG files from that folder, but it decodes them on its own CPU into uncompressed images without mipmaps, which is too heavy for a whole pack: use the archive.
+
+### Bringing a Citra or Azahar save
+
+Citra and Azahar keep the game's data under `sdmc/Nintendo 3DS/<32 zeros>/<32 zeros>/` in their user folder, and the runtime uses the same two all-zero folders, so the paths match. From there copy **two folders**, whole:
+
+- `title/<high>/<low>/data` (the save: it holds the file `00000001.metadata` and the folder `00000001`), where `<high>/<low>` are the folders of the game in your emulator;
+- `extdata/00000000/<id>` (the game's extra data), where `<id>` is the game's folder there.
+
+Put them in the same place under `switch/mh4g/native/user-play/sdmc/Nintendo 3DS/<32 zeros>/<32 zeros>/` on the SD card, creating the missing folders. You do **not** need to start the game once first. Do it before you first play; if the game has already made a new save there, delete that `data` folder and the `extdata` one first. Do not replace `user-play` as a whole. Saves from a real 3DS are not covered.
 
 ## Documentation
 

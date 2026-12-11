@@ -20,49 +20,68 @@ La compilación nativa es **MH4 Genesis (versión modificada)**: contiene materi
 
 ## Estado (diciembre de 2026)
 
-La ruta nativa, probada en una Switch 1 en modo portátil:
+**La primera versión jugable, sólo para la versión europea (EUR v1.1.0 con su actualización).** La ruta nativa, probada en una Switch 1 en modo portátil:
 
 - Arranca y se juega en la aldea y en el campo, con sonido y controles.
-- Un menú dentro del juego cambia, en plena partida:
-  - la resolución interna (2× o 3×);
-  - el escalado AMD FSR 1 y su nitidez;
-  - el suavizado de bordes.
+- **2× corre a 60 cuadros por segundo** con los relojes probados: CPU 1020 MHz, GPU 460,8 MHz, memoria 1331,2 MHz (E193 en el [registro de experimentos](docs/EXPERIMENTOS.md)). **3× a 60 todavía no se logra** y ese trabajo está en pausa.
+- Sólo se admite **EUR v1.1.0**. Cualquier otra versión (la norteamericana 1.3.0 incluida) la rechaza la herramienta con un mensaje.
 
-  Los guarda en `settings.ini`.
-- Cuadros del juego por segundo, mediana de cada corrida:
-
-| Relojes | Resolución | Aldea | Campo |
-|---|---|---|---|
-| CPU 1020 MHz, GPU 460,8 MHz | 2× | 35,4 | 36,3 |
-| CPU 1020 MHz, GPU 460,8 MHz | 3× | — | 25,2 |
-| sys-clk al máximo | 3× | — | 33,5 |
-
-Los relojes se fijan con sys-clk. Las cifras son de E165 y E167, en el [registro de experimentos](docs/EXPERIMENTOS.md).
+**Controles y menús**
+- **L3** abre el menú de imagen (resolución interna 2× o 3×, AMD FSR 1 y su nitidez, suavizado de bordes). Se guarda en `settings.ini`.
+- **R3** muestra u oculta la pantalla táctil, una esquina de 320×240 abajo a la derecha de la imagen.
+- **Guarda en el juego antes de salir.** Para salir, mantén a la vez **ZL, ZR, L, R, + y −**, o pulsa **HOME** y cierra el software.
+- Se inicia desde hbmenu en **modo aplicación**: mantén **R** al abrir un juego y elige el programa. El modo applet (por ejemplo desde el Álbum) tiene muy poca memoria.
 
 **Todavía falta:**
-- 30 cuadros por segundo parejos a 3× con los relojes de arriba. Ahí el límite es la GPU.
-- El modo dock, que no se probó.
+- 60 cuadros por segundo parejos a 3× (en pausa). El modo dock no se probó.
 - Sesiones largas, con una cacería completa y un guardado, en la ruta nativa.
 
-El trabajo actual es el costo de CPU del *renderer*, en el [sprint 7](docs/roadmap/SPRINT-07.md).
+El trabajo actual está en el [sprint 7](docs/roadmap/SPRINT-07.md).
 
 ## Qué se necesita
 
 - Una Nintendo Switch 1 que ejecute *homebrew*.
-- Una copia propia de Monster Hunter 4 Ultimate y su actualización. La referencia es la versión norteamericana con la actualización 1.3.0, el perfil principal de MH4UltimateDC. La europea con la actualización 1.1.0 tiene menos pruebas allá, y ninguna acá.
-- Para compilarlo: una PC con Git y Docker. Las recetas están escritas para Git Bash en Windows.
+- Una copia propia y **descifrada** de Monster Hunter 4 Ultimate, **versión europea (EUR)**: el juego base (`.3ds`, `.cci` o `.cxi`) y su **actualización v1.1.0** (`.cia`). Descifrar queda fuera de este proyecto.
+- Una PC con **Docker** (Docker Desktop, o Docker Engine en Linux): unos 20 GB de disco libre, red en la primera compilación y algo de tiempo (12 minutos en una PC de 32 hilos, más media hora la primera vez para construir la imagen de Docker; espera más en una máquina menor).
 
 Cómo obtienes y usas tu copia depende de ti y de la ley de tu país.
 
-## Compilar
+**Qué se probó.** La herramienta se ejecutó en **Windows 11 con Docker Desktop, desde Git Bash**. El *script* de PowerShell (`mh4g-build.ps1`), Linux y macOS **todavía no se probaron**. La imagen de compilación sólo existe para `amd64` (se comprobó en su manifiesto): en una Mac con Apple Silicon (y en Linux ARM) Docker la corre emulada, y puede ser demasiado lenta para usarse; tampoco se midió.
 
-Todavía no hay una compilación guiada para jugadores. Hoy compilarlo es un trabajo de desarrollo:
+## Compilar tu copia
 
-1. Descargar los árboles de upstream en los commits fijados: MH4UltimateDC, 4u-native `cd1b36ed` y NXVK.
-2. Extraer los archivos del juego de tu copia a un volumen de Docker.
-3. Aplicar la serie de parches de este repositorio y compilar el NRO en una imagen de devkitA64 con `tools/s6_native.sh`.
+Este proyecto **no distribuye ninguna compilación**, porque una compilación contiene código generado a partir de tu juego. Una herramienta en `tools/mh4g-build/` la hace en tu propia PC, en Docker, con tus archivos (sólo lectura), y deja una carpeta para copiar a la tarjeta SD:
 
-Las recetas son la de la [compilación nativa](docs/platform/native-switch-build-mh4n.md) y la de la [serie de parches](runtime/switch_native/patches-mh4n/README.md). Todo lo que se genera a partir de tu juego se queda en tu equipo: nunca lo subas a un repositorio ni lo compartas.
+```
+Linux / macOS / Git Bash:  ./tools/mh4g-build/mh4g-build.sh --base "MH4U.3ds" --update "MH4U-update.cia" --out ~/mh4g-out
+Windows PowerShell:        .\tools\mh4g-build\mh4g-build.ps1 -Base "MH4U.3ds" -Update "MH4U-update.cia" -Out C:\mh4g-out
+```
+
+Después copia el **contenido de `<salida>/sd`** a la raíz de la tarjeta SD. La herramienta rechaza una carpeta de salida dentro de este repositorio, comprueba la versión y los hashes del juego antes de compilar nada, e imprime sólo hashes y tamaños de tus archivos. Mira [`tools/mh4g-build/README.md`](tools/mh4g-build/README.md) y el [diseño](docs/platform/herramienta-mh4g-build.md).
+
+**Qué no se incluye, y por qué.** Ni archivos del juego, ni claves, ni NRO, ni imagen de Docker, ni C generado: el programa enlaza el código de tu propio juego, así que es sólo tuyo. **Nunca compartas el NRO, la carpeta `game` ni los volúmenes de Docker de la herramienta** (`mh4g-build-*`). Un *runtime* sin contenido del juego podría publicarse más adelante, tras la revisión de licencias de la [sección 18 del plan](docs/PLAN.md).
+
+### Paquetes de texturas
+
+**Este proyecto no trae ningún paquete de texturas.** Trae el tuyo, hecho para Azahar o Citra (una carpeta con los PNG `tex1_…`, quizá en subcarpetas), y conviértelo **una sola vez, en la PC**, en el archivo único que lee la consola:
+
+```
+Linux / macOS / Git Bash:  ./tools/mh4g-build/mh4g-build.sh hdpack --pack "/ruta/al/paquete" --out ~/mh4g-out
+Windows PowerShell:        .\tools\mh4g-build\mh4g-build.ps1 hdpack -Pack "C:\ruta\al\paquete" -Out C:\mh4g-out
+```
+
+Escribe `<salida>/sd/switch/mh4g/native/hdpack/<nombre>.hdpk` (`--name` fija el nombre; el paquete sólo se lee). El archivo lleva texturas BC7 con *mipmaps*, a la mitad del tamaño para las imágenes que son cuatro veces la textura del juego o más y con 2048 píxeles como máximo en el lado largo; la conversión tarda varios minutos y, con un paquete grande de la comunidad, el archivo pesa unos 1,4 GB. Copia ese archivo a `switch/mh4g/native/hdpack/` de la tarjeta SD. Deja **un solo** `.hdpk` ahí: si hay varios, gana el primero. `--exclude-dir NOMBRE` (repetible) deja fuera una carpeta del paquete, por ejemplo una hoja alternativa de íconos de botones.
+
+La consola también lee PNG sueltos de esa carpeta, pero los decodifica en su propia CPU a imágenes sin comprimir y sin *mipmaps*, lo que es demasiado pesado para un paquete entero: usa el archivo.
+
+### Traer una partida de Citra o de Azahar
+
+Citra y Azahar guardan los datos del juego en `sdmc/Nintendo 3DS/<32 ceros>/<32 ceros>/` de su carpeta de usuario, y el *runtime* usa esas mismas dos carpetas de ceros, así que las rutas coinciden. De ahí copia **dos carpetas**, enteras:
+
+- `title/<alto>/<bajo>/data` (la partida: lleva el archivo `00000001.metadata` y la carpeta `00000001`), donde `<alto>/<bajo>` son las carpetas del juego en tu emulador;
+- `extdata/00000000/<id>` (los datos extra del juego), donde `<id>` es la carpeta del juego allí.
+
+Ponlas en el mismo lugar bajo `switch/mh4g/native/user-play/sdmc/Nintendo 3DS/<32 ceros>/<32 ceros>/` de la tarjeta SD, creando las carpetas que falten. **No** hace falta arrancar el juego una vez antes. Hazlo antes de jugar por primera vez; si el juego ya hizo una partida nueva allí, borra primero esa carpeta `data` y la de `extdata`. No reemplaces `user-play` entera. Las partidas de una 3DS real no están cubiertas.
 
 ## Documentación
 
