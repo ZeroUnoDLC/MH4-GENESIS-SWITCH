@@ -23,13 +23,18 @@ from mh4g_build import VERSION, theme  # noqa: E402
 # Two programs over one set of files: the window has no console at all (a hidden one still flashes, and Windows Terminal does not
 # hide it), and the command line needs one.
 SPEC = """
-a = Analysis([{entry!r}], pathex=[{core!r}], hiddenimports={hidden!r}, datas=[({logo!r}, "assets")])
+a = Analysis([{entry!r}], pathex=[{core!r}], hiddenimports={hidden!r}, datas=[({logo!r}, "assets")], excludes={left_out!r})
 pyz = PYZ(a.pure)
 common = dict(exclude_binaries=True, icon={icon!r}, version={version!r}, upx=False)
 window = EXE(pyz, a.scripts, [], name="mh4g-genesis", console=False, **common)
 line = EXE(pyz, a.scripts, [], name="mh4g-genesis-cli", console=True, **common)
 coll = COLLECT(window, line, a.binaries, a.datas, name="mh4g-genesis", upx=False)
 """
+# Pillow's font library: the program draws no text with it, and it carries Raqm, whose licence Pillow's own file does not have.
+LEFT_OUT = ["PIL._imagingft"]
+# Every library the notices were written for. A new one stops the build until its licence is there (tests/test_notices.py).
+REVIEWED = set("""vcruntime140 vcruntime140_1 _bz2 _ctypes _decimal _elementtree _hashlib _lzma _multiprocessing _queue _socket _ssl _tkinter _uuid _wmi
+    libcrypto-3 libffi-8 libssl-3 pyexpat python313 select tcl86t tk86t unicodedata zlib1 _avif _imaging _imagingcms _imagingtk _webp""".split())
 VERSION_INFO = """VSVersionInfo(
   ffi=FixedFileInfo(filevers={numbers}, prodvers={numbers}, mask=0x3f, flags=0, OS=0x40004, fileType=1, subtype=0, date=(0, 0)),
   kids=[StringFileInfo([StringTable("040904B0", [
@@ -57,6 +62,11 @@ def stdlib_imports(root):
     return sorted(m for m in mods if m in sys.stdlib_module_names)
 
 
+def not_reviewed(internal):
+    names = {f.split(".")[0].lower() for _, _, fs in os.walk(internal) for f in fs if f.lower().endswith((".dll", ".pyd"))}
+    return sorted(names - REVIEWED)
+
+
 def main():
     ap = argparse.ArgumentParser()
     for a in ("snapshot", "prebuilt", "toolchain", "hdpack", "dist"):
@@ -75,10 +85,13 @@ def main():
         f.write(VERSION_INFO.format(numbers=numbers, v=VERSION, page=PAGE))
     with open(at("mh4g-genesis.spec"), "w", encoding="utf-8") as f:
         f.write(SPEC.format(entry=os.path.join(HERE, "mh4g_genesis.py"), core=CORE, hidden=hidden, logo=theme.logo_path(),
-                            icon=at("mh4g-genesis.ico"), version=at("version.txt")))
+                            icon=at("mh4g-genesis.ico"), version=at("version.txt"), left_out=LEFT_OUT))
     subprocess.run([sys.executable, "-m", "PyInstaller", "--noconfirm", "--clean", "--distpath", args.dist, "--workpath", work, at("mh4g-genesis.spec")],
                    check=True, env=windows_only(os.environ))
     out = os.path.join(args.dist, "mh4g-genesis")
+    new = not_reviewed(os.path.join(out, "_internal"))
+    if new:
+        sys.exit(f"build_exe: libraries the notices do not cover yet: {', '.join(new)}")
     pl = os.path.join(out, "payload")
     shutil.rmtree(pl, ignore_errors=True)
     shutil.copytree(args.toolchain, os.path.join(pl, "toolchain"))

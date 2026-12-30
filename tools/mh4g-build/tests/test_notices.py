@@ -97,6 +97,29 @@ class Notices(unittest.TestCase):
             self.assertIsNone(re.search(r"[A-Za-z]:[\\/]Users", read(name)), name)
 
 
+@unittest.skipUnless(os.name == "nt", "the Windows program is packaged on Windows")
+class WhatPillowBrings(unittest.TestCase):
+    """Pillow's font library carries Raqm, whose licence is not in Pillow's own file; the program draws no text with Pillow."""
+
+    def test_the_pictures_need_no_font_library(self):
+        import build_exe
+        self.assertIn("PIL._imagingft", build_exe.LEFT_OUT)
+        code = (f"import sys; sys.modules.update(dict.fromkeys({build_exe.LEFT_OUT!r})); sys.path.insert(0, {build_exe.CORE!r}); "
+                "from mh4g_build import theme; print(theme.badge(32).size)")
+        r = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True)
+        self.assertEqual((r.returncode, r.stdout.strip()), (0, "(32, 32)"), r.stderr)
+
+    def test_a_library_nobody_reviewed_stops_the_build(self):
+        import build_exe
+        with tempfile.TemporaryDirectory() as d:
+            os.makedirs(os.path.join(d, "PIL"))
+            for name in ("_imaging.cp313-win_amd64.pyd", "Image.py"):
+                open(os.path.join(d, "PIL", name), "wb").close()
+            self.assertEqual(build_exe.not_reviewed(d), [])
+            open(os.path.join(d, "PIL", "_imagingft.cp313-win_amd64.pyd"), "wb").close()
+            self.assertEqual(build_exe.not_reviewed(d), ["_imagingft"])
+
+
 class PythonOrigin(unittest.TestCase):
     """The notices say the Python inside is python.org's: another distribution's build has other DLLs and other terms."""
 
