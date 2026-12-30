@@ -5,7 +5,7 @@
 An unofficial, fan-made port of **Monster Hunter 4 Ultimate** (Nintendo 3DS) to the **Nintendo Switch 1**, built on static recompilation.
 
 > [!IMPORTANT]
-> This repository contains **no game code, data or assets**, and there is **nothing to download**. To build it you need your own legally obtained copy of the game. Do not ask for, share or link game files, keys, or builds that contain them.
+> This repository contains **no game code, data or assets**. The only download is [the Windows program that builds your copy](https://github.com/ZeroUnoDLC/MH4-GENESIS-SWITCH/releases/latest) from your own files: **there is no game and no ready-made `.nro` here**. To build it you need your own legally obtained copy of the game. Do not ask for, share or link game files, keys, or builds that contain them.
 
 ## What it is
 
@@ -42,20 +42,26 @@ The current work is in [sprint 7](docs/roadmap/SPRINT-07.md).
 
 - A Nintendo Switch 1 that runs homebrew, with hbmenu and about 6 GB free on the SD card: 3 GB for the game, up to 1 GB of compiled shaders and about 1.4 GB more for a large texture pack.
 - Your own **decrypted** copy of Monster Hunter 4 Ultimate, **European release (EUR)**: the base game (`.3ds`, `.cci` or `.cxi`) and its **v1.1.0 update** (`.cia`). Decrypting is out of scope for this project.
-- **Windows:** a PC with about 10 GB of free disk and some patience (8 minutes on a 32-thread PC; expect 15 to 30 on a laptop). **No Docker needed.**
+- **Windows (64-bit):** a PC with about 10 GB of free disk and some patience (8 minutes on a 32-thread PC; expect 15 to 30 on a laptop). **No Docker needed**, except to convert a texture pack. Tested on Windows 11 only.
 - **Linux or macOS:** a PC with **Docker** (Docker Engine, or Docker Desktop): about 20 GB of free disk, the network on the first build, and some time for it (12 minutes on a 32-thread PC, plus about half an hour the first time to build the Docker image).
 
 How you obtain and use your copy is up to you and to the law of your country.
 
-**What has been tested.** `mh4g-genesis.exe` has been run on Windows 11 (command line and window). The Docker script has been run on Windows 11 with Docker Desktop, from Git Bash. **Linux and macOS are not tested yet.** The Docker image exists only for `amd64`: on a Mac with Apple Silicon (and on Linux ARM) Docker runs it under emulation, which may be too slow to be usable; that has not been measured. A program built by `mh4g-genesis.exe` has been played on a Switch 1 for 24 minutes, one whole quest, without a crash (E204); one built by the Docker script has not been tried on a console yet.
+**What has been tested.** `mh4g-genesis.exe` has been run on Windows 11 (command line and window). The Docker script has been run on Windows 11 with Docker Desktop, from Git Bash. **Linux and macOS are not tested yet.** The Docker image exists only for `amd64`: on a Mac with Apple Silicon (and on Linux ARM) Docker runs it under emulation, which may be too slow to be usable; that has not been measured. The copy that `mh4g-genesis.exe` builds has been played on a Switch 1 for 24 minutes, one whole quest, without a crash (E204, E205); one built by the Docker script has not been tried on a console yet.
 
 ## Building your copy
 
-This project **distributes no build**, because a build contains code generated from your game. Everything that depends on your game is made on your own PC, from your own files (read-only), and it leaves a folder to copy to the SD card.
+This project **distributes no built copy of the game**, because it would contain code generated from the game. Everything that depends on your game is made on your own PC, from your own files (read-only), and it leaves a folder to copy to the SD card.
 
-**Windows.** *`mh4g-genesis.exe` is not published yet: its license review is pending. Until then, on Windows use the Docker script below, from Git Bash with Docker Desktop.* Once it is out: download `mh4g-genesis` (a folder with `mh4g-genesis.exe`), unzip it anywhere, double-click `mh4g-genesis.exe`, choose your base game, your update and the SD card (or a folder), and press **Build**. Windows may warn that the program is not signed ("Windows protected your PC": More info, then Run anyway); the download comes with a list of hashes to check. The program carries a trimmed copy of the Switch compiler and libraries built by this project, with no game content. From a command line: `mh4g-genesis.exe --base "MH4U.3ds" --update "MH4U-update.cia" --sd E:` (or `--out C:\mh4g-out`; `--help` lists the rest).
+**Windows**, step by step:
 
-**Every system, with Docker**, step by step:
+1. Download **`mh4g-genesis-win64.zip`** from the [latest release](https://github.com/ZeroUnoDLC/MH4-GENESIS-SWITCH/releases/latest) and unzip it anywhere. To check the download, compare the result of `certutil -hashfile mh4g-genesis-win64.zip SHA256` with `SHA256SUMS.txt`, on the same page.
+2. Open the folder and double-click `mh4g-genesis.exe`. The program is not signed, so Windows may say "Windows protected your PC": choose **More info**, then **Run anyway**.
+3. Choose your base game, your update, and the SD card or a folder. Press **Build** and wait for the message "Done".
+
+The program carries a trimmed copy of the Switch compiler and the runtime compiled by this project, with no game content. Its licenses, its credits, the exact commit it was made from and where each source is are in `payload/notices`. From a command line: `mh4g-genesis.exe --base "MH4U.3ds" --update "MH4U-update.cia" --sd E:` (or `--out C:\mh4g-out`; `--help` lists the rest).
+
+**Linux and macOS, with Docker** (it works on Windows too), step by step:
 
 1. Install Docker ([Docker Desktop](https://www.docker.com/products/docker-desktop/) on Windows and macOS) and Git ([Git for Windows](https://git-scm.com/download/win) brings Git Bash). Start Docker.
 2. In a terminal (on Windows, **Git Bash**), get the project:
@@ -71,22 +77,25 @@ cd MH4-GENESIS-SWITCH
 ./tools/mh4g-build/mh4g-build.sh --base "MH4U.3ds" --update "MH4U-update.cia" --out ~/mh4g-out
 ```
 
-4. With the Docker script (or `--out` in the program), copy the **content of `<out>/sd`** to the root of the SD card; with `--sd` or the window's SD option the program writes the card itself, skips files already identical there and never touches an existing `switch/mh4g/native/user-play` (your save). The tools check the game's version and hashes before it builds anything, and prints only hashes and sizes of your files. The NRO's icon in hbmenu is your game's own icon, made on your PC. See [`tools/mh4g-build/README.md`](tools/mh4g-build/README.md) and the [design](docs/platform/herramienta-mh4g-build.md) (in Spanish).
+4. Copy the **content of `<out>/sd`** to the root of the SD card.
 
-**What is not included, and why.** No game files, no keys, no NRO, no Docker image and no generated C: the program links your game's own code, so it is yours alone. **Never share the NRO, the `game` folder or the tool's Docker volumes** (`mh4g-build-*`). A runtime without game content may be published later, after the license review in [section 18 of the plan](docs/PLAN.md).
+**On both routes.** If you chose a folder in the Windows program, copy the content of its `sd` folder to the root of the SD card too; if you chose the card, the program writes it itself, skips files already identical there and never touches an existing `switch/mh4g/native/user-play` (your save). The tools check the game's version and hashes before they build anything, and print only hashes and sizes of your files. The NRO's icon in hbmenu is your game's own icon, made on your PC. See [`tools/mh4g-build/README.md`](tools/mh4g-build/README.md) and the [design](docs/platform/herramienta-mh4g-build.md) (in Spanish).
+
+**What is not included, and why.** No game files, no keys, no NRO, no Docker image and no generated C: the program links your game's own code, so it is yours alone. **Never share the NRO, the `game` folder or the tool's Docker volumes** (`mh4g-build-*`). The Windows download has none of these: it was searched for the game's code and data before publishing (E205).
 
 ### First start, updates and backups
 
 - **Open it in application mode:** hold **R** while you open any installed game, then pick **mh4g-genesis** in hbmenu.
 - **The first visit to each place stutters** while the console compiles its shaders, and some objects may take a moment to appear. The result is kept on the SD card (`switch/mh4g/native/cache` and `switch/.mesa_shader_cache`).
 - **Your progress** is in `switch/mh4g/native/user-play`. Copy that folder to your PC now and then.
-- **To update:** `git pull`, build again and copy the new files over. An update can make the console compile its shaders once more; your save is kept.
+- **To update:** download the new release (or `git pull` for the Docker script), build again and copy the new files over. An update can make the console compile its shaders once more; your save is kept.
 
 ### If something goes wrong
 
 | What you see | What to do |
 |---|---|
 | The tool refuses your files | Only EUR with its v1.1.0 update, both decrypted. The message says which check failed; a damaged dump is always refused |
+| Windows blocks the program and offers no "Run anyway" | Smart App Control is on, and it blocks unsigned programs. Use the Docker script instead |
 | "Docker is not running" | Start Docker Desktop (or the Docker service) and run the command again |
 | It closes at the start, or lacks memory | Application mode (hold **R**), not the Album. Check that `switch/mh4g/native/game` was copied whole |
 | It stutters in places you already know | Set 2× in the L3 menu, turn edge smoothing off and hide the touch screen with **R3** |
@@ -166,7 +175,8 @@ MH4 Genesis is free software under the [GNU General Public License, version 3](L
   - AMD FSR 1, MIT ([notice](runtime/switch_native/patches-mh4n/THIRD-PARTY-FSR1));
   - font8x8, public domain ([notice](runtime/switch_native/patches-mh4n/THIRD-PARTY-FONT8X8));
   - MH4UltimateDC, Azahar, Dekopon, NXVK and libnx, each with its own license (section 18 of the [plan](docs/PLAN.md)).
-- **The project distributes no builds**, because a build contains code generated from the game. Whoever shares one must give with it its license, these terms and its complete corresponding source, as the GPL requires.
+- **The Windows program** is distributed with the license texts of its parts and a written offer of its complete corresponding source (`payload/notices`).
+- **The project distributes no built copy of the game**, because it contains code generated from the game. Whoever shares one must give with it its license, these terms and its complete corresponding source, as the GPL requires.
 
 MH4 Genesis is not affiliated with, endorsed by or sponsored by Nintendo or Capcom. Monster Hunter is a trademark of Capcom. Nintendo Switch and Nintendo 3DS are trademarks of Nintendo.
 

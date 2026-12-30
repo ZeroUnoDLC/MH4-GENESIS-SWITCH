@@ -155,7 +155,7 @@ Con los volcados privados del director (sólo lectura), esta PC (32 hilos, Windo
 
 **El conjunto sin juego** (GCC 16.1, `make_prebuilt.sh`): 83 bibliotecas del *runtime*, 20 de NXVK/zlib/expat (hechas «gruesas», con los miembros **en el orden de las delgadas**: el enlazador toma los miembros en ese orden), 3 objetos, sin depuración y con fechas a cero: 79 MB, **108 archivos con su SHA-256** (`MANIFEST.sha256`), idéntico entre dos corridas. **Puerta:** `probe_nogame.sh`: el *runtime* compilado sin ninguna entrada del juego da **363 objetos, 0 diferencias** con la construcción real y **83 archivos con los mismos miembros** (`logs/probe16.log`).
 
-**Tamaños.** Descarga `mh4g-genesis-win64.zip`: **104 MB** (`SHA256SUMS.txt`). Instalado: 318 MB (el *toolchain* recortado 194 MB, el conjunto sin juego 78 MB, PyInstaller con Python y `tkinter` 37 MB, los generadores 6 MB, el `.exe` 2,9 MB). Durante la construcción: ~3,6 GB de trabajo (la carpeta del juego 2,6 GB, el C 0,33 GB, el código 0,33 GB) y 2,8 GB de salida.
+**Tamaños** (los de `v0.1.0`, en [E205](../EXPERIMENTOS.md)). Descarga `mh4g-genesis-win64.zip`: **104 MB** (`SHA256SUMS.txt`). Instalado: 318 MB (el *toolchain* recortado 194 MB, el conjunto sin juego 78 MB, PyInstaller con Python y `tkinter` 37 MB, los generadores 6 MB, el `.exe` 2,9 MB). Durante la construcción: ~3,6 GB de trabajo (la carpeta del juego 2,6 GB, el C 0,33 GB, el código 0,33 GB) y 2,8 GB de salida.
 
 **Tiempos desde estado limpio** (carpeta de trabajo nueva, el `.exe` final, esta PC; sin contar la descarga):
 

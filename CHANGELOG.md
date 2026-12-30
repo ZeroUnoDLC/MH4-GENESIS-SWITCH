@@ -1,5 +1,16 @@
 # Historial
 
+## 2026-12-29 · v0.1.0: la primera versión pública
+
+Se publica `mh4g-genesis.exe`, un programa de Windows que compila en la PC del jugador, con su propia copia del juego (EUR v1.1.0), el NRO para la Switch. No necesita Docker y no lleva nada del juego.
+
+- **El juego a 2×, en portátil:** de 57 a 60 cuadros/s en el campo, y 49 con la táctil a la vista (E193, E204).
+- **La GPU en portátil:** el NRO le pide solo a la consola 460,8 MHz (E203, E204).
+- **El paquete:** arma un NRO idéntico byte a byte al que se jugó en la consola (E205).
+- **La página del proyecto,** con la guía en español y en inglés: <https://zerounodlc.github.io/MH4-GENESIS-SWITCH/>.
+
+[E193–E205](docs/EXPERIMENTOS.md)
+
 ## 2026-12-01 · S7-05: la aldea a 3× a ~29,5 cuadros por segundo en el runtime nativo
 
 En la consola, con los relojes de portátil, la aldea a 3× pasó de 14–18 cuadros/s a **~29,5** (E102 → E124). El cambio que más aportó es **dibujar la pantalla de abajo a 1×** cuando se muestra a 1× o menos, como en la disposición *large*: dibujarla a 3× costaba ~10 ms de GPU por cuadro (E120, E122). Ahora el NRO la decide solo, y `--gpu-bottom-1x on|off` sigue mandando si se pasa. También entran por defecto en Horizon el hilo del *renderer* y la copia cero de las pantallas (`0064`), y los programas de PICA del juego compilados en la biblioteca de código (`0066`, privados). El director ve bien la pantalla de abajo.
