@@ -176,3 +176,16 @@ El NRO sale **idéntico** con 4 y con 8 trabajos (mismo SHA-256, 142 630 627 byt
 
 **Qué no se hizo:** la pestaña de texturas (`mh4n_hdpack.exe` para Windows): costaba más que el resto y se deja como el paso siguiente; hoy se convierte con el *script* de Docker. Tampoco se probó el `.exe` en otra PC, con antivirus, ni con una ruta con caracteres no ASCII. **Todavía no hay una sesión de consola** con un NRO del `.exe`.
 
+## 10. S7-10: la 0.2.0, instalador, ventana guiada y texturas (29 de diciembre de 2026)
+
+Reemplaza lo que la sección 9 dice de la descarga y la ventana. Medido en [E206](../EXPERIMENTOS.md); cómo se construye, en [`tools/mh4g-build/exe/README.md`](../../tools/mh4g-build/exe/README.md).
+
+- **Dos programas sobre los mismos archivos:** `mh4g-genesis.exe` (la ventana, sin consola) y `mh4g-genesis-cli.exe` (la línea de comandos).
+- **El instalador** (`installer.iss`, Inno Setup 7.1.1): 54 MB contra los 107 del `.zip`; por usuario, sin administrador; español e inglés; Windows 10 1809 o posterior.
+- **La ventana** (`gui.py`, textos en `texts.py`): inicio, tu juego, texturas, dónde guardarlo, repaso, instalación. `picker.py` reconoce cada archivo por sus cabeceras apenas se elige; la comprobación completa de hashes sigue siendo la de siempre, al empezar.
+- **Las texturas** (`textures.py`, `mh4n_hdpack.exe`): una carpeta, un `.zip` o un `.hdpk`. Sólo entran `tex1_<ancho>x<alto>_<hash>_<formato>….png`, con la extensión en minúsculas, y `.dds` si `pack.json` trae `"skip_mipmap": false`; `.ktx` no se convierte. Si ya hay otro `.hdpk` en la tarjeta, pregunta antes de reemplazarlo.
+- **Los programas hijos** (`runner.py`): sin ventana, con prioridad baja y con `TMP` dentro de la carpeta de trabajo. **No quitar eso:** un `gcc` cortado deja su `.s`, que es código del juego, en su carpeta temporal.
+- **La carpeta de trabajo** se borra al final, así que una con archivos ajenos se rechaza.
+- **Bibliotecas del paquete:** `build_exe.py` se detiene si PyInstaller trae una DLL que no está en `REVIEWED`. Antes de agregarla ahí, su licencia va a `THIRD_PARTY_LICENSES.txt`.
+
+**Sin probar:** grabar en una tarjeta SD real con esta versión, Windows 10, un portátil, el Control inteligente de aplicaciones.

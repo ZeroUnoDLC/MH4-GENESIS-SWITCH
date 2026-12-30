@@ -42,12 +42,12 @@ The current work is in [sprint 7](docs/roadmap/SPRINT-07.md).
 
 - A Nintendo Switch 1 that runs homebrew, with hbmenu and about 6 GB free on the SD card: 3 GB for the game, up to 1 GB of compiled shaders and about 1.4 GB more for a large texture pack.
 - Your own **decrypted** copy of Monster Hunter 4 Ultimate, **European release (EUR)**: the base game (`.3ds`, `.cci` or `.cxi`) and its **v1.1.0 update** (`.cia`). Decrypting is out of scope for this project.
-- **Windows (64-bit):** a PC with about 10 GB of free disk and some patience (8 minutes on a 32-thread PC; expect 15 to 30 on a laptop). **No Docker needed**, except to convert a texture pack. Tested on Windows 11 only.
+- **Windows (64-bit):** a PC with about 10 GB of free disk and some patience (8 minutes on a 32-thread PC; expect 15 to 30 on a laptop). **Nothing else to install, and no Docker**, HD textures included. It should run on Windows 10 (version 1809 or later), but it has been tested on Windows 11 only.
 - **Linux or macOS:** a PC with **Docker** (Docker Engine, or Docker Desktop): about 20 GB of free disk, the network on the first build, and some time for it (12 minutes on a 32-thread PC, plus about half an hour the first time to build the Docker image).
 
 How you obtain and use your copy is up to you and to the law of your country.
 
-**What has been tested.** `mh4g-genesis.exe` has been run on Windows 11 (command line and window). The Docker script has been run on Windows 11 with Docker Desktop, from Git Bash. **Linux and macOS are not tested yet.** The Docker image exists only for `amd64`: on a Mac with Apple Silicon (and on Linux ARM) Docker runs it under emulation, which may be too slow to be usable; that has not been measured. The copy that `mh4g-genesis.exe` builds has been played on a Switch 1 for 24 minutes, one whole quest, without a crash (E204, E205); one built by the Docker script has not been tried on a console yet.
+**What has been tested.** The Windows installer and program (0.2.0) have been run on one Windows 11 PC, from the installer to the finished copy, saving it in a folder; writing straight to an SD card has not been tried yet with this version. The Docker script has been run on Windows 11 with Docker Desktop, from Git Bash. **Linux and macOS are not tested yet.** The Docker image exists only for `amd64`: on a Mac with Apple Silicon (and on Linux ARM) Docker runs it under emulation, which may be too slow to be usable; that has not been measured. The copy that the Windows program builds has been played on a Switch 1 for 24 minutes, one whole quest, without a crash (E204; 0.2.0 builds the same file byte for byte, E206); one built by the Docker script has not been tried on a console yet.
 
 ## Building your copy
 
@@ -55,11 +55,16 @@ This project **distributes no built copy of the game**, because it would contain
 
 **Windows**, step by step:
 
-1. Download **`mh4g-genesis-win64.zip`** from the [latest release](https://github.com/ZeroUnoDLC/MH4-GENESIS-SWITCH/releases/latest) and unzip it anywhere. To check the download, compare the result of `certutil -hashfile mh4g-genesis-win64.zip SHA256` with `SHA256SUMS.txt`, on the same page.
-2. Open the folder and double-click `mh4g-genesis.exe`. The program is not signed, so Windows may say "Windows protected your PC": choose **More info**, then **Run anyway**.
-3. Choose your base game, your update, and the SD card or a folder. Press **Build** and wait for the message "Done".
+1. Download **`mh4g-genesis-setup.exe`** (54 MB) from the [latest release](https://github.com/ZeroUnoDLC/MH4-GENESIS-SWITCH/releases/latest) and open it. It is not signed yet, so Windows may say "Windows protected your PC": choose **More info**, then **Run anyway**. It installs for your user only, needs no administrator, and speaks English and Spanish.
+2. **MH4 Genesis** opens at the end (it is also in the Start menu) and guides you page by page:
+   - **Your game:** choose your base game and your update. It tells you at once if a file is from another region or version, or still encrypted; the order does not matter.
+   - **HD textures:** *No HD textures*, or *I have a texture pack* ([how the pack must be](#texture-packs)). You can add them another day without building the game again.
+   - **Where to save it:** the SD card of the Switch, or a folder on this PC.
+3. Press **Begin** and wait for "Done! You can play now". The same page tells you what to do on the console.
 
-The program carries a trimmed copy of the Switch compiler and the runtime compiled by this project, with no game content. Its licenses, its credits, the exact commit it was made from and where each source is are in `payload/notices`. From a command line: `mh4g-genesis.exe --base "MH4U.3ds" --update "MH4U-update.cia" --sd E:` (or `--out C:\mh4g-out`; `--help` lists the rest).
+To check the download, compare the result of `certutil -hashfile mh4g-genesis-setup.exe SHA256` with `SHA256SUMS.txt`, on the same page. To remove the program, use *Installed apps* in Windows; your built copy and your save stay. If you have version 0.1.0, you can delete its folder.
+
+The program carries a trimmed copy of the Switch compiler and the runtime compiled by this project, with no game content. Its licenses, its credits, the exact commit it was made from and where each source is are in `payload\notices`, in its folder. There is a command line too, in the same folder: `mh4g-genesis-cli.exe --base "MH4U.3ds" --update "MH4U-update.cia" --sd E:` (or `--out C:\mh4g-out`; `--textures` adds a pack; `--help` lists the rest).
 
 **Linux and macOS, with Docker** (it works on Windows too), step by step:
 
@@ -81,21 +86,24 @@ cd MH4-GENESIS-SWITCH
 
 **On both routes.** If you chose a folder in the Windows program, copy the content of its `sd` folder to the root of the SD card too; if you chose the card, the program writes it itself, skips files already identical there and never touches an existing `switch/mh4g/native/user-play` (your save). The tools check the game's version and hashes before they build anything, and print only hashes and sizes of your files. The NRO's icon in hbmenu is your game's own icon, made on your PC. See [`tools/mh4g-build/README.md`](tools/mh4g-build/README.md) and the [design](docs/platform/herramienta-mh4g-build.md) (in Spanish).
 
-**What is not included, and why.** No game files, no keys, no NRO, no Docker image and no generated C: the program links your game's own code, so it is yours alone. **Never share the NRO, the `game` folder or the tool's Docker volumes** (`mh4g-build-*`). The Windows download has none of these: it was searched for the game's code and data before publishing (E205).
+**What is not included, and why.** No game files, no keys, no NRO, no Docker image and no generated C: the program links your game's own code, so it is yours alone. **Never share the NRO, the `game` folder or the tool's Docker volumes** (`mh4g-build-*`). The Windows download has none of these: it was searched for the game's code and data before publishing (E206).
 
 ### First start, updates and backups
 
 - **Open it in application mode:** hold **R** while you open any installed game, then pick **mh4g-genesis** in hbmenu.
 - **The first visit to each place stutters** while the console compiles its shaders, and some objects may take a moment to appear. The result is kept on the SD card (`switch/mh4g/native/cache` and `switch/.mesa_shader_cache`).
 - **Your progress** is in `switch/mh4g/native/user-play`. Copy that folder to your PC now and then.
-- **To update:** download the new release (or `git pull` for the Docker script), build again and copy the new files over. An update can make the console compile its shaders once more; your save is kept.
+- **To update:** download and open the new installer (or `git pull` for the Docker script) and build again; on the SD card, the new files go over the old ones. An update can make the console compile its shaders once more; your save is kept.
 
 ### If something goes wrong
 
 | What you see | What to do |
 |---|---|
 | The tool refuses your files | Only EUR with its v1.1.0 update, both decrypted. The message says which check failed; a damaged dump is always refused |
-| Windows blocks the program and offers no "Run anyway" | Smart App Control is on, and it blocks unsigned programs. Use the Docker script instead |
+| Windows says "Windows protected your PC" | The installer is not signed yet: choose **More info**, then **Run anyway** |
+| Windows blocks it and offers no "Run anyway" | Smart App Control is on, and it blocks unsigned programs. Use the Docker script instead |
+| The program says a texture pack has no usable images | The names must start with `tex1_` and end in `.png`, in small letters. Unpack a `.rar` or `.7z` first |
+| The build stops with an error | The window says what to do. **Copy the details** gives you the technical log for an issue |
 | "Docker is not running" | Start Docker Desktop (or the Docker service) and run the command again |
 | It closes at the start, or lacks memory | Application mode (hold **R**), not the Album. Check that `switch/mh4g/native/game` was copied whole |
 | It stutters in places you already know | Set 2× in the L3 menu, turn edge smoothing off and hide the touch screen with **R3** |
@@ -103,15 +111,34 @@ cd MH4-GENESIS-SWITCH
 
 ### Texture packs
 
-**No texture pack comes with this project.** Bring your own pack made for Azahar or Citra (a folder that holds the `tex1_…` PNG files, possibly in sub-folders) and convert it **once, on the PC**, into the single archive the console reads:
+**No texture pack comes with this project.** Bring your own, made for Azahar or Citra. It is converted **once, on the PC**, into the single `.hdpk` file the console reads.
+
+**How the pack must be:**
+- A folder or a `.zip`, with folders inside named and nested in any way. Unpack a `.rar` or a `.7z` first.
+- What counts is each image's name: `tex1_<width>x<height>_<code>_<number>.png`, as Azahar and Citra expect. Do not rename them. `.PNG` in capitals is not read.
+- If it has a `pack.json`, leave it where it was, at the top.
+
+```
+My pack
+├─ pack.json   (only if the pack has one)
+├─ Weapons
+│   └─ tex1_64x64_0123456789ABCDEF_13.png
+└─ Maps
+    └─ Village
+        └─ tex1_128x128_FEDCBA9876543210_12.png
+```
+
+**On Windows**, choose *I have a texture pack* when you install the game, or *Add HD textures* on the first page if the game is already on your SD card. It shows how many images it can use and how much they will take, converts them and puts the file in its place. A pack that is already a `.hdpk` is only copied.
+
+**On Linux and macOS**, use the Docker script:
 
 ```
 ./tools/mh4g-build/mh4g-build.sh hdpack --pack "/path/to/pack" --out ~/mh4g-out
 ```
 
-For now this conversion needs the Docker script (on Windows, Docker Desktop and Git Bash); a tab for it in `mh4g-genesis.exe` is the next step.
+It writes `<out>/sd/switch/mh4g/native/hdpack/<name>.hdpk` (`--name` sets the name): copy that file into `switch/mh4g/native/hdpack/` on the SD card. `--exclude-dir NAME` (repeatable) leaves out a folder of the pack, for example an alternative sheet of button icons; the Windows program has a box for it.
 
-It writes `<out>/sd/switch/mh4g/native/hdpack/<name>.hdpk` (`--name` sets the name; the pack is only read). The archive holds BC7 textures with mipmaps, made at half size for the images that are four times the game's texture or more and at most 2048 pixels on the longest side; the conversion takes several minutes and, for a large community pack, the archive is about 1.4 GB. Copy that file into `switch/mh4g/native/hdpack/` on the SD card. Keep **one** `.hdpk` there: with several, the first one wins. `--exclude-dir NAME` (repeatable) leaves out a folder of the pack, for example an alternative sheet of button icons.
+On both routes the pack is only read. The archive holds BC7 textures with mipmaps, made at half size for the images that are four times the game's texture or more and at most 2048 pixels on the longest side; for a large community pack of 31,000 images it is about 1.4 GB, and converting it took half a minute on a 32-thread PC with the Windows program (several times longer with Docker). Keep **one** `.hdpk` on the SD card: with several, the first one wins.
 
 The console also reads loose PNG files from that folder, but it decodes them on its own CPU into uncompressed images without mipmaps, which is too heavy for a whole pack: use the archive.
 

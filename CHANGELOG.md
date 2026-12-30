@@ -1,5 +1,17 @@
 # Historial
 
+## 2026-12-29 · v0.2.0: un instalador y una guía página por página
+
+`mh4g-genesis` pasa a ser un instalador de un solo archivo, en español y en inglés, y una ventana que guía paso a paso. No pide administrador ni Docker.
+
+- **Tus archivos:** cada uno se reconoce apenas se elige (otra región, otra versión, cifrado, los dos al revés).
+- **Las texturas HD, sin Docker:** una carpeta, un `.zip` o un `.hdpk`, con las reglas del paquete explicadas ahí mismo. Se pueden agregar otro día.
+- **Mientras trabaja:** los pasos y el tiempo que falta en palabras simples. Si algo falla, dice qué hacer.
+- **Corregido:** al detener el programa quedaban archivos del compilador, con código del juego, en la carpeta temporal; `--work` borraba la carpeta que se le diera aunque tuviera otros archivos.
+- **El juego es el mismo:** el NRO sale idéntico byte a byte al de la 0.1.0.
+
+[E206](docs/EXPERIMENTOS.md)
+
 ## 2026-12-29 · v0.1.0: la primera versión pública
 
 Se publica `mh4g-genesis.exe`, un programa de Windows que compila en la PC del jugador, con su propia copia del juego (EUR v1.1.0), el NRO para la Switch. No necesita Docker y no lleva nada del juego.

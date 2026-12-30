@@ -2,6 +2,11 @@
 
 **Estado:** **Aceptada** el 11 de diciembre de 2026 (S7-09d), con **condiciones de publicación**: (1) la revisión de licencias de PLAN §18 (lista de [instalador-windows.md §6](../platform/instalador-windows.md)) y (2) **una sesión de consola con un NRO hecho por el `.exe`**. **Nada se publica** hasta que se cumplan las dos. La sesión se hizo el 29 de diciembre ([E204](../EXPERIMENTOS.md)): el NRO del `.exe` jugó una misión entera sin caídas; el director confirmó la imagen. **Las dos condiciones se cumplieron ese día:** el director aprobó la revisión de licencias, dijo tener por escrito el permiso de devkitPro (el documento queda con el director) y autorizó publicar el `.exe`, sin NRO. Historia: S7-09b (10 de diciembre) el director eligió una herramienta de PC (opción A) tras la [sesión 16](../testing/s7-07-consola-16.md); S7-09c (11 de diciembre) añadió el `.exe` de Windows como camino principal (la mayoría de los jugadores no va a instalar Docker); S7-09d lo construyó y el director aprobó cada recomendación. Diseño y mediciones: [herramienta-mh4g-build.md](../platform/herramienta-mh4g-build.md) (Docker) e [instalador-windows.md](../platform/instalador-windows.md) (el `.exe`).
 
+**Nota del 29 de diciembre (S7-10, `v0.2.0`, [E206](../EXPERIMENTOS.md)), aprobada por el director.** No cambia la decisión, la completa:
+- **El `.exe` se entrega con un instalador** de un solo archivo (Inno Setup, por usuario, sin administrador), en lugar del `.zip`. Sigue sin firmar.
+- **El punto 8 queda cumplido en Windows:** la conversión de texturas va en la misma ventana, con `mh4n_hdpack.exe` sin contenido del juego.
+- **El logo del director** va en el programa y en el instalador. No está bajo la GPL (`NOTICE.txt`).
+
 **Decisiones del director (11 de diciembre de 2026, S7-09d).**
 1. **Un solo compilador para todo:** devkitA64 r30 (GCC 16.1.0, binutils 2.46.0, newlib 4.6.0, libnx 4.12.0): el `.exe`, la herramienta de Docker y las construcciones internas de NRO.
 2. **El `.exe` lleva un *toolchain* de devkitA64 recortado.** El director informa que tiene el permiso de devkitPro para redistribuirlo: *reported by the director on 11 December; the written record stays with the director*. Aun así se entrega la oferta de fuente GPL: versiones exactas y URL en `SOURCES.txt` (`tools/mh4g-build/exe/notices/`).
