@@ -2,8 +2,8 @@
 
 The **Docker** route, for Linux and macOS (Windows players use `mh4g-genesis.exe`, see `exe/README.md`): a PC tool that needs **only Docker**. From **your own decrypted
 copy** of Monster Hunter 4 Ultimate **EUR v1.1.0** (base game and its update) it checks the files, translates the game's code,
-links it with the runtime of this repository and leaves a folder to copy to the SD card. **Nothing of the game and no
-binary is distributed**: everything is built on your machine from public sources pinned by commit.
+links it with the runtime of this repository and leaves a folder to copy to the SD card. **Nothing of the game is
+distributed**, and this route builds everything on your machine from public sources pinned by commit.
 Only EUR v1.1.0 is supported in this release; anything else is refused with a message.
 
 ```

@@ -1,6 +1,6 @@
 # Un .exe de Windows que construye el NRO del jugador, sin Docker (S7-09c, parte 0)
 
-Estado: **construido y verificado en esta PC (S7-09d, 11 de diciembre de 2026; resultados en la sección 9).** La parte 0 (S7-09c) lo diseñó; el director aprobó todas las recomendaciones: **GCC 16.1 (devkitA64 r30) para todo**, *toolchain* recortado dentro del `.exe`, primera entrega sin firmar, Docker para Linux y macOS (el `.ps1` se retiró). **Falta para publicar:** la revisión de licencias de PLAN §18 (sección 6) y una sesión de consola con un NRO del `.exe`. El director informa que tiene el permiso de devkitPro para redistribuir su *toolchain* (*reported by the director on 11 December; the written record stays with the director*).
+Estado: **construido y verificado en esta PC (S7-09d, 11 de diciembre de 2026; resultados en la sección 9).** La parte 0 (S7-09c) lo diseñó; el director aprobó todas las recomendaciones: **GCC 16.1 (devkitA64 r30) para todo**, *toolchain* recortado dentro del `.exe`, primera entrega sin firmar, Docker para Linux y macOS (el `.ps1` se retiró). **Condiciones para publicar, cumplidas el 29 de diciembre:** la revisión de licencias de PLAN §18 (sección 6), aprobada por el director, y una sesión de consola con un NRO del `.exe` ([E204](../EXPERIMENTOS.md)). El director informa que tiene el permiso de devkitPro para redistribuir su *toolchain* (*reported by the director on 11 December; the written record stays with the director*).
 
 Lo medido está en `artifacts/S7-09-20261210/exe/` (privado, ignorado por Git): `PROGRESS.md`, `logs/`, los *scripts* (`probe-nogame.sh`, `bench_compile.py`, `link_win.py`) y una carpeta `private/` con material derivado del juego que **no sale de ahí**. Lo que no se pudo comprobar va marcado **[?]**; las estimaciones, **[est.]**.
 
@@ -110,7 +110,7 @@ Para la revisión del director; **no es asesoría legal**. Qué se entrega: (i) 
 | Python embebido (PyInstaller / embebible) y `tkinter` | PSF; PyInstaller GPL-2.0 con excepción de arranque | Aviso de PSF; el *bootloader* de PyInstaller tiene excepción para programas empaquetados |
 | Contenido del juego | Capcom | **Nada**: ni en el `.exe`, ni en las bibliotecas (comprobado: 0 objetos distintos sin juego), ni en los árboles. Hay que repetir esa comprobación **por cada versión que se publique** |
 
-**Estado de la revisión (29 de diciembre de 2026, parte técnica).** Hecha contra el paquete armado con la serie `0001`–`0176`; la firma es del director.
+**Estado de la revisión (29 de diciembre de 2026, parte técnica).** Hecha contra el paquete armado con la serie `0001`–`0176`; el director la aprobó ese día.
 
 | Punto | Resultado |
 |---|---|
@@ -119,7 +119,9 @@ Para la revisión del director; **no es asesoría legal**. Qué se entrega: (i) 
 | GPL-2.0-*sólo* en Mesa | Hay archivos en `freedreno` y `svga`; ninguno de los dos se compila en nuestro *driver* |
 | Avisos que faltaban | El paquete no llevaba los textos de Mesa, libnx, newlib, la excepción de GCC, Rust ni las fuentes. Ahora van en `notices/THIRD_PARTY_LICENSES.txt`, y `tests/test_notices.py` los exige uno por uno |
 | Fuente exacta | Etiquetas comprobadas en `SOURCES.txt`. El paquete no nombraba nuestro *commit*: ahora `build_exe.py` escribe `notices/COMMIT.txt` y marca si el árbol tenía cambios |
-| **Falta** | Volver a armar el paquete desde el *commit* publicado; repetir la prueba sin contenido del juego sobre ese paquete; que el director guarde el permiso de devkitPro y firme la revisión |
+| Python del paquete | El paquete anterior llevaba el Python de Anaconda, con sus DLL y sus condiciones, y los avisos decían python.org. Ahora `build_exe.py` sólo acepta el de python.org, y los avisos traen la licencia de ese *build* y la de Pillow con las bibliotecas que cada uno incluye |
+| devkitPro | El director dice tener el permiso por escrito (29 de diciembre); el documento queda con el director |
+| Por cada entrega | Armar el paquete desde un *commit* publicado, sin cambios en el árbol; buscar contenido del juego en ese paquete; publicar la lista de hashes |
 
 **Precondiciones para publicar (a decidir por el director):** (1) la revisión de licencias de PLAN §18 hecha y firmada; (2) la respuesta de devkitPro; (3) un repositorio público con la fuente exacta de todo lo binario (esta rama, el árbol, los parches, NXVK, los *scripts*), enlazado desde el `.exe`; (4) los créditos de khorne-hub visibles; (5) el manifiesto de hashes de cada entrega.
 

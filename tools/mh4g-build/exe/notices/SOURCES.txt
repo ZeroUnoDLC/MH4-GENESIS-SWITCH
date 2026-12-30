@@ -33,4 +33,6 @@ Toolchain (toolchain/): devkitPro devkitA64 r30, a trimmed copy of the Windows p
   Files are unchanged except that unused parts of the install were left out.
 
 Python and PyInstaller
-  Python: https://www.python.org/downloads/ (PSF licence). PyInstaller 6.22.3: https://github.com/pyinstaller/pyinstaller.
+  Python 3.13.9: python.org's own Windows packages (https://www.python.org/ftp/python/3.13.9/, PSF licence), with the OpenSSL, Tcl/Tk
+  and other libraries of that build; its source is in the same folder.
+  PyInstaller 6.22.3: https://github.com/pyinstaller/pyinstaller tag v6.22.3. Pillow 13.0.0: https://github.com/python-pillow/Pillow.

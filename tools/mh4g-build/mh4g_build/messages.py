@@ -5,7 +5,7 @@ def credits():
         "  - Recompiler and port: MH4UltimateDC by CompaLarios18 (GPL-3.0-or-later).\n"
         "  - Vulkan driver: NXVK by PalindromicBreadLoaf (Mesa/NVK, GPL-2.0-or-later additions).\n"
         "  - Toolchain: devkitPro devkitA64 and libnx (see their licences).\n"
-        "This tool distributes no game content and no binary: it builds from your own copy, on your PC.\n")
+        "This tool carries no game content: it builds from your own copy, on your PC.\n")
 
 
 def final_notice(nro_path):

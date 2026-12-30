@@ -1,5 +1,5 @@
 """S7-09d part C: packages the Windows program with PyInstaller (onedir) and lays the payload next to it.
-Run with a venv that has PyInstaller (nothing is installed system-wide):
+Run with a venv that has PyInstaller and Pillow, made with python.org's own Python (nothing is installed system-wide):
   python build_exe.py --snapshot <dir> --prebuilt <dir> --toolchain <dir> --dist <out dir>
 Result: <dist>/mh4g-genesis/mh4g-genesis.exe, _internal/, payload/{toolchain,prebuilt,snapshot,notices}.
 PyInstaller onedir, not onefile: a onefile program unpacks ~300 MB of toolchain to a temporary folder on every run and is the
@@ -12,6 +12,7 @@ import subprocess
 import sys
 
 from project_commit import commit_text
+from python_origin import official_python, windows_only
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 CORE = os.path.dirname(HERE)
@@ -40,6 +41,8 @@ def main():
         ap.add_argument("--" + a, required=True)
     ap.add_argument("--work", default=None)
     args = ap.parse_args()
+    if not official_python(sys.version):
+        sys.exit(f"build_exe: this is not python.org's own Python, the one the notices describe: {sys.version}")
     work = args.work or os.path.join(args.dist, "_pyi-work")
     hidden = stdlib_imports(args.snapshot)
     cmd = [sys.executable, "-m", "PyInstaller", "--noconfirm", "--clean", "--onedir", "--console", "--name", "mh4g-genesis",
@@ -49,7 +52,7 @@ def main():
     for m in hidden:
         cmd += ["--hidden-import", m]
     cmd.append(os.path.join(HERE, "mh4g_genesis.py"))
-    subprocess.run(cmd, check=True)
+    subprocess.run(cmd, check=True, env=windows_only(os.environ))
     out = os.path.join(args.dist, "mh4g-genesis")
     pl = os.path.join(out, "payload")
     shutil.rmtree(pl, ignore_errors=True)

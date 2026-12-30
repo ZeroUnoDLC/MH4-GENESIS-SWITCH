@@ -14,6 +14,7 @@ import sys
 
 OUT = "/out/snapshot"
 SKIP_DIRS = {"__pycache__", ".git", "tests", "ghidra", "android", "golden", "dsp_oracle", "layeredfs_oracle", "layout_oracle"}
+SKIP_FILES = {"mt_classes.tsv"}    # 993 class names read from the game's binary: public upstream, and only its disassembler uses them
 
 
 def copy_tree(src, dst):
@@ -22,7 +23,7 @@ def copy_tree(src, dst):
         rel = os.path.relpath(d, src)
         os.makedirs(os.path.join(dst, rel), exist_ok=True)
         for f in files:
-            if f.endswith((".pyc", ".so", ".dll")):
+            if f in SKIP_FILES or f.endswith((".pyc", ".so", ".dll")):
                 continue
             shutil.copyfile(os.path.join(d, f), os.path.join(dst, rel, f))
 
@@ -49,4 +50,5 @@ def main():
     print(f"snapshot: {len(lines)} files, {sum(os.path.getsize(os.path.join(OUT, n)) for n, _ in lines) / 1048576:.1f} MB")
 
 
-main()
+if __name__ == "__main__":
+    main()

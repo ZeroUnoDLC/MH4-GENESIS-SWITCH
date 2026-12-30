@@ -41,6 +41,14 @@ PARTS = {
 }
 
 
+# what the official Windows Python and Pillow's Windows package carry inside: named in their own section
+INSIDE = {
+    "Python": ("Additional Conditions for this Windows binary build", "bzip2/libbzip2", "libffi", "OpenSSL", "expat", "libmpdec",
+               "Regents of the University of\nCalifornia, Sun Microsystems"),
+    "Pillow": ("libjpeg-turbo", "LibTIFF", "libwebp", "libavif", "openjpeg", "freetype", "lcms2", "zlib-ng"),
+}
+
+
 def read(name):
     with open(os.path.join(NOTICES, name), encoding="utf-8") as f:
         return f.read()
@@ -55,6 +63,14 @@ class Notices(unittest.TestCase):
                 self.assertIn(part, sections)
                 self.assertIn(phrase.lower(), sections[part].lower())
 
+    def test_python_and_pillow_name_what_they_carry_inside(self):
+        text = read("THIRD_PARTY_LICENSES.txt")
+        sections = dict(re.findall(r"^#{5} (.+?) #{5}\n(.*?)(?=^#{5} |\Z)", text, re.M | re.S))
+        for part, phrases in INSIDE.items():
+            for phrase in phrases:
+                with self.subTest(part=part, phrase=phrase):
+                    self.assertIn(phrase, sections[part])
+
     def test_the_sources_have_no_open_question(self):
         text = read("SOURCES.txt")
         self.assertNotIn("to be confirmed", text)
@@ -64,6 +80,44 @@ class Notices(unittest.TestCase):
     def test_nothing_personal(self):
         for name in os.listdir(NOTICES):
             self.assertIsNone(re.search(r"[A-Za-z]:[\\/]Users", read(name)), name)
+
+
+class PythonOrigin(unittest.TestCase):
+    """The notices say the Python inside is python.org's: another distribution's build has other DLLs and other terms."""
+
+    def test_only_the_official_build_is_taken(self):
+        from python_origin import official_python
+        self.assertTrue(official_python("3.13.9 (tags/v3.13.9:8183fa5, Oct 14 2025, 14:09:13) [MSC v.1944 64 bit (AMD64)]"))
+        for other in ("3.13.9 | packaged by Anaconda, Inc. | (main, Oct 21 2025, 19:09:58) [MSC v.1929 64 bit (AMD64)]",
+                      "3.13.9 | packaged by conda-forge | (main, Oct 21 2025) [MSC v.1944 64 bit (AMD64)]",
+                      "3.13.9 (main, Oct 14 2025, 21:21:07) [MSC v.1944 64 bit (AMD64)]"):
+            self.assertFalse(official_python(other), other)
+
+    def test_no_dll_comes_from_the_path_of_this_pc(self):
+        from python_origin import windows_only
+        env = windows_only({"SystemRoot": r"C:\Windows", "Path": r"C:\conda;C:\conda\Library\bin;C:\Windows\System32", "TEMP": r"C:\t"})
+        self.assertEqual({k: v for k, v in env.items() if k.upper() == "PATH"}, {"PATH": r"C:\Windows\System32;C:\Windows"})
+        self.assertEqual(env["TEMP"], r"C:\t")
+
+
+class Snapshot(unittest.TestCase):
+    def test_the_class_names_of_the_game_stay_out(self):
+        import make_snapshot
+        with tempfile.TemporaryDirectory() as d:
+            src, dst = os.path.join(d, "config"), os.path.join(d, "out")
+            os.makedirs(src)
+            for name in ("functions.tsv", "mt_classes.tsv"):
+                with open(os.path.join(src, name), "w") as h:
+                    h.write("x")
+            make_snapshot.copy_tree(src, dst)
+            self.assertEqual(os.listdir(dst), ["functions.tsv"])
+
+
+class Credits(unittest.TestCase):
+    def test_true_in_the_docker_tool_and_in_the_exe(self):
+        from mh4g_build.messages import credits
+        self.assertNotIn("no binary", credits())       # the .exe carries the compiled runtime
+        self.assertIn("no game content", credits())
 
 
 class ProjectCommit(unittest.TestCase):
