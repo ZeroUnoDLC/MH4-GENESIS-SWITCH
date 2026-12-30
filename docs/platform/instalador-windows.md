@@ -110,6 +110,17 @@ Para la revisión del director; **no es asesoría legal**. Qué se entrega: (i) 
 | Python embebido (PyInstaller / embebible) y `tkinter` | PSF; PyInstaller GPL-2.0 con excepción de arranque | Aviso de PSF; el *bootloader* de PyInstaller tiene excepción para programas empaquetados |
 | Contenido del juego | Capcom | **Nada**: ni en el `.exe`, ni en las bibliotecas (comprobado: 0 objetos distintos sin juego), ni en los árboles. Hay que repetir esa comprobación **por cada versión que se publique** |
 
+**Estado de la revisión (29 de diciembre de 2026, parte técnica).** Hecha contra el paquete armado con la serie `0001`–`0176`; la firma es del director.
+
+| Punto | Resultado |
+|---|---|
+| Archivos de sistema del *runtime* | Resuelto: el `PROVENANCE.md` del árbol fijado los da por GPL-2.0-o-posterior, más Montserrat (OFL 1.1) y Unifont (GPL-2.0-o-posterior con la excepción de fuentes). Compatibles; piden incluir el texto de la OFL |
+| Rust en `libnak_rs.a` | Por los miembros del archivo: la biblioteca estándar y sus dependencias, y `rustc-hash`. Todo MIT o Apache-2.0 |
+| GPL-2.0-*sólo* en Mesa | Hay archivos en `freedreno` y `svga`; ninguno de los dos se compila en nuestro *driver* |
+| Avisos que faltaban | El paquete no llevaba los textos de Mesa, libnx, newlib, la excepción de GCC, Rust ni las fuentes. Ahora van en `notices/THIRD_PARTY_LICENSES.txt`, y `tests/test_notices.py` los exige uno por uno |
+| Fuente exacta | Etiquetas comprobadas en `SOURCES.txt`. El paquete no nombraba nuestro *commit*: ahora `build_exe.py` escribe `notices/COMMIT.txt` y marca si el árbol tenía cambios |
+| **Falta** | Volver a armar el paquete desde el *commit* publicado; repetir la prueba sin contenido del juego sobre ese paquete; que el director guarde el permiso de devkitPro y firme la revisión |
+
 **Precondiciones para publicar (a decidir por el director):** (1) la revisión de licencias de PLAN §18 hecha y firmada; (2) la respuesta de devkitPro; (3) un repositorio público con la fuente exacta de todo lo binario (esta rama, el árbol, los parches, NXVK, los *scripts*), enlazado desde el `.exe`; (4) los créditos de khorne-hub visibles; (5) el manifiesto de hashes de cada entrega.
 
 ## 7. Plan de la parte 1

@@ -6,7 +6,7 @@ Written offer: for three years from the date of this download, on request throug
 below, at no more than the cost of the medium.
 
 Project (our own work and the patches)
-  Repository https://github.com/ZeroUnoDLC/MH4-GENESIS-SWITCH, the commit named in prebuilt/VERSIONS.txt:
+  Repository https://github.com/ZeroUnoDLC/MH4-GENESIS-SWITCH, the commit named in notices/COMMIT.txt:
   runtime/switch_native/patches-mh4n/ (series 0001-0176, 0111 withdrawn), runtime/dekopon/patches/0004-recomp-nzcv-liveness.patch,
   tools/s6_native.sh, tools/mh4g-build/ (this program, the scripts that build the prebuilt libraries and this bundle).
 
@@ -24,10 +24,12 @@ Vulkan driver (prebuilt/nxvk)
 
 Toolchain (toolchain/): devkitPro devkitA64 r30, a trimmed copy of the Windows packages
   devkita64-gcc 16.1.0-1, devkita64-binutils 2.46.0-1, devkita64-newlib 4.6.0.20260123-4, libnx 4.12.0-1, switch-tools 1.13.1-1
-  (the exact versions the packages report; see prebuilt/VERSIONS.txt). Their source and build scripts are published by devkitPro:
-  https://github.com/devkitPro/buildscripts and https://github.com/devkitPro/pacman-packages (the PKGBUILDs name the source archives and
-  patches of each package), libnx at https://github.com/switchbrew/libnx, switch-tools at https://github.com/switchbrew/switch-tools.
-  The tags of those repositories for these versions are to be confirmed by the maintainer before publication.
+  (the exact versions the packages report; see prebuilt/VERSIONS.txt). Their source, checked on 29 December 2026:
+    build scripts and patches  https://github.com/devkitPro/buildscripts tag devkitA64_r30 (names binutils 2.46.0, gcc 16.1.0 and
+                               newlib 4.6.0.20260123 and where their source archives are)
+    gcc                        https://github.com/devkitPro/gcc tag releases/gcc-16.1.0 and branch devkitPro-gcc-16.1.0
+    libnx                      https://github.com/switchbrew/libnx tag v4.12.0
+    switch-tools               https://github.com/switchbrew/switch-tools tag v1.13.1
   Files are unchanged except that unused parts of the install were left out.
 
 Python and PyInstaller

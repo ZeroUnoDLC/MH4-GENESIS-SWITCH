@@ -20,7 +20,7 @@ Credits (the same ones the Switch program shows when it opens)
   - Single-screen mode places the menus where Heavenfall's single-screen mode puts them, by popzol and BlitzWOLF (GPL-3.0), without
     Heavenfall's changes to the game.
   - AMD FidelityFX Super Resolution 1 (MIT), font8x8 (public domain), lodepng, enet, fmt, plume, volk, xxHash, inih, basisu, bc7enc,
-    zlib, expat and others under their own licences (THIRD_PARTY_NOTICES of 4u-native).
+    zlib, expat and others under their own licences (THIRD_PARTY_LICENSES.txt in this folder has every text).
   - Python (PSF License) and PyInstaller (GPL-2.0 with the bootloader exception) run this program.
   - Pillow (HPND licence) makes the icon from your game; Tcl/Tk (BSD-style licence) draws the window.
 

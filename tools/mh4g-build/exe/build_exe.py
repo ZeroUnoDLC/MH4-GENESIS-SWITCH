@@ -11,6 +11,8 @@ import shutil
 import subprocess
 import sys
 
+from project_commit import commit_text
+
 HERE = os.path.dirname(os.path.abspath(__file__))
 CORE = os.path.dirname(HERE)
 
@@ -55,6 +57,8 @@ def main():
     shutil.copytree(args.prebuilt, os.path.join(pl, "prebuilt"))
     shutil.copytree(args.snapshot, os.path.join(pl, "snapshot"))
     shutil.copytree(os.path.join(HERE, "notices"), os.path.join(pl, "notices"))
+    with open(os.path.join(pl, "notices", "COMMIT.txt"), "w", encoding="utf-8", newline="\n") as f:
+        f.write(commit_text(HERE))
     shutil.rmtree(work, ignore_errors=True)
     total = sum(os.path.getsize(os.path.join(d, f)) for d, _, fs in os.walk(out) for f in fs)
     print(f"bundle: {out} ({total / 1048576:.0f} MB; stdlib modules added for the generators: {len(hidden)})")
