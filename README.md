@@ -2,41 +2,24 @@
 
 [Español](README.es.md) · **[Website and step-by-step guide](https://zerounodlc.github.io/MH4-GENESIS-SWITCH/)**
 
-An unofficial, fan-made port of **Monster Hunter 4 Ultimate** (Nintendo 3DS) to the **Nintendo Switch 1**, built on static recompilation.
+An unofficial, fan-made port of **Monster Hunter 4 Ultimate** (Nintendo 3DS) to the **Nintendo Switch 1**, built on static recompilation. It is a modified version of the work of [other projects](#credits), and it is not made or endorsed by their authors.
 
 > [!IMPORTANT]
 > This repository contains **no game code, data or assets**. The only download is [the Windows program that builds your copy](https://github.com/ZeroUnoDLC/MH4-GENESIS-SWITCH/releases/latest) from your own files: **there is no game and no ready-made `.nro` here**. To build it you need your own legally obtained copy of the game. Do not ask for, share or link game files, keys, or builds that contain them.
 
-## What it is
+## Play it
 
-The recompiler of [MH4UltimateDC](https://github.com/CompaLarios18/MH4UltimateDC) translates the game's 3DS code to C ahead of time. That C is compiled for the Switch's ARM64 CPU, so the game's code is not emulated instruction by instruction. A runtime provides the rest of the 3DS: its system services, its GPU and its audio.
+**MH4 Genesis 0.2.0 is playable and made for players.** You need no programming and no Docker: a Windows installer guides you, in English or Spanish, from your own copy of the game to your Switch.
 
-The project has taken two routes:
+**You need** a Switch 1 that runs homebrew and your own decrypted copy of the European release ([details](#what-you-need)).
 
-- **Hybrid (November 2026).** [Dekopon](https://github.com/PalindromicBreadLoaf/dekopon), a Switch port of Azahar, keeps its system and its GPU; only its CPU is replaced by the recompiled code. On a Switch it went from boot through the village, the menus, saving and quests. At 2× it held a steady 30 fps in the village and in a fight against a large monster.
-- **Native (current).** The native runtime of MH4UltimateDC is ported to Horizon, the Switch's operating system. It uses a modified version of the renderer of [4u-native](https://github.com/khorne-hub/4u-native) (MH4U for Android and PC, by khorne-hub), which draws through Vulkan with [NXVK](https://github.com/PalindromicBreadLoaf/nxvk). No emulator runs underneath.
+**[Download the installer for Windows](https://github.com/ZeroUnoDLC/MH4-GENESIS-SWITCH/releases/latest)**
 
-The native build is **MH4 Genesis (modified version)**: it contains material from 4u-native, modified. It is not the official 4u-native, and it is not made or endorsed by khorne-hub.
+1. **Install it** and open MH4 Genesis.
+2. **Choose** your base game and its update, HD textures if you have a pack, and where to save it: the SD card or a folder. Press **Begin**: it takes 8 minutes on a fast PC, 15 to 30 on a laptop.
+3. **On the Switch**, hold **R** while you open any installed game, and pick **mh4g-genesis**.
 
-## Status (December 2026)
-
-**The first playable version, for the European release only (EUR v1.1.0 with its update).** The native route, tested on a Switch 1 in handheld mode:
-
-- It boots and plays through the village and the field, with sound and controls.
-- **2× runs close to 60 frames per second** at the console's own CPU clock (1020 MHz), depending on the scene: 59.8 in one field (E193 in the [experiment log](docs/EXPERIMENTOS.md)) and 57 in another with HD textures, where showing the touch screen lowers it to 49 (E204). The CPU is the limit there. In handheld the game asks the console for a 460.8 MHz GPU by itself, since the console's own is 307.2 MHz; tested on a console (E204). **3× at 60 is not reached yet** and that work is paused.
-- Only **EUR v1.1.0** is supported. Any other version (the North American 1.3.0 included) is refused by the tool with a message.
-
-**Controls and menus**
-- **L3** opens the picture menu (internal resolution 2× or 3×, AMD FSR 1 and its sharpness, edge smoothing, the touch screen). Its row **GPU en portátil** goes from 460 MHz to the console's own clock (*de fábrica*), which uses less battery. It is kept in `settings.ini`.
-- **R3** shows or hides the touch screen, a 320×240 corner at the bottom right of the picture.
-- **Save in the game before you quit.** To quit, hold **ZL + ZR + L + R + Plus + Minus** together, or press **HOME** and close the software.
-- Start it from hbmenu in **application mode**: hold **R** while you open a game, then pick the program. Applet mode (for example from the Album) has too little memory.
-
-**Not done yet:**
-- A steady 60 fps at 3× (paused). Docked mode has only been played for a minute and a half.
-- More long play: so far, one session of 67 minutes and one whole quest. Multiplayer has not been tested.
-
-The current work is in [sprint 7](docs/roadmap/SPRINT-07.md).
+At 2×, in handheld, it runs close to 60 frames per second in the field. Every step is explained [below](#building-your-copy) and on the [website](https://zerounodlc.github.io/MH4-GENESIS-SWITCH/).
 
 ## What you need
 
@@ -150,6 +133,38 @@ Citra and Azahar keep the game's data under `sdmc/Nintendo 3DS/<32 zeros>/<32 ze
 - `extdata/00000000/<id>` (the game's extra data), where `<id>` is the game's folder there.
 
 Put them in the same place under `switch/mh4g/native/user-play/sdmc/Nintendo 3DS/<32 zeros>/<32 zeros>/` on the SD card, creating the missing folders. You do **not** need to start the game once first. Do it before you first play; if the game has already made a new save there, delete that `data` folder and the `extdata` one first. Do not replace `user-play` as a whole. Saves from a real 3DS are not covered.
+
+## Controls and menus
+
+- **L3** opens the picture menu (internal resolution 2× or 3×, AMD FSR 1 and its sharpness, edge smoothing, the touch screen). Its row **GPU en portátil** goes from 460 MHz to the console's own clock (*de fábrica*), which uses less battery. It is kept in `settings.ini`.
+- **R3** shows or hides the touch screen, a 320×240 corner at the bottom right of the picture.
+- **Save in the game before you quit.** To quit, hold **ZL + ZR + L + R + Plus + Minus** together, or press **HOME** and close the software.
+- Start it from hbmenu in **application mode**: hold **R** while you open a game, then pick the program. Applet mode (for example from the Album) has too little memory.
+
+## Status (December 2026)
+
+**Version 0.2.0: playable, for the European release only (EUR v1.1.0 with its update).** Tested on a Switch 1 in handheld mode:
+
+- It boots and plays through the village and the field, with sound and controls.
+- **2× runs close to 60 frames per second** at the console's own CPU clock (1020 MHz), depending on the scene: 59.8 in one field (E193 in the [experiment log](docs/EXPERIMENTOS.md)) and 57 in another with HD textures, where showing the touch screen lowers it to 49 (E204). The CPU is the limit there. In handheld the game asks the console for a 460.8 MHz GPU by itself, since the console's own is 307.2 MHz; tested on a console (E204). **3× at 60 is not reached yet** and that work is paused.
+- Only **EUR v1.1.0** is supported. Any other version (the North American 1.3.0 included) is refused by the tool with a message.
+
+**Not done yet:**
+- A steady 60 fps at 3× (paused). Docked mode has only been played for a minute and a half.
+- More long play: so far, one session of 67 minutes and one whole quest. Multiplayer has not been tested.
+
+The current work is in [sprint 7](docs/roadmap/SPRINT-07.md).
+
+## How it works
+
+The recompiler of [MH4UltimateDC](https://github.com/CompaLarios18/MH4UltimateDC) translates the game's 3DS code to C ahead of time. That C is compiled for the Switch's ARM64 CPU, so the game's code is not emulated instruction by instruction. A runtime provides the rest of the 3DS: its system services, its GPU and its audio.
+
+The project has taken two routes:
+
+- **Hybrid (November 2026).** [Dekopon](https://github.com/PalindromicBreadLoaf/dekopon), a Switch port of Azahar, keeps its system and its GPU; only its CPU is replaced by the recompiled code. On a Switch it went from boot through the village, the menus, saving and quests. At 2× it held a steady 30 fps in the village and in a fight against a large monster.
+- **Native (current).** The native runtime of MH4UltimateDC is ported to Horizon, the Switch's operating system. It uses a modified version of the renderer of [4u-native](https://github.com/khorne-hub/4u-native) (MH4U for Android and PC, by khorne-hub), which draws through Vulkan with [NXVK](https://github.com/PalindromicBreadLoaf/nxvk). No emulator runs underneath.
+
+The native build is **MH4 Genesis (modified version)**: it contains material from 4u-native, modified. It is not the official 4u-native, and it is not made or endorsed by khorne-hub.
 
 ## Documentation
 
