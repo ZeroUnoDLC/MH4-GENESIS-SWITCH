@@ -14,6 +14,11 @@ Runtime (prebuilt/lib, prebuilt/obj)
   4u-native cd1b36ed502c4a457497ee457ab64ebeae220bb4, folder mh4n/ (https://github.com/khorne-hub/4u-native), plus the series above.
   Licence: GPL-3.0-or-later with additional terms (ADDITIONAL-TERMS).
 
+Texture converter (hdpack/mh4n_hdpack.exe)
+  The same runtime tree and series (mh4n/native/src/hdpack and tools/hdpack), built by tools/mh4g-build/exe/make_hdpack_exe.sh of the project
+  with hdpack_win_compat.h and hdpack_win.manifest. hdpack/MANIFEST.txt has its hash, the compiler and the image it was built in:
+  llvm-mingw (https://github.com/mstorsjo/llvm-mingw), image mstorsjo/llvm-mingw@sha256:069f854f06ad67c965ae0760a3f183787572bf8c4e177d33ca413bbf36779475.
+
 Python generators (snapshot/)
   MH4UltimateDC 68251476c441ef0c716967b8345f1b89988dc3c8 plus patch 0004; MH4UltimateDC-native 4115c4ec4746ea5649bdff7ce0d68ec1a2ea933f
   (https://github.com/CompaLarios18/MH4UltimateDC); 4u-native cd1b36ed (tools/) plus the series. They are Python sources: what you
@@ -36,3 +41,7 @@ Python and PyInstaller
   Python 3.13.9: python.org's own Windows packages (https://www.python.org/ftp/python/3.13.9/, PSF licence), with the OpenSSL, Tcl/Tk
   and other libraries of that build; its source is in the same folder.
   PyInstaller 6.22.3: https://github.com/pyinstaller/pyinstaller tag v6.22.3. Pillow 13.0.0: https://github.com/python-pillow/Pillow.
+
+Installer
+  mh4g-genesis-setup.exe: tools/mh4g-build/exe/installer.iss of the project, compiled with Inno Setup 7.1.1
+  (https://github.com/jrsoftware/issrc tag is-7_1_1).

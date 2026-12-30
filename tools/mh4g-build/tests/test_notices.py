@@ -38,6 +38,10 @@ PARTS = {
     "Pillow": "Fredrik Lundh",
     "AMD FSR 1": "Advanced Micro Devices",
     "font8x8": "Public Domain",
+    "LLVM runtime libraries": "LLVM Exceptions to the Apache 2.0 License",
+    "mingw-w64 runtime": "by the mingw-w64 project",
+    "winpthreads": "Copyright (c) 2011 mingw-w64 project",
+    "Inno Setup": "Jordan Russell",
 }
 
 
@@ -74,8 +78,19 @@ class Notices(unittest.TestCase):
     def test_the_sources_have_no_open_question(self):
         text = read("SOURCES.txt")
         self.assertNotIn("to be confirmed", text)
-        for tag in ("devkitA64_r30", "v4.12.0", "v1.13.1", "a5841f80f80567a15a27653ded53a50d565d28c9"):
+        for tag in ("devkitA64_r30", "v4.12.0", "v1.13.1", "a5841f80f80567a15a27653ded53a50d565d28c9", "make_hdpack_exe.sh", "is-7_1_1"):
             self.assertIn(tag, text)
+
+    def test_the_converter_is_built_from_what_the_sources_say(self):
+        script = open(os.path.join(os.path.dirname(NOTICES), "make_hdpack_exe.sh"), encoding="utf-8").read()
+        image = re.search(r"^IMAGE=(\S+)", script, re.M)[1]
+        self.assertIn(image, read("SOURCES.txt"))
+        for part in ("hdpack_win_compat.h", "hdpack_win.manifest"):
+            self.assertIn(part, script)
+            self.assertTrue(os.path.isfile(os.path.join(os.path.dirname(NOTICES), part)))
+
+    def test_the_logo_is_told_apart_from_the_gpl(self):
+        self.assertIn("is not under the GPL", read("NOTICE.txt"))
 
     def test_nothing_personal(self):
         for name in os.listdir(NOTICES):

@@ -1,7 +1,8 @@
-"""S7-09d part C: packages the Windows program with PyInstaller (onedir) and lays the payload next to it.
+"""S7-09d part C, S7-10: packages the Windows program with PyInstaller (onedir) and lays the payload next to it.
 Run with a venv that has PyInstaller and Pillow, made with python.org's own Python (nothing is installed system-wide):
-  python build_exe.py --snapshot <dir> --prebuilt <dir> --toolchain <dir> --dist <out dir>
-Result: <dist>/mh4g-genesis/mh4g-genesis.exe, _internal/, payload/{toolchain,prebuilt,snapshot,notices}.
+  python build_exe.py --snapshot <dir> --prebuilt <dir> --toolchain <dir> --hdpack <dir of make_hdpack_exe.sh> --dist <out dir>
+Result: <dist>/mh4g-genesis/{mh4g-genesis.exe (the window), mh4g-genesis-cli.exe (the command line)}, _internal/ (shared by both),
+payload/{toolchain,prebuilt,snapshot,hdpack,notices}; and <dist>/installer-art, the images installer.iss takes.
 PyInstaller onedir, not onefile: a onefile program unpacks ~300 MB of toolchain to a temporary folder on every run and is the
 form antivirus products flag most; the compiler has to be real files on disk anyway."""
 import argparse
@@ -11,11 +12,32 @@ import shutil
 import subprocess
 import sys
 
-from project_commit import commit_text
+from project_commit import PAGE, commit_text
 from python_origin import official_python, windows_only
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 CORE = os.path.dirname(HERE)
+sys.path.insert(0, CORE)
+from mh4g_build import VERSION, theme  # noqa: E402
+
+# Two programs over one set of files: the window has no console at all (a hidden one still flashes, and Windows Terminal does not
+# hide it), and the command line needs one.
+SPEC = """
+a = Analysis([{entry!r}], pathex=[{core!r}], hiddenimports={hidden!r}, datas=[({logo!r}, "assets")])
+pyz = PYZ(a.pure)
+common = dict(exclude_binaries=True, icon={icon!r}, version={version!r}, upx=False)
+window = EXE(pyz, a.scripts, [], name="mh4g-genesis", console=False, **common)
+line = EXE(pyz, a.scripts, [], name="mh4g-genesis-cli", console=True, **common)
+coll = COLLECT(window, line, a.binaries, a.datas, name="mh4g-genesis", upx=False)
+"""
+VERSION_INFO = """VSVersionInfo(
+  ffi=FixedFileInfo(filevers={numbers}, prodvers={numbers}, mask=0x3f, flags=0, OS=0x40004, fileType=1, subtype=0, date=(0, 0)),
+  kids=[StringFileInfo([StringTable("040904B0", [
+      StringStruct("CompanyName", "ZeroUnoDLC"), StringStruct("ProductName", "MH4 Genesis"), StringStruct("ProductVersion", "{v}"),
+      StringStruct("FileDescription", "MH4 Genesis (modified): builds your own copy"), StringStruct("FileVersion", "{v}"),
+      StringStruct("LegalCopyright", "GPL-3.0-or-later; see payload/notices"), StringStruct("Comments", "{page}")])]),
+    VarFileInfo([VarStruct("Translation", [0x409, 1200])])])
+"""
 
 
 def stdlib_imports(root):
@@ -37,34 +59,43 @@ def stdlib_imports(root):
 
 def main():
     ap = argparse.ArgumentParser()
-    for a in ("snapshot", "prebuilt", "toolchain", "dist"):
+    for a in ("snapshot", "prebuilt", "toolchain", "hdpack", "dist"):
         ap.add_argument("--" + a, required=True)
     ap.add_argument("--work", default=None)
     args = ap.parse_args()
     if not official_python(sys.version):
         sys.exit(f"build_exe: this is not python.org's own Python, the one the notices describe: {sys.version}")
     work = args.work or os.path.join(args.dist, "_pyi-work")
-    hidden = stdlib_imports(args.snapshot)
-    cmd = [sys.executable, "-m", "PyInstaller", "--noconfirm", "--clean", "--onedir", "--console", "--name", "mh4g-genesis",
-           "--distpath", args.dist, "--workpath", work, "--specpath", work, "--paths", CORE,
-           "--hidden-import", "tkinter", "--hidden-import", "tkinter.ttk", "--hidden-import", "tkinter.scrolledtext",
-           "--hidden-import", "tkinter.filedialog", "--hidden-import", "tkinter.messagebox"]
-    for m in hidden:
-        cmd += ["--hidden-import", m]
-    cmd.append(os.path.join(HERE, "mh4g_genesis.py"))
-    subprocess.run(cmd, check=True, env=windows_only(os.environ))
+    hidden = stdlib_imports(args.snapshot) + ["tkinter", "tkinter.ttk", "tkinter.scrolledtext", "tkinter.filedialog", "tkinter.messagebox"]
+    os.makedirs(work, exist_ok=True)
+    at = lambda n: os.path.abspath(os.path.join(work, n))
+    theme.write_ico(at("mh4g-genesis.ico"))
+    numbers = tuple(int(n) for n in VERSION.split(".")) + (0,)
+    with open(at("version.txt"), "w", encoding="utf-8") as f:
+        f.write(VERSION_INFO.format(numbers=numbers, v=VERSION, page=PAGE))
+    with open(at("mh4g-genesis.spec"), "w", encoding="utf-8") as f:
+        f.write(SPEC.format(entry=os.path.join(HERE, "mh4g_genesis.py"), core=CORE, hidden=hidden, logo=theme.logo_path(),
+                            icon=at("mh4g-genesis.ico"), version=at("version.txt")))
+    subprocess.run([sys.executable, "-m", "PyInstaller", "--noconfirm", "--clean", "--distpath", args.dist, "--workpath", work, at("mh4g-genesis.spec")],
+                   check=True, env=windows_only(os.environ))
     out = os.path.join(args.dist, "mh4g-genesis")
     pl = os.path.join(out, "payload")
     shutil.rmtree(pl, ignore_errors=True)
     shutil.copytree(args.toolchain, os.path.join(pl, "toolchain"))
     shutil.copytree(args.prebuilt, os.path.join(pl, "prebuilt"))
     shutil.copytree(args.snapshot, os.path.join(pl, "snapshot"))
+    shutil.copytree(args.hdpack, os.path.join(pl, "hdpack"))
     shutil.copytree(os.path.join(HERE, "notices"), os.path.join(pl, "notices"))
     with open(os.path.join(pl, "notices", "COMMIT.txt"), "w", encoding="utf-8", newline="\n") as f:
         f.write(commit_text(HERE))
+    art = os.path.join(args.dist, "installer-art")
+    os.makedirs(art, exist_ok=True)
+    shutil.copy(at("mh4g-genesis.ico"), art)
+    theme.write_installer_art(art)
     shutil.rmtree(work, ignore_errors=True)
     total = sum(os.path.getsize(os.path.join(d, f)) for d, _, fs in os.walk(out) for f in fs)
-    print(f"bundle: {out} ({total / 1048576:.0f} MB; stdlib modules added for the generators: {len(hidden)})")
+    print(f"bundle: {out} ({total / 1048576:.0f} MB; version {VERSION})")
 
 
-main()
+if __name__ == "__main__":
+    main()

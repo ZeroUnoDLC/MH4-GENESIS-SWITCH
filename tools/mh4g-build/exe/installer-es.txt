@@ -1,0 +1,21 @@
+﻿QUÉ ES
+MH4 Genesis arma el juego para tu Nintendo Switch con tu propia copia de Monster Hunter 4 Ultimate de 3DS. Es un proyecto hecho por fans, no oficial. Este instalador no trae el juego, ni partes de él, ni claves.
+
+QUÉ VAS A NECESITAR
+•  Tu juego base, versión europea (EUR), descifrado: un archivo .3ds, .cci o .cxi.
+•  Su actualización v1.1.0, descifrada: un archivo .cia.
+•  La tarjeta SD de la Switch con 3 GB libres (6 GB es más cómodo).
+•  Una Nintendo Switch 1 que ya abra aplicaciones homebrew.
+•  Unos 7 GB libres en esta PC mientras se arma. Después se liberan casi todos.
+
+CUÁNTO TARDA
+Unos 8 minutos en una PC rápida; de 15 a 30 en un portátil.
+
+TEXTURAS HD
+Son opcionales y no vienen incluidas. Si tienes un paquete hecho para Azahar o Citra, el programa lo convierte y te explica cómo tiene que estar. También puedes agregarlo otro día.
+
+TU PARTIDA
+El programa nunca toca la partida guardada que ya tengas en la tarjeta.
+
+LICENCIA
+Software libre, GPL-3.0 o posterior. Es una versión modificada de 4u-native (de khorne-hub) y MH4UltimateDC (de CompaLarios18), entre otros. Los créditos y licencias completos quedan en la carpeta payload\notices del programa.

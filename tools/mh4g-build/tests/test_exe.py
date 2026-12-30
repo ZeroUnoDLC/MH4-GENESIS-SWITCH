@@ -6,6 +6,9 @@ import sys
 import tempfile
 import unittest
 
+if os.name != "nt":
+    raise unittest.SkipTest("the Windows program's own code")
+
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, os.path.join(os.path.dirname(HERE), "exe"))
 import mh4g_genesis  # noqa: E402
@@ -27,7 +30,8 @@ def fake_payload(root):
 
 def ns(**kw):
     d = dict(base=None, update=None, out=None, sd=None, jobs=None, allow_unknown_romfs=False, work=None, keep_work=False,
-             dry_run=False, payload=None, selftest_gui=False)
+             dry_run=False, payload=None, selftest_gui=False, textures=None, textures_only=False,
+             replace_textures=False, exclude_dir=[], lang=None)
     d.update(kw)
     return argparse.Namespace(**d)
 
@@ -76,7 +80,91 @@ class RunTest(unittest.TestCase):
             self.assertFalse(os.path.exists(w))
 
 
+class WorkFolderTest(unittest.TestCase):
+    """--work names a folder that is DELETED at the end: one with somebody's files in it is never taken."""
+
+    def test_a_folder_with_files_is_refused_and_kept(self):
+        with tempfile.TemporaryDirectory() as d:
+            w = os.path.join(d, "documents")
+            os.makedirs(w)
+            open(os.path.join(w, "thesis.txt"), "w").write("mine")
+            refused = []
+            rc = mh4g_genesis.run(ns(base="a", update="b", out=os.path.join(d, "o"), payload=os.path.join(d, "none"), work=w),
+                                  log=lambda t: None, refused=refused.append)
+            self.assertEqual((rc, refused[0].key), (2, "work-not-empty"))
+            self.assertEqual(os.listdir(w), ["thesis.txt"])
+
+    def test_what_an_interrupted_run_left_is_taken_again(self):
+        with tempfile.TemporaryDirectory() as d:
+            w = os.path.join(d, "w")
+            os.makedirs(os.path.join(w, "gen"))
+            open(os.path.join(w, mh4g_genesis.WORK_MARK), "w").close()
+            mh4g_genesis.run(ns(base="a", update="b", out=os.path.join(d, "o"), payload=os.path.join(d, "none"), work=w), log=lambda t: None)
+            self.assertFalse(os.path.exists(w))
+
+    def test_an_empty_folder_of_the_player_stays(self):
+        with tempfile.TemporaryDirectory() as d:
+            w = os.path.join(d, "w")
+            os.makedirs(w)
+            mh4g_genesis.run(ns(base="a", update="b", out=os.path.join(d, "o"), payload=os.path.join(d, "none"), work=w), log=lambda t: None)
+            self.assertEqual(os.listdir(w), [])
+
+
+class SurpriseTest(unittest.TestCase):
+    def test_an_error_nobody_expected_is_reported_and_is_status_1(self):
+        with tempfile.TemporaryDirectory() as d:
+            fake_payload(os.path.join(d, "p"))
+            refused, lines = [], []
+            old = mh4g_genesis.winbuild.Build.build
+            mh4g_genesis.winbuild.Build.build = lambda self, *a, **k: (_ for _ in ()).throw(OSError(28, "No space left on device"))
+            try:
+                rc = mh4g_genesis.run(ns(base="a", update="b", out=os.path.join(d, "o"), payload=os.path.join(d, "p"), work=os.path.join(d, "w")),
+                                      log=lines.append, refused=refused.append)
+            finally:
+                mh4g_genesis.winbuild.Build.build = old
+            self.assertEqual((rc, refused[0].key), (1, "disk-full"))
+            self.assertIn("No space left", "\n".join(lines))
+
+
+class TexturesTest(unittest.TestCase):
+    def pack(self, d):
+        from tests import test_textures
+        src = os.path.join(d, "mio.hdpk")
+        open(src, "wb").write(test_textures.hdpk(4))
+        return src
+
+    def test_textures_alone_need_no_game_and_no_compiler(self):
+        with tempfile.TemporaryDirectory() as d:
+            out = os.path.join(d, "o")
+            lines = []
+            rc = mh4g_genesis.run(ns(textures=self.pack(d), textures_only=True, out=out, work=os.path.join(d, "w")), log=lines.append)
+            self.assertEqual(rc, 0, "\n".join(lines))
+            self.assertTrue(os.path.isfile(os.path.join(out, "sd", "switch", "mh4g", "native", "hdpack", "mio.hdpk")))
+            self.assertIn("== the HD textures", lines)
+
+    def test_a_bad_pack_is_refused_before_the_game_is_built(self):
+        with tempfile.TemporaryDirectory() as d:
+            fake_payload(os.path.join(d, "p"))
+            built = []
+            old = mh4g_genesis.winbuild.Build.build
+            mh4g_genesis.winbuild.Build.build = lambda self, *a, **k: built.append(1)
+            refused = []
+            try:
+                rc = mh4g_genesis.run(ns(base="a", update="b", textures=os.path.join(d, "none.zip"), out=os.path.join(d, "o"),
+                                         payload=os.path.join(d, "p"), work=os.path.join(d, "w")), log=lambda t: None, refused=refused.append)
+            finally:
+                mh4g_genesis.winbuild.Build.build = old
+            self.assertEqual((rc, refused[0].key, built), (2, "pack-missing", []))
+
+    def test_textures_only_without_a_pack(self):
+        self.assertEqual(mh4g_genesis.run(ns(textures_only=True, out="x"), log=lambda t: None), 2)
+
+
 class ParserTest(unittest.TestCase):
+    def test_texture_flags(self):
+        a = mh4g_genesis.parser().parse_args(["--textures", "p.zip", "--textures-only", "--replace-textures", "--exclude-dir", "Xbox", "--out", "o"])
+        self.assertEqual((a.textures, a.textures_only, a.replace_textures, a.exclude_dir), ("p.zip", True, True, ["Xbox"]))
+
     def test_flags(self):
         a = mh4g_genesis.parser().parse_args(["--base", "b", "--update", "u", "--sd", "E:", "--jobs", "4", "--dry-run"])
         self.assertEqual((a.base, a.update, a.sd, a.jobs, a.dry_run), ("b", "u", "E:", 4, True))

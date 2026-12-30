@@ -2,7 +2,6 @@
 import hashlib
 import os
 import posixpath
-import shutil
 
 from . import resources
 from .errors import Refusal
@@ -37,10 +36,33 @@ def normalise_crlf(root, suffixes=(".c", ".h", ".txt")):
     return changed
 
 
+def card_problem(drive, need_bytes):
+    """None when the drive can be the Switch's SD card, or why not: 'fixed', 'empty' (a reader with no card), 'format', 'space'."""
+    if drive["kind"] != "removable":
+        return "fixed"
+    if not drive["fs"]:
+        return "empty"
+    if drive["fs"].lower() not in ("fat32", "exfat", "fat"):
+        return "format"
+    return "space" if drive["free"] < need_bytes else None
+
+
 def eligible_targets(drives, need_bytes):
     """Removable drives with a FAT/exFAT filesystem and enough free space (the Switch's SD card)."""
-    return [d for d in drives
-            if d["kind"] == "removable" and d["fs"].lower() in ("fat32", "exfat", "fat") and d["free"] >= need_bytes]
+    return [d for d in drives if card_problem(d, need_bytes) is None]
+
+
+def looks_like_switch(root):
+    """A card that has already been in a Switch with homebrew."""
+    return any(os.path.exists(os.path.join(root, n)) for n in ("atmosphere", "hbmenu.nro", "switch", "bootloader", "Nintendo"))
+
+
+def pick_work(usual, usual_free, drives, need_bytes, name):
+    """Where the build works: the usual folder, or the fixed drive with most room when the usual one has not enough."""
+    if usual_free >= need_bytes:
+        return usual
+    roomy = [d for d in drives if d["kind"] == "fixed" and d["free"] >= need_bytes]
+    return f"{max(roomy, key=lambda d: d['free'])['letter']}:\\{name}" if roomy else usual
 
 
 def sd_layout(sd_root):
@@ -78,7 +100,40 @@ def _same(a, b):
     return os.path.isfile(b) and os.path.getsize(a) == os.path.getsize(b) and _sha256(a) == _sha256(b)
 
 
-def sync_game(src, dst, _corrupt=False):
+def copy_verified(src, dst, log=lambda t: None, every=64 << 20, block=1 << 22, _corrupt=False):
+    """Copies one file through `<dst>.part`, saying how far it is, and reads it back: a copy that is not identical is an error."""
+    os.makedirs(os.path.dirname(dst), exist_ok=True)
+    part, name, total = dst + ".part", os.path.basename(src), os.path.getsize(src)
+    mb = lambda n: -(-n >> 20)
+    try:
+        h, done, said = hashlib.sha256(), 0, 0
+        with open(src, "rb") as a, open(part, "wb") as b:
+            while True:
+                data = a.read(block)
+                if not data:
+                    break
+                h.update(data)
+                b.write(data)
+                done += len(data)
+                if done - said >= every or (done == total and total >= every):
+                    said = done
+                    log(f"  copied {name} {mb(done)}/{mb(total)} MB")
+            b.flush()
+            os.fsync(b.fileno())
+        if _corrupt:
+            with open(part, "ab") as f:
+                f.write(b"!")
+        if os.path.getsize(part) != total or _sha256(part) != h.hexdigest():
+            raise Refusal(f"the copy of {name} to the SD does not match the original (a bad card or a full one).",
+                          f"la copia de {name} a la SD no coincide con el original (tarjeta mala o llena).", key="card-bad")
+        os.replace(part, dst)
+    except BaseException:
+        if os.path.exists(part):
+            os.remove(part)
+        raise
+
+
+def sync_game(src, dst, log=lambda t: None, _corrupt=False):
     """Copies the files of the game folder to the target, skipping those already identical there (size and SHA-256).
     Files of the target that are not in the source are left alone. A copy that does not read back identical is an error."""
     os.makedirs(dst, exist_ok=True)
@@ -90,16 +145,7 @@ def sync_game(src, dst, _corrupt=False):
         if _same(a, b):
             skipped.append(name)
             continue
-        part = b + ".part"
-        shutil.copyfile(a, part)
-        if _corrupt:
-            with open(part, "ab") as f:
-                f.write(b"!")
-        if not _same(a, part):
-            os.remove(part)
-            raise Refusal(f"the copy of {name} to the SD does not match the original (a bad card or a full one).",
-                          f"la copia de {name} a la SD no coincide con el original (tarjeta mala o llena).")
-        os.replace(part, b)
+        copy_verified(a, b, log, _corrupt=_corrupt)
         copied.append(name)
     return {"copied": copied, "skipped": skipped}
 

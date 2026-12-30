@@ -5,6 +5,7 @@ payload/
   toolchain/{devkitA64,libnx,tools/bin}   GCC 16.1.0, binutils 2.46, newlib, libnx 4.12.0, nacptool, elf2nro
   prebuilt/{lib,nxvk,obj,link.json}       the runtime, NXVK and the runner's objects: built by us, no game content
   snapshot/{mh4u,native,mh4n}             tools/ and config/ of the pinned commits with our patches (Python sources)
+  hdpack/mh4n_hdpack.exe                  the texture converter, built by us from the same runtime (textures.py runs it)
   notices/                                licences, credits, the source offer
 """
 import concurrent.futures
@@ -14,13 +15,13 @@ import json
 import os
 import runpy
 import shutil
-import subprocess
 import sys
 import tempfile
 import time
 
 from . import formats, icon, layout, messages, romfs, versions, winpipe
 from .errors import Refusal
+from .runner import Runner
 
 COMPILE_FLAGS = ("-march=armv8-a+crc+crypto -mtune=cortex-a57 -mtp=soft -fPIE -ffunction-sections -D__SWITCH__ -O1 "
                  "-ffp-contract=off -frounding-math -fno-strict-aliasing -fwrapv -w -fno-lto -std=gnu11 "
@@ -38,6 +39,7 @@ class Payload:
         self.prebuilt = os.path.join(self.root, "prebuilt")
         self.snapshot = os.path.join(self.root, "snapshot")
         self.notices = os.path.join(self.root, "notices")
+        self.converter = os.path.join(self.root, "hdpack", "mh4n_hdpack.exe")
 
     def check(self):
         need = [os.path.join(self.toolchain, "devkitA64", "bin", "aarch64-none-elf-gcc.exe"),
@@ -47,8 +49,8 @@ class Payload:
         missing = [p for p in need if not os.path.exists(p)]
         if missing:
             raise Refusal("this installation is incomplete (missing: " + ", ".join(os.path.basename(m) for m in missing) +
-                          "). Unpack the whole download again.",
-                          "esta instalación está incompleta. Descomprime de nuevo toda la descarga.", code=1)
+                          "). Install the program again.",
+                          "esta instalación está incompleta. Instala el programa de nuevo.", code=1, key="incomplete")
 
     def env(self):
         e = dict(os.environ)
@@ -127,38 +129,43 @@ def sha1_code_and_sci(tooldir, dump):
                 del sys.modules[n]
 
 
-def compile_all(cc, sources, objdir, jobs, env, includes, log):
+def compile_all(cc, sources, objdir, jobs, env, includes, log, runner=None):
+    runner = runner or Runner()
     os.makedirs(objdir, exist_ok=True)
-    done = [0]
     t0 = time.time()
 
     def one(src):
         obj = os.path.join(objdir, os.path.splitext(os.path.basename(src))[0] + ".o")
         cmd = winpipe.compile_command(cc, COMPILE_FLAGS, includes, src, obj)
-        p = subprocess.run(cmd, capture_output=True, text=True, env=env)
-        return src, p.returncode, p.stderr[-400:]
+        rc, out = runner.run(cmd, env=env)
+        return src, rc, out[-400:]
 
     fails = []
-    with concurrent.futures.ThreadPoolExecutor(jobs) as ex:
+    ex = concurrent.futures.ThreadPoolExecutor(jobs)
+    try:
         for i, (src, rc, err) in enumerate(ex.map(one, sources), 1):
             if rc:
                 fails.append((src, err))
             if i % 20 == 0 or i == len(sources):
                 log(f"  compiled {i}/{len(sources)} ({time.time() - t0:.0f} s)")
+    finally:
+        ex.shutdown(cancel_futures=True)
     if fails:
         raise Refusal(f"the compiler failed on {len(fails)} file(s), first: {os.path.basename(fails[0][0])}: {fails[0][1]}",
-                      f"el compilador falló en {len(fails)} archivo(s).", code=1)
+                      f"el compilador falló en {len(fails)} archivo(s).", code=1, key="compile")
     return sorted(glob.glob(os.path.join(objdir, "*.o")))
 
 
 class Build:
-    def __init__(self, payload, base, update, work, log=print, jobs=None, allow_unknown_romfs=False, mem_gb=None):
+    def __init__(self, payload, base, update, work, log=print, jobs=None, allow_unknown_romfs=False, mem_gb=None,
+                 runner=None):
         self.p, self.base, self.update, self.work = payload, base, update, os.path.abspath(work)
         self.log, self.allow = log, allow_unknown_romfs
         self.cpus = os.cpu_count() or 2
         self.mem_gb = mem_gb if mem_gb is not None else _total_memory_gb()
         self.jobs = winpipe.pick_jobs(self.cpus, self.mem_gb, jobs)
         self.t = {}
+        self.runner = runner or Runner()
         self.icon_jpg = None
 
     def step(self, name):
@@ -181,9 +188,11 @@ class Build:
         for path in (self.base, self.update):
             rc = run_tool(vt, os.path.join(vt, "verify_ncch.py"), [path], log=self.log, quiet=True)
             if rc != 0:
-                raise Refusal("the integrity check of a dump failed (damaged or incomplete copy): nothing was built. "
-                              "There is no flag to skip it.",
-                              "falló la comprobación de integridad de un volcado (copia dañada o incompleta): no se construyó nada.")
+                name = os.path.basename(path)
+                raise Refusal(f"{name} is damaged or incomplete (its own checksums do not match): nothing was built. "
+                              "There is no flag to skip this check.",
+                              f"{name} está dañado o incompleto (no coinciden sus propias sumas de control): no se construyó nada.",
+                              key="integrity")
             self.log(f"integrity ok ({os.path.getsize(path)} bytes)")
         self.end()
         self.step("version")
@@ -249,7 +258,7 @@ class Build:
         sources = sorted(glob.glob(os.path.join(csrc, "src", "*.c"))) + [os.path.join(rt, "rc_dll.c")]
         cc = os.path.join(self.p.toolchain, "devkitA64", "bin", "aarch64-none-elf-gcc.exe")
         objs = compile_all(cc, sources, os.path.join(self.work, "obj"), self.jobs, env,
-                           ["-I" + rt, "-I" + os.path.join(csrc, "src")], self.log)
+                           ["-I" + rt, "-I" + os.path.join(csrc, "src")], self.log, self.runner)
         objs = winpipe.member_order(objs)
         self.log(f"{len(objs)} objects")
         self.end()
@@ -263,8 +272,8 @@ class Build:
         if os.path.exists(libcode):
             os.remove(libcode)
         for i in range(0, len(objs), 60):                       # keep the command line short
-            subprocess.run([ar, "qcD", libcode] + objs[i:i + 60], check=True, env=env)
-        subprocess.run([ar, "sD", libcode], check=True, env=env)
+            self._must([ar, "qcD", libcode] + objs[i:i + 60], env)
+        self._must([ar, "sD", libcode], env)
         nro = self.link(libcode, env)
         self.end()
 
@@ -277,22 +286,24 @@ class Build:
             os.makedirs(sd, exist_ok=True)
         lay = winpipe.sd_layout(sd)
         os.makedirs(os.path.dirname(lay["nro"]), exist_ok=True)
-        shutil.copyfile(nro, lay["nro"] + ".part")
-        os.replace(lay["nro"] + ".part", lay["nro"])
-        res = winpipe.sync_game(game, lay["game"])
+        winpipe.copy_verified(nro, lay["nro"], self.log)
+        res = winpipe.sync_game(game, lay["game"], self.log)
         self.log(f"game folder: {len(res['copied'])} file(s) copied, {len(res['skipped'])} already identical")
         self.log(f"user-play: {winpipe.ensure_user_play(sd)}")
         if not sd_mode:
-            entries = []
-            for d, _, files in os.walk(sd):
-                for f in files:
-                    full = os.path.join(d, f)
-                    entries.append((os.path.relpath(full, sd).replace(os.sep, "/"), os.path.getsize(full), sha256_file(full)))
-            with open(os.path.join(final_root, "MANIFEST.txt"), "w", encoding="utf-8", newline="\n") as f:
-                f.write(layout.manifest_text(entries))
+            write_manifest(final_root)
         self.end()
         self.log(messages.final_notice("switch/mh4g-genesis/mh4g-genesis.nro"))
         return lay["nro"]
+
+    def _must(self, cmd, env):
+        """A program of the toolchain that has to work; when it does not, its last words go to the log."""
+        rc, out = self.runner.run(cmd, env=env)
+        if rc:
+            name = os.path.basename(cmd[0])
+            for line in out.splitlines()[-12:]:
+                self.log(line)
+            raise Refusal(f"{name} failed (status {rc}).", f"{name} falló (estado {rc}).", code=1, key="compile")
 
     def link(self, libcode, env):
         tc = self.p.toolchain.replace("\\", "/")
@@ -304,18 +315,24 @@ class Build:
         nacp = os.path.join(self.work, "runner.nacp")
         m = {"TOOLCHAIN": tc, "PREBUILT": self.p.prebuilt.replace("\\", "/"), "LIBCODE": libcode.replace("\\", "/"),
              "ELF": elf.replace("\\", "/"), "NACP": nacp.replace("\\", "/"), "NRO": nro.replace("\\", "/")}
-        logf = os.path.join(self.work, "link.log")
-        with open(logf, "w") as lf:
-            r = subprocess.run(winpipe.link_args(spec["link"], m), stdout=lf, stderr=subprocess.STDOUT, text=True, env=env)
-        if r.returncode:
-            raise Refusal("the link failed (see " + logf + ").", "el enlace falló.", code=1)
-        subprocess.run(winpipe.link_args(spec["nacp"], m), check=True, env=env, capture_output=True)
+        self._must(winpipe.link_args(spec["link"], m), env)
+        self._must(winpipe.link_args(spec["nacp"], m), env)
         e2n = winpipe.link_args(spec["elf2nro"], m)
         if self.icon_jpg:
             e2n = ["--icon=" + self.icon_jpg.replace("\\", "/") if a.startswith("--icon=") else a for a in e2n]
-        subprocess.run(e2n, check=True, env=env, capture_output=True)
+        self._must(e2n, env)
         self.log(f"NRO: {os.path.getsize(nro)} bytes; ELF: {os.path.getsize(elf)} bytes")
         return nro
+
+
+def write_manifest(final_root):
+    sd, entries = os.path.join(final_root, "sd"), []
+    for d, _, files in os.walk(sd):
+        for f in files:
+            full = os.path.join(d, f)
+            entries.append((os.path.relpath(full, sd).replace(os.sep, "/"), os.path.getsize(full), sha256_file(full)))
+    with open(os.path.join(final_root, "MANIFEST.txt"), "w", encoding="utf-8", newline="\n") as f:
+        f.write(layout.manifest_text(entries))
 
 
 def _total_memory_gb():

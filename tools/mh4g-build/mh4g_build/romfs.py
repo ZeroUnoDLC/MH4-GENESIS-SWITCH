@@ -24,6 +24,6 @@ def decide(name, size, sha256, allow_unknown):
             "A different RomFS may be a damaged or modified dump. Run again with --allow-unknown-romfs "
             "only if you accept that it is untested.",
             f"{name} ({size} bytes) tiene SHA-256 {sha}, que no es el conocido de EUR v1.1.0. "
-            "Puede ser un volcado dañado o modificado. Usa --allow-unknown-romfs sólo si aceptas que no está probado.")
+            "Puede ser un volcado dañado o modificado. Usa --allow-unknown-romfs sólo si aceptas que no está probado.", key="romfs-unknown")
     return [f"WARNING: {name} (SHA-256 {sha}) differs from the known EUR v1.1.0 RomFS: UNTESTED, "
             "the game may misbehave."]

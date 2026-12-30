@@ -154,3 +154,73 @@ class MemberOrderTest(unittest.TestCase):
     def test_everything_sorted_by_name_and_the_pica_object_last(self):
         got = winpipe.member_order(["o/pica_native.o", "o/table.o", "o/rc_dll.o", "o/f2.o", "o/f1.o"])
         self.assertEqual([os.path.basename(x) for x in got], ["f1.o", "f2.o", "rc_dll.o", "table.o", "pica_native.o"])
+
+
+def drive(letter="E", kind="removable", fs="exFAT", free=40 << 30, label="SWITCH"):
+    return {"letter": letter, "kind": kind, "fs": fs, "free": free, "total": 64 << 30, "label": label}
+
+
+class CardProblemTest(unittest.TestCase):
+    """Why a drive that is there is not offered as the card."""
+
+    def test_reasons(self):
+        need = 3 << 30
+        self.assertIsNone(winpipe.card_problem(drive(), need))
+        self.assertIsNone(winpipe.card_problem(drive(fs="FAT32"), need))
+        self.assertEqual(winpipe.card_problem(drive(fs="NTFS"), need), "format")
+        self.assertEqual(winpipe.card_problem(drive(free=1 << 30), need), "space")
+        self.assertEqual(winpipe.card_problem(drive(fs=""), need), "empty")
+        self.assertEqual(winpipe.card_problem(drive(kind="fixed"), need), "fixed")
+
+    def test_the_offered_drives_are_the_ones_with_no_problem(self):
+        ds = [drive("C", "fixed", "NTFS"), drive("E"), drive("F", fs="NTFS"), drive("G", free=1)]
+        self.assertEqual([d["letter"] for d in winpipe.eligible_targets(ds, 3 << 30)], ["E"])
+
+
+class LooksLikeASwitchCardTest(unittest.TestCase):
+    def test_it_is_known_by_its_folders(self):
+        with tempfile.TemporaryDirectory() as d:
+            self.assertFalse(winpipe.looks_like_switch(d))
+            os.makedirs(os.path.join(d, "atmosphere"))
+            self.assertTrue(winpipe.looks_like_switch(d))
+        with tempfile.TemporaryDirectory() as d:
+            write(os.path.join(d, "hbmenu.nro"))
+            self.assertTrue(winpipe.looks_like_switch(d))
+
+
+class PickWorkTest(unittest.TestCase):
+    """The build needs room on the PC: when the usual place has none, the fixed drive with most room is used."""
+
+    def test_the_usual_place_when_it_has_room(self):
+        ds = [drive("C", "fixed", "NTFS", 50 << 30), drive("D", "fixed", "NTFS", 500 << 30)]
+        self.assertEqual(winpipe.pick_work("C:\\T\\w", 50 << 30, ds, 6 << 30, "w"), "C:\\T\\w")
+
+    def test_another_drive_when_it_has_not(self):
+        ds = [drive("C", "fixed", "NTFS", 1 << 30), drive("D", "fixed", "NTFS", 50 << 30), drive("E")]
+        self.assertEqual(winpipe.pick_work("C:\\T\\w", 1 << 30, ds, 6 << 30, "w"), "D:\\w")
+
+    def test_the_usual_place_again_when_none_has(self):
+        ds = [drive("C", "fixed", "NTFS", 1 << 30), drive("D", "fixed", "NTFS", 2 << 30)]
+        self.assertEqual(winpipe.pick_work("C:\\T\\w", 1 << 30, ds, 6 << 30, "w"), "C:\\T\\w")
+
+
+class CopyTest(unittest.TestCase):
+    def test_a_big_copy_says_how_far_it_is(self):
+        with tempfile.TemporaryDirectory() as d:
+            a, b = os.path.join(d, "a"), os.path.join(d, "out", "b")
+            write(a, os.urandom(3 << 20))
+            lines = []
+            winpipe.copy_verified(a, b, lines.append, every=1 << 20, block=1 << 20)
+            self.assertEqual(open(a, "rb").read(), open(b, "rb").read())
+            self.assertIn("  copied a 2/3 MB", lines)
+            self.assertIn("  copied a 3/3 MB", lines)
+            self.assertEqual(os.listdir(os.path.dirname(b)), ["b"])
+
+    def test_a_copy_that_reads_back_different_is_refused_and_removed(self):
+        with tempfile.TemporaryDirectory() as d:
+            a, b = os.path.join(d, "a"), os.path.join(d, "b")
+            write(a, b"123")
+            with self.assertRaises(Refusal) as e:
+                winpipe.copy_verified(a, b, lambda t: None, _corrupt=True)
+            self.assertEqual(e.exception.key, "card-bad")
+            self.assertEqual(os.listdir(d), ["a"])

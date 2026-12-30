@@ -7,6 +7,7 @@ DRIVE_REMOVABLE, DRIVE_FIXED = 2, 3
 
 def list_drives():
     k = ctypes.windll.kernel32
+    k.SetErrorMode(k.SetErrorMode(1) | 1)              # an empty card reader is a plain answer, not a Windows message box
     mask = k.GetLogicalDrives()
     out = []
     for i, letter in enumerate(string.ascii_uppercase):
@@ -14,6 +15,9 @@ def list_drives():
             continue
         root = f"{letter}:\\"
         kind = {DRIVE_REMOVABLE: "removable", DRIVE_FIXED: "fixed"}.get(k.GetDriveTypeW(root), "other")
+        if kind == "other":                            # a network drive that is not there would hold everything up
+            out.append({"letter": letter, "kind": kind, "fs": "", "free": 0, "total": 0, "label": ""})
+            continue
         fs = ctypes.create_unicode_buffer(32)
         label = ctypes.create_unicode_buffer(64)
         ok = k.GetVolumeInformationW(root, label, 64, None, None, None, fs, 32)

@@ -23,6 +23,11 @@ Credits (the same ones the Switch program shows when it opens)
     zlib, expat and others under their own licences (THIRD_PARTY_LICENSES.txt in this folder has every text).
   - Python (PSF License) and PyInstaller (GPL-2.0 with the bootloader exception) run this program.
   - Pillow (HPND licence) makes the icon from your game; Tcl/Tk (BSD-style licence) draws the window.
+  - The texture converter (payload/hdpack) is part of the same runtime, built for Windows with llvm-mingw (LLVM, Apache-2.0 with LLVM
+    exceptions; mingw-w64 and winpthreads under their own licences). The installer is made with Inno Setup.
+
+The logo. The face with the cross, in the program's window, icon and installer, is the logo of the YouTube channel ZeroDLC
+(https://www.youtube.com/@ZeroDLC). It belongs to the channel and is not under the GPL: a modified version must use its own.
 
 Source code. Everything in this download that is GPL is offered with its complete corresponding source: see SOURCES.txt. The project
 repository holds the runtime tree, our patch series, the build scripts and this program's sources:

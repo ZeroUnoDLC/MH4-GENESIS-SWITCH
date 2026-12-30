@@ -1,0 +1,21 @@
+﻿WHAT IT IS
+MH4 Genesis builds the game for your Nintendo Switch from your own 3DS copy of Monster Hunter 4 Ultimate. It is a fan-made, unofficial project. This installer does not contain the game, any part of it, or keys.
+
+WHAT YOU WILL NEED
+•  Your base game, European version (EUR), decrypted: a .3ds, .cci or .cxi file.
+•  Its v1.1.0 update, decrypted: a .cia file.
+•  The Switch's SD card with 3 GB free (6 GB is more comfortable).
+•  A Nintendo Switch 1 that already opens homebrew applications.
+•  About 7 GB free on this PC while it builds. Almost all of it is freed afterwards.
+
+HOW LONG IT TAKES
+About 8 minutes on a fast PC; 15 to 30 on a laptop.
+
+HD TEXTURES
+They are optional and not included. If you have a pack made for Azahar or Citra, the program converts it and explains what it must look like. You can also add it another day.
+
+YOUR SAVED GAME
+The program never touches a saved game that is already on the card.
+
+LICENCE
+Free software, GPL-3.0-or-later. It is a modified version of 4u-native (by khorne-hub) and MH4UltimateDC (by CompaLarios18), among others. The full credits and licences are in the program's payload\notices folder.
