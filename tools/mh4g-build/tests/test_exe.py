@@ -80,6 +80,14 @@ class RunTest(unittest.TestCase):
             self.assertFalse(os.path.exists(w))
 
 
+class CompilerTempTest(unittest.TestCase):
+    def test_the_compiler_works_inside_the_folder_that_is_deleted(self):
+        with tempfile.TemporaryDirectory() as d:
+            w, r = os.path.join(d, "w"), mh4g_genesis.Runner()
+            mh4g_genesis.run(ns(base="a", update="b", out=os.path.join(d, "o"), payload=os.path.join(d, "none"), work=w), log=lambda t: None, runner=r)
+            self.assertEqual(r.temp, os.path.join(w, "tmp"))
+
+
 class WorkFolderTest(unittest.TestCase):
     """--work names a folder that is DELETED at the end: one with somebody's files in it is never taken."""
 

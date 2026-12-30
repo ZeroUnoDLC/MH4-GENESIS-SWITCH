@@ -16,7 +16,6 @@ import os
 import runpy
 import shutil
 import sys
-import tempfile
 import time
 
 from . import formats, icon, layout, messages, romfs, versions, winpipe

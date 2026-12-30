@@ -1,5 +1,6 @@
 """Child programs of the Windows build (the compiler, the linker, the texture converter): no console window of their own, a priority
 below the player's other programs, and one stop() that ends them all."""
+import os
 import subprocess
 import threading
 
@@ -16,9 +17,13 @@ class Runner:
         self._lock = threading.Lock()
         self._live = set()
         self.stopped = False
+        self.temp = None        # the folder of their temporary files: a stopped compiler leaves the game's code in it, so it must be one we delete
 
     def run(self, cmd, env=None, on_line=None):
         """(exit status, output). The output holds both streams; `on_line` gets each line as it is printed."""
+        if self.temp:
+            os.makedirs(self.temp, exist_ok=True)
+            env = dict(os.environ if env is None else env, TMP=self.temp, TEMP=self.temp)
         with self._lock:
             if self.stopped:
                 raise Cancelled()

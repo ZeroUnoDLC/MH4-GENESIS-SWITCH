@@ -113,6 +113,7 @@ def run(args, log=print, refused=None, runner=None):
             usual = os.path.join(tempfile.gettempdir(), WORK_NAME)
             place = winpipe.pick_work(usual, drives.free_bytes(tempfile.gettempdir()), drives.list_drives(), need, WORK_NAME)
         work = Work(place, args.keep_work)
+        runner.temp = os.path.join(place, "tmp")
         if drives.free_bytes(place) < need:
             gb = need / (1 << 30)
             raise Refusal(f"the work folder {place} has less than {gb:.1f} GB free; make room or give another with --work.",

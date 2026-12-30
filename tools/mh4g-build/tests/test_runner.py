@@ -1,6 +1,7 @@
 """Child programs of the Windows build: no window of their own, and all of them stop when the player cancels."""
 import os
 import sys
+import tempfile
 import threading
 import time
 import unittest
@@ -26,6 +27,18 @@ class RunnerTest(unittest.TestCase):
     def test_the_child_has_no_console_window(self):
         code = "import ctypes; print(ctypes.windll.kernel32.GetConsoleWindow())"
         self.assertEqual(runner.Runner().run([sys.executable, "-c", code])[1].strip(), "0")
+
+    def test_the_children_write_their_temporary_files_where_they_are_told(self):
+        """A compiler that is stopped leaves the game's code in its temporary folder: it must be one we delete."""
+        code = "import os; print(os.environ['TMP']); print(os.environ['TEMP']); print(os.environ.get('MH4G_X'))"
+        with tempfile.TemporaryDirectory() as d:
+            r = runner.Runner()
+            r.temp = os.path.join(d, "año", "tmp")
+            self.assertEqual(r.run([sys.executable, "-X", "utf8", "-c", code])[1].split("\n")[:3], [r.temp, r.temp, "None"])
+            self.assertTrue(os.path.isdir(r.temp))
+            env = dict(os.environ, MH4G_X="1")
+            self.assertEqual(r.run([sys.executable, "-X", "utf8", "-c", code], env=env)[1].split("\n")[:3], [r.temp, r.temp, "1"])
+            self.assertNotEqual(env["TMP"], r.temp)
 
     def test_stop_ends_the_running_ones_with_their_children_and_refuses_new_ones(self):
         r = runner.Runner()
