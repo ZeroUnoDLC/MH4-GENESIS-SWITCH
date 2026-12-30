@@ -1,6 +1,6 @@
 # MH4 Genesis
 
-[Español](README.es.md)
+[Español](README.es.md) · **[Website and step-by-step guide](https://zerounodlc.github.io/MH4-GENESIS-SWITCH/)**
 
 An unofficial, fan-made port of **Monster Hunter 4 Ultimate** (Nintendo 3DS) to the **Nintendo Switch 1**, built on static recompilation.
 
@@ -34,13 +34,13 @@ The native build is **MH4 Genesis (modified version)**: it contains material fro
 
 **Not done yet:**
 - A steady 60 fps at 3× (paused). Docked mode has only been played for a minute and a half.
-- Long sessions through a full hunt and a save on the native route.
+- More long play: so far, one session of 67 minutes and one whole quest. Multiplayer has not been tested.
 
 The current work is in [sprint 7](docs/roadmap/SPRINT-07.md).
 
 ## What you need
 
-- A Nintendo Switch 1 that runs homebrew.
+- A Nintendo Switch 1 that runs homebrew, with hbmenu and about 6 GB free on the SD card: 3 GB for the game, up to 1 GB of compiled shaders and about 1.4 GB more for a large texture pack.
 - Your own **decrypted** copy of Monster Hunter 4 Ultimate, **European release (EUR)**: the base game (`.3ds`, `.cci` or `.cxi`) and its **v1.1.0 update** (`.cia`). Decrypting is out of scope for this project.
 - **Windows:** a PC with about 10 GB of free disk and some patience (8 minutes on a 32-thread PC; expect 15 to 30 on a laptop). **No Docker needed.**
 - **Linux or macOS:** a PC with **Docker** (Docker Engine, or Docker Desktop): about 20 GB of free disk, the network on the first build, and some time for it (12 minutes on a 32-thread PC, plus about half an hour the first time to build the Docker image).
@@ -55,15 +55,42 @@ This project **distributes no build**, because a build contains code generated f
 
 **Windows.** *`mh4g-genesis.exe` is not published yet: its license review is pending. Until then, on Windows use the Docker script below, from Git Bash with Docker Desktop.* Once it is out: download `mh4g-genesis` (a folder with `mh4g-genesis.exe`), unzip it anywhere, double-click `mh4g-genesis.exe`, choose your base game, your update and the SD card (or a folder), and press **Build**. Windows may warn that the program is not signed ("Windows protected your PC": More info, then Run anyway); the download comes with a list of hashes to check. The program carries a trimmed copy of the Switch compiler and libraries built by this project, with no game content. From a command line: `mh4g-genesis.exe --base "MH4U.3ds" --update "MH4U-update.cia" --sd E:` (or `--out C:\mh4g-out`; `--help` lists the rest).
 
-**Linux and macOS** use the Docker script in `tools/mh4g-build/`:
+**Every system, with Docker**, step by step:
+
+1. Install Docker ([Docker Desktop](https://www.docker.com/products/docker-desktop/) on Windows and macOS) and Git ([Git for Windows](https://git-scm.com/download/win) brings Git Bash). Start Docker.
+2. In a terminal (on Windows, **Git Bash**), get the project:
+
+```
+git clone https://github.com/ZeroUnoDLC/MH4-GENESIS-SWITCH.git
+cd MH4-GENESIS-SWITCH
+```
+
+3. Build your copy from your two files. In Git Bash `C:\Games` is written `/c/Games`:
 
 ```
 ./tools/mh4g-build/mh4g-build.sh --base "MH4U.3ds" --update "MH4U-update.cia" --out ~/mh4g-out
 ```
 
-With the Docker script (or `--out` in the program), copy the **content of `<out>/sd`** to the root of the SD card; with `--sd` or the window's SD option the program writes the card itself, skips files already identical there and never touches an existing `switch/mh4g/native/user-play` (your save). The tools check the game's version and hashes before it builds anything, and prints only hashes and sizes of your files. The NRO's icon in hbmenu is your game's own icon, made on your PC. See [`tools/mh4g-build/README.md`](tools/mh4g-build/README.md) and the [design](docs/platform/herramienta-mh4g-build.md) (in Spanish).
+4. With the Docker script (or `--out` in the program), copy the **content of `<out>/sd`** to the root of the SD card; with `--sd` or the window's SD option the program writes the card itself, skips files already identical there and never touches an existing `switch/mh4g/native/user-play` (your save). The tools check the game's version and hashes before it builds anything, and prints only hashes and sizes of your files. The NRO's icon in hbmenu is your game's own icon, made on your PC. See [`tools/mh4g-build/README.md`](tools/mh4g-build/README.md) and the [design](docs/platform/herramienta-mh4g-build.md) (in Spanish).
 
 **What is not included, and why.** No game files, no keys, no NRO, no Docker image and no generated C: the program links your game's own code, so it is yours alone. **Never share the NRO, the `game` folder or the tool's Docker volumes** (`mh4g-build-*`). A runtime without game content may be published later, after the license review in [section 18 of the plan](docs/PLAN.md).
+
+### First start, updates and backups
+
+- **Open it in application mode:** hold **R** while you open any installed game, then pick **mh4g-genesis** in hbmenu.
+- **The first visit to each place stutters** while the console compiles its shaders, and some objects may take a moment to appear. The result is kept on the SD card (`switch/mh4g/native/cache` and `switch/.mesa_shader_cache`).
+- **Your progress** is in `switch/mh4g/native/user-play`. Copy that folder to your PC now and then.
+- **To update:** `git pull`, build again and copy the new files over. An update can make the console compile its shaders once more; your save is kept.
+
+### If something goes wrong
+
+| What you see | What to do |
+|---|---|
+| The tool refuses your files | Only EUR with its v1.1.0 update, both decrypted. The message says which check failed; a damaged dump is always refused |
+| "Docker is not running" | Start Docker Desktop (or the Docker service) and run the command again |
+| It closes at the start, or lacks memory | Application mode (hold **R**), not the Album. Check that `switch/mh4g/native/game` was copied whole |
+| It stutters in places you already know | Set 2× in the L3 menu, turn edge smoothing off and hide the touch screen with **R3** |
+| Anything else | Copy `switch/mh4g/native/logs/stdout.txt` before you open the game again (each start overwrites it) and [open an issue](https://github.com/ZeroUnoDLC/MH4-GENESIS-SWITCH/issues) |
 
 ### Texture packs
 

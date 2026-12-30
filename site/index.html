@@ -1,0 +1,159 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>MH4 Genesis</title>
+<meta name="description" content="An unofficial, fan-made port of Monster Hunter 4 Ultimate to the Nintendo Switch 1 by static recompilation: what it is, what you need, how to build your own copy and how to play it.">
+<meta property="og:title" content="MH4 Genesis">
+<meta property="og:description" content="An unofficial, fan-made port of Monster Hunter 4 Ultimate to the Nintendo Switch 1 by static recompilation: what it is, what you need, how to build your own copy and how to play it.">
+<meta property="og:type" content="website">
+<link rel="canonical" href="https://zerounodlc.github.io/MH4-GENESIS-SWITCH/">
+<link rel="alternate" hreflang="en" href="https://zerounodlc.github.io/MH4-GENESIS-SWITCH/">
+<link rel="alternate" hreflang="es" href="https://zerounodlc.github.io/MH4-GENESIS-SWITCH/es/">
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='7' fill='%231b2442'/%3E%3Ccircle cx='22' cy='11' r='4' fill='%23ffe9c4'/%3E%3Cpath d='m3 26 9-14 6 8 4-5 7 11z' fill='%23ff7a59'/%3E%3C/svg%3E">
+<link rel="stylesheet" href="style.css">
+</head>
+<body>
+<header><nav aria-label="Sections">
+<a href="#top">MH4 Genesis</a>
+<a href="#how">How it works</a>
+<a href="#speed">Speed</a>
+<a href="#need">What you need</a>
+<a href="#guide">Guide</a>
+<a href="#play">Playing</a>
+<a href="#extras">Textures and saves</a>
+<a href="#help">Help</a>
+<a href="#credits">Credits</a>
+<a href="https://github.com/ZeroUnoDLC/MH4-GENESIS-SWITCH">GitHub</a>
+<a href="es/" lang="es" hreflang="es">Español</a>
+</nav></header>
+<main id="top">
+<section class="hero">
+  <div class="hero-in"><div class="words">
+    <h1>Monster Hunter 4 Ultimate, rebuilt to run on a Switch 1</h1>
+    <p>MH4 Genesis is an unofficial, fan-made port. It translates the code of your own copy of the 3DS game to native Switch code, so no emulator runs underneath.</p>
+    <div class="go"><a href="#guide">Read the guide</a><a href="https://github.com/ZeroUnoDLC/MH4-GENESIS-SWITCH">See the code on GitHub</a></div>
+  </div></div>
+  <svg viewBox="0 0 1440 520" role="img" aria-label="Drawing: the same mountain camp on the screen of a folding two-screen console and, larger, on a handheld with one wide screen">
+    <defs><linearGradient id="dusk" x2="0" y2="1"><stop offset="0" class="sky-a"/><stop offset=".72" class="sky-b"/></linearGradient>
+      <symbol id="scene" viewBox="0 0 800 450" preserveAspectRatio="xMidYMid slice">
+      <rect width="800" height="450" fill="url(#dusk)"/>
+      <circle class="sun" cx="545" cy="180" r="62"/>
+      <path class="far" d="M0 285 90 205l55 38 85-103 62 70 40-28 92 88 74-52 68 60 86-92 68 64 80-46v231H0z"/>
+      <path class="mid" d="M0 330c70-52 120-58 180-20 40-60 100-92 160-28 60-34 116-24 160 22 70-46 150-60 300 4v142H0z"/>
+      <path class="near" d="M0 385c110-46 210-30 300-6 120-40 250-46 500 14v57H0z"/>
+      <path class="ground" d="M0 425c180-28 420-26 800-6v31H0z"/>
+      <g class="ground"><path d="m150 418 58-84 58 84z"/><path d="M206 316h4v24h-4z"/><path d="m210 316 34 8-34 9z" fill="#ff7a59"/></g>
+      <path d="m196 418 12-46 14 46z" fill="#ff7a59"/>
+      <g class="near"><path d="M640 402l26-92 26 92z"/><path d="m676 404 32-118 32 118z"/><path d="m612 406 18-62 18 62z"/></g>
+      <g fill="none" stroke="#1b2442" stroke-width="3" stroke-linecap="round"><path d="M372 118q10-10 18 0 8-10 18 0"/><path d="M420 92q8-8 14 0 6-8 14 0"/></g>
+    </symbol>
+      <clipPath id="big"><rect x="668" y="92" width="532" height="300" rx="6"/></clipPath>
+      <clipPath id="small"><rect x="226" y="112" width="250" height="150" rx="3"/></clipPath></defs>
+    <path class="far" d="M0 300 150 190l110 70 150-140 130 110 120-60 170 130 140-90 160 100 140-120 170 90v240H0z" opacity=".55"/>
+    <path class="mid" d="M0 372c150-70 330-60 480-10 160-70 330-80 480-14 140-50 320-50 480 6v166H0z" opacity=".8"/>
+    <path class="ground" d="M0 446c260-40 1100-46 1440-6v80H0z"/>
+    <ellipse cx="360" cy="470" rx="210" ry="13" opacity=".35"/><ellipse cx="935" cy="462" rx="440" ry="16" opacity=".35"/>
+    <g><path d="M190 96q0-14 14-14h294q14 0 14 14v178H190z" fill="#c9cede"/><path d="M190 96q0-14 14-14h20v192h-34z" fill="#e6e9f3"/>
+      <rect x="216" y="102" width="270" height="164" rx="6" fill="#0c1122"/><g clip-path="url(#small)"><use href="#scene" x="226" y="112" width="250" height="150"/></g>
+      <rect x="182" y="274" width="338" height="14" rx="6" fill="#8f97b4"/>
+      <path d="M190 288h322v160q0 16-16 16H206q-16 0-16-16z" fill="#b7bdd2"/><path d="M190 288h34v176h-18q-16 0-16-16z" fill="#d5d9e6"/>
+      <rect x="262" y="304" width="176" height="134" rx="5" fill="#0c1122"/><path d="M270 312h160v118H270z" fill="#3b4a7a"/>
+      <path d="M284 330h60v36h-60zM356 330h60v36h-60zM284 378h132v36H284z" fill="#5b6ca6"/>
+      <circle cx="226" cy="332" r="17" fill="#5a6284"/><path d="M218 372h16v14h14v16h-14v14h-16v-14h-14v-16h14z" fill="#5a6284"/>
+      <g fill="#5a6284"><circle cx="476" cy="326" r="9"/><circle cx="494" cy="344" r="9"/><circle cx="476" cy="362" r="9"/><circle cx="458" cy="344" r="9"/></g></g>
+    <g fill="none" stroke="#fff" stroke-width="7" stroke-linecap="round" stroke-linejoin="round"><path d="M536 214h26"/><path d="m552 200 14 14-14 14"/></g>
+    <g><rect x="582" y="66" width="704" height="352" rx="44" fill="#2a3354"/><path d="M626 66h42v352h-42a44 44 0 0 1-44-44V110a44 44 0 0 1 44-44z" fill="#ff7a59"/>
+      <path d="M626 66h12v352h-12a44 44 0 0 1-44-44V110a44 44 0 0 1 44-44z" fill="#ff9a7f"/><path d="M1200 66h42a44 44 0 0 1 44 44v264a44 44 0 0 1-44 44h-42z" fill="#dfe3f2"/>
+      <path d="M1266 74a44 44 0 0 1 20 36v264a44 44 0 0 1-20 36z" fill="#b7bdd2"/>
+      <rect x="656" y="80" width="556" height="324" rx="10" fill="#0c1122"/><g clip-path="url(#big)"><use href="#scene" x="668" y="92" width="532" height="300"/></g>
+      <circle cx="622" cy="150" r="21" fill="#1b2442"/><circle cx="622" cy="147" r="14" fill="#3b4568"/>
+      <g fill="#1b2442"><circle cx="622" cy="222" r="8"/><circle cx="622" cy="258" r="8"/><circle cx="604" cy="240" r="8"/><circle cx="640" cy="240" r="8"/></g>
+      <g fill="#5a6284"><circle cx="1246" cy="132" r="8"/><circle cx="1246" cy="168" r="8"/><circle cx="1228" cy="150" r="8"/><circle cx="1264" cy="150" r="8"/></g>
+      <circle cx="1246" cy="240" r="21" fill="#5a6284"/><circle cx="1246" cy="237" r="14" fill="#8f97b4"/></g>
+  </svg>
+</section>
+<div class="notice"><p>There is no game here and no ready-made build to download. You need your own legally obtained copy of the European release, and you build the program from it on your own PC. Do not ask for, share or link game files, keys or finished builds.</p></div>
+<section class="band" id="how">
+  <h2>How it works</h2><p>The game’s code is translated once, on your PC. The Switch then runs the result directly.</p>
+  <div class="route">
+    <div><h3>On the 3DS</h3><pre><code>add r0, r1, #4
+ldr r2, [r0]</code></pre><p>The game is a program for the 3DS’s ARM11 processor. A Switch cannot run it as it is.</p></div>
+    <div><h3>On your PC</h3><pre><code>r[0] = r[1] + 4;
+r[2] = read32(r[0]);</code></pre><p>The recompiler of MH4UltimateDC turns every function into C, and a compiler turns that C into Switch code.</p></div>
+    <div><h3>On the Switch</h3><pre><code>add w0, w1, #4
+ldr w2, [x19, w0, uxtw]</code></pre><p>A native runtime supplies the rest of the 3DS: its system services, its sound and its graphics, drawn through Vulkan.</p></div>
+  </div>
+  <p class="small">The snippets are made-up examples, not the game’s code.</p>
+</section>
+<section class="band tint" id="speed">
+  <h2>How fast it runs</h2><p>Game frames per second on one Switch 1, handheld, with the console’s own CPU clock. The screen shows 60 at most.</p>
+  <div class="bars">
+    <div class=top><span>Field at 2×</span><i><b style="--w:99.7%">59.8</b></i></div>
+    <div class=top><span>Another field at 2×, HD textures</span><i><b style="--w:95%">57</b></i></div>
+    <div><span>The same, touch screen in the corner</span><i><b style="--w:81.7%">49</b></i></div>
+    <div><span>Village at 3×</span><i><b style="--w:70%">42</b></i></div>
+    <div><span>Field at 3× with edge smoothing</span><i><b style="--w:53%">32</b></i></div>
+  </div>
+  <p class="small">2× is the recommended setting. A steady 60 at 3× has not been reached and that work is paused. Measured in the <a href="https://github.com/ZeroUnoDLC/MH4-GENESIS-SWITCH/blob/main/docs/EXPERIMENTOS.md">experiment log</a> (in Spanish), entries E193, E198 and E204.</p>
+</section>
+<section class="band" id="need">
+  <h2>What you need</h2>
+  <div class="two">
+    <div><h3>A Switch 1 that runs homebrew</h3><p>With hbmenu, and about 6 GB free on the SD card: 3 GB for the game, up to 1 GB of compiled shaders and 1.4 GB more if you use a large texture pack. It has been tested on one OLED model.</p></div>
+    <div><h3>Your own copy, European release</h3><p>The base game (<code>.3ds</code>, <code>.cci</code> or <code>.cxi</code>) and its v1.1.0 update (<code>.cia</code>), both <strong>decrypted</strong>. Any other version, the North American 1.3.0 included, is refused with a message. How to dump or decrypt it is out of scope here.</p></div>
+    <div><h3>A PC with Docker</h3><p>Windows, Linux or macOS with about 20 GB of free disk and an Intel or AMD processor. Tested on Windows 11 only; Linux and macOS are not tested yet.</p></div>
+    <div><h3>Some patience, once</h3><p>On a fast 32-thread PC the first build took 12 minutes, plus half an hour to prepare Docker. Expect longer on a laptop. Later builds reuse that work.</p></div>
+  </div>
+</section>
+<section class="band tint" id="guide">
+  <h2>Build it and play</h2><p>A Windows program that needs no Docker is finished but not published yet: its licence review is pending. Until then these steps are the same on every system. The copy played on a console so far was made with that Windows program; one made with Docker has the same game code but has not been played yet.</p>
+  <ol class="steps">
+    <li><div><h3>Install Docker and Git</h3><p>On Windows, install <a href="https://www.docker.com/products/docker-desktop/">Docker Desktop</a> and <a href="https://git-scm.com/download/win">Git for Windows</a>. Start Docker and wait until it says it is running. On Linux, Docker Engine is enough.</p></div></li>
+    <li><div><h3>Get the project</h3><p>Open <strong>Git Bash</strong> on Windows, or a terminal elsewhere, and run:</p><pre><code>git clone https://github.com/ZeroUnoDLC/MH4-GENESIS-SWITCH.git
+cd MH4-GENESIS-SWITCH</code></pre></div></li>
+    <li><div><h3>Build your copy</h3><p>Give it your two files. They are only read, and nothing leaves your PC.</p><pre><code>./tools/mh4g-build/mh4g-build.sh --base "/c/Games/MH4U.3ds" --update "/c/Games/MH4U-update.cia" --out ~/mh4g-out</code></pre><p>In Git Bash, <code>C:\Games</code> is written <code>/c/Games</code>. The tool checks the version and the hashes before it compiles anything.</p></div></li>
+    <li><div><h3>Copy it to the SD card</h3><p>Copy the <strong>content</strong> of the folder <code>mh4g-out/sd</code> (in your user folder) to the root of the SD card, merging folders. You should end up with <code>switch/mh4g-genesis/mh4g-genesis.nro</code> and <code>switch/mh4g/native/game</code>.</p></div></li>
+    <li><div><h3>Open it in application mode</h3><p>On the console, hold <kbd>R</kbd> while you open any installed game: hbmenu appears. Pick <strong>mh4g-genesis</strong>. From the Album there is too little memory and it will not work.</p></div></li>
+    <li><div><h3>Let it settle</h3><p>The first time you visit each place the console compiles its shaders, so expect stutter and some missing objects for a moment. They are kept on the SD card for the next time.</p></div></li>
+  </ol>
+</section>
+<div class="notice"><p>The program you build contains your game’s code. Never share the .nro, the game folder or Docker’s mh4g-build volumes.</p></div>
+<section class="band" id="play">
+  <h2>Playing</h2>
+  <div class="scroll"><table><thead><tr><th scope="col">Control</th><th scope="col">What it does</th></tr></thead><tbody>
+    <tr><td><kbd>L3</kbd></td><td>Opens the picture menu: 2× or 3× resolution, FSR 1 upscaling and its sharpness, edge smoothing, the touch screen, and the GPU clock in handheld. The menu’s text is in Spanish; <em>Aplicar</em> means apply.</td></tr>
+    <tr><td><kbd>R3</kbd></td><td>Shows or hides the 3DS touch screen in the bottom right corner. Hide it when you do not need it: it costs 7 to 8 frames per second.</td></tr>
+    <tr><td><kbd>ZL</kbd> <kbd>ZR</kbd> <kbd>L</kbd> <kbd>R</kbd> <kbd>+</kbd> <kbd>−</kbd></td><td>Held together, they close the program and store the shaders. <strong>Save in the game first.</strong></td></tr>
+  </tbody></table></div>
+  <p class="small">In handheld the game asks the console for a 460.8 MHz GPU by itself, instead of its usual 307.2 MHz. You need no overclock. To save battery, choose <em>de fábrica</em> in the row <em>GPU en portátil</em>.</p>
+</section>
+<section class="band tint" id="extras">
+  <h2>Textures and saves</h2>
+  <div class="two">
+    <div><h3>HD texture packs</h3><p>None comes with the project. Bring a pack made for Citra or Azahar and convert it once, on the PC:</p><pre><code>./tools/mh4g-build/mh4g-build.sh hdpack --pack "/c/path/to/pack" --out ~/mh4g-out</code></pre><p style="margin-top:12px">Copy the resulting <code>.hdpk</code> file to <code>switch/mh4g/native/hdpack/</code> on the SD card and keep only one there.</p></div>
+    <div><h3>Your Citra or Azahar save</h3><p>It can be brought over by copying two folders, best before you first play. The <a href="https://github.com/ZeroUnoDLC/MH4-GENESIS-SWITCH#bringing-a-citra-or-azahar-save">README has the exact paths</a>. Saves from a real 3DS are not covered.</p></div>
+    <div><h3>Where your progress lives</h3><p>In <code>switch/mh4g/native/user-play</code>. Copy that folder to your PC now and then: it is your backup.</p></div>
+    <div><h3>Updating</h3><p>Run <code>git pull</code> in the project’s folder, build again and copy the new files over. Your <code>user-play</code> folder keeps your progress.</p></div>
+  </div>
+</section>
+<section class="band" id="help">
+  <h2>If something goes wrong</h2>
+  <div class="faq">
+    <details><summary>The tool refuses my files</summary><p>Only the European release with its v1.1.0 update is accepted, and both files must be decrypted. The message says which check failed. A damaged dump is always refused.</p></details>
+    <details><summary>It closes when it starts, or runs out of memory</summary><p>Open hbmenu in application mode: hold <kbd>R</kbd> while you open an installed game. Check too that <code>switch/mh4g/native/game</code> was copied whole.</p></details>
+    <details><summary>It stutters</summary><p>If it happens in places you visit for the first time, it is shader compilation and it goes away. If it stays, set the resolution to 2×, turn edge smoothing off and hide the touch screen with <kbd>R3</kbd>.</p></details>
+    <details><summary>Does it work in the dock?</summary><p>It does, but it has only been played there for a minute and a half. The picture is 1280×720.</p></details>
+    <details><summary>Is there multiplayer?</summary><p>It has not been tested in this port.</p></details>
+    <details><summary>Will other versions or a ready-made build come?</summary><p>Only the European release is supported today. A finished build will never be published, because it would contain the game’s code.</p></details>
+    <details><summary>How do I report a problem?</summary><p>Open an <a href="https://github.com/ZeroUnoDLC/MH4-GENESIS-SWITCH/issues">issue on GitHub</a>. Say what you did, your console model, handheld or dock, and the clocks if you changed them. Attach <code>switch/mh4g/native/logs/stdout.txt</code>, copied before you open the game again, because each start overwrites it. Never attach game files.</p></details>
+  </div>
+</section>
+</main>
+<footer class="band" id="credits">
+  <h2>Credits and licence</h2>
+  <div class="two"><div><h3>Built on the work of others</h3><ul><li><a href="https://github.com/CompaLarios18/MH4UltimateDC">MH4UltimateDC</a>, by CompaLarios18 and contributors: the recompiler and the native runtime.</li><li><a href="https://github.com/khorne-hub/4u-native">4u-native</a>, by khorne-hub: the renderer and runtime work, used here in a <strong>modified version</strong>. This is not the official 4u-native and it is not made or endorsed by khorne-hub.</li><li><a href="https://github.com/PalindromicBreadLoaf/nxvk">NXVK</a> and <a href="https://github.com/PalindromicBreadLoaf/dekopon">Dekopon</a>, by PalindromicBreadLoaf; <a href="https://github.com/azahar-emu/azahar">Azahar</a> and Citra; Mesa.</li><li><a href="https://github.com/switchbrew/libnx">libnx</a>, by switchbrew, and devkitA64, by devkitPro.</li><li>popzol and BlitzWOLF, whose Heavenfall single-screen mode sets where the menus go.</li></ul></div><div><h3>Free software</h3><p>MH4 Genesis is under the <a href="https://github.com/ZeroUnoDLC/MH4-GENESIS-SWITCH/blob/main/LICENSE">GPL, version 3 or later</a>; the material from 4u-native also carries <a href="https://github.com/ZeroUnoDLC/MH4-GENESIS-SWITCH/blob/main/ADDITIONAL-TERMS">additional terms</a>. Full credits are in the <a href="https://github.com/ZeroUnoDLC/MH4-GENESIS-SWITCH#credits">README</a>.</p><p>MH4 Genesis is not affiliated with, endorsed by or sponsored by Nintendo or Capcom. Monster Hunter is a trademark of Capcom. Nintendo Switch and Nintendo 3DS are trademarks of Nintendo.</p><p>By ZeroDLC, who also makes <a href="https://www.youtube.com/@ZeroDLC/videos">music on YouTube</a>.</p></div></div>
+</footer>
+</body>
+</html>
