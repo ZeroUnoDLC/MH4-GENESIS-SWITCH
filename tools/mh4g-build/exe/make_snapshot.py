@@ -1,7 +1,7 @@
 """S7-09d part C: the patched Python generators that travel in the .exe, built from the pinned checkouts of the tool's volumes:
   mh4u   MH4UltimateDC 68251476 + runtime/dekopon/patches/0004   (translator: recompile.py, recomp/*, emit_game.py)
   native MH4UltimateDC-native 4115c4e                             (prepare_game.py)
-  mh4n   4u-native cd1b36ed mh4n/ + patches-mh4n 0001-0175       (pica_native.py and the runtime headers the C is compiled against)
+  mh4n   4u-native cd1b36ed mh4n/ + patches-mh4n 0001-0176       (pica_native.py and the runtime headers the C is compiled against)
 Run in the tool's image:
   docker run --rm -v mh4g-build-src:/src:ro -v mh4g-build-work:/work:ro -v <repo>/tools:/tools:ro -v <out>:/out mh4g-build:s7-09d \
       python3 /tools/mh4g-build/exe/make_snapshot.py

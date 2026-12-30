@@ -36,7 +36,7 @@ python3 /tools/mh4g-build/exe/make_link_json.py /tmp/commands.txt "$O/link.json"
     echo "built with: $($D-gcc --version | head -1)"
     dkp-pacman -Q devkitA64 devkita64-gcc devkita64-binutils devkita64-newlib libnx switch-tools
     echo "NXVK a5841f80f80567a15a27653ded53a50d565d28c9 (Mesa 26.2.2)"
-    echo "runtime: 4u-native cd1b36ed502c4a457497ee457ab64ebeae220bb4 mh4n/ + patches-mh4n (series 0001-0175 without 0111)"
+    echo "runtime: 4u-native cd1b36ed502c4a457497ee457ab64ebeae220bb4 mh4n/ + patches-mh4n (series 0001-0176 without 0111)"
 } > "$O/VERSIONS.txt"
 (cd "$O" && find . -type f ! -name MANIFEST.sha256 | LC_ALL=C sort | xargs sha256sum > MANIFEST.sha256)
 echo "prebuilt: $(ls $O/lib | wc -l) runtime archives, $(ls $O/nxvk | wc -l) NXVK/zlib/expat, $(ls $O/obj | wc -l) objects, $(du -sm $O | cut -f1) MB; manifest $(wc -l < $O/MANIFEST.sha256) files"

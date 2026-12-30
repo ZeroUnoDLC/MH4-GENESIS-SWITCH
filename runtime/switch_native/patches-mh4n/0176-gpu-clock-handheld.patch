@@ -1,0 +1,908 @@
+S7-09 / 0176 (new in this folder; applies after 0175): the NRO asks the system for the GPU at 460.8 MHz in handheld by itself, by default, and gives the system's own clocks back when it ends.
+What. include/mh4n/gpu_clock.h (new, pure): the words of MH4N_GPU_CLOCK (460, 460.8, on, 1, si; 0, off, no, fabrica; unset or anything else: asked for), and the Switcher: it reads the system's performance configuration for handheld, sets 0x92220008 (CPU 1020 / GPU 460.8 / memory 1331.2 MHz), reads it back, and restores the one it read. A system that refuses, cannot be read or does not keep the value is a failure that leaves the system's own; without a console only the choice is kept. horizon_display/horizon_gpu_clock.{h,cpp} (new, Horizon only): libnx's apm (apmGet/SetPerformanceConfiguration, ApmPerformanceMode_Normal). horizon_display.cpp MakeBackend asks for it once at the start, logs "handheld GPU clock: ..." (with apm's result code if it fails) and restores it from OnFinish. include/mh4n/settings.h: gpu_portatil=460|fabrica in settings.ini (a file without the key: 460), always given to the program as MH4N_GPU_CLOCK, and one more part in the "settings" line. include/mh4n/menu_model.h and horizon_menu/menu_controller.{h,cpp}: the row "GPU en portátil: 460 MHz / de fábrica" in the L3 menu, applied live by Aplicar; the status message now takes the place of the blank line above the footer, so the longest list is the 20 lines that fit at 3x. runner/switch_entry.cpp passes the variable to the "settings" line. Tests: gpu_clock_test (new), settings_test, menu_model_test.
+Why. The program never asked for a clock: it only read them (0062). The console gives a homebrew program 1020/307.2/1331.2 in handheld (E79, E165), and every run that measured 2x at 60 had the GPU at 460.8 through sys-clk (E193). A player without sys-clk would have a GPU a third slower. The director decided it (28 December 2026), instead of leaving it as a manual option. apm takes a configuration for ONE performance mode, so the dock keeps its own clocks and undocking comes back to this one; it is one request, not a loop, so a tool that sets the clocks itself (sys-clk) is not fought. Setting the clock through clkrst (E79's runtime) was the alternative: it needs a loop that insists and watches the dock.
+How to turn off. L3, "GPU en portátil: de fábrica", Aplicar; or gpu_portatil=fabrica in settings.ini; or --env MH4N_GPU_CLOCK=0. The CPU, the memory and the docked clocks are never asked for.
+Verified (PC): the three suites seen red against stubs, then green: gpu_clock_test 7/7 (a synthetic system: once, restored, refused, unreadable, ignored, a second try, none), settings_test 21/21, menu_model_test 21/21 (the longest list is exactly 20 lines and its panel fits 1280x720 at 3x), built with clang; two defects put in on purpose (nothing given back after a wrong read-back; the message as one more line) are caught; g++ -fsyntax-only of devkitA64 r30 on the four Horizon files: 0 errors, 0 warnings, and horizon_display.cpp without __SWITCH__ too; the series 0001-0176 applies on cd1b36ed; the NRO builds with 0 warnings (GCC 16.1.0), and against 0175 only libmh4n_horizon_display.a, libmh4n_horizon_menu.a and switch_entry.o change.
+NOT verified: nothing ran on the console. There: that apm takes 0x92220008 from a homebrew program (the clk= of the "view:" lines says the clocks in force), sys-clk running at the same time, docking and undocking, the frame rate, the battery and the heat, and the menu's new row on the screen.
+Section 7: all the files are ours; nothing of khorne-hub's is changed. The tree built from this folder is a MODIFIED version of khorne-hub's material, under GPL-3.0-or-later with the additional terms of section 7 (ADDITIONAL-TERMS in this folder): it is not the official version and it is not made or endorsed by khorne-hub. Checklist: README.md.
+diff --git a/native/include/mh4n/gpu_clock.h b/native/include/mh4n/gpu_clock.h
+new file mode 100644
+index 0000000..66e7867
+--- /dev/null
++++ b/native/include/mh4n/gpu_clock.h
+@@ -0,0 +1,131 @@
++// (MH4 Genesis S7-09f, 0176) The GPU's clock in handheld: the program asks the system for 460.8 MHz by itself, and gives the system's own back.
++//
++// The console starts a homebrew program in handheld at 1020/307.2/1331.2 MHz (CPU/GPU/memory: E79, E165). Every run that measured 2x at 60 had the GPU
++// at 460.8 through sys-clk (E193), which a player may not have. The system has a performance configuration with exactly those clocks, 0x92220008
++// (1020/460.8/1331.2), and the `apm` service takes it from an application for ONE performance mode: only handheld ("normal") is asked for here, so the
++// dock keeps its own clocks, and undocking comes back to this one without anything of ours watching.
++//
++// It is one request, not a loop that insists: a tool that sets the clocks itself (sys-clk) is not fought.
++//
++// Pure (no libnx): the console's `apm` is a Backend (horizon_display/horizon_gpu_clock.cpp); the PC has none, and only the choice is kept. Tested in
++// tests/gpu_clock_test.cpp.
++#pragma once
++
++#include <mutex>
++#include <string_view>
++
++#include "mh4n/types.h"
++
++namespace mh4n::gpuclock {
++
++// `460` (or on, 1, si) asks for it; `0` (or off, no, fabrica) leaves the system's. Unset: asked for.
++inline constexpr const char* kVariable = "MH4N_GPU_CLOCK";
++inline constexpr u32 kHandheld460 = 0x92220008;
++
++// A word of the variable or of settings.ini, in lower case. False for anything else (another clock among it: none is offered), and `ask` is left alone.
++inline bool ParseWord(std::string_view v, bool* ask) {
++    if (v == "460" || v == "460.8" || v == "on" || v == "1" || v == "si") {
++        *ask = true;
++        return true;
++    }
++    if (v == "fabrica" || v == "off" || v == "0" || v == "no") {
++        *ask = false;
++        return true;
++    }
++    return false;
++}
++
++struct Choice {
++    bool ask = true;
++    bool malformed = false;  // set, and not a word: the default
++};
++
++inline Choice ParseVariable(const char* text) {
++    Choice c;
++    if (text != nullptr) c.malformed = !ParseWord(text, &c.ask);
++    return c;
++}
++
++// The system's performance configuration for handheld. Both return false when the system does not answer or refuses.
++class Backend {
++public:
++    virtual ~Backend() = default;
++    virtual bool Get(u32* configuration) = 0;
++    virtual bool Set(u32 configuration) = 0;
++};
++
++enum class Result : u8 {
++    Unchanged,  // it was already so
++    Asked,      // the system took it (read back)
++    GivenBack,  // the system has its own again
++    Failed,     // the system did not take it
++    NoBackend,  // no console: only the choice is kept
++};
++
++// What the player chose and what the system has. Any thread (the start, the menu's pad thread and the end of the run).
++class Switcher {
++public:
++    // `backend` must live until Detach.
++    void Attach(Backend* backend) {
++        std::lock_guard lock(mutex_);
++        backend_ = backend;
++    }
++
++    Result Request(bool ask) {
++        std::lock_guard lock(mutex_);
++        wanted_ = ask;
++        return backend_ == nullptr ? Result::NoBackend : (ask ? AskLocked() : GiveBackLocked());
++    }
++
++    // The end of the run: the system's own again (the homebrew menu goes on in this same process). The choice stays.
++    Result Detach() {
++        std::lock_guard lock(mutex_);
++        if (backend_ == nullptr) return Result::NoBackend;
++        const Result r = GiveBackLocked();
++        backend_ = nullptr;
++        return r;
++    }
++
++    bool Wanted() const {
++        std::lock_guard lock(mutex_);
++        return wanted_;
++    }
++    bool Active() const {
++        std::lock_guard lock(mutex_);
++        return active_;
++    }
++
++private:
++    Result AskLocked() {
++        if (active_) return Result::Unchanged;
++        // read first: what cannot be read could not be given back
++        if (!backend_->Get(&system_)) return Result::Failed;
++        if (!backend_->Set(kHandheld460)) return Result::Failed;
++        u32 now = 0;
++        if (!backend_->Get(&now) || now != kHandheld460) {
++            backend_->Set(system_);  // not known to be in force: nothing is left half done
++            return Result::Failed;
++        }
++        active_ = true;
++        return Result::Asked;
++    }
++    Result GiveBackLocked() {
++        if (!active_) return Result::Unchanged;
++        if (!backend_->Set(system_)) return Result::Failed;
++        active_ = false;
++        return Result::GivenBack;
++    }
++
++    mutable std::mutex mutex_;
++    Backend* backend_ = nullptr;
++    bool wanted_ = true;
++    bool active_ = false;
++    u32 system_ = 0;
++};
++
++inline Switcher& State() {
++    static Switcher s;
++    return s;
++}
++
++}  // namespace mh4n::gpuclock
+diff --git a/native/include/mh4n/menu_model.h b/native/include/mh4n/menu_model.h
+index 7174f65..724ee85 100644
+--- a/native/include/mh4n/menu_model.h
++++ b/native/include/mh4n/menu_model.h
+@@ -2,7 +2,7 @@
+ // repeats of the buttons that drive it. Pure (no libnx, no Vulkan, no clock of its own), so the PC tests it (tests/menu_model_test.cpp).
+ //
+ // The list: Resolución (2x or 3x), FSR (Sí or No), Nitidez de FSR (0.0 to 1.0 in steps of 0.1, greyed out while FSR is No), Suavizado de bordes
+-// (Sí or No), Pantalla táctil (oculta or en una esquina: S7-08, what R3 flips too), and the actions Aplicar and Cancelar. Every choice applies LIVE (S7-06w, 0099): Aplicar asks the renderer to change while the game runs
++// (Sí or No), Pantalla táctil (oculta or en una esquina: S7-08, what R3 flips too), GPU en portátil (460 MHz or de fábrica: S7-09f), and the actions Aplicar and Cancelar. Every choice applies LIVE (S7-06w, 0099): Aplicar asks the renderer to change while the game runs
+ // and writes settings.ini for the next start from the Switch's menu. Up and down walk the rows (skipping a greyed one, wrapping), left and right
+ // change a value, A flips a yes/no or the resolution, or accepts an action, B and L3 close without applying. A value that is not what runs shows the
+ // one that runs ("actual: 2x") until Aplicar. The text is Latin-1 only (the font's range), kept in UTF-8: no multiplication sign, arrow or em dash,
+@@ -35,8 +35,8 @@ enum Button : u32 {
+ };
+ inline constexpr u32 kDirections = kUp | kDown | kLeft | kRight;
+ 
+-enum class Row : u8 { Resolution, Fsr, Sharpness, Aa, Touch, Apply, Cancel };
+-inline constexpr int kRowCount = 7;
++enum class Row : u8 { Resolution, Fsr, Sharpness, Aa, Touch, GpuClock, Apply, Cancel };
++inline constexpr int kRowCount = 8;
+ inline constexpr std::size_t kMaxColumns = 48;
+ 
+ enum class Action : u8 { None, Close, Apply };
+@@ -76,10 +76,11 @@ public:
+         status_ = "Aplicando...";
+     }
+     // `saved`: settings.ini was written too.
+-    void NoteApplied(bool saved) {
++    // `clock_refused`: the console did not change the GPU's clock, either way (gpu_clock.h); the rest was applied.
++    void NoteApplied(bool saved, bool clock_refused = false) {
+         applying_ = false;
+         running_ = pending_;
+-        status_ = saved ? "Aplicado" : "Aplicado. No se pudo guardar el archivo.";
++        status_ = !saved ? "Aplicado. No se pudo guardar el archivo." : (clock_refused ? "Aplicado. No cambió el reloj de la GPU." : "Aplicado");
+     }
+     void NoteRefused(live::Refusal why, u32 scale) {
+         applying_ = false;
+@@ -118,11 +119,12 @@ public:
+                       : "");
+         value_row(Row::Aa, "Suavizado de bordes", YesNo(pending_.aa), pending_.aa != running_.aa ? YesNo(running_.aa) : "");
+         value_row(Row::Touch, "Pantalla táctil", TouchText(pending_.touch), pending_.touch != running_.touch ? TouchText(running_.touch) : "");
++        value_row(Row::GpuClock, "GPU en portátil", ClockText(pending_.gpu460), pending_.gpu460 != running_.gpu460 ? ClockText(running_.gpu460) : "");
+         lines.push_back({"", Style::Normal});
+         lines.push_back({"Aplicar", sel(Row::Apply) ? Style::Selected : Style::Normal});
+         lines.push_back({"Cancelar", sel(Row::Cancel) ? Style::Selected : Style::Normal});
+-        lines.push_back({"", Style::Normal});
+-        if (!status_.empty()) lines.push_back({status_, Style::Status});
++        // (the message takes the place of the blank line: with every value changed the list is the 20 lines that fit at 3x)
++        lines.push_back(status_.empty() ? Line{"", Style::Normal} : Line{status_, Style::Status});
+         lines.push_back({"Arriba/Abajo: elegir   Izq./Der.: cambiar", Style::Footer});
+         lines.push_back({"A: aceptar   B o L3: cerrar", Style::Footer});
+         return lines;
+@@ -138,6 +140,7 @@ private:
+     static std::string Scale(const settings::Settings& s) { return std::to_string(s.scale) + "x"; }
+     static std::string YesNo(bool v) { return v ? "Sí" : "No"; }
+     static std::string TouchText(bool v) { return v ? "en una esquina" : "oculta"; }
++    static std::string ClockText(bool v) { return v ? "460 MHz" : "de fábrica"; }
+     static std::string Tenths(float v) {
+         const int t = settings::SharpnessTenths(v);
+         return std::to_string(t / 10) + "." + std::to_string(t % 10);
+@@ -173,6 +176,9 @@ private:
+         case Row::Touch:
+             pending_.touch = direction == 0 ? !pending_.touch : direction > 0;
+             break;
++        case Row::GpuClock:  // (460 MHz is the first of the two, so left is the console's own)
++            pending_.gpu460 = direction == 0 ? !pending_.gpu460 : direction > 0;
++            break;
+         default:
+             break;
+         }
+diff --git a/native/include/mh4n/settings.h b/native/include/mh4n/settings.h
+index b36047a..ccd666c 100644
+--- a/native/include/mh4n/settings.h
++++ b/native/include/mh4n/settings.h
+@@ -6,13 +6,14 @@
+ //     fsr_sharpness=0.8 0.0 to 1.0, in steps of 0.1 (MH4N_FSR_SHARPNESS)
+ //     aa=on             on or off, the edge smoothing (MH4N_AA=0 turns it off)
+ //     tactil=oculta     oculta or esquina, the touch screen (S7-08): hidden, or over a corner of the top screen (the runner's --touch hidden|corner); R3 flips it in the game
++//     gpu_portatil=460  460 or fabrica, the GPU's clock in handheld (S7-09f): 460.8 MHz asked of the system, or the system's own (MH4N_GPU_CLOCK=460|0)
+ // Reading is tolerant: an unknown key, a line that is not key=value, a comment (# or ;) and a value that is not understood are ignored (the
+ // default stays), a scale is clamped to 2..3 and a sharpness to 0..1.
+ //
+ // WHO WINS. The command line wins over the file, and the environment (`--env MH4N_FSR=0`) over the file:
+ //   - the file's options are put BEFORE the command line's (MergeArguments) and the runner's parser keeps the last value of an option;
+ //   - the file's variables are set with setenv(name, value, overwrite = 0) after every `--env`, so they never replace one;
+-//   - ToArguments always gives --scale, --touch and the three variables with explicit values, so the start never depends on the renderer's defaults.
++//   - ToArguments always gives --scale, --touch and the four variables with explicit values, so the start never depends on the renderer's defaults.
+ // Effective works out which values will run, for the line "mh4n-switch: settings ..." and for the menu's "ahora ..." text.
+ //
+ // With NO arguments the NRO starts from DefaultCommandLine (the game with the console's devices and layout) plus the file: that is how it
+@@ -30,6 +31,7 @@
+ #include <string_view>
+ #include <vector>
+ 
++#include "mh4n/gpu_clock.h"
+ #include "mh4n/touch_screen.h"
+ #include "mh4n/types.h"
+ 
+@@ -54,6 +56,7 @@ struct Settings {
+     float sharpness = kDefaultSharpness;
+     bool aa = true;
+     bool touch = false;
++    bool gpu460 = true;  // (S7-09f: the director's decision; what 2x at 60 was measured with)
+     friend bool operator==(const Settings&, const Settings&) = default;
+ };
+ 
+@@ -151,6 +154,8 @@ inline Settings Parse(std::string_view text) {
+         } else if (key == "tactil") {
+             bool shown = s.touch;
+             if (touchscreen::ParseStart(detail::Lower(value).c_str(), &shown)) s.touch = shown;
++        } else if (key == "gpu_portatil") {
++            gpuclock::ParseWord(detail::Lower(value), &s.gpu460);
+         } else if (key == "fsr_sharpness") {
+             double d = 0;
+             if (detail::ParseDouble(value, &d)) s.sharpness = RoundSharpness(d);
+@@ -164,12 +169,13 @@ inline std::string Serialize(const Settings& s) {
+     std::snprintf(sharpness, sizeof sharpness, "%.1f", static_cast<double>(s.sharpness));
+     std::string out;
+     out += "# MH4 Genesis: the picture of the game. The in-game menu (L3) writes this file; it is read when the game starts.\n";
+-    out += "# scale: 2 or 3. fsr, aa: on or off. fsr_sharpness: 0.0 to 1.0. tactil: oculta o esquina (R3 lo cambia en el juego). The command line of the program wins over this file.\n";
++    out += "# scale: 2 or 3. fsr, aa: on or off. fsr_sharpness: 0.0 to 1.0. tactil: oculta o esquina (R3 lo cambia en el juego). gpu_portatil: 460 o fabrica. The command line of the program wins over this file.\n";
+     out += "scale=" + std::to_string(s.scale) + "\n";
+     out += std::string("fsr=") + (s.fsr ? "on" : "off") + "\n";
+     out += std::string("fsr_sharpness=") + sharpness + "\n";
+     out += std::string("aa=") + (s.aa ? "on" : "off") + "\n";
+     out += std::string("tactil=") + (s.touch ? "esquina" : "oculta") + "\n";
++    out += std::string("gpu_portatil=") + (s.gpu460 ? "460" : "fabrica") + "\n";
+     return out;
+ }
+ 
+@@ -184,7 +190,7 @@ inline Settings RendererDefaults() {
+     return s;
+ }
+ 
+-// `--scale N` and the three variables, ALWAYS, with explicit values (MH4N_FSR=0|1, MH4N_FSR_SHARPNESS=x.x, MH4N_AA=0|1): the start with no arguments never
++// `--scale N` and the four variables, ALWAYS, with explicit values (MH4N_FSR=0|1, MH4N_FSR_SHARPNESS=x.x, MH4N_AA=0|1, MH4N_GPU_CLOCK=460|0): the start with no arguments never
+ // depends on the renderer's own defaults, which stay what they are for the runs that give none of them.
+ inline Arguments ToArguments(const Settings& s) {
+     Arguments out;
+@@ -194,6 +200,7 @@ inline Arguments ToArguments(const Settings& s) {
+     out.env.push_back({"MH4N_FSR", s.fsr ? "1" : "0"});
+     out.env.push_back({"MH4N_FSR_SHARPNESS", sharpness});
+     out.env.push_back({"MH4N_AA", s.aa ? "1" : "0"});
++    out.env.push_back({gpuclock::kVariable, s.gpu460 ? "460" : "0"});
+     return out;
+ }
+ 
+@@ -212,7 +219,7 @@ inline std::vector<std::string> MergeArguments(const std::string& program, const
+ // already carry the file; the same rules as the renderer's: only an exact "0" turns FSR and the smoothing off, a sharpness that is not a number
+ // is the default.
+ inline Settings Effective(const Settings& file, const std::vector<std::string>& command_line, const char* env_fsr, const char* env_sharpness,
+-                          const char* env_aa) {
++                          const char* env_aa, const char* env_gpu_clock = nullptr) {
+     Settings s = file;
+     for (std::size_t i = 0; i + 1 < command_line.size(); ++i) {
+         if (command_line[i] == "--touch") {
+@@ -228,6 +235,7 @@ inline Settings Effective(const Settings& file, const std::vector<std::string>&
+     }
+     if (env_fsr != nullptr) s.fsr = std::string_view(env_fsr) != "0";
+     if (env_aa != nullptr) s.aa = std::string_view(env_aa) != "0";
++    if (env_gpu_clock != nullptr) s.gpu460 = gpuclock::ParseVariable(env_gpu_clock).ask;
+     if (env_sharpness != nullptr) {
+         double d = 0;
+         if (detail::ParseDouble(env_sharpness, &d)) {
+@@ -279,6 +287,7 @@ inline std::string DescribeEffective(const Settings& s, Source source, bool file
+     if (s.fsr) line += std::string(" (sharpness ") + sharpness + ")";
+     line += std::string(", edge smoothing ") + (s.aa ? "on" : "off");
+     line += std::string(", touch screen ") + (s.touch ? "in a corner" : "hidden");
++    line += std::string(", handheld GPU ") + (s.gpu460 ? "at 460.8 MHz" : "left to the system");
+     return line;
+ }
+ 
+diff --git a/native/runner/switch_entry.cpp b/native/runner/switch_entry.cpp
+index ae9fb71..0cb96e2 100644
+--- a/native/runner/switch_entry.cpp
++++ b/native/runner/switch_entry.cpp
+@@ -689,7 +689,8 @@ int main(int argc, char** argv) {
+             ::setenv(e.name.c_str(), e.value.c_str(), 0);
+         }
+         const mh4n::settings::Settings effective = mh4n::settings::Effective(plan.applied, command_line, std::getenv("MH4N_FSR"),
+-                                                                             std::getenv("MH4N_FSR_SHARPNESS"), std::getenv("MH4N_AA"));
++                                                                             std::getenv("MH4N_FSR_SHARPNESS"), std::getenv("MH4N_AA"),
++                                                                             std::getenv(mh4n::gpuclock::kVariable));
+         Say("%s\n", mh4n::settings::DescribeEffective(effective, plan.source, settings_found).c_str());
+     }
+     {
+diff --git a/native/src/horizon_display/CMakeLists.txt b/native/src/horizon_display/CMakeLists.txt
+index 2d8a014..7aa4c8b 100644
+--- a/native/src/horizon_display/CMakeLists.txt
++++ b/native/src/horizon_display/CMakeLists.txt
+@@ -8,7 +8,7 @@
+ # whose global function pointers must not meet libnx's names in one translation unit (the same split as vkprobe's switch_rhi.cpp).
+ set(horizon_display_sources horizon_display.cpp)
+ if (MH4N_SWITCH)
+-    list(APPEND horizon_display_sources horizon_clocks.cpp vi_surface.cpp)
++    list(APPEND horizon_display_sources horizon_clocks.cpp horizon_gpu_clock.cpp vi_surface.cpp)
+ endif()
+ mh4n_module(
+     SOURCES ${horizon_display_sources}
+diff --git a/native/src/horizon_display/horizon_display.cpp b/native/src/horizon_display/horizon_display.cpp
+index 21e5561..ea31ebe 100644
+--- a/native/src/horizon_display/horizon_display.cpp
++++ b/native/src/horizon_display/horizon_display.cpp
+@@ -49,6 +49,7 @@
+ #include "gpu/backend/sync/sync.h"
+ #if defined(__SWITCH__)
+ #include "horizon_display/horizon_clocks.h"
++#include "horizon_display/horizon_gpu_clock.h"
+ #include "horizon_display/vi_surface.h"
+ #endif
+ #include "gpu/native/fsr1.h"
+@@ -66,6 +67,7 @@
+ #include "mh4n/present.h"
+ #include "mh4n/registry.h"
+ #include "mh4n/runtime.h"
++#include "mh4n/gpu_clock.h"
+ #include "mh4n/touch_screen.h"
+ #include "platform/platform_native.h"
+ #include "screen_layout/layout_slot.h"
+@@ -365,6 +367,28 @@ bool ParseConfig(const Options& options, Config* config, std::string* error) {
+ 
+ // ---- boot steps --------------------------------------------------------------------------------
+ 
++// (S7-09f, 0176) Asks the system for the GPU at 460.8 MHz in handheld (mh4n/gpu_clock.h) unless MH4N_GPU_CLOCK=0; the end of the run gives the system's
++// own back. Off the console only the choice is kept (the menu shows it).
++void StartGpuClock(Runtime& rt) {
++    const gpuclock::Choice choice = gpuclock::ParseVariable(std::getenv(gpuclock::kVariable));
++    if (choice.malformed) {
++        MH4N_LOG(Warning, kLog, "{}={} is neither 460 nor 0: the default (460)", gpuclock::kVariable, std::getenv(gpuclock::kVariable));
++    }
++#if defined(__SWITCH__)
++    AttachGpuClock();
++    rt.OnFinish([] { DetachGpuClock(); });
++    if (gpuclock::State().Request(choice.ask) == gpuclock::Result::Failed) {
++        MH4N_LOG(Warning, kLog, "handheld GPU clock: the system did not take 460.8 MHz (apm: 0x{:x}): it keeps its own", GpuClockError());
++    } else {
++        MH4N_LOG(Info, kLog, "handheld GPU clock: {}", choice.ask ? "460.8 MHz asked of the system (--env MH4N_GPU_CLOCK=0 leaves its own)"
++                                                                  : "left to the system");
++    }
++#else
++    static_cast<void>(rt);
++    gpuclock::State().Request(choice.ask);
++#endif
++}
++
+ // Before `runtime.devices` (steps of a phase run in name order): the one Vulkan device of the process, given to the renderer.
+ void MakeBackend(Runtime& rt) {
+     const Options& options = rt.GetOptions();
+@@ -379,6 +403,7 @@ void MakeBackend(Runtime& rt) {
+     if (!ParseConfig(options, &s.config, &error)) {
+         return Fail(rt, error);
+     }
++    StartGpuClock(rt);
+     // (S7-05, 0071) How big this layout shows the bottom screen, for the renderer's default of --gpu-bottom-1x (mh4n/bottom_1x.h): the
+     // renderer is made after this step (runtime.devices) and reads it then. The layout's own function gives it (bottom_scale.h).
+     // (S7-08) A run that can show the touch screen (--layout single or overlay: R3, the menu) tells the renderer about the layout that SHOWS it, since
+diff --git a/native/src/horizon_display/horizon_gpu_clock.cpp b/native/src/horizon_display/horizon_gpu_clock.cpp
+new file mode 100644
+index 0000000..93bf2bd
+--- /dev/null
++++ b/native/src/horizon_display/horizon_gpu_clock.cpp
+@@ -0,0 +1,74 @@
++// (MH4 Genesis S7-09f, 0176) See horizon_gpu_clock.h. Horizon only.
++#if defined(__SWITCH__)
++
++#include <switch.h>
++
++#include "horizon_display/horizon_gpu_clock.h"
++
++#include "mh4n/gpu_clock.h"
++
++namespace mh4n::horizon_display {
++
++namespace {
++
++// `apm`, the service an application uses for this. The session stays open while the program runs: the configuration is asked through it.
++class Apm final : public gpuclock::Backend {
++public:
++    bool Get(mh4n::u32* configuration) override {
++        ::u32 value = 0;
++        if (!Open() || !Check(apmGetPerformanceConfiguration(ApmPerformanceMode_Normal, &value))) {
++            return false;
++        }
++        *configuration = value;
++        return true;
++    }
++    bool Set(mh4n::u32 configuration) override {
++        return Open() && Check(apmSetPerformanceConfiguration(ApmPerformanceMode_Normal, configuration));
++    }
++    void Close() {
++        if (open_) {
++            apmExit();
++            open_ = false;
++        }
++    }
++    mh4n::u32 LastError() const { return last_error_; }
++
++private:
++    bool Open() {
++        if (!open_) {
++            open_ = Check(apmInitialize());
++        }
++        return open_;
++    }
++    bool Check(::Result result) {
++        last_error_ = result;
++        return R_SUCCEEDED(result);
++    }
++
++    bool open_ = false;
++    mh4n::u32 last_error_ = 0;
++};
++
++Apm& System() {
++    static Apm apm;
++    return apm;
++}
++
++}  // namespace
++
++void AttachGpuClock() {
++    gpuclock::State().Attach(&System());
++}
++
++void DetachGpuClock() {
++    gpuclock::State().Detach();
++    System().Close();
++}
++
++mh4n::u32 GpuClockError() {
++    return System().LastError();
++}
++
++}  // namespace mh4n::horizon_display
++
++#endif  // __SWITCH__
+diff --git a/native/src/horizon_display/horizon_gpu_clock.h b/native/src/horizon_display/horizon_gpu_clock.h
+new file mode 100644
+index 0000000..8f88b64
+--- /dev/null
++++ b/native/src/horizon_display/horizon_gpu_clock.h
+@@ -0,0 +1,16 @@
++// (MH4 Genesis S7-09f, 0176) The console's side of mh4n/gpu_clock.h: the system's performance configuration for handheld, through libnx's `apm`.
++// Horizon only. The clocks that result are read by horizon_clocks.h (the status line's clk=).
++#pragma once
++
++#include "mh4n/types.h"
++
++namespace mh4n::horizon_display {
++
++// Gives gpuclock::State() the console's system. Nothing is asked for yet.
++void AttachGpuClock();
++// The system's own configuration again, and the service closed.
++void DetachGpuClock();
++// The service's last result code (0: it worked).
++u32 GpuClockError();
++
++}  // namespace mh4n::horizon_display
+diff --git a/native/src/horizon_menu/menu_controller.cpp b/native/src/horizon_menu/menu_controller.cpp
+index 981bc1d..1aaeac5 100644
+--- a/native/src/horizon_menu/menu_controller.cpp
++++ b/native/src/horizon_menu/menu_controller.cpp
+@@ -8,6 +8,7 @@
+ 
+ #include "horizon_menu/menu_pad.h"
+ #include "mh4n/gpu.h"
++#include "mh4n/gpu_clock.h"
+ #include "mh4n/log.h"
+ #include "mh4n/menu_state.h"
+ #include "mh4n/registry.h"
+@@ -84,6 +85,7 @@ void Controller::OpenLocked() {
+     // what runs now is the renderer's: it read the environment when it started and the menu may have changed it since
+     settings::Settings running = options_.control != nullptr ? SettingsOf(options_.control->Current()) : settings::Settings{};
+     running.touch = touchscreen::State().Shown();  // (S7-08: what shows now, R3 may have changed it since the menu was last open)
++    running.gpu460 = gpuclock::State().Wanted();
+     menu_ = menu::Menu(running);
+     applying_ = false;
+     menu::Gate().Opened();  // first: from here the game's next reading is empty
+@@ -145,6 +147,12 @@ void Controller::StartApply() {
+     const settings::Settings pending = menu_.Pending();
+     saved_ = WriteFile(options_.file, settings::Serialize(pending));  // (read only by a start with no arguments: harmless in any other run)
+     MH4N_LOG(Info, kLog, "settings {} {}", options_.file, saved_ ? "written" : "NOT written");
++    // (S7-09f) asked of the system here, not of the renderer: it does not wait for a frame
++    const gpuclock::Result clock = gpuclock::State().Request(pending.gpu460);
++    clock_refused_ = clock == gpuclock::Result::Failed;
++    if (clock != gpuclock::Result::Unchanged && clock != gpuclock::Result::NoBackend) {
++        MH4N_LOG(Info, kLog, "handheld GPU clock: {} {}", pending.gpu460 ? "460.8 MHz" : "the system's", clock_refused_ ? "NOT taken" : "taken");
++    }
+     if (options_.control == nullptr) {
+         SetTouch(pending.touch, "menu");
+         menu_.NoteTimedOut();
+@@ -183,7 +191,7 @@ void Controller::Poll() {
+     const live::LiveStatus status = options_.control->Status();
+     if (status.serial == apply_serial_ && status.state == live::LiveStatus::State::Applied) {
+         FinishApply(false);
+-        menu_.NoteApplied(saved_);
++        menu_.NoteApplied(saved_, clock_refused_);
+     } else if (status.serial == apply_serial_ && status.state == live::LiveStatus::State::Refused) {
+         FinishApply(false);
+         menu_.NoteRefused(status.refusal, menu_.Pending().scale);
+diff --git a/native/src/horizon_menu/menu_controller.h b/native/src/horizon_menu/menu_controller.h
+index 9bd8fce..721d376 100644
+--- a/native/src/horizon_menu/menu_controller.h
++++ b/native/src/horizon_menu/menu_controller.h
+@@ -80,6 +80,7 @@ private:
+     bool applying_ = false;
+     bool resumed_for_apply_ = false;
+     bool saved_ = false;
++    bool clock_refused_ = false;  // (S7-09f) the console did not change the GPU's clock
+     u64 apply_serial_ = 0;
+     std::chrono::steady_clock::time_point apply_started_;
+ };
+diff --git a/native/tests/gpu_clock_test.cpp b/native/tests/gpu_clock_test.cpp
+new file mode 100644
+index 0000000..fe04843
+--- /dev/null
++++ b/native/tests/gpu_clock_test.cpp
+@@ -0,0 +1,174 @@
++// (MH4 Genesis S7-09f, 0176) mh4n/gpu_clock.h: the words that choose the handheld GPU clock, and the switcher that asks the system for it, checks the
++// answer and gives the system's own back, against a synthetic system (no libnx).
++#include <doctest/doctest.h>
++
++#include <vector>
++
++#include "mh4n/gpu_clock.h"
++
++using namespace mh4n::gpuclock;
++using mh4n::u32;
++
++namespace {
++constexpr u32 kSystem = 0x00020003;  // the system's default in handheld: 1020/307.2/1331.2
++
++struct FakeSystem final : Backend {
++    u32 configuration = kSystem;
++    bool get_works = true;
++    int gets_left = -1;        // how many reads still work (-1: all)
++    bool set_works = true;
++    bool set_ignored = false;  // it answers yes and changes nothing
++    std::vector<u32> sets;
++    bool Get(u32* out) override {
++        if (!get_works || gets_left == 0) return false;
++        if (gets_left > 0) --gets_left;
++        *out = configuration;
++        return true;
++    }
++    bool Set(u32 value) override {
++        sets.push_back(value);
++        if (!set_works) return false;
++        if (!set_ignored) configuration = value;
++        return true;
++    }
++};
++}  // namespace
++
++TEST_CASE("gpu clock: the words of the variable and of the file") {
++    for (const char* on : {"460", "460.8", "on", "1", "si"}) {
++        bool ask = false;
++        CHECK_MESSAGE(ParseWord(on, &ask), on);
++        CHECK_MESSAGE(ask, on);
++    }
++    for (const char* off : {"fabrica", "off", "0", "no"}) {
++        bool ask = true;
++        CHECK_MESSAGE(ParseWord(off, &ask), off);
++        CHECK_FALSE_MESSAGE(ask, off);
++    }
++    // another clock is not something this offers: refused, and the value is left alone
++    for (const char* bad : {"", "614", "921", "4600", "raro"}) {
++        bool ask = true;
++        CHECK_FALSE_MESSAGE(ParseWord(bad, &ask), bad);
++        CHECK_MESSAGE(ask, bad);
++    }
++}
++
++TEST_CASE("gpu clock: it is asked for by default; only a word that says no turns it off") {
++    CHECK(ParseVariable(nullptr).ask);
++    CHECK_FALSE(ParseVariable(nullptr).malformed);
++    CHECK(ParseVariable("460").ask);
++    CHECK_FALSE(ParseVariable("0").ask);
++    CHECK_FALSE(ParseVariable("0").malformed);
++    CHECK(ParseVariable("921").ask);
++    CHECK(ParseVariable("921").malformed);
++}
++
++TEST_CASE("gpu clock: asking sets the handheld configuration once, and giving it back restores what the system had") {
++    FakeSystem system;
++    Switcher s;
++    s.Attach(&system);
++    CHECK(s.Request(true) == Result::Asked);
++    CHECK(system.configuration == kHandheld460);
++    CHECK(s.Wanted());
++    CHECK(s.Active());
++    CHECK(s.Request(true) == Result::Unchanged);
++    CHECK(system.sets.size() == 1);
++    CHECK(s.Request(false) == Result::GivenBack);
++    CHECK(system.configuration == kSystem);
++    CHECK_FALSE(s.Wanted());
++    CHECK_FALSE(s.Active());
++    CHECK(s.Request(false) == Result::Unchanged);
++    CHECK(system.sets.size() == 2);
++}
++
++TEST_CASE("gpu clock: turned off from the start, the system is never touched") {
++    FakeSystem system;
++    Switcher s;
++    s.Attach(&system);
++    CHECK(s.Request(false) == Result::Unchanged);
++    CHECK(s.Detach() == Result::Unchanged);
++    CHECK(system.sets.empty());
++}
++
++TEST_CASE("gpu clock: the end of the run gives the system's configuration back, and later requests do nothing") {
++    FakeSystem system;
++    Switcher s;
++    s.Attach(&system);
++    REQUIRE(s.Request(true) == Result::Asked);
++    CHECK(s.Detach() == Result::GivenBack);
++    CHECK(system.configuration == kSystem);
++    CHECK(s.Request(true) == Result::NoBackend);
++    CHECK(system.sets.size() == 2);
++}
++
++TEST_CASE("gpu clock: a system that refuses, cannot be read or ignores the request is a failure, and nothing is given back later") {
++    SUBCASE("it refuses") {
++        FakeSystem system;
++        system.set_works = false;
++        Switcher s;
++        s.Attach(&system);
++        CHECK(s.Request(true) == Result::Failed);
++        CHECK_FALSE(s.Active());
++        CHECK(s.Wanted());  // what the player chose stays chosen
++        CHECK(system.sets.size() == 1);
++        CHECK(s.Detach() == Result::Unchanged);
++        CHECK(system.sets.size() == 1);
++    }
++    SUBCASE("it cannot be read: it is not changed, since it could not be given back") {
++        FakeSystem system;
++        system.get_works = false;
++        Switcher s;
++        s.Attach(&system);
++        CHECK(s.Request(true) == Result::Failed);
++        CHECK(system.sets.empty());
++    }
++    SUBCASE("it says yes and keeps its own") {
++        FakeSystem system;
++        system.set_ignored = true;
++        Switcher s;
++        s.Attach(&system);
++        CHECK(s.Request(true) == Result::Failed);
++        CHECK_FALSE(s.Active());
++        CHECK(system.sets == std::vector<u32>{kHandheld460, kSystem});
++    }
++    SUBCASE("it takes it and cannot be read afterwards: its own is given back at once") {
++        FakeSystem system;
++        system.gets_left = 1;
++        Switcher s;
++        s.Attach(&system);
++        CHECK(s.Request(true) == Result::Failed);
++        CHECK_FALSE(s.Active());
++        CHECK(system.configuration == kSystem);
++    }
++    SUBCASE("it does not take its own back: it is still asked for, and the end of the run tries again") {
++        FakeSystem system;
++        Switcher s;
++        s.Attach(&system);
++        REQUIRE(s.Request(true) == Result::Asked);
++        system.set_works = false;
++        CHECK(s.Request(false) == Result::Failed);
++        CHECK(s.Active());
++        system.set_works = true;
++        CHECK(s.Detach() == Result::GivenBack);
++        CHECK(system.configuration == kSystem);
++    }
++    SUBCASE("a second try can work") {
++        FakeSystem system;
++        system.set_works = false;
++        Switcher s;
++        s.Attach(&system);
++        REQUIRE(s.Request(true) == Result::Failed);
++        system.set_works = true;
++        CHECK(s.Request(true) == Result::Asked);
++        CHECK(system.configuration == kHandheld460);
++    }
++}
++
++TEST_CASE("gpu clock: without a system (the PC) the choice is kept and nothing else happens") {
++    Switcher s;
++    CHECK(s.Request(false) == Result::NoBackend);
++    CHECK_FALSE(s.Wanted());
++    CHECK(s.Request(true) == Result::NoBackend);
++    CHECK(s.Wanted());
++    CHECK_FALSE(s.Active());
++}
+diff --git a/native/tests/menu_model_test.cpp b/native/tests/menu_model_test.cpp
+index cd4f9fd..ac2f01a 100644
+--- a/native/tests/menu_model_test.cpp
++++ b/native/tests/menu_model_test.cpp
+@@ -7,6 +7,7 @@
+ #include <vector>
+ 
+ #include "mh4n/font8x8.h"
++#include "horizon_menu/menu_scene.h"
+ #include "mh4n/menu_model.h"
+ #include "mh4n/live_graphics.h"
+ #include "mh4n/menu_state.h"
+@@ -62,7 +63,7 @@ TEST_CASE("menu: it opens on the resolution, with what runs as the values to cha
+ 
+ TEST_CASE("menu: down and up walk the rows, wrapping, and skip the sharpness while FSR is off") {
+     Menu m(Base());
+-    const Row order[] = {Row::Fsr, Row::Sharpness, Row::Aa, Row::Touch, Row::Apply, Row::Cancel, Row::Resolution};
++    const Row order[] = {Row::Fsr, Row::Sharpness, Row::Aa, Row::Touch, Row::GpuClock, Row::Apply, Row::Cancel, Row::Resolution};
+     for (Row r : order) {
+         m.Press(kDown);
+         CHECK(m.Selected() == r);
+@@ -415,6 +416,7 @@ TEST_CASE("menu: Aplicar with only the touch screen changed is an apply, and Can
+     Menu m(Base());
+     for (int i = 0; i < 4; ++i) m.Press(kDown);
+     m.Press(kRight);
++    m.Press(kDown);  // the GPU's clock
+     m.Press(kDown);  // Aplicar
+     REQUIRE(m.Selected() == Row::Apply);
+     CHECK(m.Press(kAccept) == Action::Apply);
+@@ -422,12 +424,74 @@ TEST_CASE("menu: Aplicar with only the touch screen changed is an apply, and Can
+     m.NoteApplied(true);
+     CHECK(m.Running().touch);
+     CHECK_FALSE(m.Dirty());
++    m.Press(kUp);
+     m.Press(kUp);  // back to the touch row
+     m.Press(kLeft);
+     CHECK(m.Dirty());
+     m.Press(kDown);
++    m.Press(kDown);
+     m.Press(kDown);  // Cancelar
+     REQUIRE(m.Selected() == Row::Cancel);
+     CHECK(m.Press(kAccept) == Action::Close);
+     CHECK(m.Pending().touch);  // back to what runs
+ }
++
++// ---- (MH4 Genesis S7-09f) the GPU's clock in handheld: "GPU en portátil: 460 MHz / de fábrica" ----
++
++TEST_CASE("menu: the handheld GPU row sits after the touch screen, changes with left, right and A, and starts from what runs") {
++    Menu m(Base());
++    CHECK(m.Pending().gpu460);
++    for (int i = 0; i < 5; ++i) m.Press(kDown);
++    REQUIRE(m.Selected() == Row::GpuClock);
++    CHECK(Joined(m).find("GPU en portátil") != std::string::npos);
++    CHECK(Joined(m).find("< 460 MHz >") != std::string::npos);
++    m.Press(kLeft);
++    CHECK_FALSE(m.Pending().gpu460);
++    CHECK(m.Dirty());
++    CHECK(Joined(m).find("< de fábrica >") != std::string::npos);
++    CHECK(Joined(m).find("actual: 460 MHz") != std::string::npos);
++    m.Press(kRight);
++    CHECK(m.Pending().gpu460);
++    m.Press(kAccept);
++    CHECK_FALSE(m.Pending().gpu460);  // A flips
++    m.NoteApplied(true);
++    CHECK_FALSE(m.Running().gpu460);
++    Settings off = Base();
++    off.gpu460 = false;
++    CHECK_FALSE(Menu(off).Pending().gpu460);
++}
++
++TEST_CASE("menu: when the console does not change the clock (either way), the message says so and does not say only Aplicado") {
++    Menu m(Base());
++    m.NoteApplied(true, true);
++    CHECK(m.Status() == "Aplicado. No cambió el reloj de la GPU.");
++    CHECK(m.Status().size() <= kMaxColumns);  // (bytes: at least as many as columns)
++    m.NoteApplied(false, true);
++    CHECK(m.Status() == "Aplicado. No se pudo guardar el archivo.");  // the one the player can act on
++    m.NoteApplied(true);
++    CHECK(m.Status() == "Aplicado");
++}
++
++TEST_CASE("menu: with every value changed and a message the list still fits the panel at 3x on the console's screen") {
++    Settings off = Base();
++    off.fsr = false;  // (turned on in the menu, so FSR and its sharpness both show what runs: the longest list there is)
++    Menu m(off);
++    m.Press(kRight);  // 3x
++    m.Press(kDown);
++    m.Press(kRight);  // FSR
++    m.Press(kDown);
++    m.Press(kLeft);  // sharpness
++    m.Press(kDown);
++    m.Press(kLeft);  // smoothing
++    m.Press(kDown);
++    m.Press(kRight);  // touch
++    m.Press(kDown);
++    m.Press(kLeft);  // GPU clock
++    m.NoteTimedOut();
++    std::vector<Line> lines = m.Lines();
++    CHECK(static_cast<int>(lines.size()) == mh4n::horizon_menu::kMaxLines);
++    const mh4n::horizon_menu::Scene scene = mh4n::horizon_menu::BuildScene(lines, 1280, 720);
++    CHECK(scene.scale == 3);
++    CHECK(scene.panel.y >= 0);
++    CHECK(scene.panel.y + scene.panel.h <= 720);
++}
+diff --git a/native/tests/settings_test.cpp b/native/tests/settings_test.cpp
+index ba0c916..6d77e0f 100644
+--- a/native/tests/settings_test.cpp
++++ b/native/tests/settings_test.cpp
+@@ -111,11 +111,11 @@ TEST_CASE("settings: Serialize then Parse gives the same settings, and the file
+     CHECK(Serialize(Settings{}).find("scale=2\n") != std::string::npos);
+ }
+ 
+-TEST_CASE("settings: ToArguments always gives explicit values: --scale N and the three variables, so the start never depends on the renderer's defaults") {
++TEST_CASE("settings: ToArguments always gives explicit values: --scale N and the four variables, so the start never depends on the renderer's defaults") {
+     Settings s;  // the defaults: 2x, FSR off, 0.8, smoothing on
+     Arguments a = ToArguments(s);
+     CHECK(a.args == std::vector<std::string>{"--scale", "2", "--touch", "hidden"});
+-    CHECK(a.env.size() == 3);
++    CHECK(a.env.size() == 4);
+     CHECK(HasEnv(a, "MH4N_FSR", "0"));
+     CHECK(HasEnv(a, "MH4N_FSR_SHARPNESS", "0.8"));
+     CHECK(HasEnv(a, "MH4N_AA", "1"));
+@@ -126,7 +126,7 @@ TEST_CASE("settings: ToArguments always gives explicit values: --scale N and the
+     s.sharpness = 0.5f;
+     a = ToArguments(s);
+     CHECK(a.args == std::vector<std::string>{"--scale", "3", "--touch", "hidden"});
+-    CHECK(a.env.size() == 3);
++    CHECK(a.env.size() == 4);
+     CHECK(HasEnv(a, "MH4N_FSR", "1"));
+     CHECK(HasEnv(a, "MH4N_FSR_SHARPNESS", "0.5"));
+     CHECK(HasEnv(a, "MH4N_AA", "0"));
+@@ -324,3 +324,39 @@ TEST_CASE("settings: --touch from the file, and what the command line says about
+     CHECK(plan.applied.touch);
+     CHECK(plan.from_file.args == std::vector<std::string>{"--scale", "2", "--touch", "corner"});
+ }
++
++// ---- (MH4 Genesis S7-09f) the GPU's clock in handheld: gpu_portatil=460|fabrica, and MH4N_GPU_CLOCK ----
++
++TEST_CASE("settings: the GPU at 460 MHz in handheld is on by default, gpu_portatil=460|fabrica is read, anything else is ignored") {
++    CHECK(Settings{}.gpu460);
++    CHECK(RendererDefaults().gpu460);
++    CHECK(Parse("scale=3\n").gpu460);  // a file from before this key
++    CHECK_FALSE(Parse("gpu_portatil=fabrica\n").gpu460);
++    CHECK_FALSE(Parse(" GPU_Portatil = Fabrica \r\n").gpu460);
++    CHECK_FALSE(Parse("gpu_portatil=off\n").gpu460);
++    CHECK(Parse("gpu_portatil=fabrica\ngpu_portatil=460\n").gpu460);  // the last line wins
++    CHECK(Parse("gpu_portatil=921\n").gpu460);                        // not a word: the default stays
++}
++
++TEST_CASE("settings: the GPU's clock is written as gpu_portatil= and read back; the file stays ASCII with LF") {
++    Settings s;
++    CHECK(Serialize(s).find("gpu_portatil=460\n") != std::string::npos);
++    s.gpu460 = false;
++    const std::string text = Serialize(s);
++    CHECK(text.find("gpu_portatil=fabrica\n") != std::string::npos);
++    CHECK(Parse(text) == s);
++    for (const char c : text) CHECK((c == '\n' || (c >= 0x20 && c < 0x7F)));
++}
++
++TEST_CASE("settings: the GPU's clock goes to the program as MH4N_GPU_CLOCK, the environment wins and the line says it") {
++    Settings s;
++    CHECK(HasEnv(ToArguments(s), "MH4N_GPU_CLOCK", "460"));
++    s.gpu460 = false;
++    CHECK(HasEnv(ToArguments(s), "MH4N_GPU_CLOCK", "0"));
++    CHECK_FALSE(Effective(s, {}, nullptr, nullptr, nullptr).gpu460);
++    CHECK(Effective(s, {}, nullptr, nullptr, nullptr, "460").gpu460);
++    CHECK_FALSE(Effective(Settings{}, {}, nullptr, nullptr, nullptr, "0").gpu460);
++    CHECK(Effective(Settings{}, {}, nullptr, nullptr, nullptr, "921").gpu460);  // not a word: asked for, as the program does
++    CHECK(DescribeEffective(s, Source::DefaultStart, true).find("handheld GPU left to the system") != std::string::npos);
++    CHECK(DescribeEffective(Settings{}, Source::DefaultStart, true).find("handheld GPU at 460.8 MHz") != std::string::npos);
++}

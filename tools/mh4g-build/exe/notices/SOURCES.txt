@@ -7,7 +7,7 @@ below, at no more than the cost of the medium.
 
 Project (our own work and the patches)
   Repository https://github.com/ZeroUnoDLC/MH4-GENESIS-SWITCH, the commit named in prebuilt/VERSIONS.txt:
-  runtime/switch_native/patches-mh4n/ (series 0001-0175, 0111 withdrawn), runtime/dekopon/patches/0004-recomp-nzcv-liveness.patch,
+  runtime/switch_native/patches-mh4n/ (series 0001-0176, 0111 withdrawn), runtime/dekopon/patches/0004-recomp-nzcv-liveness.patch,
   tools/s6_native.sh, tools/mh4g-build/ (this program, the scripts that build the prebuilt libraries and this bundle).
 
 Runtime (prebuilt/lib, prebuilt/obj)

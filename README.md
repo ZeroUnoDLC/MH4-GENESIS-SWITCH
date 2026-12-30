@@ -23,17 +23,17 @@ The native build is **MH4 Genesis (modified version)**: it contains material fro
 **The first playable version, for the European release only (EUR v1.1.0 with its update).** The native route, tested on a Switch 1 in handheld mode:
 
 - It boots and plays through the village and the field, with sound and controls.
-- **2× runs at 60 frames per second** on the clocks tested: CPU 1020 MHz, GPU 460.8 MHz, memory 1331.2 MHz (E193 in the [experiment log](docs/EXPERIMENTOS.md)). **3× at 60 is not reached yet** and that work is paused.
+- **2× runs close to 60 frames per second** at the console's own CPU clock (1020 MHz), depending on the scene: 59.8 in one field (E193 in the [experiment log](docs/EXPERIMENTOS.md)) and 57 in another with HD textures, where showing the touch screen lowers it to 49 (E204). The CPU is the limit there. In handheld the game asks the console for a 460.8 MHz GPU by itself, since the console's own is 307.2 MHz; tested on a console (E204). **3× at 60 is not reached yet** and that work is paused.
 - Only **EUR v1.1.0** is supported. Any other version (the North American 1.3.0 included) is refused by the tool with a message.
 
 **Controls and menus**
-- **L3** opens the picture menu (internal resolution 2× or 3×, AMD FSR 1 and its sharpness, edge smoothing). It is kept in `settings.ini`.
+- **L3** opens the picture menu (internal resolution 2× or 3×, AMD FSR 1 and its sharpness, edge smoothing, the touch screen). Its row **GPU en portátil** goes from 460 MHz to the console's own clock (*de fábrica*), which uses less battery. It is kept in `settings.ini`.
 - **R3** shows or hides the touch screen, a 320×240 corner at the bottom right of the picture.
 - **Save in the game before you quit.** To quit, hold **ZL + ZR + L + R + Plus + Minus** together, or press **HOME** and close the software.
 - Start it from hbmenu in **application mode**: hold **R** while you open a game, then pick the program. Applet mode (for example from the Album) has too little memory.
 
 **Not done yet:**
-- A steady 60 fps at 3× (paused). Docked mode has not been tested.
+- A steady 60 fps at 3× (paused). Docked mode has only been played for a minute and a half.
 - Long sessions through a full hunt and a save on the native route.
 
 The current work is in [sprint 7](docs/roadmap/SPRINT-07.md).
@@ -47,13 +47,13 @@ The current work is in [sprint 7](docs/roadmap/SPRINT-07.md).
 
 How you obtain and use your copy is up to you and to the law of your country.
 
-**What has been tested.** `mh4g-genesis.exe` has been run on Windows 11 (command line and window). The Docker script has been run on Windows 11 with Docker Desktop, from Git Bash. **Linux and macOS are not tested yet.** The Docker image exists only for `amd64`: on a Mac with Apple Silicon (and on Linux ARM) Docker runs it under emulation, which may be too slow to be usable; that has not been measured. The program the tool builds has **not** yet been tried on the console with this build route.
+**What has been tested.** `mh4g-genesis.exe` has been run on Windows 11 (command line and window). The Docker script has been run on Windows 11 with Docker Desktop, from Git Bash. **Linux and macOS are not tested yet.** The Docker image exists only for `amd64`: on a Mac with Apple Silicon (and on Linux ARM) Docker runs it under emulation, which may be too slow to be usable; that has not been measured. A program built by `mh4g-genesis.exe` has been played on a Switch 1 for 24 minutes, one whole quest, without a crash (E204); one built by the Docker script has not been tried on a console yet.
 
 ## Building your copy
 
 This project **distributes no build**, because a build contains code generated from your game. Everything that depends on your game is made on your own PC, from your own files (read-only), and it leaves a folder to copy to the SD card.
 
-**Windows.** Download `mh4g-genesis` (a folder with `mh4g-genesis.exe`), unzip it anywhere, double-click `mh4g-genesis.exe`, choose your base game, your update and the SD card (or a folder), and press **Build**. Windows may warn that the program is not signed ("Windows protected your PC": More info, then Run anyway); the download comes with a list of hashes to check. The program carries a trimmed copy of the Switch compiler and libraries built by this project, with no game content. From a command line: `mh4g-genesis.exe --base "MH4U.3ds" --update "MH4U-update.cia" --sd E:` (or `--out C:\mh4g-out`; `--help` lists the rest).
+**Windows.** *`mh4g-genesis.exe` is not published yet: its license review is pending. Until then, on Windows use the Docker script below, from Git Bash with Docker Desktop.* Once it is out: download `mh4g-genesis` (a folder with `mh4g-genesis.exe`), unzip it anywhere, double-click `mh4g-genesis.exe`, choose your base game, your update and the SD card (or a folder), and press **Build**. Windows may warn that the program is not signed ("Windows protected your PC": More info, then Run anyway); the download comes with a list of hashes to check. The program carries a trimmed copy of the Switch compiler and libraries built by this project, with no game content. From a command line: `mh4g-genesis.exe --base "MH4U.3ds" --update "MH4U-update.cia" --sd E:` (or `--out C:\mh4g-out`; `--help` lists the rest).
 
 **Linux and macOS** use the Docker script in `tools/mh4g-build/`:
 
